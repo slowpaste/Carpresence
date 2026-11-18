@@ -988,5 +988,12 @@ vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehi
 syncSensorUI();
 syncMapCamButtons();
 syncCompass();
+// Optional deep links: ?view=map  ?map=3d  ?orient=car
+{
+  const q = new URLSearchParams(location.search);
+  if (q.get('view') === 'map') setPrimaryView('map');
+  if (q.get('map') === '3d') setMap3D(true);
+  if (q.get('orient') === 'car') { vslam.setMapOrientation('car'); syncCompass(); syncMapCamButtons(); }
+}
 syncTofCalibrationFromSliders();
 requestAnimationFrame(frameLoop);

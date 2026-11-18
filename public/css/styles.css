@@ -369,6 +369,13 @@ body.mode-live .sim-only { display: none !important; }
   top: 8px;
   right: 8px;
   z-index: 15;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 8px;
+}
+
+.map-cam-row {
   display: inline-flex;
   flex-wrap: wrap;
   justify-content: flex-end;
@@ -668,10 +675,6 @@ kbd {
 
 /* Map compass: needle always points to true north; click toggles map-locked / car-locked */
 .map-compass {
-  position: absolute;
-  right: 10px;
-  bottom: 34px;
-  z-index: 15;
   width: 54px;
   height: 64px;
   padding: 4px 0 2px;
