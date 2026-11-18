@@ -35,7 +35,14 @@ const LAP = [
   [1.5, 2.6], [0.3, 2.5], [-0.95, 2.45], [-0.95, 1.45], [-1.72, 1.2], [-1.72, -0.6],
   [-1.2, -1.25],
 ];
-const ROUTE = [...LAP, ...LAP];
+const LAPS = parseInt(params.get('laps') || '2', 10);
+const ROUTE = Array.from({ length: LAPS }, () => LAP).flat();
+// Pose "hiccups": kick=t:dx:dy:dthDeg[,t:...] shifts the SLAM pose (not the truck) at sim time t,
+// like a wheel slip, a bump or a bad match; the map must recover without being corrupted.
+const KICKS = (params.get('kick') || '').split(',').filter(Boolean).map((k) => {
+  const [kt, dx, dy, dth] = k.split(':').map(Number);
+  return { t: kt, dx: dx || 0, dy: dy || 0, dth: ((dth || 0) * Math.PI) / 180, done: false };
+});
 
 function gtOutlineSamples(sim) {
   const S = ARENA_HALF_SIZE;
@@ -121,10 +128,64 @@ function scoreMap(sim, vslam) {
     ghostFrac: cells.length ? ghost / cells.length : 0,
     meanCellErrCm: cells.length ? (sumErr / cells.length) * 100 : 0,
     recall: found / outline.length,
+    ...scoreFloor(sim, vslam),
   };
 }
 
+/**
+ * Floor quality. Open floor = > 15 cm from any wall/rock/furniture surface (and inside the house).
+ *   floorFreeFrac   share of open floor mapped as free (known floor)
+ *   floorObstFrac   share of open floor mapped as obstacle (phantom obstacles)
+ *   bumpObstFrac    same, restricted to the drivable 2-3 cm terrain mounds
+ *   groundRmseCm    learned ground height vs true terrain height, columns with ground evidence
+ *   phantomVoxels   occupied non-floor voxels over open floor (what the 3D view draws as stuff)
+ */
+function scoreFloor(sim, vslam) {
+  const vm = vslam.voxelMap;
+  let open = 0, free = 0, obst = 0, bump = 0, bumpObst = 0, gN = 0, gSum = 0;
+  for (let y = -1.975; y < 4.6; y += 0.05) {
+    for (let x = -1.975; x < 2.0; x += 0.05) {
+      if (gtSurfaceDistance(sim, x, y) <= 0.15) continue;
+      const col = vm.worldToCol(x, y);
+      if (col < 0) continue;
+      open++;
+      const lo = vslam.logOdds[col];
+      if (lo < -0.18) free++;
+      if (lo > 0.65) obst++;
+      const onBump = sim.terrainBumps.some((b) => Math.hypot(x - b.x, y - b.y) < b.radius);
+      if (onBump) { bump++; if (lo > 0.65) bumpObst++; }
+      const g = vm.groundZ[col];
+      if (!Number.isNaN(g)) { const e = g - sim.getGroundElevation(x, y); gSum += e * e; gN++; }
+    }
+  }
+  let phantom = 0;
+  vm.forEachOccupied(-2, -2, 2, 4.6, (x, y, z, l, isFloor) => {
+    if (!isFloor && gtSurfaceDistance(sim, x, y) > 0.15) phantom++;
+  });
+  return {
+    floorFreeFrac: open ? free / open : 0,
+    floorObstFrac: open ? obst / open : 0,
+    bumpObstFrac: bump ? bumpObst / bump : 0,
+    groundRmseCm: gN ? Math.sqrt(gSum / gN) * 100 : 0,
+    groundKnownFrac: open ? gN / open : 0,
+    phantomVoxels: phantom,
+  };
+}
+
+// Progress socket (per-lap rows reach the runner even if a long run times out)
+let progressWs = null;
+const progressQueue = [];
+function reportProgress(data) {
+  const msg = JSON.stringify({ type: 'bench_progress', data });
+  if (progressWs && progressWs.readyState === 1) progressWs.send(msg);
+  else progressQueue.push(msg);
+}
+const yieldToEventLoop = () => new Promise((r) => setTimeout(r, 0));
+
 async function run() {
+  progressWs = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
+  let frameNo = 0;
   const sim = new SyntheticSCX30World();
   const vslam = new MonocularIMUVSLAM();
   sim.reset();
@@ -133,6 +194,16 @@ async function run() {
   vslam.sensorConfig.d500Lidar360 = sensorList.includes('d500');
   vslam.sensorConfig.tof400c3x = sensorList.includes('tof4');
   vslam.sensorConfig.frontTof8x8 = sensorList.includes('tof8');
+  if (params.get('keep')) vslam.mapConfig.keepPerPlace = parseInt(params.get('keep'), 10);
+  if (params.get('rebuildEvery')) vslam.mapConfig.rebuildEveryKf = parseInt(params.get('rebuildEvery'), 10);
+  if (params.get('realism') === '1') {
+    // Soft-sprung crawler + a lidar mounted 1° nose-down that the SLAM does not know about
+    sim.realism = {
+      squatRadPerMs2: parseFloat(params.get('squat') || '0.03'),
+      rollRadPerMs2: parseFloat(params.get('roll') || '0.05'),
+      d500MountPitchRad: (parseFloat(params.get('mountPitchDeg') || '-1.0') * Math.PI) / 180,
+    };
+  }
   vslam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
 
   const cam = document.createElement('canvas');
@@ -149,6 +220,9 @@ async function run() {
   let procMs = 0;
   let procMaxMs = 0;
   const lap1End = { done: false, score: null };
+  const lapScores = [];
+  const lapProc = { ms: 0, n: 0, max: 0 };
+  const kickLog = [];
   const trace = [];
   let nextTrace = 0;
   let smOk = 0;
@@ -164,6 +238,19 @@ async function run() {
       if (wp === LAP.length && !lap1End.done) {
         lap1End.done = true;
         lap1End.score = scoreMap(sim, vslam);
+      }
+      if (wp % LAP.length === 0) {
+        const sc = scoreMap(sim, vslam);
+        const lapRow = { lap: wp / LAP.length, t: +t.toFixed(0), precision: +sc.precision.toFixed(3), ghost: +sc.ghostFrac.toFixed(3),
+          recall: +sc.recall.toFixed(3), cellErrCm: +sc.meanCellErrCm.toFixed(2), occCells: sc.occupiedCells,
+          kfs: vslam.keyframes.length, pruned: vslam.mapStats ? vslam.mapStats.prunedKeyframes : 0, maintMs: vslam.mapStats ? +vslam.mapStats.maintenanceMs.toFixed(0) : 0, unrel: vslam.mapStats?.unreliableKeyframes, lostF: vslam.mapStats?.lostFrames, rebuilds: vslam.mapStats?.rebuilds, rbWork: vslam.mapStats?.lastRebuildWorkMs, rbWall: vslam.mapStats?.lastRebuildWallMs, optMaxMs: +Math.max(0, ...vslam.loopClosures.map((l) => l.elapsedMs || 0)).toFixed(0), lcMaxMs: +(vslam.mapStats?.lcSearchMaxMs || 0).toFixed(0), rays: vslam.keyframes.reduce((a, k) => a + k.rayCount, 0), edges: vslam.poseEdges.length, loops: vslam.loopClosures.length, trail: vslam.vioTrail.length,
+          poseErrCm: +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1),
+          floorFree: +sc.floorFreeFrac.toFixed(3), floorObst: +sc.floorObstFrac.toFixed(4), bumpObst: +sc.bumpObstFrac.toFixed(3),
+          groundRmseCm: +sc.groundRmseCm.toFixed(2), phantomVox: sc.phantomVoxels,
+          lapMeanMs: +(lapProc.ms / Math.max(1, lapProc.n)).toFixed(2), lapMaxMs: +lapProc.max.toFixed(1) };
+        lapScores.push(lapRow);
+        lapProc.ms = 0; lapProc.n = 0; lapProc.max = 0;
+        if (reportProgress) reportProgress({ lap: lapRow });
       }
       continue;
     }
@@ -181,7 +268,18 @@ async function run() {
     const perimeterToF = sim.samplePerimeterToF3();
     const d500Scan = sim.sampleD500Lidar360(90);
     perturbScans(d500Scan, perimeterToF, tofZones);
+    for (const r of d500Scan) if (r.hitType === 'floor') run._floorHits = (run._floorHits || 0) + 1;
+    run._maxPitch = Math.max(run._maxPitch || 0, Math.abs(sim.vehicle.pitch), Math.abs(sim.vehicle.roll));
 
+    for (const k of KICKS) {
+      if (!k.done && t >= k.t) {
+        k.done = true;
+        vslam.pose.x += k.dx;
+        vslam.pose.y += k.dy;
+        vslam.pose.theta += k.dth;
+        kickLog.push({ t: +t.toFixed(1), ...k });
+      }
+    }
     const p0 = performance.now();
     vslam.processFrame(
       cam,
@@ -192,6 +290,7 @@ async function run() {
     );
     const pMs = performance.now() - p0;
     procMs += pMs;
+    lapProc.ms += pMs; lapProc.n++; lapProc.max = Math.max(lapProc.max, pMs);
     procMaxMs = Math.max(procMaxMs, pMs);
 
     const e = Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y);
@@ -215,10 +314,11 @@ async function run() {
       trace.push([+t.toFixed(0), +(e * 100).toFixed(1), +((he * 180) / Math.PI).toFixed(1),
         vslam.scanMatch ? +vslam.scanMatch.score.toFixed(2) : null,
         vslam.scanMatch ? +vslam.scanMatch.inlierFrac.toFixed(2) : null,
-        vslam.odomScale ? +vslam.odomScale.toFixed(3) : null, vslam.scanMatch?.weakAxis ?? null,
-        vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2)]);
+        vslam.odomScale ? +vslam.odomScale.toFixed(3) : null, vslam.rangeRateStats ? `w${vslam.rangeRateStats.windows}/r${vslam.rangeRateStats.rejected}/t${vslam.rangeRateStats.turn || 0}/j${vslam.rangeRateStats.jump || 0}/n${vslam.rangeRateStats.noBeam || 0}` : (vslam.scanMatch?.weakAxis ?? null),
+        vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2), 'v', +sim.vehicle.v.toFixed(3), +(vslam.pose.v || 0).toFixed(3)]);
     }
     t += DT;
+    if (++frameNo % 120 === 0) await yieldToEventLoop();
   }
 
   let stitch = null;
@@ -245,6 +345,10 @@ async function run() {
     keyframes: vslam.keyframes.length,
     loopClosures: vslam.loopClosures.length,
     lap1: lap1End.score,
+    d500FloorHits: run._floorHits || 0,
+    maxTiltDeg: +((run._maxPitch || 0) * 57.3).toFixed(2),
+    laps: lapScores,
+    kicks: kickLog,
     final: finalScore,
     stitch,
     loopStats: vslam.loopStats,

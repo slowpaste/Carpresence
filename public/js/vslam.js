@@ -67,7 +67,14 @@ const D500_MAX_HIT_M = 6.0;
 const D500_MAX_FREE_M = 5.0;
 const KF_SPACING_M = 0.30;
 const KF_SPACING_RAD = 0.35;
-const MAX_KEYFRAMES = 900;
+const MAX_KEYFRAMES = 3000;        // pose-graph nodes; rays are bounded separately by pruning
+// Lifelong mapping: at most this many keyframes per place (0.35 m cell x 45° heading bin) keep
+// their rays. Older duplicates stay in the pose graph but stop contributing to the map, so
+// repeated laps refine instead of stacking slightly-offset copies of every wall.
+const KF_KEEP_PER_PLACE = 2;
+const KF_PRUNE_PROTECT = 15;        // the newest keyframes are never pruned
+const KF_REBUILD_EVERY = 40;        // background prune + rebuild every N keyframes
+const TRAIL_SHOW_M = 30;            // only the most recent 30 m of path is drawn
 const MAX_LC_PTS = 4000;
 const Z_LEAK_TAU_S = 6.0;
 const SCAN_PRIOR_INFO = 0.4;     // per-point prior information (xy) when fusing a scan match
@@ -228,6 +235,8 @@ export class MonocularIMUVSLAM {
     this._rangeTimer = RANGE_PERIOD_S;
     this.odomScale = 1.0;
     this._odomAcc = { pred: 0, true: 0 };
+    this._rangeRateWin = null;
+    this.rangeRateStats = { windows: 0, rejected: 0 };
     this.attitude = { pitch: 0, roll: 0, prevV: 0, aLin: 0 };
     this.pose.z = 0;
     this.exploredBounds = {
@@ -334,6 +343,11 @@ export class MonocularIMUVSLAM {
     this._spdI = 0;
     this.navStats = { plans: 0, failures: 0, fallbacks: 0, lastPlanMs: 0, maxPlanMs: 0, expansions: 0, replanReasons: {} };
     this._lastBump = null;
+    this.mapStats = { prunedKeyframes: 0, maintenanceMs: 0, unreliableKeyframes: 0, rebuilds: 0, lostFrames: 0 };
+    this._rebuildJob = null;
+    this._matchFailStreak = 0;
+    this._lostSince = null;
+    if (!this.mapConfig) this.mapConfig = {};
     this._navRetryBig = false;
     if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
     if (!this.driveConfig) this.driveConfig = { crawl: true };
@@ -382,6 +396,7 @@ export class MonocularIMUVSLAM {
    */
   processFrame(sourceEl, imuSample, controlPrior, dt, groundTruth = null) {
     const dtClamped = clamp(dt, 0.005, 0.08);
+    this._clockS = (this._clockS || 0) + dtClamped; // processed time (sim or real)
     this.lastControlPrior = controlPrior || { v: 0, omega: 0 };
 
     // 1. Downsample source frame & run KLT optical flow if Bluefox NX1 Camera is enabled
@@ -414,6 +429,9 @@ export class MonocularIMUVSLAM {
       this.attitude.pitch,
       this.attitude.roll
     );
+
+    if (!this._hasSurroundScanner()) this._learnScaleFromRangeRate(this.lastPerimeterToF);
+    this._serviceRebuild();
 
     // 5. Record VIO trajectory & cumulative distance
     const stepDist = Math.abs(this.pose.v) * dtClamped;
@@ -1498,6 +1516,7 @@ export class MonocularIMUVSLAM {
         });
         const ok = m && m.score > 0.30 && m.inlierFrac > 0.45;
         this.scanMatch.ok = Boolean(ok);
+        this._matchFailStreak = ok ? 0 : this._matchFailStreak + 1;
         const kfm = this.keyframes[this.keyframes.length - 1];
         kfm.matchTries++;
         if (ok) kfm.matchOk++;
@@ -1577,6 +1596,19 @@ export class MonocularIMUVSLAM {
     const kc = Math.cos(kf.pose.theta);
     const ks = Math.sin(kf.pose.theta);
     this.lastScanWorld.length = 0;
+    // Lost: the scan matcher has failed ~10 times in a row (0.5 s) against a map it normally
+    // matches. Writing now would paint an offset copy of the room, so pause live insertion
+    // (rays are still recorded; that keyframe gets quarantined). After 4 s assume the map, not
+    // the pose, is what changed and resume.
+    let lost = false;
+    if (this._hasSurroundScanner() && this._matchFailStreak >= 10) {
+      if (this._lostSince === null) this._lostSince = this._clockS;
+      lost = this._clockS - this._lostSince < 4;
+    } else {
+      this._lostSince = null;
+    }
+    if (lost) this.mapStats.lostFrames++;
+    this.mapLost = lost;
     for (let i = 0; i < n; i++) {
       const o = i * RAY_STRIDE;
       const ox = this.pose.x + buf[o] * c - buf[o + 1] * s;
@@ -1595,7 +1627,7 @@ export class MonocularIMUVSLAM {
       const lex = (ex - kf.pose.x) * kc + (ey - kf.pose.y) * ks;
       const ley = -(ex - kf.pose.x) * ks + (ey - kf.pose.y) * kc;
       const flags = (hit ? 1 : 0) | (cls[i] << 1) | (src << 4);
-      if (this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags)) {
+      if (this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags) && !lost) {
         vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, 1);
       }
     }
@@ -1611,6 +1643,50 @@ export class MonocularIMUVSLAM {
    * (8x8) and four single beams the map is built from the same drifting pose it would correct,
    * which measurably does more harm than dead reckoning. Any future 360° scanner qualifies here.
    */
+  /**
+   * Speed-scale learning without a 360° scanner (no wheel encoder on the SCX30). Driving straight
+   * along a ToF beam toward/away from a static surface, the beam's range changes by exactly the
+   * distance travelled, whatever the wall angle (r = (c − n·p)/(n·u), so Δr = −d). Compares that
+   * with the dead-reckoned distance over ≥ 30 cm windows and corrects odomScale. Without this the
+   * ESC-throttle speed estimate (typically 10-15 % off) stretched the whole ToF-only map.
+   */
+  _learnScaleFromRangeRate(perim) {
+    const v = this.pose.v || 0;
+    const key = v > 0.05 ? 'front' : v < -0.05 ? 'rear' : null;
+    const beam = key && perim ? perim[key] : null;
+    const ok = beam && beam.hit && beam.distM > 0.15 && beam.distM < 2.2;
+    const st = this.rangeRateStats;
+    let w = this._rangeRateWin;
+    if (!ok || !w || w.key !== key || Math.abs(wrapAngle(this.pose.theta - w.th0)) > 0.08) {
+      if (w && ok && w.key === key) st.turn = (st.turn || 0) + 1;
+      this._rangeRateWin = ok
+        ? { key, x0: this.pose.x, y0: this.pose.y, th0: this.pose.theta, n: 0, S: 0, R: 0, SS: 0, SR: 0, RR: 0 }
+        : null;
+      if (!ok) return;
+      w = this._rangeRateWin;
+    }
+    // Distance driven along the window's start heading vs. measured range: fit r = a + b·s
+    const sAlong = Math.abs((this.pose.x - w.x0) * Math.cos(w.th0) + (this.pose.y - w.y0) * Math.sin(w.th0));
+    const r = beam.distM;
+    w.n++; w.S += sAlong; w.R += r; w.SS += sAlong * sAlong; w.SR += sAlong * r; w.RR += r * r;
+    if (sAlong < 0.35) return;
+    const n = w.n;
+    const varS = w.SS - (w.S * w.S) / n;
+    const covSR = w.SR - (w.S * w.R) / n;
+    const varR = w.RR - (w.R * w.R) / n;
+    this._rangeRateWin = null;
+    if (n < 20 || varS < 1e-6) return;
+    const slope = covSR / varS;
+    const rms = Math.sqrt(Math.max(0, (varR - slope * covSR) / n));
+    const ratio = Math.abs(slope); // true metres per dead-reckoned metre
+    // A beam that switched surfaces mid-window leaves a step: large residual → reject
+    if (rms > 0.025 || ratio < 0.7 || ratio > 1.4) { st.rejected++; return; }
+    // Once converged, a window far from 1 is more likely a curved/oblique surface than a real change
+    if (st.windows >= 4 && Math.abs(ratio - 1) > 0.15) { st.rejected++; return; }
+    this.odomScale = clamp(this.odomScale * (1 + (st.windows < 4 ? 0.5 : 0.25) * (ratio - 1)), 0.6, 1.6);
+    st.windows++;
+  }
+
   _hasSurroundScanner() {
     return Boolean(this.sensorConfig?.d500Lidar360 && this.lastD500Scan?.length);
   }
@@ -1699,6 +1775,10 @@ export class MonocularIMUVSLAM {
     };
     this.keyframes.push(kf);
     if (prev) {
+      // Mostly failed scan matches while it was recorded: the truck was lost (slip, bump,
+      // kidnap). Keep it in the pose graph, but out of the map and loop-closure references.
+      prev.unreliable = prev.matchTries >= 8 && prev.matchOk / prev.matchTries < 0.5;
+      if (prev.unreliable) this.mapStats.unreliableKeyframes = (this.mapStats.unreliableKeyframes || 0) + 1;
       const z = relativePose(prev.pose, kf.pose);
       const d = Math.hypot(z.x, z.y);
       // Scan-matched segments are accurate to millimetres; dead-reckoned ones are not
@@ -1751,7 +1831,7 @@ export class MonocularIMUVSLAM {
     let bestD = maxDist;
     for (let j = 0; j < qi; j++) {
       const kf = this.keyframes[j];
-      if (q.cumDist - kf.cumDist < minPathSep) continue;
+      if (kf.unreliable || q.cumDist - kf.cumDist < minPathSep) continue;
       const d = Math.hypot(kf.pose.x - q.pose.x, kf.pose.y - q.pose.y);
       if (d < bestD) {
         bestD = d;
@@ -1766,7 +1846,7 @@ export class MonocularIMUVSLAM {
     const anchorKf = this.keyframes[anchor];
     for (let j = 0; j < qi; j++) {
       const kf = this.keyframes[j];
-      if (q.cumDist - kf.cumDist < minPathSep * 0.75) continue;
+      if (kf.unreliable || q.cumDist - kf.cumDist < minPathSep * 0.75) continue;
       if (Math.abs(kf.cumDist - anchorKf.cumDist) > 2.0) continue;
       if (Math.hypot(kf.pose.x - q.pose.x, kf.pose.y - q.pose.y) > 2.6) continue;
       nr = this._kfPointsWorld(kf, ref, nr);
@@ -1840,21 +1920,78 @@ export class MonocularIMUVSLAM {
   }
 
   /** Runs the pose graph, moves the live pose/trail with the last keyframe and rebuilds the map. */
-  _optimizeAndRebuild() {
+  /**
+   * Drops the rays of redundant keyframes (more than KF_KEEP_PER_PLACE covering the same place
+   * and heading). Keeps the best-localized ones (highest scan-match rate), newest on ties.
+   * Pruned keyframes keep their pose, edges and bump stamps. Returns the number pruned.
+   */
+  _pruneRedundantKeyframes() {
+    const bins = new Map();
+    const n = this.keyframes.length - KF_PRUNE_PROTECT;
+    for (let i = 0; i < n; i++) {
+      const kf = this.keyframes[i];
+      if (kf.pruned) continue;
+      const hb = Math.floor((((kf.pose.theta + Math.PI) / (2 * Math.PI)) * 8) + 0.5) & 7;
+      const key = `${Math.round(kf.pose.x / 0.35)},${Math.round(kf.pose.y / 0.35)},${hb}`;
+      let b = bins.get(key);
+      if (!b) bins.set(key, (b = []));
+      b.push(kf);
+    }
+    let pruned = 0;
+    const q = (kf) => (kf.matchTries > 0 ? kf.matchOk / kf.matchTries : 0);
+    const keep = this.mapConfig?.keepPerPlace ?? KF_KEEP_PER_PLACE;
+    for (const b of bins.values()) {
+      // Group by visit: keyframes of one pass through this place are consecutive in travelled
+      // distance. Never thin out a single pass (it is what the matcher is using); drop whole
+      // older passes beyond the best `keep`.
+      b.sort((a, c) => a.cumDist - c.cumDist);
+      const visits = [];
+      for (const kf of b) {
+        const v = visits[visits.length - 1];
+        if (v && kf.cumDist - v.last < 2.0) { v.kfs.push(kf); v.last = kf.cumDist; v.q += q(kf); }
+        else visits.push({ kfs: [kf], last: kf.cumDist, q: q(kf), first: kf.cumDist });
+      }
+      if (visits.length <= keep) continue;
+      // Best localized first, newest on ties
+      visits.sort((a, c) => (c.q / c.kfs.length - a.q / a.kfs.length) || (c.first - a.first));
+      for (let i = keep; i < visits.length; i++) {
+        for (const kf of visits[i].kfs) {
+          kf.pruned = true;
+          kf.rays = new Float32Array(0);
+          kf.rayCount = 0;
+          kf.rayKeys = new Map();
+          pruned++;
+        }
+      }
+    }
+    this.mapStats.prunedKeyframes += pruned;
+    return pruned;
+  }
+
+  _optimizeAndRebuild({ sync = false } = {}) {
     const t0 = performance.now();
     const nodes = this.keyframes.map((kf) => kf.pose);
     const last = this.keyframes[this.keyframes.length - 1];
     const lastOld = { ...last.pose };
     const rel = relativePose(lastOld, this.pose);
-    optimizePoseGraph(nodes, this.poseEdges, { iterations: 6, cgIters: 500 });
+    optimizePoseGraph(nodes, this.poseEdges, { iterations: 3, cgIters: 150 });
     const np = composePose(last.pose, rel);
     this.pose.x = np.x;
     this.pose.y = np.y;
     this.pose.theta = np.theta;
     this._lastMatchPose = { x: np.x, y: np.y };
     this._refreshTrail();
-    this._rebuildGlobalMapFromKeyframes();
+    this._pruneRedundantKeyframes();
+    if (sync) this._rebuildGlobalMapFromKeyframes();
+    else this._requestRebuild();
     return performance.now() - t0;
+  }
+
+  /** The last TRAIL_SHOW_M metres of the path (the whole history made the map unreadable). */
+  _recentTrail() {
+    const tr = this.vioTrail;
+    const n = Math.min(tr.length, Math.ceil(TRAIL_SHOW_M / 0.04));
+    return n === tr.length ? tr : tr.slice(tr.length - n);
   }
 
   _refreshTrail() {
@@ -1870,46 +2007,133 @@ export class MonocularIMUVSLAM {
 
   /**
    * Rebuilds the voxel map (and every derived 2D layer) from the keyframes' stored rays at their
-   * optimized poses. Live insertion uses the same rays with the same evidence cap, so a rebuild
-   * reproduces the live map exactly, just re-aligned.
+   * optimized poses, synchronously (manual re-optimize, tests). Unreliable keyframes (recorded
+   * while the scan matcher was failing, i.e. the truck was lost) are left out, so a hiccup's
+   * offset copy of the room cannot be re-inserted by every later rebuild.
    */
   _rebuildGlobalMapFromKeyframes() {
-    const vm = this.voxelMap;
+    this._rebuildJob = null;
+    const job = this._newRebuildJob(this.voxelMap);
+    this._stepRebuildJob(job, Infinity);
+    this._finishRebuild(job, false);
+  }
+
+  /**
+   * Background rebuild: fills a spare voxel map ~8000 rays per frame and swaps it in when done,
+   * so loop closures and map maintenance never freeze the cockpit (they took 0.2-1.3 s).
+   * A new request restarts the job (the poses changed again).
+   */
+  _requestRebuild() {
+    if (this.mapConfig?.syncRebuild) {
+      this._rebuildGlobalMapFromKeyframes();
+      return;
+    }
+    if (!this._spareMap) this._spareMap = new VoxelMap(GRID_DIM, GRID_RES_M);
+    this._rebuildJob = this._newRebuildJob(this._spareMap);
+  }
+
+  _newRebuildJob(vm) {
+    const live = this.voxelMap;
+    if (vm !== live) {
+      vm.originX = live.originX;
+      vm.originY = live.originY;
+    }
     vm.clear();
-    // Footprints first: they define local ground height for every driven-over column
-    for (const pt of this.vioTrail) this._applyFootprintGroundOnly(pt.x, pt.y, pt.z ?? 0);
-    for (const kf of this.keyframes) {
+    vm.defaultGround = live.defaultGround;
+    return { vm, phase: 0, i: 0, ray: 0, ox: live.originX, oy: live.originY, t0: performance.now(), workMs: 0 };
+  }
+
+  /** Advances a rebuild job; returns true when finished. */
+  _stepRebuildJob(job, budgetRays) {
+    const t0 = performance.now();
+    const vm = job.vm;
+    let done = 0;
+    if (job.phase === 0) {
+      // Footprints first: they define local ground height for every driven-over column
+      for (const pt of this.vioTrail) vm.setGround(pt.x, pt.y, pt.z ?? 0, 0.5);
+      job.phase = 1;
+    }
+    while (job.phase === 1) {
+      // The newest keyframe is still being recorded: it goes in last, in the finishing step
+      const isLast = job.i >= this.keyframes.length - 1;
+      const kf = this.keyframes[job.i];
+      if (!kf) { job.phase = 2; break; }
+      if (!kf.unreliable) {
+        const c = Math.cos(kf.pose.theta);
+        const s = Math.sin(kf.pose.theta);
+        const r = kf.rays;
+        const end = isLast ? kf.rayCount : Math.min(kf.rayCount, job.ray + Math.max(1, budgetRays - done));
+        for (let i = job.ray; i < end; i++) {
+          const o = i * KF_RAY_STRIDE;
+          const flags = r[o + 6];
+          const hit = (flags & 1) === 1;
+          const ox = kf.pose.x + r[o] * c - r[o + 1] * s;
+          const oy = kf.pose.y + r[o] * s + r[o + 1] * c;
+          const ex = kf.pose.x + r[o + 3] * c - r[o + 4] * s;
+          const ey = kf.pose.y + r[o + 3] * s + r[o + 4] * c;
+          const oz = kf.z + r[o + 2];
+          const ez = kf.z + r[o + 5];
+          if (hit && ((flags >> 1) & 7) === CLS_FLOOR && ((flags >> 4) & 7) === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
+          vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, Math.min(RAY_EVIDENCE_CAP, r[o + 7]));
+        }
+        done += end - job.ray;
+        job.ray = end;
+        if (end < kf.rayCount) {
+          if (done >= budgetRays) { job.workMs += performance.now() - t0; return false; }
+          continue;
+        }
+      }
+      // Bump stamps are kept even for unreliable keyframes (a real contact happened)
       const c = Math.cos(kf.pose.theta);
       const s = Math.sin(kf.pose.theta);
-      const r = kf.rays;
-      for (let i = 0; i < kf.rayCount; i++) {
-        const o = i * KF_RAY_STRIDE;
-        const flags = r[o + 6];
-        const hit = (flags & 1) === 1;
-        const ox = kf.pose.x + r[o] * c - r[o + 1] * s;
-        const oy = kf.pose.y + r[o] * s + r[o + 1] * c;
-        const ex = kf.pose.x + r[o + 3] * c - r[o + 4] * s;
-        const ey = kf.pose.y + r[o + 3] * s + r[o + 4] * c;
-        const oz = kf.z + r[o + 2];
-        const ez = kf.z + r[o + 5];
-        if (hit && ((flags >> 1) & 7) === CLS_FLOOR && ((flags >> 4) & 7) === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
-        vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, Math.min(RAY_EVIDENCE_CAP, r[o + 7]));
-      }
       for (const st of kf.stamps) {
         vm.stampObstacle(kf.pose.x + st.lx * c - st.ly * s, kf.pose.y + st.lx * s + st.ly * c, st.strength);
       }
+      job.i++;
+      job.ray = 0;
+      if (isLast) { job.phase = 2; break; }
+      if (done >= budgetRays) { job.workMs += performance.now() - t0; return false; }
     }
+    // Finish: the robot body occupied every trail point
     for (const pt of this.vioTrail) {
       const c = Math.cos(pt.theta ?? 0);
       const s = Math.sin(pt.theta ?? 0);
-      for (let fx = -0.06; fx <= 0.0601; fx += 0.03) {
-        vm.clearFootprint(pt.x + fx * c, pt.y + fx * s);
-      }
+      for (let fx = -0.06; fx <= 0.0601; fx += 0.03) vm.clearFootprint(pt.x + fx * c, pt.y + fx * s);
     }
     vm.updateAllColumns();
+    job.workMs += performance.now() - t0;
+    return true;
+  }
+
+  _finishRebuild(job, swap) {
+    if (swap) {
+      this._spareMap = this.voxelMap;
+      this.voxelMap = job.vm;
+      this._aliasMapLayers();
+      this._mapImageKey = null;
+    }
     this._recomputeExploredBounds();
     this.mapStitchCount++;
     this._mapDirtyForRender = true;
+    this.mapStats.rebuilds = (this.mapStats.rebuilds || 0) + 1;
+    this.mapStats.lastRebuildWorkMs = +job.workMs.toFixed(1);
+    this.mapStats.lastRebuildWallMs = +(performance.now() - job.t0).toFixed(0);
+  }
+
+  /** Runs a slice of the background rebuild (called once per frame). */
+  _serviceRebuild() {
+    const job = this._rebuildJob;
+    if (!job) return;
+    // The window slid under us: start over in the new frame
+    if (job.ox !== this.voxelMap.originX || job.oy !== this.voxelMap.originY) {
+      this._rebuildJob = this._newRebuildJob(this._spareMap);
+      return;
+    }
+    // Budget in rays (≈ 5 ms), not milliseconds, so results do not depend on CPU speed or load
+    if (this._stepRebuildJob(job, this.mapConfig?.rebuildSliceRays ?? 8000)) {
+      this._rebuildJob = null;
+      this._finishRebuild(job, true);
+    }
   }
 
   _applyFootprintGroundOnly(x, y, z) {
@@ -1971,7 +2195,7 @@ export class MonocularIMUVSLAM {
       added++;
       maxShiftCm = Math.max(maxShiftCm, edge.corrM * 100);
     }
-    const elapsedOpt = this._optimizeAndRebuild();
+    const elapsedOpt = this._optimizeAndRebuild({ sync: true });
     const elapsedMs = performance.now() - t0;
     if (added > 0) {
       const lastEdge = this.poseEdges[this.poseEdges.length - 1];
@@ -1995,10 +2219,21 @@ export class MonocularIMUVSLAM {
     if (this.keyframes.length >= MAX_KEYFRAMES) return;
 
     this._createKeyframe();
+    // Periodic maintenance: prune redundant keyframes and rebuild at optimized poses. Live
+    // insertion slowly smears walls; a rebuild re-inserts everything at the corrected poses.
+    const every = this.mapConfig?.rebuildEveryKf ?? KF_REBUILD_EVERY;
+    if (every > 0 && this.keyframes.length % every === 0) {
+      const t0 = performance.now();
+      this._pruneRedundantKeyframes();
+      this._requestRebuild();
+      this.mapStats.maintenanceMs = performance.now() - t0;
+    }
     const qi = this.keyframes.length - 2; // the keyframe that just completed
     if (qi < 3) return;
     if (this.lastLoopClosure && this.cumDist - this.lastLoopClosure.cumDist < 0.6) return;
+    const tLc = performance.now();
     const edge = this._findLoopClosure(qi);
+    this.mapStats.lcSearchMaxMs = Math.max(this.mapStats.lcSearchMaxMs || 0, performance.now() - tLc);
     if (!edge) return;
     this.poseEdges.push(edge);
     if (edge.corrM > 0.04 || edge.corrRad > 0.02) {
@@ -3101,7 +3336,7 @@ export class MonocularIMUVSLAM {
       ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
       ctx.lineWidth = 1.6;
       ctx.beginPath();
-      this.vioTrail.forEach((pt, i) => {
+      this._recentTrail().forEach((pt, i) => {
         const p = toPx(pt.x, pt.y);
         if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
       });
@@ -3111,6 +3346,7 @@ export class MonocularIMUVSLAM {
     if (L.keyframes) {
       ctx.fillStyle = '#c4b5fd';
       for (const kf of this.keyframes) {
+        if (kf.pruned) continue;
         const p = toPx(kf.pose.x, kf.pose.y);
         ctx.fillRect(p.px - 1.5, p.py - 1.5, 3, 3);
       }
@@ -3428,7 +3664,7 @@ export class MonocularIMUVSLAM {
     }
 
     if (layers.trajectory && this.vioTrail.length > 1) {
-      line3(this.vioTrail.map((p) => [p.x, p.y, (p.z || 0) + 0.01]), 'rgba(56, 189, 248, 0.85)', 1.6);
+      line3(this._recentTrail().map((p) => [p.x, p.y, (p.z || 0) + 0.01]), 'rgba(56, 189, 248, 0.85)', 1.6);
     }
     if (layers.loops) {
       for (const lc of this.loopClosures) {

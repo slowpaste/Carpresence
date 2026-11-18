@@ -1190,8 +1190,14 @@ export class SyntheticSCX30World {
     const zRight = this.getGroundElevation(nextX + sinT * 0.045, nextY - cosT * 0.045);
 
     this.vehicle.z = this.getGroundElevation(nextX, nextY);
-    const targetPitch = Math.atan2(zFront - zRear, 0.12) - (this.vehicle.v - vPrev) * 0.04;
-    const targetRoll = Math.atan2(zLeft - zRight, 0.09);
+    // Optional chassis realism (bench `realism=1`): suspension squat/dive under acceleration and
+    // body roll in turns, as on a soft-sprung 1/24 crawler
+    const R = this.realism || null;
+    const accel = (this.vehicle.v - vPrev) / dtClamped;
+    const squat = R ? -R.squatRadPerMs2 * accel : 0;
+    const bodyRoll = R ? R.rollRadPerMs2 * this.vehicle.v * this.vehicle.omega : 0;
+    const targetPitch = Math.atan2(zFront - zRear, 0.12) - (this.vehicle.v - vPrev) * 0.04 + squat;
+    const targetRoll = Math.atan2(zLeft - zRight, 0.09) + bodyRoll;
     this.vehicle.pitch += (targetPitch - this.vehicle.pitch) * 0.35;
     this.vehicle.roll += (targetRoll - this.vehicle.roll) * 0.35;
 
@@ -1748,8 +1754,9 @@ export class SyntheticSCX30World {
       const worldAng = v.theta + relAngle;
       const rdx = Math.cos(worldAng);
       const rdy = Math.sin(worldAng);
-      // 3D pitch/roll tilt of the 360° laser plane along ray azimuth
-      const rayTilt = v.pitch * Math.cos(relAngle) + v.roll * Math.sin(relAngle);
+      // 3D pitch/roll tilt of the 360° laser plane along ray azimuth (+ uncalibrated mount tilt)
+      const mountPitch = this.realism ? this.realism.d500MountPitchRad : 0;
+      const rayTilt = (v.pitch + mountPitch) * Math.cos(relAngle) + v.roll * Math.sin(relAngle);
       const rdz = Math.sin(rayTilt);
 
       let bestT = maxRange;
@@ -1825,7 +1832,23 @@ export class SyntheticSCX30World {
         }
       }
 
-      const worldZ = clamp(sz + bestT * rdz, 0.02, 1.35);
+      // 4. Floor: a beam tilted down (pitch/roll on bumps, braking) reaches the floor like a
+      // real 2D lidar does. March the true terrain so mounds are hit too.
+      if (rdz < -1e-4 && this.floorReturns !== false) {
+        const tFlat = (sz - 0.0) / -rdz;
+        let t = Math.max(0.05, tFlat - 1.2);
+        const tEnd = Math.min(bestT, tFlat + 0.2);
+        for (; t < tEnd; t += 0.02) {
+          const g = this.getGroundElevation(sx + t * rdx, sy + t * rdy);
+          if (sz + t * rdz <= g) {
+            bestT = t;
+            hitType = 'floor';
+            break;
+          }
+        }
+      }
+
+      const worldZ = clamp(sz + bestT * rdz, 0.0, 1.35);
       rays.push({
         relAngle,
         distM: bestT,
