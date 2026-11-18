@@ -279,11 +279,13 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const startCell = field.cellOf(start.x, start.y);
   if (goalCell < 0 || startCell < 0) return null;
 
-  // Escape allowance: if the start is tighter than rReq (e.g. after a bump), allow the first
-  // part of the path to be as tight as the start but never tighter.
+  // Escape allowance: if the start is tighter than rReq (e.g. after a bump), the first part of
+  // the path may be tight, but clearance must *grow* along it (escapeGain m per m travelled).
+  // A flat allowance let escapes slide along the obstacle just hit, and re-hit it.
   const startClear = field.at(start.x, start.y);
   const escape = startClear < rReq ? Math.max(0, startClear - 0.01) : rReq;
   const escapeLen = 0.35;
+  const escapeGain = opts.escapeGain ?? 0.4;
 
   // Heuristic window: bounding box of start/goal padded by 2.5 m
   const pad = Math.ceil(2.5 / res);
@@ -343,6 +345,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const nSamp = Math.max(2, Math.ceil(ds / 0.02));
   let found = -1;
   let expansions = 0;
+  let timedOut = false;
 
   while (heap.n && expansions < maxExp) {
     const cur = heap.pop();
@@ -350,7 +353,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     if (closed.has(ck)) continue;
     closed.add(ck);
     expansions++;
-    if ((expansions & 255) === 0 && now() - tStart > budgetMs) break;
+    if ((expansions & 255) === 0 && now() - tStart > budgetMs) { timedOut = true; break; }
 
     if (Math.hypot(NX[cur] - goal.x, NY[cur] - goal.y) <= goalTol) {
       found = cur;
@@ -379,7 +382,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
           }
           const c = field.at(x, y);
           const lenHere = NL[cur] + ((s + 1) * ds) / nSamp;
-          const need = lenHere < escapeLen ? Math.min(rReq, escape) : rReq;
+          const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * lenHere) : rReq;
           if (c < need) { ok = false; break; }
           if (c < minC) minC = c;
         }
@@ -404,6 +407,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     }
   }
 
+  if (opts.out) { opts.out.timedOut = timedOut; opts.out.expansions = expansions; }
   if (found < 0) return null;
 
   // Reconstruct primitives, resample at ~2 cm, split at cusps

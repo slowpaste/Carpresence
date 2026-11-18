@@ -32,6 +32,8 @@ const TASK_TIMEOUT = parseFloat(params.get('timeout') || '60');
 const ODOM_SCALE_ERR = parseFloat(params.get('odomScale') || '1.12');
 const DT = 1 / 60;
 const SUCCESS_RADIUS = 0.15;
+const TR_FROM = parseFloat(params.get('trFrom') || '-1');
+const TR_TO = parseFloat(params.get('trTo') || '-1');
 const HB_FRAMES = parseInt(params.get('hb') || '300', 10);
 
 const out = document.getElementById('out');
@@ -225,6 +227,116 @@ async function run() {
   phase.slamErrAfterLapCm = +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1);
   progress({ phase: 'maplap-done', ...phase });
   await yieldToEventLoop();
+
+  // Explore mode: press "Explore" from a fresh map and watch for stalls (truck barely moving)
+  if (params.get('explore')) {
+    const dur = parseFloat(params.get('explore')) || 240;
+    if (vslam.driveConfig) vslam.driveConfig.crawl = CRAWL;
+    vslam.startAutoExplore();
+    const t0 = t;
+    const stalls = [];
+    const collLog = [];
+    const states = {};
+    let collisions = 0;
+    let wasColliding = false;
+    let driven = 0;
+    let px = sim.vehicle.x;
+    let py = sim.vehicle.y;
+    const hist = []; // [t, x, y] once per 0.5 s
+    let stall = null;
+    let lastCmd = null;
+    let inactiveS = 0;
+    while (t - t0 < dur) {
+      const cmd = vslam.autonomyActive ? vslam.computeAutonomyCommand(DT) : { active: false, steering: 0, throttle: 0, maneuverState: 'INACTIVE' };
+      lastCmd = cmd;
+      if (!cmd.active) { vslam.lastCmdSteering = 0; vslam.lastCmdThrottle = 0; inactiveS += DT; }
+      const st = cmd.maneuverState || '-';
+      states[st] = (states[st] || 0) + 1;
+      const step = frame(cmd.active ? cmd : { steering: 0, throttle: 0 });
+      const v = step.vehicle;
+      driven += Math.hypot(v.x - px, v.y - py);
+      px = v.x; py = v.y;
+      if (v.collision && !wasColliding) {
+        collisions++;
+        let near = null, nd = Infinity;
+        for (const ob of sim.obstacles) { const d = Math.hypot(v.x - ob.x, v.y - ob.y) - ob.radius; if (d < nd) { nd = d; near = ob; } }
+        const f = vslam._refreshNavField();
+        const col = vslam.voxelMap.worldToCol(near.x, near.y);
+        // Mapped evidence at the rock's near edge (toward the truck)
+        const ex = near.x + (v.x - near.x) / Math.hypot(v.x - near.x, v.y - near.y) * (near.radius - 0.03);
+        const ey = near.y + (v.y - near.y) / Math.hypot(v.x - near.x, v.y - near.y) * (near.radius - 0.03);
+        const ec = vslam.voxelMap.worldToCol(ex, ey);
+        collLog.push({ t: +(t - t0).toFixed(1), x: +v.x.toFixed(2), y: +v.y.toFixed(2), hdg: Math.round(v.theta * 57.3), speed: +v.v.toFixed(2),
+          obj: nd < 0.2 ? (near.id || 'bump') : 'wall', objH: near.height, gtClr: +(gtCollisionClearance(sim, v.x, v.y) * 100).toFixed(1),
+          mapClrCm: +((f.at(vslam.pose.x, vslam.pose.y) - vslam.vehicle.footprintRadius) * 100).toFixed(1),
+          edgeLo: +vslam.logOdds[ec].toFixed(2), edgeTopCm: +((vslam.voxelMap.maxZ[ec] - vslam.voxelMap.groundAt(ec)) * 100).toFixed(1),
+          state: lastCmd.maneuverState, thr: +(lastCmd.throttle || 0).toFixed(2) });
+      }
+      wasColliding = v.collision;
+      {
+        const tr = t - t0;
+        if (tr >= TR_FROM && tr <= TR_TO && frames % 6 === 0) {
+          const f = vslam._navField;
+          const seg = vslam.navPlan && vslam.navPlan.segments[vslam.navSeg];
+          const cp = seg && seg.pts[Math.min(vslam.navIdx, seg.pts.length - 1)];
+          progress({ tr: +tr.toFixed(2), gt: [+v.x.toFixed(3), +v.y.toFixed(3), Math.round(v.theta * 57.3)], v: +v.v.toFixed(3),
+            slam: [+vslam.pose.x.toFixed(3), +vslam.pose.y.toFixed(3)], st: st, thr: +(cmd.throttle || 0).toFixed(3), str: +(cmd.steering || 0).toFixed(2),
+            mapClr: f ? +((f.at(vslam.pose.x, vslam.pose.y) - 0.11) * 100).toFixed(1) : null, gtClr: +(gtCollisionClearance(sim, v.x, v.y) * 100).toFixed(1),
+            seg: seg ? [vslam.navSeg, seg.dir, vslam.navIdx, seg.pts.length] : null, cp: cp ? [+cp.x.toFixed(3), +cp.y.toFixed(3), seg.clr ? +((seg.clr[Math.min(vslam.navIdx, seg.pts.length - 1)] - 0.11) * 100).toFixed(1) : null] : null,
+            coll: v.collision, plans: vslam.navStats.plans });
+        }
+      }
+      if (frames % 30 === 0) {
+        hist.push([t, v.x, v.y]);
+        // Stalled = moved < 4 cm over the last 4 s
+        const old = hist.find((h) => h[0] >= t - 4);
+        const moved = old ? Math.hypot(v.x - old[1], v.y - old[2]) : 1;
+        if (t - t0 > 5 && moved < 0.04) {
+          if (!stall) {
+            stall = { tStart: +(t - t0 - 4).toFixed(1), x: +v.x.toFixed(2), y: +v.y.toFixed(2),
+              state: st, active: vslam.autonomyActive, explore: vslam.autoExplore,
+              goal: vslam.goal ? [+vslam.goal.x.toFixed(2), +vslam.goal.y.toFixed(2)] : null,
+              navTarget: vslam.navTarget ? [+vslam.navTarget.x.toFixed(2), +vslam.navTarget.y.toFixed(2)] : null,
+              frontier: vslam.activeFrontier ? [+vslam.activeFrontier.x.toFixed(2), +vslam.activeFrontier.y.toFixed(2), vslam.activeFrontier.isLoopTarget] : null,
+              plan: vslam.navPlan ? { segs: vslam.navPlan.segments.length, seg: vslam.navSeg, idx: vslam.navIdx, n: vslam.navPlan.segments[vslam.navSeg]?.pts.length, fallback: !!vslam.navPlan.fallback } : null,
+              cmd: { s: +(cmd.steering || 0).toFixed(2), th: +(cmd.throttle || 0).toFixed(3) },
+              vEst: +(vslam.pose.v || 0).toFixed(3), slamErrCm: +(Math.hypot(vslam.pose.x - v.x, vslam.pose.y - v.y) * 100).toFixed(1),
+              clrCm: +(gtCollisionClearance(sim, v.x, v.y) * 100).toFixed(1),
+              navStats: { plans: vslam.navStats.plans, failures: vslam.navStats.failures, fallbacks: vslam.navStats.fallbacks, reasons: { ...vslam.navStats.replanReasons } },
+              stallTimer: vslam._stallTimer, step: vslam._exploreStep };
+          }
+          stall.dur = +(t - t0 - stall.tStart).toFixed(1);
+        } else if (stall) {
+          stall.endState = st;
+          stalls.push(stall);
+          progress({ stall });
+          stall = null;
+        }
+      }
+      if (frames % 60 === 0) await yieldToEventLoop();
+      if (frames % 600 === 0) progress({ hb: 'explore', t: +(t - t0).toFixed(0), x: +v.x.toFixed(2), y: +v.y.toFixed(2), state: st, goal: vslam.goal ? [+vslam.goal.x.toFixed(2), +vslam.goal.y.toFixed(2)] : null, driven: +driven.toFixed(1) });
+    }
+    if (stall) { stall.endState = 'still stalled at end'; stalls.push(stall); progress({ stall }); }
+    // Coverage: fraction of reachable floor (GT clearance > 0, 10 cm grid) seen as free in the map
+    let reach = 0, seen = 0;
+    for (let y = -1.95; y < 4.55; y += 0.1) {
+      for (let x = -1.95; x < 1.95; x += 0.1) {
+        if (gtCollisionClearance(sim, x, y) <= 0) continue;
+        reach++;
+        const c = vslam.voxelMap.worldToCol(x, y);
+        if (c >= 0 && vslam.logOdds[c] < -0.18) seen++;
+      }
+    }
+    const result = { explore: { durS: dur, coverage: +(seen / Math.max(1, reach)).toFixed(3), drivenM: +driven.toFixed(1), collisions,
+      stallCount: stalls.length, stallS: +stalls.reduce((a, b) => a + b.dur, 0).toFixed(1), inactiveS: +inactiveS.toFixed(1),
+      states, exploreSteps: vslam._exploreStep, navStats: vslam.navStats && { plans: vslam.navStats.plans, failures: vslam.navStats.failures, fallbacks: vslam.navStats.fallbacks, reasons: vslam.navStats.replanReasons },
+      collLog, stalls: stalls.slice(0, 25), lastState: lastCmd && lastCmd.maneuverState } };
+    log(JSON.stringify(result, null, 2));
+    window.__BENCH_RESULT__ = result;
+    const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+    ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', result })); setTimeout(() => ws.close(), 300); };
+    return;
+  }
 
   // Phase 2: goal chain
   const only = params.get('tasks') ? params.get('tasks').split(',') : null;

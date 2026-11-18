@@ -53,7 +53,6 @@ export const VSLAM_IMG_W = 160;
 export const VSLAM_IMG_H = 120;
 export const MAP_HALF_M = 8.0;                // +/-8.0m window (16m x 16m sliding grid)
 export const MAP_SIZE_M = MAP_HALF_M * 2;     // 16.0m
-const NAV_STEP_M = 0.04;                      // traversable step height for navigation
 export const GRID_RES_M = 0.05;               // 5 cm/cell
 export const GRID_DIM = Math.round(MAP_SIZE_M / GRID_RES_M); // 320x320
 
@@ -334,6 +333,8 @@ export class MonocularIMUVSLAM {
     this._steerEst = 0;
     this._spdI = 0;
     this.navStats = { plans: 0, failures: 0, fallbacks: 0, lastPlanMs: 0, maxPlanMs: 0, expansions: 0, replanReasons: {} };
+    this._lastBump = null;
+    this._navRetryBig = false;
     if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
     if (!this.driveConfig) this.driveConfig = { crawl: true };
     if (!this._navField) this._navField = new ClearanceField(GRID_DIM, GRID_RES_M);
@@ -2071,14 +2072,9 @@ export class MonocularIMUVSLAM {
 
   _refreshNavField() {
     const lo = this.logOdds;
-    const vm = this.voxelMap;
-    const top = vm.maxZ;
-    // Ignore surfaces the crawler simply drives over (mounds, rugs, thresholds): the obstacle band
-    // starts at +2.5 cm for mapping, but the SCX30 climbs well over NAV_STEP_M.
-    this._navField.build(
-      (i) => lo[i] > 0.75 && top[i] - vm.groundAt(i) > NAV_STEP_M,
-      this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M
-    );
+    // Note: filtering out "low" cells by mapped height (to drive over 2-3 cm mounds) was tried and
+    // removed: ground-height estimates drift by a few cm, so real 7-8 cm rocks also read as low.
+    this._navField.build((i) => lo[i] > 0.75, this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M);
     this._navFieldT = this._navTime || 0;
     return this._navField;
   }
@@ -2092,7 +2088,7 @@ export class MonocularIMUVSLAM {
    * gear-change cost, footprint clearance) from the current pose to (goalX, goalY). Falls back
    * to the grid A* polyline if no feasible path is found.
    */
-  planPathTo(goalX, goalY, { reason = 'new goal' } = {}) {
+  planPathTo(goalX, goalY, { reason = 'new goal', budgetMs = 90 } = {}) {
     const minX = this.gridOriginX - MAP_HALF_M + 0.20;
     const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
     const minY = this.gridOriginY - MAP_HALF_M + 0.20;
@@ -2116,9 +2112,12 @@ export class MonocularIMUVSLAM {
     const target = nearestFeasible(field, this.goal, rReq + 0.005, 0.6) || this.goal;
     this.navTarget = target;
     const v = this.pose.v || 0;
+    const out = {};
     const plan = planHybridAStar(field, { x: this.pose.x, y: this.pose.y, theta: this.pose.theta }, target, {
       vehicle: this.vehicle,
       startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
+      budgetMs,
+      out,
     });
     const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
     this.navStats.plans++;
@@ -2129,12 +2128,25 @@ export class MonocularIMUVSLAM {
     if (plan) {
       this.navStats.expansions = plan.expansions;
       this._navFails = 0;
+      this._navRetryBig = false;
       this._setNavPlan(plan);
       return this.plannedPath;
     }
     this.navStats.failures++;
+    // Ran out of time (slow device / busy CPU), not out of options: stop and retry once with a
+    // bigger budget while stationary instead of falling back to the grid path, which ignores the
+    // turning radius (that fallback caused the collisions seen when the CPU was loaded).
+    if (out.timedOut && budgetMs < 300) {
+      this.navStats.timeouts = (this.navStats.timeouts || 0) + 1;
+      this._navRetryBig = true;
+      this.navPlan = null;
+      this.plannedPath = [];
+      return this.plannedPath;
+    }
+    this._navRetryBig = false;
     this._navFails++;
-    if (this._navFails >= 3 || !this.navPlan) {
+    // A brand-new goal must not keep following the previous (finished) plan while retrying
+    if (this._navFails >= 3 || !this.navPlan || isNewGoal) {
       // Last resort: grid A* polyline (not curvature-limited); the tracker still respects steering limits
       this.navStats.fallbacks++;
       const poly = this._planGridPath(gx, gy);
@@ -2601,26 +2613,38 @@ export class MonocularIMUVSLAM {
       this.collisionCount++;
       const dir = moveDir || 1;
 
-      // Mark the unseen obstacle just beyond the bumper in the direction of travel
-      const obsDist = 0.19;
-      const obsX = this.pose.x + dir * obsDist * Math.cos(this.pose.theta);
-      const obsY = this.pose.y + dir * obsDist * Math.sin(this.pose.theta);
+      // Mark the unseen obstacle along the leading edge of the footprint. The contact point is
+      // unknown (most bumps are glancing, not head-on), so stamp an arc just outside the circle
+      // across the leading half. A single stamp straight ahead missed side swipes, and the
+      // replanned path clipped the same rock again and again. Repeat bumps at the same spot
+      // widen and strengthen the arc.
+      const now = this._navTime || 0;
+      const prevBump = this._lastBump;
+      const repeat = prevBump && now - prevBump.t < 30 && Math.hypot(prevBump.x - this.pose.x, prevBump.y - this.pose.y) < 0.15;
+      const nRepeat = repeat ? prevBump.n + 1 : 0;
+      this._lastBump = { x: this.pose.x, y: this.pose.y, t: now, n: nRepeat };
+      const rStamp = this.vehicle.footprintRadius + 0.03;
+      const halfArc = Math.min(Math.PI / 2, 1.05 + 0.25 * nRepeat); // ±60°, wider on repeats
+      const heading = this.pose.theta + (dir < 0 ? Math.PI : 0);
+      const nArc = 9;
+      for (let i = 0; i < nArc; i++) {
+        const a = heading - halfArc + (2 * halfArc * i) / (nArc - 1);
+        const centre = Math.abs(i - (nArc - 1) / 2) <= 1;
+        this._addLogOdds(this.pose.x + rStamp * Math.cos(a), this.pose.y + rStamp * Math.sin(a), (centre ? 1.6 : 1.1) * (1 + 0.3 * nRepeat));
+      }
+      const obsX = this.pose.x + rStamp * Math.cos(heading);
+      const obsY = this.pose.y + rStamp * Math.sin(heading);
       this.lastCollisionPoint = { x: obsX, y: obsY, t: typeof performance !== 'undefined' ? performance.now() : 0 };
-      this._addLogOdds(obsX, obsY, 2.2);
-      this._addLogOdds(obsX + GRID_RES_M, obsY, 1.1);
-      this._addLogOdds(obsX - GRID_RES_M, obsY, 1.1);
-      this._addLogOdds(obsX, obsY + GRID_RES_M, 1.1);
-      this._addLogOdds(obsX, obsY - GRID_RES_M, 1.1);
 
       if (this.autonomyActive && this.goal) {
         this._waypointCollisions++;
         if (this.autoExplore && this._waypointCollisions >= 3) {
           this._pickNextExploreWaypoint();
         }
-        // Back off ~8 cm straight away from the contact, then replan from there
+        // Back off ~12 cm straight away from the contact, then replan from there
         this.maneuverState = 'COLLISION_REVERSE';
         this.maneuverDir = -dir;
-        this.maneuverTimer = 1.0;
+        this.maneuverTimer = 1.6;
         this.maneuverSteer = 0;
         this._recoverAnchor = { x: this.pose.x, y: this.pose.y };
       }
@@ -2635,10 +2659,23 @@ export class MonocularIMUVSLAM {
     return { active: true, steering, throttle, distToGoal, maneuverState: state, ...extra };
   }
 
+  /**
+   * Zero-throttle command for the frame in which a new plan was just made. Must not overwrite
+   * maneuverState: _setNavPlan already set it to the new plan's gear, and forcing 'SETTLE' here
+   * made the next frame treat the fresh plan as "already stopping at the goal" (explore then
+   * cycled through goals forever without moving, and final corrections never drove).
+   */
+  _navHold(steering = this._steerEst) {
+    this.lastCmdSteering = steering;
+    this.lastCmdThrottle = 0;
+    const distToGoal = this.goal ? Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y) : 0;
+    return { active: true, steering, throttle: 0, distToGoal, maneuverState: this.navPlan ? this.maneuverState : 'BLOCKED' };
+  }
+
   _navArrive() {
     if (this.autoExplore) {
       this._pickNextExploreWaypoint();
-      return this._navCmd(0, 0, 'SETTLE');
+      return this._navHold(0);
     }
     this.autonomyActive = false;
     this.goalReached = true;
@@ -2677,7 +2714,7 @@ export class MonocularIMUVSLAM {
     if (this.maneuverState === 'COLLISION_REVERSE') {
       this.maneuverTimer -= dt;
       const backed = this._recoverAnchor ? Math.hypot(this.pose.x - this._recoverAnchor.x, this.pose.y - this._recoverAnchor.y) : 0;
-      if (this.maneuverTimer <= 0 || backed > 0.08) {
+      if (this.maneuverTimer <= 0 || backed > 0.12) {
         this.reverseCooldownTimer = 1.0;
         this._stallTimer = 0;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'collision' });
@@ -2686,6 +2723,12 @@ export class MonocularIMUVSLAM {
       }
     }
 
+    if (this._navRetryBig && !this.navPlan) {
+      // Previous search timed out: come to a stop, then search again with a 300 ms budget
+      // (a one-off long frame is harmless while stationary)
+      if (speed > 0.03) return this._navCmd(0, 0, 'BLOCKED');
+      this.planPathTo(this.goal.x, this.goal.y, { reason: 'retry (timeout)', budgetMs: 300 });
+    }
     if (!this.navPlan) this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
     if (!this.navPlan) return this._navCmd(0, 0, 'BLOCKED');
 
@@ -2730,7 +2773,7 @@ export class MonocularIMUVSLAM {
     // Off-path: replan (rate-limited)
     if (bestD > 0.16 && this._navTime - this._navLastPlanT > 0.6) {
       this.planPathTo(this.goal.x, this.goal.y, { reason: 'off path' });
-      return this._navCmd(this._steerEst, 0, 'SETTLE');
+      return this._navHold();
     }
 
     // 5. End of segment: stop, then either change direction (cusp) or finish
@@ -2762,7 +2805,7 @@ export class MonocularIMUVSLAM {
         // Stopped short / overshot by more than 5 cm: plan a short correction
         this._navArriveTries++;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'final correction' });
-        return this._navCmd(this._steerEst, 0, 'SETTLE');
+        return this._navHold();
       }
       return this._navCmd(this._steerEst, 0, 'SETTLE');
     }
@@ -2793,7 +2836,10 @@ export class MonocularIMUVSLAM {
 
     // 7. Speed profile
     const vTop = maxSpeed(crawl, veh) * 0.9;
-    const cruise = Math.min(dir > 0 ? 0.32 : 0.20, vTop * (dir > 0 ? 1 : 0.75));
+    // Forward cruise is capped at what can stop within the short sensing range for low obstacles:
+    // rocks under the D500's 14 cm scan plane only appear in the map ~20 cm out (ToF), and at
+    // Full-mode speeds the truck reached them before it could react. Manual driving is unaffected.
+    const cruise = Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : 0.20, vTop * (dir > 0 ? 1 : 0.75));
     let kAhead = Math.abs(kappa);
     for (let i = bestI; i < pts.length && seg.s[i] - seg.s[bestI] < 0.25; i += 2) kAhead = Math.max(kAhead, Math.abs(pts[i].k));
     const vCurv = Math.sqrt(0.5 / Math.max(kAhead, 1e-3));
