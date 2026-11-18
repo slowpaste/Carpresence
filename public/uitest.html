@@ -45,11 +45,30 @@
         app.vslam.orbit3DMapByPixels(140, -60);
         await sleep(500);
         shots.map3d_orbit = map.toDataURL('image/png');
+        app.vslam.mapView.orbitYaw = 0;
+        app.vslam.mapView.orbitPitch = 1.1;
+        await sleep(400);
+        shots.map3d_yaw0 = map.toDataURL('image/png');
         d.getElementById('btn-primary-camera').click();
         await sleep(600);
         shots.camera = d.getElementById('camera-canvas').toDataURL('image/png');
         const v = app.vslam;
+        // Handedness: at yaw 0 the 3D view must match 2D (+x right, +y up the screen)
+        v.mapView.orbitYaw = 0;
+        const W = map.width, H = map.height, cx = v.mapView.cx, cy = v.mapView.cy;
+        const o = v.worldToCanvas(cx, cy, W, H);
+        const px = v.worldToCanvas(cx + 0.5, cy, W, H);
+        const py = v.worldToCanvas(cx, cy + 0.5, W, H);
+        const handedness3D = px.px > o.px && py.py < o.py ? 'ok' : 'MIRRORED';
+        let clickErrCm = 0;
+        for (const [ox, oy] of [[0.4, 0.3], [-0.6, 0.5], [0.2, -0.7]]) {
+          const c = v.worldToCanvas(cx + ox, cy + oy, W, H);
+          const wpt = v.canvasToWorld(c.px, c.py, W, H);
+          clickErrCm = Math.max(clickErrCm, Math.hypot(wpt.x - cx - ox, wpt.y - cy - oy) * 100);
+        }
         const result = {
+          handedness3D,
+          clickRoundTripErrCm: +clickErrCm.toFixed(3),
           errors,
           keyframes: v.keyframes.length,
           loops: v.loopClosures.length,

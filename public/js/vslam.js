@@ -2961,9 +2961,11 @@ export class MonocularIMUVSLAM {
     const dz = wz - cam.cz;
     const rx = dx * cam.cosY + dy * cam.sinY;
     const ry = -dx * cam.sinY + dy * cam.cosY;
-    const zCam = cam.dist - ry * cam.cosP - dz * cam.sinP;
+    // Camera sits behind (-ry) and above the target looking down at `pitch`, so +ry recedes
+    // up the screen and +rx goes right: same right-handed layout as the 2D map (x right, y up).
+    const zCam = cam.dist + ry * cam.cosP - dz * cam.sinP;
     if (zCam <= 0.15) return null;
-    const yCam = -ry * cam.sinP + dz * cam.cosP;
+    const yCam = ry * cam.sinP + dz * cam.cosP;
     const s = cam.focalPx / zCam;
     return { px: cam.width * 0.5 + rx * s, py: cam.height * 0.5 - yCam * s, depth: zCam, scale: s };
   }
@@ -3033,11 +3035,11 @@ export class MonocularIMUVSLAM {
       const dz = wz - cam.cz;
       const rx = dx * cam.cosY + dy * cam.sinY;
       const ry = -dx * cam.sinY + dy * cam.cosY;
-      const zc = cam.dist - ry * cam.cosP - dz * cam.sinP;
+      const zc = cam.dist + ry * cam.cosP - dz * cam.sinP;
       if (zc <= 0.15) return false;
       const s = cam.focalPx / zc;
       const px = W * 0.5 + rx * s;
-      const py = Hh * 0.5 - (-ry * cam.sinP + dz * cam.cosP) * s;
+      const py = Hh * 0.5 - (ry * cam.sinP + dz * cam.cosP) * s;
       let sz = sizeM * s;
       if (sz < minPx) sz = minPx;
       if (sz > 9) sz = 9;
@@ -3190,13 +3192,13 @@ export class MonocularIMUVSLAM {
       const cam = this._get3DCameraParams(width, height);
       const u = (canvasX - width * 0.5) / cam.focalPx;
       const w = -(canvasY - height * 0.5) / cam.focalPx;
-      // On the floor (dz = -cz = 0):  w * (dist - ry cosP) = -ry sinP  ->  ry = w dist / (w cosP - sinP)
-      const denom = w * cam.cosP - cam.sinP;
+      // On the floor (dz = -cz = 0):  w * (dist + ry cosP) = ry sinP  ->  ry = w dist / (sinP - w cosP)
+      const denom = cam.sinP - w * cam.cosP;
       let ry = 0;
       let rx = 0;
-      if (denom < -1e-4) {
+      if (denom > 1e-4) {
         ry = (w * cam.dist) / denom;
-        const zc = cam.dist - ry * cam.cosP;
+        const zc = cam.dist + ry * cam.cosP;
         rx = u * zc;
       }
       wx = cam.cx + rx * cam.cosY - ry * cam.sinY;
