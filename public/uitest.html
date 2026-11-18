@@ -31,7 +31,13 @@
         const d = w.document;
         const app = w.__SCX30_APP__;
         if (!app) throw new Error('app handle missing');
+        const defaults = {
+          primary: app.state.primaryView, is3D: app.vslam.mapView.is3D,
+          mode: app.vslam.mapView.mode, orient: app.vslam.mapView.orient, profile: app.state.inputProfile,
+        };
         d.getElementById('btn-skip-arm').click();
+        d.getElementById('btn-map-2d').click();
+        d.getElementById('btn-map-autofit').click();
         d.getElementById('btn-primary-map').click();
         await sleep(300);
         d.getElementById('btn-auto-explore').click();
@@ -86,7 +92,40 @@
           const wpt = v.canvasToWorld(c.px, c.py, W, H);
           clickErrCm = Math.max(clickErrCm, Math.hypot(wpt.x - cx - ox, wpt.y - cy - oy) * 100);
         }
+        // Simulated gamepad: right stick pushed right + up, R1 held, left stick centred
+        const mkBtn = (pressed) => ({ pressed, value: pressed ? 1 : 0 });
+        const fakePad = {
+          index: 0, id: 'Fake Standard Pad', connected: true, mapping: 'standard',
+          axes: [0, 0, 0.9, -0.6],
+          buttons: Array.from({ length: 17 }, (_, i) => mkBtn(i === 5)),
+        };
+        Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [fakePad] });
+        v.clearGoal();
+        d.getElementById('btn-map-3d').click();
+        d.getElementById('btn-map-autofit').click();
+        const before = { yaw: v.mapView.orbitYaw, pitch: v.mapView.orbitPitch, span: v.mapView.spanM, offset: v.mapView.carYawOffset };
+        await sleep(700);
+        const gp = {
+          profile: app.state.inputProfile,
+          orient: v.mapView.orient,
+          mode: v.mapView.mode,
+          carYawOffsetChange: +(v.mapView.carYawOffset - before.offset).toFixed(3),
+          pitchChange: +(v.mapView.orbitPitch - before.pitch).toFixed(3),
+          spanRatio: +(v.mapView.spanM / before.span).toFixed(3),
+          steeringCmd: +v.lastCmdSteering.toFixed(3),
+        };
+        // Release the stick: car-locked offset should ease back behind the car
+        fakePad.axes = [0, 0, 0, 0];
+        fakePad.buttons = Array.from({ length: 17 }, () => mkBtn(false));
+        await sleep(4500);
+        gp.offsetAfterRecenter = +v.mapView.carYawOffset.toFixed(3);
+        // A click on the map switches back to desk defaults (map-locked)
+        map.dispatchEvent(new w.PointerEvent('pointerdown', { pointerId: 9, clientX: 5, clientY: 5, bubbles: true }));
+        map.dispatchEvent(new w.PointerEvent('pointercancel', { pointerId: 9, bubbles: true }));
+        gp.afterMouse = { profile: app.state.inputProfile, orient: v.mapView.orient };
         const result = {
+          gamepad: gp,
+          defaults,
           carLockState,
           handedness3D,
           clickRoundTripErrCm: +clickErrCm.toFixed(3),

@@ -156,6 +156,10 @@ const state = {
   liveTelemetry: null,
   liveImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 } },
   liveImgFallback: null,
+  // Input profile drives map defaults: 'desk' (mouse / keyboard) or 'gamepad'.
+  // Each profile remembers its own compass choice (defaults: desk = map-locked, gamepad = car-locked).
+  inputProfile: null,
+  orientPref: { desk: 'map', gamepad: 'car' },
 };
 
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad };
@@ -398,11 +402,24 @@ function syncCompass() {
     : "View locked to the map. Click to follow the car's heading.";
 }
 
-btnMapCompass.addEventListener('click', (e) => {
-  e.stopPropagation();
+function toggleMapOrientation() {
   vslam.toggleMapOrientation();
+  if (state.inputProfile) state.orientPref[state.inputProfile] = vslam.mapView.orient;
   syncCompass();
   syncMapCamButtons();
+}
+
+function applyInputProfile(profile, { force = false } = {}) {
+  if (!force && state.inputProfile === profile) return;
+  state.inputProfile = profile;
+  vslam.setMapOrientation(state.orientPref[profile], { keepMode: true });
+  syncCompass();
+  syncMapCamButtons();
+}
+
+btnMapCompass.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleMapOrientation();
 });
 
 function setMap3D(on) {
@@ -416,17 +433,19 @@ btnMap3D.addEventListener('click', stop(() => vslam.setMap3DMode(true)));
 btnMapAutofit.addEventListener('click', stop(() => vslam.setMapViewMode('auto_fit')));
 btnMapFollow.addEventListener('click', stop(() => vslam.setMapViewMode('follow')));
 btnMapFree.addEventListener('click', stop(() => vslam.setMapViewMode('manual')));
+// Zooming out of Fit keeps tracking the truck (Follow) rather than freezing the camera
 btnMapZoomIn.addEventListener('click', stop(() => {
-  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
+  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('follow');
   vslam.zoomMap(0.78);
 }));
 btnMapZoomOut.addEventListener('click', stop(() => {
-  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
+  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('follow');
   vslam.zoomMap(1.28);
 }));
 
 mapCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
+  applyInputProfile('desk');
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
@@ -437,6 +456,7 @@ mapCanvas.addEventListener('wheel', (e) => {
 
 let mapDragState = null;
 mapCanvas.addEventListener('pointerdown', (e) => {
+  applyInputProfile('desk');
   mapDragState = {
     pointerId: e.pointerId,
     startX: e.clientX,
@@ -505,6 +525,7 @@ function updateVirtualJoystick(clientX, clientY) {
 }
 
 joystickPad.addEventListener('pointerdown', (e) => {
+  applyInputProfile('desk');
   joystickDragging = true;
   joystickPad.setPointerCapture(e.pointerId);
   updateVirtualJoystick(e.clientX, e.clientY);
@@ -781,8 +802,26 @@ function frameLoop(nowMs) {
     if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
     if (act === 'swapPip') setPrimaryView(state.primaryView === 'camera' ? 'map' : 'camera');
     if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
+    if (act === 'toggleMapOrient') toggleMapOrientation();
     if (act === 'trimLeft') adjustTrim(-5);
     if (act === 'trimRight') adjustTrim(5);
+  }
+
+  // Input profile switching (map defaults follow whichever device you're actually using)
+  if (input.gamepadActivity) applyInputProfile('gamepad');
+  else if (input.keyboardActivity) applyInputProfile('desk');
+  else if (state.inputProfile === 'gamepad' && !input.connectedGamepadName) applyInputProfile('desk');
+
+  // Gamepad map camera: right stick orbits (3D), hold R1 / L1 to zoom in / out
+  if (vslam.mapView.is3D && (input.look.x || input.look.y)) {
+    vslam.orbitMapBy(-input.look.x * 2.2 * dt, input.look.y * 1.3 * dt);
+  }
+  if (input.zoomDir) {
+    if (vslam.mapView.mode === 'auto_fit') {
+      vslam.setMapViewMode('follow');
+      syncMapCamButtons();
+    }
+    vslam.zoomMap(Math.exp(-input.zoomDir * 1.4 * dt));
   }
 
   // Human input cancels autonomy immediately
@@ -986,13 +1025,24 @@ function frameLoop(nowMs) {
 // Initialise
 vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
 syncSensorUI();
+// Default layout: expanded 3D map that follows the truck. Orientation comes from the input
+// profile (gamepad already connected → car heading-up; otherwise north/map-locked).
+setPrimaryView('map');
+setMap3D(true);
+vslam.setMapViewMode('follow');
+{
+  const pads = navigator.getGamepads ? Array.from(navigator.getGamepads()) : [];
+  applyInputProfile(pads.some((p) => p && p.connected) ? 'gamepad' : 'desk', { force: true });
+}
 syncMapCamButtons();
 syncCompass();
 // Optional deep links: ?view=map  ?map=3d  ?orient=car
 {
   const q = new URLSearchParams(location.search);
   if (q.get('view') === 'map') setPrimaryView('map');
+  if (q.get('view') === 'camera') setPrimaryView('camera');
   if (q.get('map') === '3d') setMap3D(true);
+  if (q.get('map') === '2d') setMap3D(false);
   if (q.get('orient') === 'car') { vslam.setMapOrientation('car'); syncCompass(); syncMapCamButtons(); }
 }
 syncTofCalibrationFromSliders();

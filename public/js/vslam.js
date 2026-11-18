@@ -948,13 +948,14 @@ export class MonocularIMUVSLAM {
   }
 
   /** 'map' (north-up / world-fixed) or 'car' (heading-up, sprung follow). */
-  setMapOrientation(orient) {
+  setMapOrientation(orient, { keepMode = false } = {}) {
     const mv = this.mapView;
-    mv.orient = orient === 'car' ? 'car' : 'map';
-    mv.rotVel = 0;
+    const next = orient === 'car' ? 'car' : 'map';
+    if (next !== mv.orient) mv.rotVel = 0;
+    mv.orient = next;
     if (mv.orient === 'car') {
       mv.carYawOffset = 0;
-      mv.mode = 'follow';
+      if (!keepMode) mv.mode = 'follow';
     }
   }
 
@@ -969,10 +970,16 @@ export class MonocularIMUVSLAM {
   }
 
   orbit3DMapByPixels(dPx, dPy) {
-    const dYaw = -dPx * 0.0085;
-    this.mapView.orbitYaw = wrapAngle(this.mapView.orbitYaw + dYaw);
-    if (this.mapView.orient === 'car') this.mapView.carYawOffset = wrapAngle(this.mapView.carYawOffset + dYaw);
-    this.mapView.orbitPitch = clamp(this.mapView.orbitPitch + dPy * 0.0075, 0.16, 1.42);
+    this.orbitMapBy(-dPx * 0.0085, dPy * 0.0075);
+  }
+
+  /** Orbit the 3D camera (radians). While car-locked this sets an offset from behind the car. */
+  orbitMapBy(dYaw, dPitch) {
+    const mv = this.mapView;
+    mv.orbitYaw = wrapAngle(mv.orbitYaw + dYaw);
+    if (mv.orient === 'car') mv.carYawOffset = wrapAngle(mv.carYawOffset + dYaw);
+    mv.orbitPitch = clamp(mv.orbitPitch + dPitch, 0.16, 1.42);
+    mv.lastOrbitT = typeof performance !== 'undefined' ? performance.now() : Date.now();
   }
 
   zoomMap(factor, anchorCanvasX = null, anchorCanvasY = null, width = 520, height = 520) {
@@ -1018,6 +1025,11 @@ export class MonocularIMUVSLAM {
     const dt = mv.lastT ? clamp((now - mv.lastT) / 1000, 0.001, 0.05) : 1 / 60;
     mv.lastT = now;
     const carLocked = mv.orient === 'car';
+    // Car-locked 3D: after 2 s without orbit input, ease the camera back behind the car
+    if (carLocked && mv.is3D && mv.carYawOffset !== 0 && now - (mv.lastOrbitT || 0) > 2000) {
+      mv.carYawOffset *= Math.exp(-1.6 * dt);
+      if (Math.abs(mv.carYawOffset) < 1e-3) mv.carYawOffset = 0;
+    }
 
     // Rotation spring (critically damped, ω = 3.2 rad/s → ~1 s to settle, no overshoot)
     const W_ROT = 3.2;

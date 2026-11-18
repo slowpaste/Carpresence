@@ -87,6 +87,9 @@ export class GamepadController {
     let gpSteer = 0;
     let gpThrot = 0;
     let gpActive = false;
+    let gamepadActivity = false; // deliberate use (above drift), even if not driving
+    const look = { x: 0, y: 0 }; // right stick: map orbit
+    let zoomDir = 0;             // +1 hold R1 (zoom in), -1 hold L1 (zoom out)
 
     const pads = navigator.getGamepads ? navigator.getGamepads() : [];
     let activePad = null;
@@ -109,16 +112,19 @@ export class GamepadController {
       const leftY = this._applyDeadzone(activePad.axes[1] || 0);
 
       let rightX = 0;
+      let rightY = 0;
       let r2 = 0;
       let l2 = 0;
 
       if (isStandard) {
         rightX = this._applyDeadzone(activePad.axes[2] || 0);
+        rightY = this._applyDeadzone(activePad.axes[3] || 0);
         r2 = activePad.buttons[7]?.value || 0;
         l2 = activePad.buttons[6]?.value || 0;
       } else {
-        // Linux raw evdev/DualSense layout: axes[2]=L2 (-1..+1), axes[3]=RightX, axes[5]=R2 (-1..+1)
+        // Linux raw evdev/DualSense layout: axes[2]=L2 (-1..+1), axes[3]=RightX, axes[4]=RightY, axes[5]=R2
         rightX = this._applyDeadzone(activePad.axes[3] || 0);
+        rightY = this._applyDeadzone(activePad.axes[4] || 0);
         const rawL2 = activePad.axes[2];
         const rawR2 = activePad.axes[5];
         if (typeof rawL2 === 'number' && typeof rawR2 === 'number' && (rawL2 < -0.5 || rawR2 < -0.5)) {
@@ -130,7 +136,16 @@ export class GamepadController {
         }
       }
 
-      gpSteer = Math.abs(leftX) >= Math.abs(rightX) ? leftX : rightX;
+      // Left stick steers; the right stick is reserved for the map camera
+      gpSteer = leftX;
+      look.x = rightX;
+      look.y = rightY;
+      const l1 = Boolean(activePad.buttons[4]?.pressed);
+      const r1 = Boolean(activePad.buttons[5]?.pressed);
+      zoomDir = (r1 ? 1 : 0) - (l1 ? 1 : 0);
+      gamepadActivity = Math.max(Math.abs(leftX), Math.abs(leftY), Math.abs(rightX), Math.abs(rightY)) > 0.3
+        || r2 > 0.3 || l2 > 0.3
+        || activePad.buttons.some((b) => b?.pressed);
       const triggerThrot = Math.abs(r2 - l2) > 0.08 ? r2 - l2 : 0;
       gpThrot = Math.abs(triggerThrot) > 0 ? triggerThrot : -leftY;
       gpActive = Math.abs(gpSteer) > 0 || Math.abs(gpThrot) > 0;
@@ -143,6 +158,8 @@ export class GamepadController {
         [3, 'toggleCamera'],
         [14, 'trimLeft'],
         [15, 'trimRight'],
+        // Right-stick click: toggle map/car view lock (raw Linux layout reports it as 12)
+        [isStandard ? 11 : 12, 'toggleMapOrient'],
       ];
       for (const [idx, action] of btnMap) {
         const pressed = Boolean(activePad.buttons[idx]?.pressed);
@@ -186,6 +203,10 @@ export class GamepadController {
       throttle: clamp(throttle, -1, 1),
       source,
       manualOverride: source !== 'IDLE',
+      look,
+      zoomDir,
+      gamepadActivity,
+      keyboardActivity: kbActive,
       connectedGamepadName: this.connectedGamepadName,
       actions,
     };
