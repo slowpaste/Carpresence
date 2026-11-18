@@ -37,6 +37,10 @@ def test_http_assets():
         ("/js/phone-bridge.js", "javascript"),
         ("/js/mapping.js", "javascript"),
         ("/js/bench.js", "javascript"),
+        ("/js/bench-common.js", "javascript"),
+        ("/js/navigation.js", "javascript"),
+        ("/js/navbench.js", "javascript"),
+        ("/navbench.html", "text/html"),
         ("/bench.html", "text/html"),
         ("/uitest.html", "text/html"),
     ]
@@ -77,6 +81,20 @@ def test_firmware_protocol_consistency():
     pkt[7] = crc
     assert pkt[7] == (0xA5 ^ 0x2A ^ 0xF4 ^ 0x01 ^ 0xE8 ^ 0x03 ^ 0x83)
     print("[PASS] Firmware UUIDs and 8-byte binary BLE protocol invariants verified")
+
+
+def test_navigation_unit():
+    """Pure-JS planner/vehicle-model tests (needs gjs; skipped if absent)."""
+    import shutil
+    gjs = shutil.which("gjs")
+    if not gjs:
+        print("[SKIP] gjs not installed: navigation unit tests not run")
+        return
+    res = subprocess.run([gjs, "-m", "tests/js/navigation_test.js"], cwd=PROJECT_DIR,
+                         capture_output=True, text=True, timeout=120)
+    out = res.stdout + res.stderr
+    assert res.returncode == 0 and "FAIL" not in out, f"navigation unit tests failed:\n{out}"
+    print(f"[PASS] navigation unit tests ({out.count('PASS')} checks)")
 
 
 def build_masked_ws_text_frame(text: str) -> bytes:
@@ -188,6 +206,7 @@ def main():
     try:
         test_http_assets()
         test_firmware_protocol_consistency()
+        test_navigation_unit()
         asyncio.run(test_websocket_relay())
         print("ALL TESTS PASSED")
     finally:

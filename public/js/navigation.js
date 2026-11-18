@@ -1,0 +1,481 @@
+/**
+ * Kinematically feasible navigation for a car-like robot (no DOM; unit-testable).
+ *
+ *  - ClearanceField: exact Euclidean distance (m) from every grid cell to the nearest occupied
+ *    cell (Felzenszwalb–Huttenlocher EDT) — one lookup answers "does the footprint fit here".
+ *  - planHybridAStar: Hybrid A* over (x, y, θ) with forward/reverse constant-curvature
+ *    primitives limited to the truck's real turning radius, penalties for reversing, gear
+ *    changes and steering effort, a soft clearance cost, and an obstacle-aware 2D Dijkstra
+ *    heuristic. Returns a path split into forward / reverse segments at cusps.
+ *  - Vehicle helpers: curvature ↔ steering command (bicycle model, servo sign) and an inverse
+ *    of the firmware throttle curve so the tracker can command a speed in m/s.
+ */
+
+import { CRAWL_MAX_DELTA_US } from './protocol.js';
+
+export const DEFAULT_VEHICLE = {
+  wheelbase: 0.115,      // m (SCX30)
+  maxSteerRad: 0.56,     // servo end-point at |cmd| = 1
+  steerSign: -1,         // +cmd turns right (clockwise) on this truck
+  steerTauS: 0.08,       // servo first-order lag
+  latencyS: 0.04,        // BLE + firmware tick
+  footprintRadius: 0.11, // m, collision circle about the rear-axle reference point
+  // Speed at a given ESC pulse: v = (pwm − 1500) / 500 · vMax[mode]
+  vMaxCrawl: 0.52,
+  vMaxFull: 1.05,
+};
+
+/* ------------------------------------------------------------------------------------------ */
+/* Vehicle model helpers                                                                      */
+/* ------------------------------------------------------------------------------------------ */
+
+export function minTurnRadius(veh = DEFAULT_VEHICLE, steerFrac = 1) {
+  return veh.wheelbase / Math.tan(veh.maxSteerRad * steerFrac);
+}
+
+/** Path curvature (dθ/dx_body, CCW +) → normalised steering command in −1..1. */
+export function steeringForCurvature(kappa, veh = DEFAULT_VEHICLE) {
+  const delta = Math.atan(kappa * veh.wheelbase);
+  return Math.max(-1, Math.min(1, (veh.steerSign * delta) / veh.maxSteerRad));
+}
+
+/** Normalised steering command → curvature (dθ/dx_body). */
+export function curvatureForSteering(cmd, veh = DEFAULT_VEHICLE) {
+  return Math.tan(veh.steerSign * cmd * veh.maxSteerRad) / veh.wheelbase;
+}
+
+/**
+ * Inverse of the firmware throttle map (protocol.mapThrottleToUs) composed with the ESC/motor:
+ * returns the normalised throttle (0..1) that yields |v| m/s, or 1 if out of range.
+ */
+export function throttleForSpeed(speed, crawl, veh = DEFAULT_VEHICLE) {
+  const vMax = crawl ? veh.vMaxCrawl : veh.vMaxFull;
+  const escNorm = Math.max(0, speed) / vMax; // (pwm − 1500) / 500
+  if (!crawl) return Math.min(1, escNorm);
+  const shaped = (escNorm * 500) / CRAWL_MAX_DELTA_US; // 0.45 t + 0.55 t³
+  if (shaped >= 1) return 1;
+  let tt = shaped;
+  for (let i = 0; i < 12; i++) {
+    const f = 0.45 * tt + 0.55 * tt * tt * tt - shaped;
+    tt -= f / (0.45 + 1.65 * tt * tt);
+  }
+  return Math.max(0, Math.min(1, tt));
+}
+
+/** Top speed (m/s) reachable at full throttle in this mode. */
+export function maxSpeed(crawl, veh = DEFAULT_VEHICLE) {
+  return crawl ? (CRAWL_MAX_DELTA_US / 500) * veh.vMaxCrawl : veh.vMaxFull;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Clearance field                                                                            */
+/* ------------------------------------------------------------------------------------------ */
+
+function edt1d(f, n, d, v, z) {
+  let k = 0;
+  v[0] = 0;
+  z[0] = -Infinity;
+  z[1] = Infinity;
+  for (let q = 1; q < n; q++) {
+    let s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    while (s <= z[k]) {
+      k--;
+      s = ((f[q] + q * q) - (f[v[k]] + v[k] * v[k])) / (2 * q - 2 * v[k]);
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = Infinity;
+  }
+  k = 0;
+  for (let q = 0; q < n; q++) {
+    while (z[k + 1] < q) k++;
+    d[q] = (q - v[k]) * (q - v[k]) + f[v[k]];
+  }
+}
+
+export class ClearanceField {
+  constructor(dim, res) {
+    this.dim = dim;
+    this.res = res;
+    this.x0 = 0; // world coordinate of cell (0,0)'s lower-left corner
+    this.y0 = 0;
+    this.dist = new Float32Array(dim * dim);
+    this._f = new Float64Array(dim);
+    this._d = new Float64Array(dim);
+    this._v = new Int32Array(dim);
+    this._z = new Float64Array(dim + 1);
+    this._tmp = new Float64Array(dim * dim);
+  }
+
+  /** occ(i) → true for occupied cells. Distances are to the nearest occupied cell's edge (m). */
+  build(isOccupied, x0, y0) {
+    const { dim, res, _f: f, _d: d, _v: v, _z: z, _tmp: tmp } = this;
+    this.x0 = x0;
+    this.y0 = y0;
+    const INF = 1e12;
+    for (let x = 0; x < dim; x++) {
+      for (let y = 0; y < dim; y++) f[y] = isOccupied(y * dim + x) ? 0 : INF;
+      edt1d(f, dim, d, v, z);
+      for (let y = 0; y < dim; y++) tmp[y * dim + x] = d[y];
+    }
+    for (let y = 0; y < dim; y++) {
+      const row = y * dim;
+      for (let x = 0; x < dim; x++) f[x] = tmp[row + x];
+      edt1d(f, dim, d, v, z);
+      for (let x = 0; x < dim; x++) {
+        // centre-to-centre distance minus half a cell ≈ distance to the occupied cell's edge
+        this.dist[row + x] = d[x] >= INF ? 99 : Math.max(0, Math.sqrt(d[x]) * res - res * 0.5);
+      }
+    }
+    return this;
+  }
+
+  cellOf(wx, wy) {
+    const gx = Math.floor((wx - this.x0) / this.res);
+    const gy = Math.floor((wy - this.y0) / this.res);
+    if (gx < 0 || gy < 0 || gx >= this.dim || gy >= this.dim) return -1;
+    return gy * this.dim + gx;
+  }
+
+  /** Bilinear clearance at a world point (m); 0 outside the grid. */
+  at(wx, wy) {
+    const fx = (wx - this.x0) / this.res - 0.5;
+    const fy = (wy - this.y0) / this.res - 0.5;
+    const ix = Math.floor(fx);
+    const iy = Math.floor(fy);
+    if (ix < 0 || iy < 0 || ix >= this.dim - 1 || iy >= this.dim - 1) return 0;
+    const tx = fx - ix;
+    const ty = fy - iy;
+    const k = iy * this.dim + ix;
+    const D = this.dist;
+    return (D[k] * (1 - tx) + D[k + 1] * tx) * (1 - ty) + (D[k + this.dim] * (1 - tx) + D[k + this.dim + 1] * tx) * ty;
+  }
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Min-heap keyed by Float64 priority                                                         */
+/* ------------------------------------------------------------------------------------------ */
+
+class Heap {
+  constructor(cap = 1024) {
+    this.k = new Float64Array(cap);
+    this.v = new Int32Array(cap);
+    this.n = 0;
+  }
+  push(key, val) {
+    if (this.n === this.k.length) {
+      const k2 = new Float64Array(this.n * 2);
+      const v2 = new Int32Array(this.n * 2);
+      k2.set(this.k);
+      v2.set(this.v);
+      this.k = k2;
+      this.v = v2;
+    }
+    let c = this.n++;
+    while (c > 0) {
+      const p = (c - 1) >> 1;
+      if (this.k[p] <= key) break;
+      this.k[c] = this.k[p];
+      this.v[c] = this.v[p];
+      c = p;
+    }
+    this.k[c] = key;
+    this.v[c] = val;
+  }
+  pop() {
+    const top = this.v[0];
+    const lk = this.k[--this.n];
+    const lv = this.v[this.n];
+    let c = 0;
+    for (;;) {
+      let m = 2 * c + 1;
+      if (m >= this.n) break;
+      if (m + 1 < this.n && this.k[m + 1] < this.k[m]) m++;
+      if (this.k[m] >= lk) break;
+      this.k[c] = this.k[m];
+      this.v[c] = this.v[m];
+      c = m;
+    }
+    this.k[c] = lk;
+    this.v[c] = lv;
+    return top;
+  }
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Obstacle-aware holonomic heuristic                                                         */
+/* ------------------------------------------------------------------------------------------ */
+
+function dijkstraFromGoal(field, goalCell, minClear, window) {
+  const { dim, res } = field;
+  const cost = new Float64Array(dim * dim).fill(Infinity);
+  const heap = new Heap(4096);
+  cost[goalCell] = 0;
+  heap.push(0, goalCell);
+  const DXS = [1, -1, 0, 0, 1, -1, 1, -1];
+  const DYS = [0, 0, 1, -1, 1, 1, -1, -1];
+  const nb = DXS.map((dx, i) => dx + DYS[i] * dim);
+  const nc = [1, 1, 1, 1, Math.SQRT2, Math.SQRT2, Math.SQRT2, Math.SQRT2];
+  const D = field.dist;
+  while (heap.n) {
+    const k = heap.pop();
+    const ck = cost[k];
+    const x = k % dim;
+    const y = (k / dim) | 0;
+    for (let i = 0; i < 8; i++) {
+      const nx = x + DXS[i];
+      const ny = y + DYS[i];
+      if (nx < window.x0 || ny < window.y0 || nx > window.x1 || ny > window.y1) continue;
+      const nk = k + nb[i];
+      if (D[nk] < minClear) continue;
+      const nd = ck + nc[i] * res;
+      if (nd < cost[nk]) {
+        cost[nk] = nd;
+        heap.push(nd, nk);
+      }
+    }
+  }
+  return cost;
+}
+
+/* ------------------------------------------------------------------------------------------ */
+/* Hybrid A*                                                                                  */
+/* ------------------------------------------------------------------------------------------ */
+
+const TH_BINS = 72;
+
+/**
+ * @param {ClearanceField} field
+ * @param {{x,y,theta}} start
+ * @param {{x,y}} goal         position goal (any final heading)
+ * @param {object} opts
+ * @returns {{segments: Array<{dir:1|-1, pts:Array<{x,y,th,k}>, length:number}>, goal:{x,y},
+ *            expansions:number, cost:number} | null}
+ */
+export function planHybridAStar(field, start, goal, opts = {}) {
+  const veh = { ...DEFAULT_VEHICLE, ...(opts.vehicle || {}) };
+  const margin = opts.margin ?? 0.02;
+  const comfort = opts.comfort ?? 0.10;          // extra clearance below which a soft cost applies
+  const rReq = veh.footprintRadius + margin;
+  const steerFrac = opts.steerFrac ?? 0.86;      // plan below the servo limit to leave tracking margin
+  const kMax = 1 / minTurnRadius(veh, steerFrac);
+  const ds = opts.stepM ?? 0.08;
+  const reverseCost = opts.reverseCost ?? 1.6;
+  const gearCost = opts.gearCost ?? 0.30;        // metres-equivalent per direction change
+  const steerCost = opts.steerCost ?? 0.015;
+  const steerChangeCost = opts.steerChangeCost ?? 0.03;
+  const proxCost = opts.proxCost ?? 1.2;
+  const goalTol = opts.goalTol ?? 0.05;
+  const maxExp = opts.maxExpansions ?? 30000;
+  const budgetMs = opts.budgetMs ?? 90;          // wall-clock cap so the UI never stalls
+  const now = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
+  const tStart = now();
+  const hWeight = opts.heuristicWeight ?? 1.25;
+  const startDir = opts.startDir ?? 0;           // current motion (+1/−1/0) to price an immediate gear change
+  const { dim, res } = field;
+
+  const goalCell = field.cellOf(goal.x, goal.y);
+  const startCell = field.cellOf(start.x, start.y);
+  if (goalCell < 0 || startCell < 0) return null;
+
+  // Escape allowance: if the start is tighter than rReq (e.g. after a bump), allow the first
+  // part of the path to be as tight as the start but never tighter.
+  const startClear = field.at(start.x, start.y);
+  const escape = startClear < rReq ? Math.max(0, startClear - 0.01) : rReq;
+  const escapeLen = 0.35;
+
+  // Heuristic window: bounding box of start/goal padded by 2.5 m
+  const pad = Math.ceil(2.5 / res);
+  const sgx = startCell % dim;
+  const sgy = (startCell / dim) | 0;
+  const ggx = goalCell % dim;
+  const ggy = (goalCell / dim) | 0;
+  const win = {
+    x0: Math.max(1, Math.min(sgx, ggx) - pad),
+    y0: Math.max(1, Math.min(sgy, ggy) - pad),
+    x1: Math.min(dim - 2, Math.max(sgx, ggx) + pad),
+    y1: Math.min(dim - 2, Math.max(sgy, ggy) + pad),
+  };
+  const hField = dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win);
+  const hAt = (x, y) => {
+    const c = field.cellOf(x, y);
+    return c < 0 ? Infinity : hField[c];
+  };
+  if (!Number.isFinite(hAt(start.x, start.y))) return null;
+
+  // Node arrays
+  let cap = 8192;
+  let NX = new Float64Array(cap);
+  let NY = new Float64Array(cap);
+  let NT = new Float64Array(cap);
+  let NG = new Float64Array(cap);
+  let NP = new Int32Array(cap);
+  let ND = new Int8Array(cap);
+  let NS = new Float32Array(cap);   // curvature of the primitive that reached this node
+  let NL = new Float32Array(cap);   // path length from start
+  let n = 0;
+  const grow = () => {
+    cap *= 2;
+    const g = (A, T) => { const B = new T(cap); B.set(A); return B; };
+    NX = g(NX, Float64Array); NY = g(NY, Float64Array); NT = g(NT, Float64Array); NG = g(NG, Float64Array);
+    NP = g(NP, Int32Array); ND = g(ND, Int8Array); NS = g(NS, Float32Array); NL = g(NL, Float32Array);
+  };
+  const addNode = (x, y, th, gC, parent, dir, k, len) => {
+    if (n === cap) grow();
+    NX[n] = x; NY[n] = y; NT[n] = th; NG[n] = gC; NP[n] = parent; ND[n] = dir; NS[n] = k; NL[n] = len;
+    return n++;
+  };
+  const keyOf = (x, y, th, dir) => {
+    const c = field.cellOf(x, y);
+    let b = Math.round((th / (2 * Math.PI)) * TH_BINS) % TH_BINS;
+    if (b < 0) b += TH_BINS;
+    return (c * TH_BINS + b) * 2 + (dir > 0 ? 1 : 0);
+  };
+
+  const best = new Map();
+  const closed = new Set();
+  const heap = new Heap(8192);
+  const s0 = addNode(start.x, start.y, start.theta, 0, -1, startDir, 0, 0);
+  heap.push(hWeight * hAt(start.x, start.y), s0);
+
+  const curvs = [-kMax, -kMax * 0.5, 0, kMax * 0.5, kMax];
+  const nSamp = Math.max(2, Math.ceil(ds / 0.02));
+  let found = -1;
+  let expansions = 0;
+
+  while (heap.n && expansions < maxExp) {
+    const cur = heap.pop();
+    const ck = keyOf(NX[cur], NY[cur], NT[cur], ND[cur] || 1);
+    if (closed.has(ck)) continue;
+    closed.add(ck);
+    expansions++;
+    if ((expansions & 255) === 0 && now() - tStart > budgetMs) break;
+
+    if (Math.hypot(NX[cur] - goal.x, NY[cur] - goal.y) <= goalTol) {
+      found = cur;
+      break;
+    }
+
+    for (let di = 0; di < 2; di++) {
+      const dir = di === 0 ? 1 : -1;
+      for (const k of curvs) {
+        // Integrate the arc, checking clearance along the way
+        let x = NX[cur];
+        let y = NY[cur];
+        let th = NT[cur];
+        let minC = Infinity;
+        let ok = true;
+        const h = (dir * ds) / nSamp;
+        for (let s = 0; s < nSamp; s++) {
+          if (Math.abs(k) < 1e-9) {
+            x += h * Math.cos(th);
+            y += h * Math.sin(th);
+          } else {
+            const th2 = th + k * h;
+            x += (Math.sin(th2) - Math.sin(th)) / k;
+            y -= (Math.cos(th2) - Math.cos(th)) / k;
+            th = th2;
+          }
+          const c = field.at(x, y);
+          const lenHere = NL[cur] + ((s + 1) * ds) / nSamp;
+          const need = lenHere < escapeLen ? Math.min(rReq, escape) : rReq;
+          if (c < need) { ok = false; break; }
+          if (c < minC) minC = c;
+        }
+        if (!ok) continue;
+        const hv = hAt(x, y);
+        if (!Number.isFinite(hv) && Math.hypot(x - goal.x, y - goal.y) > goalTol) continue;
+
+        let step = ds * (dir < 0 ? reverseCost : 1);
+        if (ND[cur] !== 0 && ND[cur] !== dir) step += gearCost;
+        step += steerCost * (Math.abs(k) / kMax) * ds / 0.08;
+        if (ND[cur] === dir) step += steerChangeCost * (Math.abs(k - NS[cur]) / kMax);
+        if (minC < rReq + comfort) step += proxCost * ds * ((rReq + comfort - minC) / comfort);
+        const gNew = NG[cur] + step;
+        const key = keyOf(x, y, th, dir);
+        if (closed.has(key)) continue;
+        const prev = best.get(key);
+        if (prev !== undefined && prev <= gNew) continue;
+        best.set(key, gNew);
+        const id = addNode(x, y, th, gNew, cur, dir, k, NL[cur] + ds);
+        heap.push(gNew + hWeight * (Number.isFinite(hv) ? hv : 0), id);
+      }
+    }
+  }
+
+  if (found < 0) return null;
+
+  // Reconstruct primitives, resample at ~2 cm, split at cusps
+  const chain = [];
+  for (let c = found; c !== -1; c = NP[c]) chain.push(c);
+  chain.reverse();
+  const segments = [];
+  let seg = null;
+  for (let i = 1; i < chain.length; i++) {
+    const a = chain[i - 1];
+    const b = chain[i];
+    const dir = ND[b];
+    const k = NS[b];
+    if (!seg || seg.dir !== dir) {
+      seg = { dir, pts: [{ x: NX[a], y: NY[a], th: NT[a], k }], length: 0 };
+      segments.push(seg);
+    }
+    let x = NX[a];
+    let y = NY[a];
+    let th = NT[a];
+    const h = (dir * ds) / nSamp;
+    for (let s = 0; s < nSamp; s++) {
+      if (Math.abs(k) < 1e-9) {
+        x += h * Math.cos(th);
+        y += h * Math.sin(th);
+      } else {
+        const th2 = th + k * h;
+        x += (Math.sin(th2) - Math.sin(th)) / k;
+        y -= (Math.cos(th2) - Math.cos(th)) / k;
+        th = th2;
+      }
+      seg.pts.push({ x, y, th, k });
+      seg.length += Math.abs(h);
+    }
+  }
+  if (!segments.length) {
+    // Already within tolerance: a single zero-length forward segment
+    segments.push({ dir: 1, pts: [{ x: start.x, y: start.y, th: start.theta, k: 0 }], length: 0 });
+  }
+  // Finish exactly on the requested goal: extend the last segment along its final tangent
+  // to the goal's projection if that is collision-free.
+  const last = segments[segments.length - 1];
+  const end = last.pts[last.pts.length - 1];
+  const tx = Math.cos(end.th) * last.dir;
+  const ty = Math.sin(end.th) * last.dir;
+  const along = (goal.x - end.x) * tx + (goal.y - end.y) * ty;
+  if (along > 0.005 && field.at(goal.x, goal.y) >= rReq * 0.9) {
+    last.pts.push({ x: goal.x, y: goal.y, th: end.th, k: 0 });
+    last.length += Math.hypot(goal.x - end.x, goal.y - end.y);
+  }
+  return { segments, goal: { x: goal.x, y: goal.y }, expansions, cost: NG[found] };
+}
+
+/** Nearest point to `p` where the footprint fits (searching rings up to maxR metres). */
+export function nearestFeasible(field, p, minClear, maxR = 0.6) {
+  if (field.at(p.x, p.y) >= minClear) return { x: p.x, y: p.y };
+  const step = field.res * 0.5;
+  for (let r = step; r <= maxR; r += step) {
+    const n = Math.max(8, Math.round((2 * Math.PI * r) / step));
+    let bestP = null;
+    let bestC = -1;
+    for (let i = 0; i < n; i++) {
+      const a = (i / n) * 2 * Math.PI;
+      const x = p.x + r * Math.cos(a);
+      const y = p.y + r * Math.sin(a);
+      const c = field.at(x, y);
+      if (c >= minClear && c > bestC) {
+        bestC = c;
+        bestP = { x, y };
+      }
+    }
+    if (bestP) return bestP;
+  }
+  return null;
+}

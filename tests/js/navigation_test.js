@@ -1,0 +1,83 @@
+// gjs -m tests/js/navigation_test.js  (run from the repo root)
+import {
+  ClearanceField, planHybridAStar, steeringForCurvature, curvatureForSteering,
+  throttleForSpeed, maxSpeed, minTurnRadius, DEFAULT_VEHICLE,
+} from '../../public/js/navigation.js';
+import { mapThrottleToUs } from '../../public/js/protocol.js';
+
+let fails = 0;
+const check = (name, cond, extra = '') => {
+  print(`${cond ? 'PASS' : 'FAIL'}  ${name} ${extra}`);
+  if (!cond) fails++;
+};
+
+// Vehicle helpers
+const R = minTurnRadius();
+check('min turn radius ≈ 0.183 m', Math.abs(R - 0.1834) < 0.002, R.toFixed(4));
+for (const cmd of [-1, -0.4, 0, 0.3, 0.9]) {
+  const k = curvatureForSteering(cmd);
+  check(`steer↔curvature round-trip ${cmd}`, Math.abs(steeringForCurvature(k) - cmd) < 1e-9);
+}
+check('+steering turns right (negative curvature)', curvatureForSteering(0.5) < 0);
+for (const v of [0.03, 0.08, 0.15, 0.22]) {
+  const t = throttleForSpeed(v, true);
+  const us = mapThrottleToUs(Math.round(t * 1000), true);
+  const vOut = ((us - 1500) / 500) * DEFAULT_VEHICLE.vMaxCrawl;
+  check(`crawl throttle inverse v=${v}`, Math.abs(vOut - v) < 0.004, `t=${t.toFixed(3)} → ${vOut.toFixed(3)}`);
+}
+check('crawl top speed ≈ 0.234', Math.abs(maxSpeed(true) - 0.234) < 0.001);
+
+// Synthetic 6 m × 6 m map at 5 cm
+const DIM = 120;
+const RES = 0.05;
+const occ = new Uint8Array(DIM * DIM);
+const W = (x, y) => { const gx = Math.floor((x + 3) / RES); const gy = Math.floor((y + 3) / RES); if (gx >= 0 && gy >= 0 && gx < DIM && gy < DIM) occ[gy * DIM + gx] = 1; };
+const box = (x0, y0, x1, y1) => { for (let x = x0; x <= x1; x += RES / 2) { W(x, y0); W(x, y1); } for (let y = y0; y <= y1; y += RES / 2) { W(x0, y); W(x1, y); } };
+box(-2.5, -2.5, 2.5, 2.5);
+// Narrow corridor (inner width 0.48 m) along y = -2.0 .. -1.52 from x = -1 to 1.5
+for (let x = -1.0; x <= 1.5; x += RES / 2) W(x, -1.52);
+// A rock
+for (let a = 0; a < 2 * Math.PI; a += 0.05) for (let r = 0; r <= 0.25; r += 0.02) W(0.5 + r * Math.cos(a), 0.5 + r * Math.sin(a));
+
+const field = new ClearanceField(DIM, RES).build((i) => occ[i] === 1, -3, -3);
+const rReq = DEFAULT_VEHICLE.footprintRadius + 0.02;
+
+function validate(name, plan, start, goal) {
+  check(`${name}: found`, Boolean(plan));
+  if (!plan) return;
+  let minC = Infinity;
+  let maxK = 0;
+  let len = 0;
+  for (const seg of plan.segments) {
+    for (const p of seg.pts) { minC = Math.min(minC, field.at(p.x, p.y)); maxK = Math.max(maxK, Math.abs(p.k)); }
+    len += seg.length;
+  }
+  const end = plan.segments.at(-1).pts.at(-1);
+  check(`${name}: clearance ≥ footprint+margin`, minC >= rReq - 1e-6, `min ${minC.toFixed(3)}`);
+  check(`${name}: curvature ≤ 1/Rmin`, maxK <= 1 / R + 1e-6, `max ${maxK.toFixed(2)} (limit ${(1 / R).toFixed(2)})`);
+  check(`${name}: ends at goal`, Math.hypot(end.x - goal.x, end.y - goal.y) < 0.05, `${Math.hypot(end.x - goal.x, end.y - goal.y).toFixed(3)}`);
+  print(`      segments ${plan.segments.map((s) => `${s.dir > 0 ? 'F' : 'R'}${s.length.toFixed(2)}`).join(' ')} · len ${len.toFixed(2)} · ${plan.expansions} expansions`);
+}
+
+let t0 = Date.now();
+let s = { x: -1.5, y: 0, theta: 0 }; let g = { x: 1.5, y: 0.5 };
+let plan = planHybridAStar(field, s, g);
+validate('open run around rock', plan, s, g); print(`      ${Date.now() - t0} ms`);
+
+t0 = Date.now();
+s = { x: 0.8, y: -1.76, theta: 0 }; g = { x: -0.3, y: -1.76 };
+plan = planHybridAStar(field, s, g);
+validate('goal behind in 0.48 m corridor', plan, s, g); print(`      ${Date.now() - t0} ms`);
+check('corridor: uses reverse (cannot U-turn)', plan && plan.segments.some((sg) => sg.dir < 0));
+
+t0 = Date.now();
+s = { x: 0, y: 1.5, theta: 0 }; g = { x: -0.6, y: 1.5 };
+plan = planHybridAStar(field, s, g);
+validate('goal 0.6 m behind in open space', plan, s, g); print(`      ${Date.now() - t0} ms`);
+
+t0 = Date.now();
+s = { x: -2.2, y: -2.2, theta: Math.PI * 1.25 }; g = { x: -1.2, y: -1.0 };
+plan = planHybridAStar(field, s, g);
+validate('nose in corner', plan, s, g); print(`      ${Date.now() - t0} ms`);
+
+print(fails ? `${fails} FAILED` : 'ALL PASS');

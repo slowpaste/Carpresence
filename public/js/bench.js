@@ -14,6 +14,9 @@
 
 import { SyntheticSCX30World, ARENA_HALF_SIZE, ANNEX_NORTH_Y, DOORWAY_X_MIN, DOORWAY_X_MAX } from './sim-world.js';
 import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
+import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith } from './bench-common.js';
+
+const perturbScans = (d500, perim, tof) => perturbScansWith(d500, perim, tof, USE_NOISE);
 
 const params = new URLSearchParams(location.search);
 const MAX_SECONDS = parseFloat(params.get('seconds') || '260');
@@ -26,18 +29,6 @@ const DT = 1 / 60;
 const out = document.getElementById('out');
 const log = (s) => { out.textContent += `${s}\n`; };
 
-// Deterministic gaussian noise for sensor perturbation (identical across code versions)
-let seed = 987654321;
-function rand() {
-  seed = (seed * 1664525 + 1013904223) >>> 0;
-  return seed / 4294967296;
-}
-function gauss() {
-  const u = Math.max(1e-9, rand());
-  const v = rand();
-  return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
-}
-
 const LAP = [
   [-0.6, -1.55], [0.9, -1.6], [1.55, -1.2], [1.55, 0.2], [1.5, 1.5], [0.4, 1.55],
   [-0.95, 1.5], [-0.95, 2.6], [-1.4, 3.6], [-0.9, 4.15], [0.3, 4.15], [1.5, 4.1],
@@ -45,33 +36,6 @@ const LAP = [
   [-1.2, -1.25],
 ];
 const ROUTE = [...LAP, ...LAP];
-
-function gtSurfaceDistance(sim, x, y) {
-  const S = ARENA_HALF_SIZE;
-  const NY = ANNEX_NORTH_Y;
-  let d = Infinity;
-  const seg = (x0, y0, x1, y1) => {
-    const vx = x1 - x0;
-    const vy = y1 - y0;
-    const t = Math.max(0, Math.min(1, ((x - x0) * vx + (y - y0) * vy) / (vx * vx + vy * vy)));
-    d = Math.min(d, Math.hypot(x - (x0 + t * vx), y - (y0 + t * vy)));
-  };
-  seg(-S, -S, S, -S);
-  seg(S, -S, S, NY);
-  seg(S, NY, -S, NY);
-  seg(-S, NY, -S, -S);
-  seg(-S, S, DOORWAY_X_MIN, S);
-  seg(DOORWAY_X_MAX, S, S, S);
-  for (const o of sim.obstacles) {
-    d = Math.min(d, Math.max(0, Math.hypot(x - o.x, y - o.y) - o.radius * 0.92));
-  }
-  if (sim.preset === 'living_room') {
-    const dx = Math.max(1.58 - x, 0, x - 1.96);
-    const dy = Math.max(-0.88 - y, 0, y - 0.68);
-    d = Math.min(d, Math.hypot(dx, dy));
-  }
-  return d;
-}
 
 function gtOutlineSamples(sim) {
   const S = ARENA_HALF_SIZE;
@@ -158,24 +122,6 @@ function scoreMap(sim, vslam) {
     meanCellErrCm: cells.length ? (sumErr / cells.length) * 100 : 0,
     recall: found / outline.length,
   };
-}
-
-function perturbScans(d500, perim, tof) {
-  if (!USE_NOISE) return;
-  if (d500) {
-    for (const r of d500) {
-      if (r.hit) r.distM = Math.max(0.03, r.distM + gauss() * (0.008 + 0.004 * r.distM));
-    }
-  }
-  if (perim) {
-    for (const k of Object.keys(perim)) {
-      const b = perim[k];
-      if (b.hit) b.distM = Math.max(0.03, b.distM + gauss() * 0.012);
-    }
-  }
-  if (tof) {
-    for (const z of tof) z.distM = Math.max(0.03, z.distM + gauss() * 0.01);
-  }
 }
 
 async function run() {

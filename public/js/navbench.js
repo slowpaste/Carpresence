@@ -1,0 +1,391 @@
+/**
+ * Headless navigation benchmark.
+ *
+ * Runs the *same* control chain as the cockpit: vslam.computeAutonomyCommand → 8-byte BLE packet →
+ * ESP32-C6 firmware twin (crawl curve, slew limit) → servo/ESC PWM → SCX30 bicycle model
+ * (0.115 m wheelbase, ±0.56 rad steer, steering and speed lag, circle collisions). Navigation
+ * uses only the SLAM pose and map; ground truth is used for scoring only.
+ *
+ * Phase 1 (premap=1): one scripted mapping lap so goals are planned on a built map.
+ * Phase 2: a chain of goal tasks (each starts where the previous ended) covering open runs,
+ * narrow passages, goals behind the truck, the doorway, corner pockets and precise stops.
+ *
+ * Per task: success, time, collisions, contact time, driven length vs. the shortest
+ * collision-free length, direction changes, min clearance, and final stopping error.
+ *
+ * URL params: premap=0|1, noise=0|1, crawl=0|1, tasks=comma list of task ids, timeout (s/task),
+ *             trace=1 (per-task trajectory samples)
+ */
+
+import { SyntheticSCX30World, VEHICLE_RADIUS } from './sim-world.js';
+import { MonocularIMUVSLAM } from './vslam.js';
+import { ESP32C6Emulator, encodeControlPacket } from './protocol.js';
+import { gauss, gtCollisionClearance, perturbScans } from './bench-common.js';
+
+const params = new URLSearchParams(location.search);
+const USE_NOISE = params.get('noise') !== '0';
+const PREMAP = params.get('premap') !== '0';
+const LAP_THROTTLE = parseFloat(params.get('lapThrottle') || '1');
+const MAP_LAPS = parseInt(params.get('laps') || '2', 10); // 2 laps → loop closure tightens the map
+const CRAWL = params.get('crawl') !== '0';
+const TASK_TIMEOUT = parseFloat(params.get('timeout') || '60');
+const ODOM_SCALE_ERR = parseFloat(params.get('odomScale') || '1.12');
+const DT = 1 / 60;
+const SUCCESS_RADIUS = 0.15;
+const HB_FRAMES = parseInt(params.get('hb') || '300', 10);
+
+const out = document.getElementById('out');
+const log = (s) => { out.textContent += `${s}\n`; };
+
+const MAP_LAP = [
+  [-0.6, -1.55], [0.9, -1.6], [1.55, -1.2], [1.55, 0.2], [1.5, 1.5], [0.4, 1.55],
+  [-0.95, 1.5], [-0.95, 2.6], [-1.4, 3.6], [-0.9, 4.15], [0.3, 4.15], [1.5, 4.1],
+  [1.5, 2.6], [0.3, 2.5], [-0.95, 2.45], [-0.95, 1.45], [-1.72, 1.2], [-1.72, -0.6],
+  [-1.2, -1.25],
+];
+
+// Independent tasks: after the mapping lap the truck is placed at `start` [x, y, headingDeg]
+// (simulator and SLAM pose together, like a re-localised robot), then sent to `goal`.
+const TASKS = [
+  { id: 'south-corridor', start: [-1.15, -1.3, -20], goal: [0.9, -1.6], note: 'run between rock-7 and the south wall' },
+  { id: 'behind-narrow', start: [0.9, -1.6, 0], goal: [0.15, -1.62], note: 'goal behind the truck inside a ~0.5 m corridor' },
+  { id: 'between-rocks', start: [0.15, -1.62, 180], goal: [0.02, 0.42], note: 'pocket between three rocks' },
+  { id: 'doorway', start: [0.02, 0.42, 90], goal: [-0.95, 3.0], note: 'through the 1.0 m doorway into the annex' },
+  { id: 'annex-far', start: [-0.95, 3.0, 90], goal: [1.4, 4.1], note: 'far corner of the annex' },
+  { id: 'back-through-door', start: [1.4, 4.1, 0], goal: [-0.95, 1.55], note: 'goal behind, back through the doorway' },
+  { id: 'corner-pocket', start: [-0.95, 1.55, -90], goal: [-1.72, -1.72], note: 'nose into the SW corner' },
+  { id: 'out-of-corner', start: [-1.72, -1.72, -135], goal: [-0.55, -1.45], note: 'leave the corner nose-in (goal behind)' },
+  { id: 'rock-gap', start: [-0.55, -1.45, 90], goal: [-1.25, 1.45], note: 'past the 0.31 m gap between rock-8 and rock-5' },
+  { id: 'precise-ne', start: [-1.25, 1.45, 0], goal: [1.45, 1.6], note: 'precise stop near the NE corner by rock-6' },
+  { id: 'home', start: [1.45, 1.6, -90], goal: [-1.18, -1.05], note: 'return to the start' },
+];
+
+/** Shortest collision-free (holonomic, 2 cm margin) path length from (sx, sy) to (gx, gy). */
+function shortestPathLen(sim, sx, sy, gx, gy) {
+  const res = 0.025;
+  const x0 = -2.0;
+  const y0 = -2.0;
+  const W = Math.round(4.0 / res);
+  const H = Math.round(6.6 / res);
+  const free = new Uint8Array(W * H);
+  for (let j = 0; j < H; j++) {
+    for (let i = 0; i < W; i++) {
+      free[j * W + i] = gtCollisionClearance(sim, x0 + (i + 0.5) * res, y0 + (j + 0.5) * res) > 0.02 ? 1 : 0;
+    }
+  }
+  const idx = (x, y) => Math.max(0, Math.min(H - 1, Math.floor((y - y0) / res))) * W
+    + Math.max(0, Math.min(W - 1, Math.floor((x - x0) / res)));
+  const src = idx(sx, sy);
+  const dst = idx(gx, gy);
+  free[src] = 1;
+  free[dst] = 1;
+  const dist = new Float64Array(W * H).fill(Infinity);
+  dist[src] = 0;
+  // Simple binary-heap Dijkstra
+  const heap = [[0, src]];
+  const push = (d, k) => {
+    heap.push([d, k]);
+    let c = heap.length - 1;
+    while (c > 0) {
+      const p = (c - 1) >> 1;
+      if (heap[p][0] <= heap[c][0]) break;
+      [heap[p], heap[c]] = [heap[c], heap[p]];
+      c = p;
+    }
+  };
+  const pop = () => {
+    const top = heap[0];
+    const last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      let c = 0;
+      for (;;) {
+        const l = 2 * c + 1;
+        const r = l + 1;
+        let m = c;
+        if (l < heap.length && heap[l][0] < heap[m][0]) m = l;
+        if (r < heap.length && heap[r][0] < heap[m][0]) m = r;
+        if (m === c) break;
+        [heap[m], heap[c]] = [heap[c], heap[m]];
+        c = m;
+      }
+    }
+    return top;
+  };
+  const nb = [[1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1], [1, 1, Math.SQRT2], [1, -1, Math.SQRT2], [-1, 1, Math.SQRT2], [-1, -1, Math.SQRT2]];
+  while (heap.length) {
+    const [d, k] = pop();
+    if (k === dst) return d * res;
+    if (d > dist[k]) continue;
+    const i = k % W;
+    const j = (k / W) | 0;
+    for (const [di, dj, c] of nb) {
+      const ni = i + di;
+      const nj = j + dj;
+      if (ni < 0 || nj < 0 || ni >= W || nj >= H) continue;
+      const nk = nj * W + ni;
+      if (!free[nk]) continue;
+      const nd = d + c;
+      if (nd < dist[nk]) {
+        dist[nk] = nd;
+        push(nd, nk);
+      }
+    }
+  }
+  return null;
+}
+
+// Persistent socket for per-task progress (so a slow worker still reports finished tasks)
+let progressWs = null;
+const progressQueue = [];
+function progress(data) {
+  const msg = JSON.stringify({ type: 'bench_progress', data });
+  if (progressWs && progressWs.readyState === 1) progressWs.send(msg);
+  else progressQueue.push(msg);
+}
+const yieldToEventLoop = () => new Promise((r) => setTimeout(r, 0));
+
+async function run() {
+  progressWs = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
+  const sim = new SyntheticSCX30World();
+  const vslam = new MonocularIMUVSLAM();
+  sim.reset();
+  vslam.sensorConfig.nx1Camera = false;
+  vslam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
+  const esp = new ESP32C6Emulator({ bootArmDelayMs: 0 });
+  esp.reset(0);
+  let t = 0;
+  let seq = 0;
+  let procMs = 0;
+  let planMs = 0;
+  let frames = 0;
+  const cam = document.createElement('canvas');
+  cam.width = 160;
+  cam.height = 100;
+
+  // One simulation frame through the full app chain. `cmd` = {steering, throttle} in -1..1.
+  const frame = (cmd) => {
+    seq = (seq + 1) & 0xff;
+    const pkt = encodeControlPacket({ seq, steering: cmd.steering, throttle: cmd.throttle, armed: true, crawlMode: CRAWL });
+    const nowMs = t * 1000;
+    esp.receivePacket(pkt, nowMs);
+    const snap = esp.step(DT * 1000, nowMs);
+    const step = sim.step(snap.escPwmUs, snap.servoPwmUs, DT, { crawlMode: CRAWL });
+    const tofZones = sim.sampleToFGrid8x8();
+    const perimeterToF = sim.samplePerimeterToF3();
+    const d500Scan = sim.sampleD500Lidar360(90);
+    perturbScans(d500Scan, perimeterToF, tofZones, USE_NOISE);
+    const p0 = performance.now();
+    vslam.processFrame(
+      cam,
+      step.imu,
+      { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
+      DT,
+      { ...step.vehicle, tofZones, perimeterToF, d500Scan }
+    );
+    procMs += performance.now() - p0;
+    frames++;
+    t += DT;
+    return step;
+  };
+
+  const wall0 = performance.now();
+  const phase = {};
+  // Phase 1: scripted mapping lap (simple heading controller, full app chain)
+  let mapLapSeconds = 0;
+  if (PREMAP) {
+    let wp = 0;
+    const t0 = t;
+    const route = Array.from({ length: MAP_LAPS }, () => MAP_LAP).flat();
+    while (wp < route.length && t - t0 < 600) {
+      const v = sim.vehicle;
+      const [gx, gy] = route[wp];
+      if (Math.hypot(gx - v.x, gy - v.y) < 0.18) { wp++; continue; }
+      let a = Math.atan2(gy - v.y, gx - v.x) - v.theta;
+      while (a > Math.PI) a -= 2 * Math.PI;
+      while (a < -Math.PI) a += 2 * Math.PI;
+      frame({ steering: Math.max(-1, Math.min(1, -a * 1.8)), throttle: (Math.abs(a) > 1.2 ? 0.75 : 1.0) * LAP_THROTTLE });
+      // Yield regularly: headless Firefox's slow-script watchdog otherwise freezes the page
+      if (frames % 60 === 0) await yieldToEventLoop();
+      if (params.get('lapTrace') === '1' && frames % 480 === 0) {
+        let he = vslam.pose.theta - v.theta;
+        while (he > Math.PI) he -= 2 * Math.PI;
+        while (he < -Math.PI) he += 2 * Math.PI;
+        progress({ lap: +(t - t0).toFixed(0), headDeg: +((he * 180) / Math.PI).toFixed(2), compInnov: vslam.lastCompassInnovationDeg != null ? +(+vslam.lastCompassInnovationDeg).toFixed(1) : null, errCm: +(Math.hypot(vslam.pose.x - v.x, vslam.pose.y - v.y) * 100).toFixed(1),
+          v: +v.v.toFixed(3), vEst: +vslam.pose.v.toFixed(3), odomScale: +(vslam.odomScale || 1).toFixed(3),
+          sm: vslam.scanMatch ? [vslam.scanMatch.ok, +vslam.scanMatch.inlierFrac.toFixed(2), vslam.scanMatch.weakAxis] : null,
+          kfs: vslam.keyframes.length, loops: vslam.loopClosures.length });
+      }
+    }
+    for (let i = 0; i < 60; i++) frame({ steering: 0, throttle: 0 });
+    mapLapSeconds = +(t - t0).toFixed(1);
+  }
+  phase.mapLapWallMs = Math.round(performance.now() - wall0);
+  phase.slamErrAfterLapCm = +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1);
+  progress({ phase: 'maplap-done', ...phase });
+  await yieldToEventLoop();
+
+  // Phase 2: goal chain
+  const only = params.get('tasks') ? params.get('tasks').split(',') : null;
+  const results = [];
+  for (const task of TASKS) {
+    if (only && !only.includes(task.id)) continue;
+    const [gx, gy] = task.goal;
+    // Teleport (sim + SLAM pose), then let SLAM settle for 0.5 s
+    vslam.clearGoal();
+    const [sx, sy, sDeg] = task.start;
+    Object.assign(sim.vehicle, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0, omega: 0, steerAngle: 0, collision: false });
+    Object.assign(vslam.pose, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0 });
+    progress({ hb: task.id, phase: 'teleport', slamErrBeforeCm: +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1) });
+    await yieldToEventLoop();
+    for (let i = 0; i < 30; i++) frame({ steering: 0, throttle: 0 });
+    const slamErrStartCm = +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1);
+    progress({ hb: task.id, phase: 'settled', slamErrStartCm });
+    await yieldToEventLoop();
+    const startClearCm = +(gtCollisionClearance(sim, sx, sy) * 100).toFixed(1);
+    const start = { x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta };
+    const refLen = shortestPathLen(sim, start.x, start.y, gx, gy);
+    progress({ hb: task.id, phase: 'ref', refLen });
+    await yieldToEventLoop();
+    const w1 = performance.now();
+    const startAngleDeg = Math.round(Math.abs(Math.atan2(Math.sin(Math.atan2(gy - start.y, gx - start.x) - start.theta), Math.cos(Math.atan2(gy - start.y, gx - start.x) - start.theta))) * 180 / Math.PI);
+
+    if (vslam.navStats) { vslam.navStats.plans = 0; vslam.navStats.replanReasons = {}; vslam.navStats.failures = 0; vslam.navStats.fallbacks = 0; }
+    if (vslam.driveConfig) vslam.driveConfig.crawl = CRAWL;
+    const pp0 = performance.now();
+    vslam.planPathTo(gx, gy);
+    planMs = Math.max(planMs, performance.now() - pp0);
+
+    const t0 = t;
+    let driven = 0;
+    let collisions = 0;
+    let contactS = 0;
+    let wasColliding = false;
+    let minClear = Infinity;
+    let minAt = null;
+    let dirChanges = 0;
+    let lastDir = 0;
+    let arrivedT = null;
+    let maxCmdPlanMs = 0;
+    const states = {};
+    const traj = [];
+    let px = sim.vehicle.x;
+    let py = sim.vehicle.y;
+
+    while (t - t0 < TASK_TIMEOUT) {
+      const c0 = performance.now();
+      const cmd = vslam.autonomyActive ? vslam.computeAutonomyCommand(DT) : { active: false, steering: 0, throttle: 0 };
+      maxCmdPlanMs = Math.max(maxCmdPlanMs, performance.now() - c0);
+      if (cmd.maneuverState) states[cmd.maneuverState] = (states[cmd.maneuverState] || 0) + 1;
+      if (!cmd.active) {
+        vslam.lastCmdSteering = 0;
+        vslam.lastCmdThrottle = 0;
+      }
+      const step = frame(cmd.active ? cmd : { steering: 0, throttle: 0 });
+      const v = step.vehicle;
+      driven += Math.hypot(v.x - px, v.y - py);
+      px = v.x;
+      py = v.y;
+      if (v.collision) {
+        contactS += DT;
+        if (!wasColliding) collisions++;
+      }
+      wasColliding = v.collision;
+      {
+        const c = gtCollisionClearance(sim, v.x, v.y);
+        if (c < minClear) {
+          minClear = c;
+          const f = vslam._navField;
+          // What the planner believed: clearance (minus footprint) at the SLAM pose, and at the true pose
+          minAt = { x: +v.x.toFixed(3), y: +v.y.toFixed(3), slamErrCm: +(Math.hypot(vslam.pose.x - v.x, vslam.pose.y - v.y) * 100).toFixed(1),
+            mapClrAtSlamCm: f ? +((f.at(vslam.pose.x, vslam.pose.y)) * 100).toFixed(1) : null,
+            mapClrAtTrueCm: f ? +(f.at(v.x, v.y) * 100).toFixed(1) : null,
+            state: vslam.autonomyState || null };
+        }
+      }
+      const dir = v.v > 0.015 ? 1 : (v.v < -0.015 ? -1 : 0);
+      if (dir !== 0) {
+        if (lastDir !== 0 && dir !== lastDir) dirChanges++;
+        lastDir = dir;
+      }
+      if (params.get('trace') === '1' && frames % 30 === 0) {
+        traj.push([+(t - t0).toFixed(1), +v.x.toFixed(2), +v.y.toFixed(2), +(v.theta * 180 / Math.PI).toFixed(0), +v.v.toFixed(2), cmd.maneuverState || '-']);
+      }
+      if (!vslam.autonomyActive && arrivedT === null) arrivedT = t - t0;
+      if (frames % 60 === 0) await yieldToEventLoop();
+      if (frames % HB_FRAMES === 0) {
+        progress({ hb: task.id, t: +(t - t0).toFixed(1), wallS: +((performance.now() - w1) / 1000).toFixed(1),
+          x: +v.x.toFixed(2), y: +v.y.toFixed(2), state: cmd.maneuverState || '-', plans: vslam.navStats?.plans,
+          lastPlanMs: vslam.navStats ? +vslam.navStats.lastPlanMs.toFixed(1) : null });
+        await yieldToEventLoop();
+      }
+      if (arrivedT !== null && t - t0 > arrivedT + 1.0) break; // settle 1 s after arrival
+    }
+    const v = sim.vehicle;
+    const finalErr = Math.hypot(v.x - gx, v.y - gy);
+    const slamErr = Math.hypot(vslam.pose.x - v.x, vslam.pose.y - v.y);
+    const ctrlErr = Math.hypot(vslam.pose.x - gx, vslam.pose.y - gy); // where the truck *believes* it stopped
+    results.push({
+      id: task.id,
+      startClearCm,
+      slamErrStartCm,
+      plans: vslam.navStats ? vslam.navStats.plans : null,
+      ok: arrivedT !== null && finalErr <= SUCCESS_RADIUS,
+      timeS: +(arrivedT ?? TASK_TIMEOUT).toFixed(1),
+      finalErrCm: +(finalErr * 100).toFixed(1),
+      ctrlErrCm: +(ctrlErr * 100).toFixed(1),
+      slamErrCm: +(slamErr * 100).toFixed(1),
+      collisions,
+      contactS: +contactS.toFixed(2),
+      minClearCm: +(minClear * 100).toFixed(1),
+      minAt,
+      blocks: (vslam.navStats.blocks || []).slice(-6),
+      drivenM: +driven.toFixed(2),
+      refM: refLen === null ? null : +refLen.toFixed(2),
+      efficiency: refLen ? +(refLen / Math.max(driven, 1e-3)).toFixed(2) : null,
+      dirChanges,
+      startAngleDeg,
+      replans: vslam.navStats ? { ...vslam.navStats.replanReasons } : undefined,
+      maxCmdMs: +maxCmdPlanMs.toFixed(1),
+      driveWallMs: Math.round(performance.now() - w1),
+      states,
+      traj: traj.length ? traj : undefined,
+    });
+    progress({ task: results[results.length - 1] });
+    await yieldToEventLoop();
+  }
+
+  const n = results.length;
+  const sum = (f) => results.reduce((a, r) => a + (f(r) || 0), 0);
+  const okRuns = results.filter((r) => r.ok);
+  const summary = {
+    tasks: n,
+    success: okRuns.length,
+    successRate: +(okRuns.length / Math.max(1, n)).toFixed(2),
+    totalTimeS: +sum((r) => r.timeS).toFixed(1),
+    collisions: sum((r) => r.collisions),
+    contactS: +sum((r) => r.contactS).toFixed(2),
+    meanEfficiency: +(sum((r) => r.efficiency) / Math.max(1, n)).toFixed(2),
+    dirChanges: sum((r) => r.dirChanges),
+    meanFinalErrCm: +(sum((r) => r.finalErrCm) / Math.max(1, n)).toFixed(1),
+    worstMinClearCm: Math.min(...results.map((r) => r.minClearCm)),
+    maxPlanMs: +planMs.toFixed(1),
+    maxCmdMs: Math.max(...results.map((r) => r.maxCmdMs)),
+    meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
+  };
+  const result = { phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
+  log(JSON.stringify(result, null, 2));
+  window.__BENCH_RESULT__ = result;
+  const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'bench_result', result }));
+    setTimeout(() => ws.close(), 300);
+  };
+}
+
+run().catch((err) => {
+  log(`NAVBENCH ERROR: ${err?.stack || err}`);
+  const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  ws.onopen = () => ws.send(JSON.stringify({ type: 'bench_result', error: String(err?.stack || err) }));
+});

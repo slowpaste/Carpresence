@@ -48,6 +48,9 @@ async def wait_for_result(timeout):
             if opcode != 1:
                 continue
             msg = json.loads(text)
+            if msg.get("type") == "bench_progress":
+                print("[PROGRESS] " + json.dumps(msg.get("data")), flush=True)
+                continue
             if msg.get("type") == "bench_result":
                 return msg
     finally:

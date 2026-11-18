@@ -465,7 +465,7 @@ mapCanvas.addEventListener('pointerdown', (e) => {
     lastY: e.clientY,
     moved: false,
   };
-  mapCanvas.setPointerCapture(e.pointerId);
+  try { mapCanvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
 });
 
 mapCanvas.addEventListener('pointermove', (e) => {
@@ -527,7 +527,7 @@ function updateVirtualJoystick(clientX, clientY) {
 joystickPad.addEventListener('pointerdown', (e) => {
   applyInputProfile('desk');
   joystickDragging = true;
-  joystickPad.setPointerCapture(e.pointerId);
+  try { joystickPad.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   updateVirtualJoystick(e.clientX, e.clientY);
 });
 joystickPad.addEventListener('pointermove', (e) => {
@@ -722,11 +722,11 @@ function updatePwmBar(fillEl, textEl, us, minUs, maxUs) {
 }
 
 const MANEUVER_LABELS = {
-  COLLISION_REVERSE: ['Collision · reversing', '#f43f5e'],
-  REVERSE_CLEARANCE: ['Reversing for room', '#f59e0b'],
-  REVERSE_LONG_PATH: ['Reversing (corridor)', '#f59e0b'],
-  REVERSE_K_TURN: ['K-turn', '#f59e0b'],
-  REVERSE_TO_GOAL: ['Reversing to goal', '#f59e0b'],
+  COLLISION_REVERSE: ['Bump · backing off', '#f43f5e'],
+  REVERSE: ['Reversing (planned)', '#f59e0b'],
+  CUSP: ['Changing direction', '#f59e0b'],
+  SETTLE: ['Stopping', '#38bdf8'],
+  BLOCKED: ['No path yet', '#f43f5e'],
 };
 
 function updateSidebar(vslamMetrics, imuSample) {
@@ -833,6 +833,7 @@ function frameLoop(nowMs) {
 
   // 2. Autonomy
   if (!input.manualOverride && !state.estop && vslam.autonomyActive) {
+    vslam.driveConfig.crawl = state.crawlMode;
     const autoCmd = vslam.computeAutonomyCommand(dt);
     if (autoCmd.active) {
       cmdSteering = autoCmd.steering;

@@ -14,6 +14,16 @@
 
 import { clamp } from './protocol.js';
 import {
+  ClearanceField,
+  planHybridAStar,
+  nearestFeasible,
+  steeringForCurvature,
+  curvatureForSteering,
+  throttleForSpeed,
+  maxSpeed,
+  DEFAULT_VEHICLE,
+} from './navigation.js';
+import {
   ARENA_HALF_SIZE,
   ANNEX_NORTH_Y,
   DOORWAY_X_MIN,
@@ -43,6 +53,7 @@ export const VSLAM_IMG_W = 160;
 export const VSLAM_IMG_H = 120;
 export const MAP_HALF_M = 8.0;                // +/-8.0m window (16m x 16m sliding grid)
 export const MAP_SIZE_M = MAP_HALF_M * 2;     // 16.0m
+const NAV_STEP_M = 0.04;                      // traversable step height for navigation
 export const GRID_RES_M = 0.05;               // 5 cm/cell
 export const GRID_DIM = Math.round(MAP_SIZE_M / GRID_RES_M); // 320x320
 
@@ -288,7 +299,8 @@ export class MonocularIMUVSLAM {
     } else if (this.sensorConfig.nx1Compass === undefined) {
       this.sensorConfig.nx1Compass = true;
     }
-    this.compassDeclinationOffset = null; // Calibrated initial geomagnetic declination offset
+    this.compassDeclinationOffset = null; // Map-frame offset of the magnetometer heading
+    this._compassCal = { s: 0, c: 0, n: 0 }; // circular mean of (pose − compass) during calibration
     this.lastCompassHeadingDeg = null;
     this.lastCompassInnovationDeg = 0;
     this.tofAssistEnabled = this.sensorConfig.frontTof8x8;
@@ -306,8 +318,25 @@ export class MonocularIMUVSLAM {
     this._replanTimer = 0;
     this._exploreStep = 0;
 
-    this.maneuverState = 'FORWARD'; // 'FORWARD' | 'COLLISION_REVERSE' | 'REVERSE_K_TURN' | 'REVERSE_TO_GOAL'
+    // 'FORWARD' | 'REVERSE' (planned) | 'CUSP' (stopped, re-steering) | 'SETTLE' (stopping at goal)
+    // | 'COLLISION_REVERSE' (bump recovery) | 'BLOCKED' (no feasible path yet)
+    this.maneuverState = 'FORWARD';
     this.maneuverTimer = 0;
+    this.maneuverDir = -1;
+    this.navPlan = null;
+    this.navSeg = 0;
+    this.navIdx = 0;
+    this._navTimer = 0;
+    this._navCheckT = 0;
+    this._navLastPlanT = -1;
+    this._navFails = 0;
+    this._navArriveTries = 0;
+    this._steerEst = 0;
+    this._spdI = 0;
+    this.navStats = { plans: 0, failures: 0, fallbacks: 0, lastPlanMs: 0, maxPlanMs: 0, expansions: 0, replanReasons: {} };
+    if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
+    if (!this.driveConfig) this.driveConfig = { crawl: true };
+    if (!this._navField) this._navField = new ClearanceField(GRID_DIM, GRID_RES_M);
     this.reverseCooldownTimer = 0;
     this.maneuverSteer = 0;
     this.collisionDetected = false;
@@ -809,8 +838,19 @@ export class MonocularIMUVSLAM {
       typeof imuSample.compassHeadingRad === 'number' &&
       Number.isFinite(imuSample.compassHeadingRad)
     ) {
-      if (this.compassDeclinationOffset === null) {
-        this.compassDeclinationOffset = wrapAngle(this.pose.theta - imuSample.compassHeadingRad);
+      // Offset calibration: circular mean over the first ~2 s (a single noisy sample left a
+      // permanent ~1° yaw bias that bent the whole map). Not refined afterwards: online
+      // refinement against the lidar heading let the two drift together (tested worse).
+      const offNow = wrapAngle(this.pose.theta - imuSample.compassHeadingRad);
+      const cal = this._compassCal;
+      let calibrating = false;
+      if (cal.n < 120) {
+        cal.s += Math.sin(offNow);
+        cal.c += Math.cos(offNow);
+        cal.n++;
+        this.compassDeclinationOffset = Math.atan2(cal.s, cal.c);
+        this.lastCompassInnovationDeg = 0;
+        calibrating = cal.n < 120; // don't fuse until the offset has averaged down
       }
       const measTheta = wrapAngle(imuSample.compassHeadingRad + this.compassDeclinationOffset);
       this.lastCompassHeadingDeg = (((measTheta * 180) / Math.PI) % 360 + 360) % 360;
@@ -819,11 +859,13 @@ export class MonocularIMUVSLAM {
       this.lastCompassInnovationDeg = (innovTheta * 180) / Math.PI;
 
       // Reject sudden indoor ferromagnetic spikes (> 38 deg transient), otherwise apply Kalman yaw update
-      if (Math.abs(innovTheta) < 0.66) {
+      if (!calibrating && Math.abs(innovTheta) < 0.66) {
         const accRad = ((imuSample.compassAccuracyDeg || 6.0) * Math.PI) / 180;
         const R_mag = Math.max(0.004, accRad * accRad);
         const P_theta = this.P[14];
-        const K_mag = clamp(P_theta / (P_theta + R_mag), 0.015, 0.14);
+        // True Kalman gain (no floor): with lidar heading available P_theta is small and the
+        // compass barely contributes; without it the compass bounds long-term yaw drift.
+        const K_mag = Math.min(0.14, P_theta / (P_theta + R_mag));
         this.pose.theta = wrapAngle(this.pose.theta + K_mag * innovTheta);
         this.P[14] = (1 - K_mag) * P_theta;
       }
@@ -1484,6 +1526,8 @@ export class MonocularIMUVSLAM {
           const cx = w1 * a1 * e1x - w2 * a2 * e1y;
           const cy = w1 * a1 * e1y + w2 * a2 * e1x;
           const wTh = H[5] / (H[5] + nm * SCAN_PRIOR_INFO_TH);
+          // Heading is now known to lidar accuracy: shrink its variance so the compass defers
+          this.P[14] *= 1 - wTh;
           const fused = { x: pred.x + cx, y: pred.y + cy, theta: wrapAngle(pred.theta + wTh * wrapAngle(m.theta - pred.theta)) };
           this.scanMatch.weakAxis = +(w2).toFixed(2);
 
@@ -2025,10 +2069,155 @@ export class MonocularIMUVSLAM {
     return true;
   }
 
+  _refreshNavField() {
+    const lo = this.logOdds;
+    const vm = this.voxelMap;
+    const top = vm.maxZ;
+    // Ignore surfaces the crawler simply drives over (mounds, rugs, thresholds): the obstacle band
+    // starts at +2.5 cm for mapping, but the SCX30 climbs well over NAV_STEP_M.
+    this._navField.build(
+      (i) => lo[i] > 0.75 && top[i] - vm.groundAt(i) > NAV_STEP_M,
+      this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M
+    );
+    this._navFieldT = this._navTime || 0;
+    return this._navField;
+  }
+
+  _navRequiredClearance() {
+    return this.vehicle.footprintRadius + 0.02;
+  }
+
   /**
-   * Plans an obstacle-aware A* path from the current VIO pose to (goalX, goalY).
+   * Plans a kinematically feasible path (Hybrid A*: real turning radius, forward/reverse with
+   * gear-change cost, footprint clearance) from the current pose to (goalX, goalY). Falls back
+   * to the grid A* polyline if no feasible path is found.
    */
-  planPathTo(goalX, goalY) {
+  planPathTo(goalX, goalY, { reason = 'new goal' } = {}) {
+    const minX = this.gridOriginX - MAP_HALF_M + 0.20;
+    const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
+    const minY = this.gridOriginY - MAP_HALF_M + 0.20;
+    const maxY = this.gridOriginY + MAP_HALF_M - 0.20;
+    const gx = clamp(goalX, minX, maxX);
+    const gy = clamp(goalY, minY, maxY);
+    const isNewGoal = !this.goal || Math.hypot(this.goal.x - gx, this.goal.y - gy) > 1e-6;
+    this.goal = { x: gx, y: gy };
+    this.goalReached = false;
+    this.autonomyActive = true;
+    if (isNewGoal) {
+      this._navArriveTries = 0;
+      this._navFails = 0;
+    }
+    this.navStats.replanReasons[reason] = (this.navStats.replanReasons[reason] || 0) + 1;
+
+    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const field = this._refreshNavField();
+    const rReq = this._navRequiredClearance();
+    // A goal inside an obstacle (or too close to a wall for the chassis) moves to the nearest spot that fits
+    const target = nearestFeasible(field, this.goal, rReq + 0.005, 0.6) || this.goal;
+    this.navTarget = target;
+    const v = this.pose.v || 0;
+    const plan = planHybridAStar(field, { x: this.pose.x, y: this.pose.y, theta: this.pose.theta }, target, {
+      vehicle: this.vehicle,
+      startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
+    });
+    const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
+    this.navStats.plans++;
+    this.navStats.lastPlanMs = ms;
+    this.navStats.maxPlanMs = Math.max(this.navStats.maxPlanMs, ms);
+    this._navLastPlanT = this._navTime || 0;
+
+    if (plan) {
+      this.navStats.expansions = plan.expansions;
+      this._navFails = 0;
+      this._setNavPlan(plan);
+      return this.plannedPath;
+    }
+    this.navStats.failures++;
+    this._navFails++;
+    if (this._navFails >= 3 || !this.navPlan) {
+      // Last resort: grid A* polyline (not curvature-limited); the tracker still respects steering limits
+      this.navStats.fallbacks++;
+      const poly = this._planGridPath(gx, gy);
+      const pts = [];
+      for (let i = 1; i < poly.length; i++) {
+        const a = poly[i - 1];
+        const b = poly[i];
+        const len = Math.hypot(b.x - a.x, b.y - a.y);
+        const th = Math.atan2(b.y - a.y, b.x - a.x);
+        const n = Math.max(1, Math.ceil(len / 0.02));
+        for (let k = i === 1 ? 0 : 1; k <= n; k++) {
+          pts.push({ x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n, th, k: 0 });
+        }
+      }
+      if (pts.length < 2) pts.push({ x: gx, y: gy, th: this.pose.theta, k: 0 });
+      let length = 0;
+      for (let i = 1; i < pts.length; i++) length += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
+      this._setNavPlan({ segments: [{ dir: 1, pts, length }], goal: { x: gx, y: gy }, fallback: true });
+    }
+    return this.plannedPath;
+  }
+
+  _setNavPlan(plan) {
+    const field = this._navField;
+    for (const seg of plan.segments) {
+      // Clearance each point had when planned: an escape from a tight start legitimately runs
+      // below the normal margin, and must not be re-flagged as "blocked" on every check.
+      seg.clr = new Float32Array(seg.pts.length);
+      for (let i = 0; i < seg.pts.length; i++) seg.clr[i] = field ? field.at(seg.pts[i].x, seg.pts[i].y) : 99;
+      const sArr = new Float32Array(seg.pts.length);
+      for (let i = 1; i < seg.pts.length; i++) {
+        sArr[i] = sArr[i - 1] + Math.hypot(seg.pts[i].x - seg.pts[i - 1].x, seg.pts[i].y - seg.pts[i - 1].y);
+      }
+      seg.s = sArr;
+      seg.length = sArr[sArr.length - 1] || 0;
+    }
+    this.navPlan = plan;
+    this.navSeg = 0;
+    this.navIdx = 0;
+    this._navTimer = 0;
+    this._spdI = 0;
+    const flat = [];
+    for (const seg of plan.segments) {
+      for (let i = 0; i < seg.pts.length; i += 2) flat.push({ x: seg.pts[i].x, y: seg.pts[i].y, dir: seg.dir });
+      const last = seg.pts[seg.pts.length - 1];
+      flat.push({ x: last.x, y: last.y, dir: seg.dir });
+    }
+    this.plannedPath = flat;
+    this.maneuverState = plan.segments[0].dir > 0 ? 'FORWARD' : 'REVERSE';
+  }
+
+  /** True if the remaining path (next ~1.2 m) still clears the footprint on the latest map. */
+  _navPathStillClear() {
+    if (!this.navPlan) return false;
+    const field = this._refreshNavField();
+    const need = this._navRequiredClearance() - 0.012;
+    let budget = 1.2;
+    for (let si = this.navSeg; si < this.navPlan.segments.length && budget > 0; si++) {
+      const seg = this.navPlan.segments[si];
+      const i0 = si === this.navSeg ? this.navIdx : 0;
+      for (let i = i0; i < seg.pts.length; i += 2) {
+        // Ignore the first few cm (the truck is already there; a bump stamp may sit under it)
+        const from = si === this.navSeg ? seg.s[i] - seg.s[i0] : 1;
+        const allowed = seg.clr ? Math.min(need, seg.clr[i] - 0.012) : need;
+        if (from > 0.08 && field.at(seg.pts[i].x, seg.pts[i].y) < allowed) {
+          this.navStats.lastBlock = { x: +seg.pts[i].x.toFixed(2), y: +seg.pts[i].y.toFixed(2), ahead: +from.toFixed(2),
+            now: +field.at(seg.pts[i].x, seg.pts[i].y).toFixed(3), planned: seg.clr ? +seg.clr[i].toFixed(3) : null, need: +need.toFixed(3) };
+          const bl = (this.navStats.blocks ||= []);
+          bl.push(this.navStats.lastBlock);
+          if (bl.length > 20) bl.shift();
+          return false;
+        }
+        if (i > i0 && seg.s[i] - seg.s[i0] > budget) break;
+      }
+      budget -= seg.length;
+    }
+    return true;
+  }
+
+  /**
+   * Grid A* (point robot on an inflated costmap) + string pulling. Kept as the fallback planner.
+   */
+  _planGridPath(goalX, goalY) {
     const minX = this.gridOriginX - MAP_HALF_M + 0.20;
     const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
     const minY = this.gridOriginY - MAP_HALF_M + 0.20;
@@ -2376,28 +2565,26 @@ export class MonocularIMUVSLAM {
       this.reverseCooldownTimer = Math.max(0, this.reverseCooldownTimer - dt);
     }
 
-    // Only recognize physical collision when driving forward into an obstacle
-    const simHit = Boolean(groundTruth?.collision) && this.lastCmdThrottle > 0.05;
+    // Contact in the direction we're driving (sim reports contact; on hardware the stall detector covers it)
+    const moveDir = this.lastCmdThrottle > 0.05 ? 1 : (this.lastCmdThrottle < -0.05 ? -1 : 0);
+    const simHit = Boolean(groundTruth?.collision) && moveDir !== 0;
 
-    // Stall detector: only active in FORWARD mode after cooldown has expired
+    // Stall: commanding motion but the pose doesn't change for 1.5 s
     let stalled = false;
     if (
       this.autonomyActive &&
-      this.maneuverState === 'FORWARD' &&
+      (this.maneuverState === 'FORWARD' || this.maneuverState === 'REVERSE') &&
       this.reverseCooldownTimer <= 0 &&
-      this.lastCmdThrottle > 0.28
+      Math.abs(this.lastCmdThrottle) > 0.2
     ) {
-      const movedDist = Math.hypot(
-        this.pose.x - this._stallAnchor.x,
-        this.pose.y - this._stallAnchor.y
-      );
+      const movedDist = Math.hypot(this.pose.x - this._stallAnchor.x, this.pose.y - this._stallAnchor.y);
       const turnedAng = Math.abs(wrapAngle(this.pose.theta - this._stallAnchor.theta));
-      if (movedDist > 0.030 || turnedAng > 0.15) {
+      if (movedDist > 0.03 || turnedAng > 0.15) {
         this._stallAnchor = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
         this._stallTimer = 0;
       } else {
         this._stallTimer += dt;
-        if (this._stallTimer >= 1.25) {
+        if (this._stallTimer >= 1.5) {
           stalled = true;
           this._stallTimer = 0;
           this._stallAnchor = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
@@ -2412,13 +2599,13 @@ export class MonocularIMUVSLAM {
       this.collisionDetected = true;
       this.collisionBannerTimer = 1.6;
       this.collisionCount++;
+      const dir = moveDir || 1;
 
-      // Stamp the obstacle 22cm ahead of nose into the occupancy grid so A* routes around it
-      const obsDist = 0.22;
-      const obsX = this.pose.x + obsDist * Math.cos(this.pose.theta);
-      const obsY = this.pose.y + obsDist * Math.sin(this.pose.theta);
-      this.lastCollisionPoint = { x: obsX, y: obsY, t: performance.now() };
-
+      // Mark the unseen obstacle just beyond the bumper in the direction of travel
+      const obsDist = 0.19;
+      const obsX = this.pose.x + dir * obsDist * Math.cos(this.pose.theta);
+      const obsY = this.pose.y + dir * obsDist * Math.sin(this.pose.theta);
+      this.lastCollisionPoint = { x: obsX, y: obsY, t: typeof performance !== 'undefined' ? performance.now() : 0 };
       this._addLogOdds(obsX, obsY, 2.2);
       this._addLogOdds(obsX + GRID_RES_M, obsY, 1.1);
       this._addLogOdds(obsX - GRID_RES_M, obsY, 1.1);
@@ -2430,267 +2617,204 @@ export class MonocularIMUVSLAM {
         if (this.autoExplore && this._waypointCollisions >= 3) {
           this._pickNextExploreWaypoint();
         }
-        // Smart Clearance-Based Reverse:
-        // Replan A* immediately so we know which side the new path bends toward,
-        // and back up further (up to 1.45s / ~0.55m if confined or repeated hit) to create turning room.
-        this.planPathTo(this.goal.x, this.goal.y);
-        const clearances = this._getDirectionalClearances();
+        // Back off ~8 cm straight away from the contact, then replan from there
         this.maneuverState = 'COLLISION_REVERSE';
-        this.maneuverTimer = (clearances.isConfinedToTurn || this._waypointCollisions >= 2) ? 1.45 : 0.95;
-
-        const nextPt = this.plannedPath?.[1] || this.goal;
-        const goalAng = Math.atan2(nextPt.y - this.pose.y, nextPt.x - this.pose.x);
-        const alpha = wrapAngle(goalAng - this.pose.theta);
-        // If side clearance is very tight on one side, steer gently while backing out so the rear doesn't clip a side boulder
-        const maxReverseSteer = clearances.isConfinedToTurn ? 0.45 : 0.92;
-        this.maneuverSteer = alpha >= 0 ? maxReverseSteer : -maxReverseSteer;
+        this.maneuverDir = -dir;
+        this.maneuverTimer = 1.0;
+        this.maneuverSteer = 0;
+        this._recoverAnchor = { x: this.pose.x, y: this.pose.y };
       }
     }
   }
 
+  _navCmd(steering, throttle, state, extra = {}) {
+    this.lastCmdSteering = steering;
+    this.lastCmdThrottle = throttle;
+    this.maneuverState = state;
+    const distToGoal = this.goal ? Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y) : 0;
+    return { active: true, steering, throttle, distToGoal, maneuverState: state, ...extra };
+  }
+
+  _navArrive() {
+    if (this.autoExplore) {
+      this._pickNextExploreWaypoint();
+      return this._navCmd(0, 0, 'SETTLE');
+    }
+    this.autonomyActive = false;
+    this.goalReached = true;
+    this.lookaheadPt = null;
+    this.maneuverState = 'FORWARD';
+    this.lastCmdThrottle = 0;
+    this.lastCmdSteering = 0;
+    return { active: false, steering: 0, throttle: 0, goalReached: true, maneuverState: 'ARRIVED' };
+  }
+
   /**
-   * Computes collision-aware & smart reverse-capable Pure Pursuit steering and throttle commands:
-   *   1. COLLISION_REVERSE: Adaptive distance back-out until front turning arc clears (up to 1.45s)
-   *   2. REVERSE_CLEARANCE: Backs up further when a sharp forward turn lacks nose turning radius
-   *   3. REVERSE_LONG_PATH: Follows the A* path in reverse using rear-axle Pure Pursuit over long distances
-   *      when in a narrow corridor/dead-end where turning around is impossible or when the path leads behind
-   *   4. REVERSE_K_TURN: 3-point K-turn when open turning space exists
-   *   5. FORWARD: Standard Forward Pure Pursuit
+   * Tracks the Hybrid A* path within the truck's physical limits:
+   *  - pure pursuit on a latency-compensated pose (servo lag + link delay), forward and reverse
+   *  - stops at cusps and pre-steers while stationary before changing direction
+   *  - speed profile limited by curvature (lateral accel), steering slew, clearance and a
+   *    stopping-distance brake that accounts for the ESC/motor lag, commanded through the
+   *    inverse firmware throttle curve with speed feedback
+   *  - replans only when the path becomes blocked or the truck drifts off it
    */
   computeAutonomyCommand(dt) {
+    this._navTime = (this._navTime || 0) + dt;
+    const veh = this.vehicle;
+    const crawl = this.driveConfig?.crawl !== false;
+    // Servo state estimate (first-order lag on the last command)
+    this._steerEst += (this.lastCmdSteering - this._steerEst) * (1 - Math.exp(-dt / veh.steerTauS));
+
     if (!this.autonomyActive || !this.goal) {
       this.lastCmdThrottle = 0;
       this.lastCmdSteering = 0;
       return { active: false, steering: 0, throttle: 0, maneuverState: 'IDLE' };
     }
+    const v = this.pose.v || 0;
+    const speed = Math.abs(v);
 
-    const distToGoal = Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y);
-    if (distToGoal < 0.12) {
-      if (this.autoExplore) {
-        this._pickNextExploreWaypoint();
-      } else {
-        this.autonomyActive = false;
-        this.goalReached = true;
-        this.lookaheadPt = null;
-        this.maneuverState = 'FORWARD';
-        this.lastCmdThrottle = 0;
-        this.lastCmdSteering = 0;
-        return { active: false, steering: 0, throttle: 0, goalReached: true, maneuverState: 'ARRIVED' };
-      }
-    }
-
-    const clearances = this._getDirectionalClearances();
-    const rearWallTooClose = clearances.rear < 0.14 || this._isDirectionBlocked(-1, 0.16);
-
-    // 1. Active Collision or Turning-Clearance Reverse Maneuver
-    if (this.maneuverState === 'COLLISION_REVERSE' || this.maneuverState === 'REVERSE_CLEARANCE') {
+    // 1. Bump recovery: back straight off the contact, then replan from the new pose
+    if (this.maneuverState === 'COLLISION_REVERSE') {
       this.maneuverTimer -= dt;
-      // Keep backing up if front clearance is still < 0.34m and there is open space behind us (up to extra 0.6s)
-      const needsMoreFrontRoom = clearances.front < 0.34 && clearances.rear > 0.28;
-      if ((this.maneuverTimer <= 0 && !needsMoreFrontRoom) || this.maneuverTimer <= -0.65 || rearWallTooClose) {
-        this.maneuverState = 'FORWARD';
-        this.maneuverTimer = 0;
-        this.reverseCooldownTimer = 2.2; // Commit after reversing
+      const backed = this._recoverAnchor ? Math.hypot(this.pose.x - this._recoverAnchor.x, this.pose.y - this._recoverAnchor.y) : 0;
+      if (this.maneuverTimer <= 0 || backed > 0.08) {
+        this.reverseCooldownTimer = 1.0;
         this._stallTimer = 0;
-        this.planPathTo(this.goal.x, this.goal.y);
+        this.planPathTo(this.goal.x, this.goal.y, { reason: 'collision' });
       } else {
-        // Modulate reverse steering so we don't swing a fender into a nearby side obstacle
-        let steering = this.maneuverSteer;
-        if (clearances.left < 0.18 && steering > 0.2) steering = 0.15;
-        if (clearances.right < 0.18 && steering < -0.2) steering = -0.15;
-        const throttle = -0.65;
-        this.lastCmdSteering = steering;
-        this.lastCmdThrottle = throttle;
-        return {
-          active: true,
-          steering,
-          throttle,
-          distToGoal,
-          maneuverState: this.maneuverState,
-          collisionDetected: this.maneuverState === 'COLLISION_REVERSE',
-        };
+        return this._navCmd(0, this.maneuverDir * throttleForSpeed(0.07, crawl, veh), 'COLLISION_REVERSE', { collisionDetected: true });
       }
     }
 
-    // Periodically replan around newly discovered VSLAM obstacles
-    this._replanTimer += dt;
-    if (this._replanTimer >= 0.45) {
-      this._replanTimer = 0;
-      this.planPathTo(this.goal.x, this.goal.y);
+    if (!this.navPlan) this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
+    if (!this.navPlan) return this._navCmd(0, 0, 'BLOCKED');
+
+    // 2. Periodic validity check against the growing map
+    this._navCheckT += dt;
+    if (this._navCheckT >= 0.3 && this._navTime - this._navLastPlanT > 0.4) {
+      this._navCheckT = 0;
+      if (!this._navPathStillClear()) {
+        this.planPathTo(this.goal.x, this.goal.y, { reason: 'blocked' });
+        if (!this.navPlan) return this._navCmd(0, 0, 'BLOCKED');
+      }
     }
 
-    if (!this.plannedPath || this.plannedPath.length === 0) {
-      return { active: false, steering: 0, throttle: 0, maneuverState: 'IDLE' };
+    let seg = this.navPlan.segments[this.navSeg];
+    const dir = seg.dir;
+
+    // 3. Latency-compensated pose: where the truck will be when this command takes effect
+    const tau = veh.steerTauS + veh.latencyS;
+    const kNow = curvatureForSteering(this._steerEst, veh);
+    const thMid = this.pose.theta + 0.5 * v * kNow * tau;
+    const px = this.pose.x + v * Math.cos(thMid) * tau;
+    const py = this.pose.y + v * Math.sin(thMid) * tau;
+    const pth = this.pose.theta + v * kNow * tau;
+
+    // 4. Progress along the current segment (monotonic search window)
+    const pts = seg.pts;
+    let bestI = this.navIdx;
+    let bestD = Infinity;
+    for (let i = this.navIdx; i < pts.length; i++) {
+      if (seg.s[i] - seg.s[this.navIdx] > 0.45) break;
+      const d = Math.hypot(pts[i].x - px, pts[i].y - py);
+      if (d < bestD) { bestD = d; bestI = i; }
+    }
+    this.navIdx = bestI;
+    const cp = pts[bestI];
+    const tanX = Math.cos(cp.th) * dir;
+    const tanY = Math.sin(cp.th) * dir;
+    const beyond = (px - cp.x) * tanX + (py - cp.y) * tanY; // + if we're past the closest point
+    const remaining = seg.length - seg.s[bestI] - beyond;
+    const isLast = this.navSeg === this.navPlan.segments.length - 1;
+
+    // Off-path: replan (rate-limited)
+    if (bestD > 0.16 && this._navTime - this._navLastPlanT > 0.6) {
+      this.planPathTo(this.goal.x, this.goal.y, { reason: 'off path' });
+      return this._navCmd(this._steerEst, 0, 'SETTLE');
     }
 
-    // Find lookahead target at L_d = 0.28m along plannedPath
-    const lookaheadDist = 0.28;
-    let target = this.plannedPath[this.plannedPath.length - 1];
-    for (let i = 0; i < this.plannedPath.length - 1; i++) {
-      const p0 = this.plannedPath[i];
-      const p1 = this.plannedPath[i + 1];
-      const segDx = p1.x - p0.x;
-      const segDy = p1.y - p0.y;
-      const segLen = Math.hypot(segDx, segDy);
-      if (segLen < 1e-5) continue;
-
-      const steps = Math.max(1, Math.ceil(segLen / 0.04));
-      let foundTarget = false;
-      for (let s = 0; s <= steps; s++) {
-        const t = s / steps;
-        const cx = p0.x + t * segDx;
-        const cy = p0.y + t * segDy;
-        if (Math.hypot(cx - this.pose.x, cy - this.pose.y) >= lookaheadDist) {
-          target = { x: cx, y: cy };
-          foundTarget = true;
-          break;
+    // 5. End of segment: stop, then either change direction (cusp) or finish
+    const endTol = isLast ? 0.012 : 0.03;
+    if (remaining <= endTol || this.maneuverState === 'CUSP' || this.maneuverState === 'SETTLE') {
+      if (!isLast) {
+        const next = this.navPlan.segments[this.navSeg + 1];
+        const preSteer = steeringForCurvature(next.pts[Math.min(2, next.pts.length - 1)].k, veh);
+        if (this.maneuverState !== 'CUSP') this._navTimer = 0;
+        this._navTimer += dt;
+        // Stopped and wheels turned (≈3 servo time constants) → engage the other gear
+        if (speed < 0.02 && this._navTimer > 3 * veh.steerTauS && Math.abs(this._steerEst - preSteer) < 0.1) {
+          this.navSeg++;
+          this.navIdx = 0;
+          this._spdI = 0;
+          seg = this.navPlan.segments[this.navSeg];
+          return this._navCmd(preSteer, 0, seg.dir > 0 ? 'FORWARD' : 'REVERSE');
         }
+        return this._navCmd(preSteer, 0, 'CUSP');
       }
-      if (foundTarget) break;
-    }
-
-    this.lookaheadPt = target;
-    const angleToTarget = Math.atan2(target.y - this.pose.y, target.x - this.pose.x);
-    const alpha = wrapAngle(angleToTarget - this.pose.theta);
-    const angleToGoal = Math.atan2(this.goal.y - this.pose.y, this.goal.x - this.pose.x);
-    const alphaGoal = wrapAngle(angleToGoal - this.pose.theta);
-
-    // 2. Smart Long-Distance Reverse Navigation (`REVERSE_LONG_PATH` / `REVERSE_TO_GOAL`)
-    // Engages when:
-    //   (a) The A* path leads behind the truck (|alpha| > 110°) AND the space is too confined to turn around, OR
-    //   (b) A user-clicked goal up to 1.45m away is directly behind the truck (|alphaGoal| > 118°) with clear rear line-of-sight, OR
-    //   (c) We are already in `REVERSE_LONG_PATH` and haven't reached an open turning area yet.
-    const pathLeadsBehind = Math.abs(alpha) > 1.92;
-    const rearGoalDirect = !this.autoExplore && distToGoal < 1.45 && Math.abs(alphaGoal) > 2.05 && clearances.rear > 0.35;
-    const shouldStartLongReverse =
-      !rearWallTooClose &&
-      (rearGoalDirect || (pathLeadsBehind && clearances.isConfinedToTurn && clearances.rear > 0.32));
-
-    if (this.maneuverState === 'REVERSE_LONG_PATH' || shouldStartLongReverse) {
-      // Continue long-distance reverse path tracking until:
-      //   - We arrive at the goal, OR
-      //   - Rear obstacle gets closer than 16cm, OR
-      //   - The corridor opens up wide enough to turn around (turnSweepCorridorWidth > 0.68m and front > 0.42m)
-      //     AND the goal isn't close behind us
-      const corridorOpenedForTurn =
-        !rearGoalDirect &&
-        clearances.turnSweepCorridorWidth > 0.68 &&
-        clearances.front > 0.42 &&
-        distToGoal > 0.50;
-
-      if (!rearWallTooClose && !corridorOpenedForTurn && Math.abs(alpha) > 1.15) {
-        this.maneuverState = distToGoal < 0.50 ? 'REVERSE_TO_GOAL' : 'REVERSE_LONG_PATH';
-        const thetaRear = wrapAngle(this.pose.theta + Math.PI);
-        const alphaRear = wrapAngle(angleToTarget - thetaRear);
-        const steerGain = (2 * WHEELBASE) / (Math.max(0.22, Math.min(lookaheadDist, distToGoal)) * 0.58);
-        let steering = clamp(steerGain * Math.sin(alphaRear), -1, 1);
-
-        // Side-wall fender protection from 3x TOF400C / D500 while reversing down narrow chutes
-        if (clearances.left < 0.19) steering = Math.min(steering, 0.25);
-        if (clearances.right < 0.19) steering = Math.max(steering, -0.25);
-
-        const throttle = distToGoal < 0.28 ? -0.46 : -0.58;
-        this.lastCmdSteering = steering;
-        this.lastCmdThrottle = throttle;
-        return {
-          active: true,
-          steering,
-          throttle,
-          distToGoal,
-          maneuverState: this.maneuverState,
-        };
+      // Final stop
+      if (this.maneuverState !== 'SETTLE') this._navTimer = 0;
+      this._navTimer += dt;
+      if (speed < 0.015 && this._navTimer > 0.25) {
+        const err = Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y);
+        const tgt = this.navTarget || this.goal;
+        const errTarget = Math.hypot(tgt.x - this.pose.x, tgt.y - this.pose.y);
+        if (Math.min(err, errTarget) <= 0.05 || this._navArriveTries >= 2) return this._navArrive();
+        // Stopped short / overshot by more than 5 cm: plan a short correction
+        this._navArriveTries++;
+        this.planPathTo(this.goal.x, this.goal.y, { reason: 'final correction' });
+        return this._navCmd(this._steerEst, 0, 'SETTLE');
       }
-      // Transition out of long reverse into a K-turn or forward drive once in open space
-      this.maneuverState = 'FORWARD';
+      return this._navCmd(this._steerEst, 0, 'SETTLE');
     }
 
-    // 3. Proactive Turning-Clearance Reverse (`REVERSE_CLEARANCE`)
-    // If the forward path demands a moderate/sharp turn (|alpha| > 42°) AND the forward turning arc
-    // is blocked by an obstacle within 32cm ahead while rear space is open, back up first to make swing room!
-    const desiredFwdSteerGain = (2 * WHEELBASE) / (lookaheadDist * 0.56);
-    const desiredFwdSteer = clamp(-desiredFwdSteerGain * Math.sin(alpha), -1, 1);
-    if (
-      this.maneuverState === 'FORWARD' &&
-      this.reverseCooldownTimer <= 0 &&
-      !rearWallTooClose &&
-      clearances.rear > 0.28 &&
-      Math.abs(alpha) > 0.74 &&
-      Math.abs(alpha) <= 1.88 &&
-      (clearances.front < 0.28 || this._isForwardArcBlocked(desiredFwdSteer, 0.30))
-    ) {
-      this.maneuverState = 'REVERSE_CLEARANCE';
-      this.maneuverTimer = 0.72; // Back up ~28cm while counter-steering to swing nose toward target
-      this.maneuverSteer = alpha >= 0 ? 0.85 : -0.85;
-      this.lastCmdSteering = this.maneuverSteer;
-      this.lastCmdThrottle = -0.58;
-      return {
-        active: true,
-        steering: this.maneuverSteer,
-        throttle: -0.58,
-        distToGoal,
-        maneuverState: 'REVERSE_CLEARANCE',
-      };
+    // 6. Pure pursuit (works for both gears: arc tangent to the body x-axis through the target)
+    const Ld = clamp(0.10 + 0.6 * speed, 0.10, 0.26);
+    let tx = null;
+    let ty = null;
+    for (let i = bestI; i < pts.length; i++) {
+      if (Math.hypot(pts[i].x - px, pts[i].y - py) >= Ld) { tx = pts[i].x; ty = pts[i].y; break; }
     }
-
-    // 4. Proactive Reverse K-Turn when target is behind the truck (> 108 deg) and turning room is available
-    const needsKTurn = !rearWallTooClose && this.reverseCooldownTimer <= 0 && Math.abs(alpha) > 1.88;
-
-    if (this.maneuverState === 'REVERSE_K_TURN') {
-      this.maneuverTimer -= dt;
-      if (Math.abs(alpha) < 0.65 || this.maneuverTimer <= 0 || rearWallTooClose) {
-        this.maneuverState = 'FORWARD';
-        this.maneuverTimer = 0;
-        this.reverseCooldownTimer = 2.2; // Commit to forward drive after K-turn
-        this._stallTimer = 0;
-      } else {
-        const steering = alpha >= 0 ? 0.95 : -0.95;
-        const throttle = -0.62;
-        this.lastCmdSteering = steering;
-        this.lastCmdThrottle = throttle;
-        return {
-          active: true,
-          steering,
-          throttle,
-          distToGoal,
-          maneuverState: 'REVERSE_K_TURN',
-        };
-      }
-    } else if (needsKTurn) {
-      this.maneuverState = 'REVERSE_K_TURN';
-      this.maneuverTimer = clearances.front < 0.35 ? 1.15 : 0.85;
-      const steering = alpha >= 0 ? 0.95 : -0.95;
-      const throttle = -0.62;
-      this.lastCmdSteering = steering;
-      this.lastCmdThrottle = throttle;
-      return {
-        active: true,
-        steering,
-        throttle,
-        distToGoal,
-        maneuverState: 'REVERSE_K_TURN',
-      };
+    if (tx === null) {
+      // Beyond the segment end: aim along the end tangent so we arrive straight
+      const end = pts[pts.length - 1];
+      const ex = Math.cos(end.th) * dir;
+      const ey = Math.sin(end.th) * dir;
+      const ext = Math.max(0.05, Ld - Math.hypot(end.x - px, end.y - py));
+      tx = end.x + ex * ext;
+      ty = end.y + ey * ext;
     }
+    this.lookaheadPt = { x: tx, y: ty };
+    const dx = tx - px;
+    const dy = ty - py;
+    const xb = Math.cos(pth) * dx + Math.sin(pth) * dy;
+    const yb = -Math.sin(pth) * dx + Math.cos(pth) * dy;
+    const kappa = (2 * yb) / Math.max(1e-4, xb * xb + yb * yb);
+    const steering = steeringForCurvature(kappa, veh);
 
-    // 5. Standard Forward Pure Pursuit
-    this.maneuverState = 'FORWARD';
-    const steering = desiredFwdSteer;
+    // 7. Speed profile
+    const vTop = maxSpeed(crawl, veh) * 0.9;
+    const cruise = Math.min(dir > 0 ? 0.32 : 0.20, vTop * (dir > 0 ? 1 : 0.75));
+    let kAhead = Math.abs(kappa);
+    for (let i = bestI; i < pts.length && seg.s[i] - seg.s[bestI] < 0.25; i += 2) kAhead = Math.max(kAhead, Math.abs(pts[i].k));
+    const vCurv = Math.sqrt(0.5 / Math.max(kAhead, 1e-3));
+    const vSteer = cruise * (1 - 0.65 * Math.min(1, Math.abs(steering - this._steerEst)));
+    const clear = this._navField.at(this.pose.x, this.pose.y);
+    const vClear = cruise * clamp((clear - this._navRequiredClearance()) / 0.12, 0.45, 1);
+    const coast = speed * (0.18 + veh.latencyS); // distance covered while the ESC/motor spins down
+    const brakeDist = Math.max(0, remaining - coast - (isLast ? 0.005 : 0.0));
+    const vStop = Math.sqrt(2 * 0.30 * brakeDist);
+    const vMin = 0.035;
+    let vRef = Math.min(cruise, vCurv, vSteer, vClear, vStop);
+    if (brakeDist > 0.004) vRef = Math.max(vRef, Math.min(vMin, cruise));
+    else vRef = 0;
 
-    let throttle = 0.65;
-    if (Math.abs(alpha) > 0.85) {
-      throttle = 0.48;
-    } else if (distToGoal < 0.30) {
-      throttle = clamp((distToGoal / 0.30) * 0.65, 0.30, 0.65);
-    }
-
-    this.lastCmdSteering = steering;
-    this.lastCmdThrottle = throttle;
-    return {
-      active: true,
-      steering,
-      throttle,
-      distToGoal,
-      maneuverState: 'FORWARD',
-    };
+    // Feed-forward through the inverse throttle curve + PI on the speed estimate
+    const sameDir = v * dir >= -0.005;
+    const err = vRef - (sameDir ? speed : -speed);
+    this._spdI = clamp(this._spdI + err * dt, -0.08, 0.08);
+    let thr = vRef > 0 ? throttleForSpeed(vRef, crawl, veh) + 1.2 * err + 1.5 * this._spdI : 0;
+    thr = clamp(thr, 0, 1);
+    return this._navCmd(steering, dir * thr, dir > 0 ? 'FORWARD' : 'REVERSE', { kappa, vRef, remaining });
   }
 
   /* ======================================================================================== */
@@ -2975,15 +3099,24 @@ export class MonocularIMUVSLAM {
 
     // A* path & goal
     if (this.plannedPath && this.plannedPath.length > 1) {
-      ctx.strokeStyle = '#38bdf8';
+      // Forward legs blue, reverse legs amber
       ctx.lineWidth = 2.2;
       ctx.setLineDash([6, 4]);
-      ctx.beginPath();
-      this.plannedPath.forEach((pt, i) => {
-        const p = toPx(pt.x, pt.y);
-        if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
-      });
-      ctx.stroke();
+      let i = 0;
+      const P = this.plannedPath;
+      while (i < P.length - 1) {
+        const dirHere = P[i + 1].dir ?? 1;
+        ctx.strokeStyle = dirHere < 0 ? '#f59e0b' : '#38bdf8';
+        ctx.beginPath();
+        const p0 = toPx(P[i].x, P[i].y);
+        ctx.moveTo(p0.px, p0.py);
+        while (i < P.length - 1 && (P[i + 1].dir ?? 1) === dirHere) {
+          i++;
+          const p = toPx(P[i].x, P[i].y);
+          ctx.lineTo(p.px, p.py);
+        }
+        ctx.stroke();
+      }
       ctx.setLineDash([]);
     }
     if (this.goal) {
