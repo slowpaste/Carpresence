@@ -90,7 +90,7 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
    - **Keyboard** (`W/A/S/D` or Arrow keys, `Space` E-Stop, `C` switch camera, `M` toggle Crawl Mode, `V` swap camera/map, `T` map 2D/3D)
    - **Mouse / Touch Virtual Joystick**
    - **Click-to-Drive on the Top-Down VSLAM Map:** Choose **Map** as the main view (or click the small map), then click anywhere on it to plan an obstacle-aware **A\*** path and let **Pure Pursuit** drive the virtual SCX30 there automatically (or click **Explore**).
-5. Map views: `[2D | 3D]` and `[Fit | Follow | Free]` on the map show the *current* mode highlighted. Points are coloured by height on a smooth gradient (legend top-left). **Re-optimize map** searches all keyframes for loop closures and rebuilds the map.
+5. Map views: `[2D | 3D]` and `[Fit | Follow | Free]` on the map show the *current* mode highlighted. The **compass** (bottom-right of the map) always points north; click it to switch between *Map* (north-up / fixed 3D camera) and *Car* (view turns with the truck's heading and follows it on a soft spring). Points are coloured by height on a smooth gradient (legend top-left). **Re-optimize map** searches all keyframes for loop closures and rebuilds the map.
 6. Mapping benchmark: `python3 tests/mapping_bench.py --assert` (headless Firefox).
 
 ---

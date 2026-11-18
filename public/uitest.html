@@ -39,6 +39,26 @@
         const shots = {};
         const map = d.getElementById('map-canvas');
         shots.map2d = map.toDataURL('image/png');
+        // Car-locked heading-up view: after settling, car heading should point up the screen
+        d.getElementById('btn-map-compass').click();
+        await sleep(3500);
+        const vv = app.vslam;
+        const headUpErrDeg = Math.abs(((vv.mapView.rot2D - (vv.pose.theta - Math.PI / 2) + 3 * Math.PI) % (2 * Math.PI)) - Math.PI) * 180 / Math.PI;
+        const carLockState = { orient: vv.mapView.orient, mode: vv.mapView.mode, headUpErrDeg: +headUpErrDeg.toFixed(1) };
+        {
+          const W = map.width, H = map.height, cx = vv.mapView.cx, cy = vv.mapView.cy;
+          let e = 0;
+          for (const [ox, oy] of [[0.4, 0.3], [-0.6, 0.5], [0.2, -0.7]]) {
+            const c = vv.worldToCanvas(cx + ox, cy + oy, W, H);
+            const wpt = vv.canvasToWorld(c.px, c.py, W, H);
+            e = Math.max(e, Math.hypot(wpt.x - cx - ox, wpt.y - cy - oy) * 100);
+          }
+          carLockState.clickRoundTripErrCm = +e.toFixed(3);
+        }
+        shots.map2d_carlock = map.toDataURL('image/png');
+        d.getElementById('btn-map-compass').click();
+        await sleep(2500);
+        carLockState.rot2DAfterUnlock = +vv.mapView.rot2D.toFixed(4);
         d.getElementById('btn-map-3d').click();
         await sleep(800);
         shots.map3d = map.toDataURL('image/png');
@@ -67,6 +87,7 @@
           clickErrCm = Math.max(clickErrCm, Math.hypot(wpt.x - cx - ox, wpt.y - cy - oy) * 100);
         }
         const result = {
+          carLockState,
           handedness3D,
           clickRoundTripErrCm: +clickErrCm.toFixed(3),
           errors,

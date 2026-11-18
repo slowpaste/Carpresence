@@ -332,7 +332,8 @@ body.mode-live .sim-only { display: none !important; }
 .stage-view.secondary-pip .pip-corner-badge { display: inline-flex; }
 .stage-view.secondary-pip .hud-overlay-top,
 .stage-view.secondary-pip .map-overlay-bottom,
-.stage-view.secondary-pip .map-cam-controls { display: none; }
+.stage-view.secondary-pip .map-cam-controls,
+.stage-view.secondary-pip .map-compass { display: none; }
 
 .hud-overlay-top {
   position: absolute;
@@ -664,3 +665,36 @@ kbd {
   border-radius: 10px;
   object-fit: cover;
 }
+
+/* Map compass: needle always points to true north; click toggles map-locked / car-locked */
+.map-compass {
+  position: absolute;
+  right: 10px;
+  bottom: 34px;
+  z-index: 15;
+  width: 54px;
+  height: 64px;
+  padding: 4px 0 2px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  background: rgba(7, 11, 20, 0.88);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  color: var(--text-muted);
+  cursor: pointer;
+}
+.map-compass:hover { border-color: var(--accent); }
+.map-compass:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.map-compass svg { width: 40px; height: 40px; overflow: visible; }
+.compass-ring { fill: none; stroke: var(--border-strong); stroke-width: 1.5; }
+.compass-needle { transform-origin: 20px 20px; }
+.compass-needle text { fill: #f8fafc; font: 700 7px var(--font-sans); }
+.needle-n { fill: #f43f5e; }
+.needle-s { fill: #cbd5e1; }
+.compass-hub { fill: #0e1524; stroke: #cbd5e1; stroke-width: 1; }
+.compass-label { font: 600 0.62rem var(--font-sans); letter-spacing: 0.04em; text-transform: uppercase; }
+.map-compass.car-locked { border-color: var(--accent-strong); box-shadow: 0 0 0 1px var(--accent-strong) inset; }
+.map-compass.car-locked .compass-ring { stroke: var(--accent); }
+.map-compass.car-locked .compass-label { color: var(--accent); }

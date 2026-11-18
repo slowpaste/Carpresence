@@ -231,6 +231,15 @@ export class MonocularIMUVSLAM {
         is3D: false,
         orbitYaw: -0.68,
         orbitPitch: 0.70, // radians above ground plane
+        // Orientation lock: 'map' = north-up 2D / fixed 3D camera; 'car' = view turns with the
+        // car's heading. Both position and rotation are driven by critically damped springs.
+        orient: 'map',
+        rot2D: 0,        // 2D view rotation (rad); world heading `rot2D + π/2` points screen-up
+        rotVel: 0,
+        carYawOffset: 0, // user orbit offset while car-locked (3D)
+        velX: 0,
+        velY: 0,
+        lastT: 0,
       };
     } else {
       this.mapView.cx = initialPose.x;
@@ -938,8 +947,31 @@ export class MonocularIMUVSLAM {
     this.mapView.is3D = Boolean(enabled);
   }
 
+  /** 'map' (north-up / world-fixed) or 'car' (heading-up, sprung follow). */
+  setMapOrientation(orient) {
+    const mv = this.mapView;
+    mv.orient = orient === 'car' ? 'car' : 'map';
+    mv.rotVel = 0;
+    if (mv.orient === 'car') {
+      mv.carYawOffset = 0;
+      mv.mode = 'follow';
+    }
+  }
+
+  toggleMapOrientation() {
+    this.setMapOrientation(this.mapView.orient === 'car' ? 'map' : 'car');
+    return this.mapView.orient;
+  }
+
+  /** Current view yaw for the compass: north is drawn rotated clockwise by this angle. */
+  getMapViewYaw() {
+    return this.mapView.is3D ? this.mapView.orbitYaw : (this.mapView.rot2D || 0);
+  }
+
   orbit3DMapByPixels(dPx, dPy) {
-    this.mapView.orbitYaw = wrapAngle(this.mapView.orbitYaw - dPx * 0.0085);
+    const dYaw = -dPx * 0.0085;
+    this.mapView.orbitYaw = wrapAngle(this.mapView.orbitYaw + dYaw);
+    if (this.mapView.orient === 'car') this.mapView.carYawOffset = wrapAngle(this.mapView.carYawOffset + dYaw);
     this.mapView.orbitPitch = clamp(this.mapView.orbitPitch + dPy * 0.0075, 0.16, 1.42);
   }
 
@@ -970,21 +1002,57 @@ export class MonocularIMUVSLAM {
       this.mapView.cx += dxScreen * cosY - dyScreen * sinY;
       this.mapView.cy += dxScreen * sinY + dyScreen * cosY;
     } else {
-      this.mapView.cx -= dPx / scale;
-      this.mapView.cy += dPy / scale;
+      // Screen delta (y-up) rotated into the world by the view rotation
+      const r = this.mapView.rot2D || 0;
+      const sx = -dPx / scale;
+      const sy = dPy / scale;
+      this.mapView.cx += sx * Math.cos(r) - sy * Math.sin(r);
+      this.mapView.cy += sx * Math.sin(r) + sy * Math.cos(r);
     }
   }
 
   _updateMapCamera() {
     this._expandExploredBounds(this.pose.x, this.pose.y);
-    if (this.mapView.mode === 'follow') {
-      const dx = this.pose.x - this.mapView.cx;
-      const dy = this.pose.y - this.mapView.cy;
-      if (Math.hypot(dx, dy) > 0.003) {
-        this.mapView.cx += dx * 0.16;
-        this.mapView.cy += dy * 0.16;
-      }
-    } else if (this.mapView.mode === 'auto_fit') {
+    const mv = this.mapView;
+    const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const dt = mv.lastT ? clamp((now - mv.lastT) / 1000, 0.001, 0.05) : 1 / 60;
+    mv.lastT = now;
+    const carLocked = mv.orient === 'car';
+
+    // Rotation spring (critically damped, ω = 3.2 rad/s → ~1 s to settle, no overshoot)
+    const W_ROT = 3.2;
+    let rotTarget = null;
+    if (carLocked) rotTarget = this.pose.theta - Math.PI / 2 + (mv.is3D ? mv.carYawOffset : 0);
+    else if (!mv.is3D) rotTarget = 0;
+    const rotKey = mv.is3D ? 'orbitYaw' : 'rot2D';
+    if (!mv.is3D && !carLocked && Math.abs(mv.rot2D) < 1e-4 && Math.abs(mv.rotVel) < 1e-4) {
+      mv.rot2D = 0;
+      mv.rotVel = 0;
+    } else if (rotTarget !== null) {
+      const err = wrapAngle(rotTarget - mv[rotKey]);
+      mv.rotVel += (W_ROT * W_ROT * err - 2 * W_ROT * mv.rotVel) * dt;
+      mv[rotKey] = wrapAngle(mv[rotKey] + mv.rotVel * dt);
+    } else {
+      mv.rotVel = 0;
+    }
+    // 2D keeps easing back to north when switching to 3D and back
+    if (mv.is3D && !carLocked && mv.rot2D !== 0) mv.rot2D = 0;
+
+    if (mv.mode === 'follow') {
+      // Position spring; when car-locked, look a little ahead of the bonnet
+      const W_POS = 4.5;
+      const ahead = carLocked ? mv.spanM * 0.16 : 0;
+      const tx = this.pose.x + Math.cos(this.pose.theta) * ahead;
+      const ty = this.pose.y + Math.sin(this.pose.theta) * ahead;
+      mv.velX += (W_POS * W_POS * (tx - mv.cx) - 2 * W_POS * mv.velX) * dt;
+      mv.velY += (W_POS * W_POS * (ty - mv.cy) - 2 * W_POS * mv.velY) * dt;
+      mv.cx += mv.velX * dt;
+      mv.cy += mv.velY * dt;
+      return;
+    }
+    mv.velX = 0;
+    mv.velY = 0;
+    if (this.mapView.mode === 'auto_fit') {
       const minX = Math.min(this.exploredBounds.minX, this.pose.x - 0.5);
       const maxX = Math.max(this.exploredBounds.maxX, this.pose.x + 0.5);
       const minY = Math.min(this.exploredBounds.minY, this.pose.y - 0.5);
@@ -2732,29 +2800,41 @@ export class MonocularIMUVSLAM {
     ctx.fillStyle = '#0a0f1a';
     ctx.fillRect(0, 0, width, height);
 
-    // Metric grid (under the map)
-    const viewMinX = camCx - (width / scale) * 0.55;
-    const viewMaxX = camCx + (width / scale) * 0.55;
-    const viewMinY = camCy - (height / scale) * 0.55;
-    const viewMaxY = camCy + (height / scale) * 0.55;
+    // World layer is drawn unrotated and the canvas is rotated about its centre (heading-up)
+    ctx.save();
+    const rot = this.mapView.rot2D || 0;
+    if (rot !== 0) {
+      ctx.translate(width * 0.5, height * 0.5);
+      ctx.rotate(rot);
+      ctx.translate(-width * 0.5, -height * 0.5);
+    }
+
+    // Metric grid (under the map); covers the rotated viewport's corners
+    const gridR = (Math.hypot(width, height) / scale) * 0.55;
+    const viewMinX = camCx - gridR;
+    const viewMaxX = camCx + gridR;
+    const viewMinY = camCy - gridR;
+    const viewMaxY = camCy + gridR;
     const gridStep = spanM > 9.0 ? 1.0 : 0.5;
     ctx.lineWidth = 1;
     for (let mx = Math.floor(viewMinX / gridStep) * gridStep; mx <= viewMaxX; mx += gridStep) {
       const major = Math.abs(mx - Math.round(mx)) < 0.01;
       ctx.strokeStyle = major ? 'rgba(148, 163, 184, 0.10)' : 'rgba(148, 163, 184, 0.05)';
-      const a = toPx(mx, 0);
+      const a = toPx(mx, viewMaxY);
+      const b = toPx(mx, viewMinY);
       ctx.beginPath();
-      ctx.moveTo(a.px, 0);
-      ctx.lineTo(a.px, height);
+      ctx.moveTo(a.px, a.py);
+      ctx.lineTo(b.px, b.py);
       ctx.stroke();
     }
     for (let my = Math.floor(viewMinY / gridStep) * gridStep; my <= viewMaxY; my += gridStep) {
       const major = Math.abs(my - Math.round(my)) < 0.01;
       ctx.strokeStyle = major ? 'rgba(148, 163, 184, 0.10)' : 'rgba(148, 163, 184, 0.05)';
-      const a = toPx(0, my);
+      const a = toPx(viewMinX, my);
+      const b = toPx(viewMaxX, my);
       ctx.beginPath();
-      ctx.moveTo(0, a.py);
-      ctx.lineTo(width, a.py);
+      ctx.moveTo(a.px, a.py);
+      ctx.lineTo(b.px, b.py);
       ctx.stroke();
     }
 
@@ -2916,6 +2996,7 @@ export class MonocularIMUVSLAM {
     ctx.closePath();
     ctx.fill();
     ctx.restore();
+    ctx.restore(); // end rotated world layer
 
     if (width >= 380) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
     this._drawMapBadge(ctx, width, height, `${spanM.toFixed(1)} m view`);
@@ -3206,8 +3287,11 @@ export class MonocularIMUVSLAM {
     } else {
       const size = Math.min(width, height);
       const scale = size / this.mapView.spanM;
-      wx = this.mapView.cx + (canvasX - width * 0.5) / scale;
-      wy = this.mapView.cy - (canvasY - height * 0.5) / scale;
+      const r = this.mapView.rot2D || 0;
+      const sx = (canvasX - width * 0.5) / scale;
+      const sy = -(canvasY - height * 0.5) / scale;
+      wx = this.mapView.cx + sx * Math.cos(r) - sy * Math.sin(r);
+      wy = this.mapView.cy + sx * Math.sin(r) + sy * Math.cos(r);
     }
     return {
       x: clamp(wx, this.gridOriginX - MAP_HALF_M + 0.20, this.gridOriginX + MAP_HALF_M - 0.20),
@@ -3222,9 +3306,12 @@ export class MonocularIMUVSLAM {
     }
     const size = Math.min(width, height);
     const scale = size / this.mapView.spanM;
+    const r = this.mapView.rot2D || 0;
+    const dx = wx - this.mapView.cx;
+    const dy = wy - this.mapView.cy;
     return {
-      px: width * 0.5 + (wx - this.mapView.cx) * scale,
-      py: height * 0.5 - (wy - this.mapView.cy) * scale,
+      px: width * 0.5 + (dx * Math.cos(r) + dy * Math.sin(r)) * scale,
+      py: height * 0.5 - (-dx * Math.sin(r) + dy * Math.cos(r)) * scale,
     };
   }
 }

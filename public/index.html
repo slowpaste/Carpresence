@@ -109,6 +109,19 @@
               <button id="btn-map-zoom-out" class="seg-btn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
             </div>
           </div>
+          <button id="btn-map-compass" class="map-compass" type="button" aria-pressed="false"
+                  title="Map locked to north. Click to follow the car's heading.">
+            <svg viewBox="0 0 40 40" aria-hidden="true">
+              <circle class="compass-ring" cx="20" cy="20" r="18"></circle>
+              <g id="compass-needle" class="compass-needle">
+                <polygon class="needle-n" points="20,5 24.5,20 15.5,20"></polygon>
+                <polygon class="needle-s" points="20,35 24.5,20 15.5,20"></polygon>
+                <text x="20" y="4.2" text-anchor="middle">N</text>
+              </g>
+              <circle class="compass-hub" cx="20" cy="20" r="2.2"></circle>
+            </svg>
+            <span id="compass-label" class="compass-label">Map</span>
+          </button>
           <div class="map-overlay-bottom">
             <span id="map-hint-chip" class="hud-chip">Click: drive here · Drag: pan · Wheel: zoom</span>
           </div>

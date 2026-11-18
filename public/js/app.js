@@ -70,6 +70,9 @@ const btnMapFree = $('btn-map-free');
 const btnMapZoomIn = $('btn-map-zoom-in');
 const btnMapZoomOut = $('btn-map-zoom-out');
 const mapHintChip = $('map-hint-chip');
+const btnMapCompass = $('btn-map-compass');
+const compassNeedle = $('compass-needle');
+const compassLabel = $('compass-label');
 
 // Action bar
 const btnAutoExplore = $('btn-auto-explore');
@@ -384,6 +387,23 @@ function syncMapCamButtons() {
     ? 'Drag: orbit · Shift+drag: pan · Wheel: zoom · Click: drive here'
     : 'Click: drive here · Drag: pan · Wheel: zoom';
 }
+
+function syncCompass() {
+  const carLocked = vslam.mapView.orient === 'car';
+  btnMapCompass.classList.toggle('car-locked', carLocked);
+  btnMapCompass.setAttribute('aria-pressed', String(carLocked));
+  compassLabel.textContent = carLocked ? 'Car' : 'Map';
+  btnMapCompass.title = carLocked
+    ? "View follows the car's heading. Click to lock to the map."
+    : "View locked to the map. Click to follow the car's heading.";
+}
+
+btnMapCompass.addEventListener('click', (e) => {
+  e.stopPropagation();
+  vslam.toggleMapOrientation();
+  syncCompass();
+  syncMapCamButtons();
+});
 
 function setMap3D(on) {
   vslam.setMap3DMode(on);
@@ -921,6 +941,9 @@ function frameLoop(nowMs) {
     layers: state.mapLayers,
   });
 
+  // Compass needle: north on screen is rotated clockwise by the current view yaw
+  compassNeedle.style.transform = `rotate(${vslam.getMapViewYaw()}rad)`;
+
   // 5. Status
   const espState = espSnap.state || 'ARMING';
   espStatusPill.classList.remove('arming', 'ready', 'failsafe', 'connected');
@@ -964,5 +987,6 @@ function frameLoop(nowMs) {
 vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
 syncSensorUI();
 syncMapCamButtons();
+syncCompass();
 syncTofCalibrationFromSliders();
 requestAnimationFrame(frameLoop);
