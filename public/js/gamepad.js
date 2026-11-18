@@ -1,0 +1,192 @@
+/**
+ * Browser Gamepad API + Keyboard Fallback + On-Screen Virtual Joystick Controller
+ */
+
+import { clamp } from './protocol.js';
+
+export class GamepadController {
+  constructor({ deadzone = 0.11 } = {}) {
+    this.deadzone = deadzone;
+    this.keys = new Set();
+    this.virtual = { active: false, steering: 0, throttle: 0 };
+    this._prevButtons = [];
+    this.connectedGamepadName = null;
+    this.gamepadIndex = null;
+
+    this._onKeyDown = (e) => {
+      const tag = e.target?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const code = e.code;
+      if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Space'].includes(code)) {
+        e.preventDefault();
+      }
+      if (!e.repeat) {
+        if (code === 'Space') this._queuedActions.push('estop');
+        if (code === 'KeyC') this._queuedActions.push('toggleCamera');
+        if (code === 'KeyV') this._queuedActions.push('swapPip');
+        if (code === 'KeyM') this._queuedActions.push('toggleCrawl');
+        if (code === 'KeyR') this._queuedActions.push('resetVslam');
+      }
+      this.keys.add(code);
+    };
+
+    this._onKeyUp = (e) => {
+      this.keys.delete(e.code);
+    };
+
+    this._onGamepadConnected = (e) => {
+      this.gamepadIndex = e.gamepad.index;
+      this.connectedGamepadName = e.gamepad.id;
+    };
+
+    this._onGamepadDisconnected = (e) => {
+      if (this.gamepadIndex === e.gamepad.index) {
+        this.gamepadIndex = null;
+        this.connectedGamepadName = null;
+        this._prevButtons = [];
+      }
+    };
+
+    this._queuedActions = [];
+
+    window.addEventListener('keydown', this._onKeyDown);
+    window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('gamepadconnected', this._onGamepadConnected);
+    window.addEventListener('gamepaddisconnected', this._onGamepadDisconnected);
+  }
+
+  destroy() {
+    window.removeEventListener('keydown', this._onKeyDown);
+    window.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('gamepadconnected', this._onGamepadConnected);
+    window.removeEventListener('gamepaddisconnected', this._onGamepadDisconnected);
+  }
+
+  setVirtualStick(steering, throttle) {
+    this.virtual.active = true;
+    this.virtual.steering = clamp(steering, -1, 1);
+    this.virtual.throttle = clamp(throttle, -1, 1);
+  }
+
+  clearVirtualStick() {
+    this.virtual.active = false;
+    this.virtual.steering = 0;
+    this.virtual.throttle = 0;
+  }
+
+  _applyDeadzone(val) {
+    if (Math.abs(val) < this.deadzone) return 0;
+    const sign = Math.sign(val);
+    return (sign * (Math.abs(val) - this.deadzone)) / (1 - this.deadzone);
+  }
+
+  poll() {
+    const actions = this._queuedActions.splice(0, this._queuedActions.length);
+
+    let gpSteer = 0;
+    let gpThrot = 0;
+    let gpActive = false;
+
+    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    let activePad = null;
+    if (this.gamepadIndex !== null && pads[this.gamepadIndex]) {
+      activePad = pads[this.gamepadIndex];
+    } else {
+      for (const p of pads) {
+        if (p && p.connected) {
+          activePad = p;
+          this.gamepadIndex = p.index;
+          this.connectedGamepadName = p.id;
+          break;
+        }
+      }
+    }
+
+    if (activePad) {
+      const isStandard = activePad.mapping === 'standard';
+      const leftX = this._applyDeadzone(activePad.axes[0] || 0);
+      const leftY = this._applyDeadzone(activePad.axes[1] || 0);
+
+      let rightX = 0;
+      let r2 = 0;
+      let l2 = 0;
+
+      if (isStandard) {
+        rightX = this._applyDeadzone(activePad.axes[2] || 0);
+        r2 = activePad.buttons[7]?.value || 0;
+        l2 = activePad.buttons[6]?.value || 0;
+      } else {
+        // Linux raw evdev/DualSense layout: axes[2]=L2 (-1..+1), axes[3]=RightX, axes[5]=R2 (-1..+1)
+        rightX = this._applyDeadzone(activePad.axes[3] || 0);
+        const rawL2 = activePad.axes[2];
+        const rawR2 = activePad.axes[5];
+        if (typeof rawL2 === 'number' && typeof rawR2 === 'number' && (rawL2 < -0.5 || rawR2 < -0.5)) {
+          l2 = clamp((rawL2 + 1) * 0.5, 0, 1);
+          r2 = clamp((rawR2 + 1) * 0.5, 0, 1);
+        } else {
+          r2 = activePad.buttons[7]?.value || 0;
+          l2 = activePad.buttons[6]?.value || 0;
+        }
+      }
+
+      gpSteer = Math.abs(leftX) >= Math.abs(rightX) ? leftX : rightX;
+      const triggerThrot = Math.abs(r2 - l2) > 0.08 ? r2 - l2 : 0;
+      gpThrot = Math.abs(triggerThrot) > 0 ? triggerThrot : -leftY;
+      gpActive = Math.abs(gpSteer) > 0 || Math.abs(gpThrot) > 0;
+
+      // Edge-triggered buttons: A(0), B(1), X(2), Y(3), D-Left(14), D-Right(15)
+      const btnMap = [
+        [0, 'toggleCrawl'],
+        [1, 'estop'],
+        [2, 'resetVslam'],
+        [3, 'toggleCamera'],
+        [14, 'trimLeft'],
+        [15, 'trimRight'],
+      ];
+      for (const [idx, action] of btnMap) {
+        const pressed = Boolean(activePad.buttons[idx]?.pressed);
+        const wasPressed = Boolean(this._prevButtons[idx]);
+        if (pressed && !wasPressed) {
+          actions.push(action);
+        }
+        this._prevButtons[idx] = pressed;
+      }
+    }
+
+    // Keyboard driving
+    let kbSteer = 0;
+    let kbThrot = 0;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbSteer -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbSteer += 1;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbThrot += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbThrot -= 1;
+    const kbActive = kbSteer !== 0 || kbThrot !== 0;
+
+    let steering = 0;
+    let throttle = 0;
+    let source = 'IDLE';
+
+    if (gpActive) {
+      steering = gpSteer;
+      throttle = gpThrot;
+      source = 'GAMEPAD';
+    } else if (kbActive) {
+      steering = kbSteer;
+      throttle = kbThrot;
+      source = 'KEYBOARD';
+    } else if (this.virtual.active) {
+      steering = this.virtual.steering;
+      throttle = this.virtual.throttle;
+      source = 'JOYSTICK';
+    }
+
+    return {
+      steering: clamp(steering, -1, 1),
+      throttle: clamp(throttle, -1, 1),
+      source,
+      manualOverride: source !== 'IDLE',
+      connectedGamepadName: this.connectedGamepadName,
+      actions,
+    };
+  }
+}

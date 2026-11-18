@@ -1,0 +1,429 @@
+/*
+ * Axial SCX30 + GOUPRC GP-M32 30A ESC + Seeed Studio XIAO ESP32-C6
+ * + 3x TOF400C (VL53L1X 4m Laser Ranging) BLE RC Receiver Firmware
+ *
+ * Pinout on Seeed Studio XIAO ESP32-C6:
+ *   D1  (GPIO1)  -> GP-M32 30A Brushless ESC Throttle Signal (50 Hz PWM)
+ *   D2  (GPIO2)  -> Axial SX112 Steering Servo Signal (50 Hz PWM)
+ *   D3  (GPIO21) -> Left  TOF400C XSHUT (Reassigned to I2C 0x30)
+ *   D4  (GPIO22) -> Shared I2C SDA (All 4 TOF400C SDA pins)
+ *   D5  (GPIO23) -> Shared I2C SCL (All 4 TOF400C SCL pins)
+ *   D6  (GPIO16) -> Right TOF400C XSHUT (Reassigned to I2C 0x31)
+ *   D7  (GPIO17) -> Rear  TOF400C XSHUT (Reassigned to I2C 0x32)
+ *   D8  (GPIO19) -> Front-Low TOF400C XSHUT (Reassigned to I2C 0x33)
+ *   3V3 (Pin 12) -> All 4 TOF400C VIN pins (Safe 3.3V logic domain)
+ *   5V  (Pin 14) -> GP-M32 ESC 5V BEC Output (Red) + Servo Red (via common 5V bus)
+ *   GND (Pin 13) -> Common Ground (ESC + Servo + 4x TOF400C + XIAO GND)
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <VL53L1X.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
+#include <ESP32Servo.h>
+
+#define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
+#define CONTROL_CHAR_UUID   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
+#define TELEMETRY_CHAR_UUID "d8de624e-140f-4a22-8594-e2216b84a5f2"
+
+// XIAO ESP32-C6 PWM & I2C / XSHUT Pins
+constexpr int PIN_ESC_THROTTLE = D1;
+constexpr int PIN_SERVO_STEER  = D2;
+constexpr int PIN_XSHUT_LEFT   = D3;
+constexpr int PIN_I2C_SDA      = D4;
+constexpr int PIN_I2C_SCL      = D5;
+constexpr int PIN_XSHUT_RIGHT  = D6;
+constexpr int PIN_XSHUT_REAR   = D7;
+constexpr int PIN_XSHUT_FRONT  = D8;
+constexpr int PIN_D500_UART_RX = D9; // D500 360° LiDAR TX (230400 baud, 3.3V UART) -> XIAO D9 (GPIO20)
+constexpr int PIN_STATUS_LED   = LED_BUILTIN;
+
+// Reassigned 7-bit I2C Addresses for the 4x TOF400C (VL53L1X) modules (mounted at z = 40mm)
+constexpr uint8_t I2C_ADDR_LEFT  = 0x30;
+constexpr uint8_t I2C_ADDR_RIGHT = 0x31;
+constexpr uint8_t I2C_ADDR_REAR  = 0x32;
+constexpr uint8_t I2C_ADDR_FRONT = 0x33;
+
+// Safety & Timing Constants
+constexpr uint32_t ESC_ARM_DELAY_MS       = 3000;
+constexpr uint32_t FAILSAFE_TIMEOUT_MS    = 250;
+constexpr uint32_t PWM_TICK_MS            = 20;   // 50 Hz RC PWM update
+constexpr uint32_t TOF_POLL_INTERVAL_MS   = 33;   // 30 Hz ToF laser polling
+constexpr uint32_t TELEMETRY_INTERVAL_MS  = 100;  // 10 Hz BLE telemetry notify
+constexpr uint16_t REAR_REFLEX_STOP_MM    = 65;   // Auto-halt reverse if obstacle < 65mm behind bumper
+
+// PWM Pulse Limits (microseconds)
+constexpr int PWM_NEUTRAL_US     = 1500;
+constexpr int ESC_MIN_US         = 1000;
+constexpr int ESC_MAX_US         = 2000;
+constexpr int STEER_MIN_US       = 1150; // Safe endpoint for Axial SX112
+constexpr int STEER_MAX_US       = 1850;
+constexpr int CRAWL_MAX_DELTA_US = 225;  // 45% of +/-500us range
+constexpr int SLEW_RATE_US_TICK  = 25;   // Max ESC us change per 20ms tick
+
+Servo escServo;
+Servo steerServo;
+
+VL53L1X tofLeft;
+VL53L1X tofRight;
+VL53L1X tofRear;
+VL53L1X tofFront;
+
+bool tofLeftOnline  = false;
+bool tofRightOnline = false;
+bool tofRearOnline  = false;
+bool tofFrontOnline = false;
+
+uint16_t distLeftMm  = 4000;
+uint16_t distRightMm = 4000;
+uint16_t distRearMm  = 4000;
+uint16_t distFrontMm = 4000;
+
+// D500 360° LiDAR (LD19 / STL-19P 47-byte 0x54 0x2C packet parser on Serial1 @ 230400 baud)
+bool     d500Online = false;
+uint8_t  d500Buf[47];
+uint8_t  d500Idx = 0;
+uint16_t d500SectorMinMm[8] = {12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000};
+
+void pollD500LidarUart() {
+  while (Serial1.available()) {
+    uint8_t b = static_cast<uint8_t>(Serial1.read());
+    if (d500Idx == 0 && b != 0x54) continue;
+    if (d500Idx == 1 && b != 0x2C) { d500Idx = 0; continue; }
+    d500Buf[d500Idx++] = b;
+    if (d500Idx == 47) {
+      d500Idx = 0;
+      d500Online = true;
+      uint16_t startAngHundredths = static_cast<uint16_t>(d500Buf[4]) | (static_cast<uint16_t>(d500Buf[5]) << 8);
+      uint8_t sector = static_cast<uint8_t>((startAngHundredths / 4500) & 0x07); // 8 x 45-deg sectors
+      uint16_t minMm = 12000;
+      for (int i = 0; i < 12; ++i) {
+        int off = 6 + i * 3;
+        uint16_t distMm = static_cast<uint16_t>(d500Buf[off]) | (static_cast<uint16_t>(d500Buf[off + 1]) << 8);
+        if (distMm > 30 && distMm < minMm) minMm = distMm;
+      }
+      d500SectorMinMm[sector] = minMm;
+    }
+  }
+}
+
+BLEServer*         pServer        = nullptr;
+BLECharacteristic* pControlChar   = nullptr;
+BLECharacteristic* pTelemetryChar = nullptr;
+
+enum class SystemState : uint8_t {
+  BOOT_ARMING = 0,
+  DISARMED    = 1,
+  READY       = 2,
+  FAILSAFE    = 3
+};
+
+volatile bool     bleConnected      = false;
+volatile uint32_t lastPacketMs      = 0;
+volatile uint8_t  lastRxSeq         = 0;
+volatile uint32_t rxPacketCount     = 0;
+volatile int16_t  targetSteering    = 0;     // -1000..1000
+volatile int16_t  targetThrottle    = 0;     // -1000..1000
+volatile bool     flagArmed         = false;
+volatile bool     flagCrawlMode     = true;
+volatile bool     flagEstop         = false;
+volatile int      trimOffsetUs      = 0;
+
+uint32_t bootMs            = 0;
+uint32_t lastPwmTickMs     = 0;
+uint32_t lastTofPollMs     = 0;
+uint32_t lastTelemetryMs   = 0;
+uint32_t lastHzCalcMs      = 0;
+uint32_t lastHzPacketCount = 0;
+uint16_t measuredRxHz      = 0;
+
+int currentEscUs   = PWM_NEUTRAL_US;
+int currentSteerUs = PWM_NEUTRAL_US;
+SystemState sysState = SystemState::BOOT_ARMING;
+
+uint8_t computeXorCrc(const uint8_t* data, size_t len) {
+  uint8_t crc = 0;
+  for (size_t i = 0; i < len; ++i) {
+    crc ^= data[i];
+  }
+  return crc;
+}
+
+bool initSingleToF(VL53L1X& sensor, int xshutPin, uint8_t newAddr, const char* label) {
+  // Release XSHUT (or drive HIGH to 3.3V) to wake only this sensor at default 0x29
+  digitalWrite(xshutPin, HIGH);
+  delay(12);
+
+  sensor.setTimeout(50);
+  if (!sensor.init()) {
+    Serial.printf("[SCX30] TOF400C %s not detected on I2C (continuing without it)\n", label);
+    return false;
+  }
+
+  sensor.setAddress(newAddr);
+  sensor.setDistanceMode(VL53L1X::Medium);       // Best balance of indoor range (up to 3m) & ambient immunity
+  sensor.setMeasurementTimingBudget(33000);      // 33ms budget (~30 Hz)
+  sensor.startContinuous(33);
+  Serial.printf("[SCX30] TOF400C %s online at I2C 0x%02X\n", label, newAddr);
+  return true;
+}
+
+void initPerimeterToFSensors() {
+  // 1. Hold all 4 TOF400C sensors in hardware shutdown (XSHUT = LOW)
+  pinMode(PIN_XSHUT_LEFT, OUTPUT);
+  pinMode(PIN_XSHUT_RIGHT, OUTPUT);
+  pinMode(PIN_XSHUT_REAR, OUTPUT);
+  pinMode(PIN_XSHUT_FRONT, OUTPUT);
+  digitalWrite(PIN_XSHUT_LEFT, LOW);
+  digitalWrite(PIN_XSHUT_RIGHT, LOW);
+  digitalWrite(PIN_XSHUT_REAR, LOW);
+  digitalWrite(PIN_XSHUT_FRONT, LOW);
+  delay(15);
+
+  Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
+  Wire.setClock(400000); // 400 kHz Fast-Mode I2C
+
+  // 2. Wake & reassign each sensor one at a time
+  tofLeftOnline  = initSingleToF(tofLeft,  PIN_XSHUT_LEFT,  I2C_ADDR_LEFT,  "LEFT (+65 deg)");
+  tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-65 deg)");
+  tofRearOnline  = initSingleToF(tofRear,  PIN_XSHUT_REAR,  I2C_ADDR_REAR,  "REAR (180 deg)");
+  tofFrontOnline = initSingleToF(tofFront, PIN_XSHUT_FRONT, I2C_ADDR_FRONT, "FRONT-LOW (0 deg)");
+}
+
+void pollPerimeterToFSensors() {
+  if (tofLeftOnline && tofLeft.dataReady()) {
+    uint16_t mm = tofLeft.read(false);
+    if (!tofLeft.timeoutOccurred() && mm > 0) distLeftMm = mm;
+  }
+  if (tofRightOnline && tofRight.dataReady()) {
+    uint16_t mm = tofRight.read(false);
+    if (!tofRight.timeoutOccurred() && mm > 0) distRightMm = mm;
+  }
+  if (tofRearOnline && tofRear.dataReady()) {
+    uint16_t mm = tofRear.read(false);
+    if (!tofRear.timeoutOccurred() && mm > 0) distRearMm = mm;
+  }
+  if (tofFrontOnline && tofFront.dataReady()) {
+    uint16_t mm = tofFront.read(false);
+    if (!tofFront.timeoutOccurred() && mm > 0) distFrontMm = mm;
+  }
+}
+
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer* s) override {
+    bleConnected = true;
+    lastPacketMs = millis();
+  }
+
+  void onDisconnect(BLEServer* s) override {
+    bleConnected = false;
+    flagEstop = true;
+    targetThrottle = 0;
+    BLEDevice::startAdvertising();
+  }
+};
+
+class ControlCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* pChar) override {
+    String val = pChar->getValue();
+    if (val.length() != 8) {
+      return;
+    }
+    const uint8_t* buf = reinterpret_cast<const uint8_t*>(val.c_str());
+    if (buf[0] != 0xA5) {
+      return;
+    }
+    if (computeXorCrc(buf, 7) != buf[7]) {
+      return;
+    }
+
+    int16_t steer = static_cast<int16_t>(static_cast<uint16_t>(buf[2]) | (static_cast<uint16_t>(buf[3]) << 8));
+    int16_t throt = static_cast<int16_t>(static_cast<uint16_t>(buf[4]) | (static_cast<uint16_t>(buf[5]) << 8));
+
+    if (steer < -1000) steer = -1000;
+    if (steer > 1000)  steer = 1000;
+    if (throt < -1000) throt = -1000;
+    if (throt > 1000)  throt = 1000;
+
+    uint8_t flags = buf[6];
+    int trimSteps = static_cast<int>((flags >> 3) & 0x1F) - 16;
+
+    lastRxSeq      = buf[1];
+    targetSteering = steer;
+    targetThrottle = throt;
+    flagArmed      = (flags & 0x01) != 0;
+    flagCrawlMode  = (flags & 0x02) != 0;
+    flagEstop      = (flags & 0x04) != 0;
+    trimOffsetUs   = trimSteps * 5;
+    lastPacketMs   = millis();
+    rxPacketCount++;
+  }
+};
+
+int mapThrottleToUs(int16_t throttle, bool crawlMode) {
+  float norm = static_cast<float>(throttle) / 1000.0f;
+  if (crawlMode) {
+    float shaped = (0.45f * norm) + (0.55f * norm * norm * norm);
+    return PWM_NEUTRAL_US + static_cast<int>(roundf(shaped * CRAWL_MAX_DELTA_US));
+  }
+  return PWM_NEUTRAL_US + static_cast<int>(roundf(norm * 500.0f));
+}
+
+int mapSteeringToUs(int16_t steering, int trimUs) {
+  float norm = static_cast<float>(steering) / 1000.0f;
+  int span = (STEER_MAX_US - STEER_MIN_US) / 2;
+  int rawUs = PWM_NEUTRAL_US + static_cast<int>(roundf(norm * span)) + trimUs;
+  if (rawUs < STEER_MIN_US) rawUs = STEER_MIN_US;
+  if (rawUs > STEER_MAX_US) rawUs = STEER_MAX_US;
+  return rawUs;
+}
+
+void updatePwmOutputs(uint32_t now) {
+  if (now - bootMs < ESC_ARM_DELAY_MS) {
+    sysState = SystemState::BOOT_ARMING;
+    currentEscUs = PWM_NEUTRAL_US;
+    currentSteerUs = PWM_NEUTRAL_US + trimOffsetUs;
+    escServo.writeMicroseconds(currentEscUs);
+    steerServo.writeMicroseconds(constrain(currentSteerUs, STEER_MIN_US, STEER_MAX_US));
+    return;
+  }
+
+  bool linkTimeout = !bleConnected || (now - lastPacketMs > FAILSAFE_TIMEOUT_MS);
+  if (linkTimeout || flagEstop) {
+    sysState = SystemState::FAILSAFE;
+    currentEscUs = PWM_NEUTRAL_US;
+    currentSteerUs = constrain(PWM_NEUTRAL_US + trimOffsetUs, STEER_MIN_US, STEER_MAX_US);
+  } else if (!flagArmed) {
+    sysState = SystemState::DISARMED;
+    currentEscUs = PWM_NEUTRAL_US;
+    currentSteerUs = mapSteeringToUs(targetSteering, trimOffsetUs);
+  } else {
+    sysState = SystemState::READY;
+    int desiredEscUs = constrain(mapThrottleToUs(targetThrottle, flagCrawlMode), ESC_MIN_US, ESC_MAX_US);
+
+    // Hardware Rear ToF Reflex Stop: block reverse if rear TOF400C sees an obstacle < 65mm away
+    if (tofRearOnline && distRearMm < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US) {
+      desiredEscUs = PWM_NEUTRAL_US;
+    }
+
+    int delta = desiredEscUs - currentEscUs;
+    if (delta > SLEW_RATE_US_TICK) delta = SLEW_RATE_US_TICK;
+    if (delta < -SLEW_RATE_US_TICK) delta = -SLEW_RATE_US_TICK;
+    currentEscUs += delta;
+    currentSteerUs = mapSteeringToUs(targetSteering, trimOffsetUs);
+  }
+
+  escServo.writeMicroseconds(currentEscUs);
+  steerServo.writeMicroseconds(currentSteerUs);
+}
+
+void publishTelemetry(uint32_t now) {
+  if (!bleConnected) return;
+
+  if (now - lastHzCalcMs >= 1000) {
+    uint32_t count = rxPacketCount;
+    measuredRxHz = static_cast<uint16_t>(count - lastHzPacketCount);
+    lastHzPacketCount = count;
+    lastHzCalcMs = now;
+  }
+
+  // 11-byte extended telemetry packet (backward-compatible 8-byte prefix + 3 ToF cm bytes):
+  // [0] 0x5A, [1] state, [2..3] escUs LE, [4..5] steerUs LE, [6] rxHz, [7] crc8(0..6),
+  // [8] leftCm (0..255), [9] rightCm (0..255), [10] rearCm (0..255)
+  uint8_t pkt[11];
+  pkt[0] = 0x5A;
+  pkt[1] = static_cast<uint8_t>(sysState);
+  pkt[2] = static_cast<uint8_t>(currentEscUs & 0xFF);
+  pkt[3] = static_cast<uint8_t>((currentEscUs >> 8) & 0xFF);
+  pkt[4] = static_cast<uint8_t>(currentSteerUs & 0xFF);
+  pkt[5] = static_cast<uint8_t>((currentSteerUs >> 8) & 0xFF);
+  pkt[6] = static_cast<uint8_t>(measuredRxHz > 255 ? 255 : measuredRxHz);
+  pkt[7] = computeXorCrc(pkt, 7);
+  pkt[8] = static_cast<uint8_t>(min<uint16_t>(255, distLeftMm / 10));
+  pkt[9] = static_cast<uint8_t>(min<uint16_t>(255, distRightMm / 10));
+  pkt[10] = static_cast<uint8_t>(min<uint16_t>(255, distRearMm / 10));
+
+  pTelemetryChar->setValue(pkt, sizeof(pkt));
+  pTelemetryChar->notify();
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_STATUS_LED, OUTPUT);
+  digitalWrite(PIN_STATUS_LED, LOW);
+
+  ESP32PWM::allocateTimer(0);
+  ESP32PWM::allocateTimer(1);
+
+  escServo.setPeriodHertz(50);
+  steerServo.setPeriodHertz(50);
+  escServo.attach(PIN_ESC_THROTTLE, ESC_MIN_US, ESC_MAX_US);
+  steerServo.attach(PIN_SERVO_STEER, STEER_MIN_US, STEER_MAX_US);
+
+  escServo.writeMicroseconds(PWM_NEUTRAL_US);
+  steerServo.writeMicroseconds(PWM_NEUTRAL_US);
+  bootMs = millis();
+
+  // Initialize 3x TOF400C (VL53L1X) perimeter sensors via XSHUT address reassignment
+  initPerimeterToFSensors();
+
+  // Initialize D500 360° LiDAR UART RX on D9 (GPIO20) at 230,400 baud (8N1)
+  Serial1.begin(230400, SERIAL_8N1, PIN_D500_UART_RX, -1);
+
+  BLEDevice::init("SCX30-XIAO-C6");
+  pServer = BLEDevice::createServer();
+  pServer->setCallbacks(new ServerCallbacks());
+
+  BLEService* pService = pServer->createService(SERVICE_UUID);
+
+  pControlChar = pService->createCharacteristic(
+      CONTROL_CHAR_UUID,
+      BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_WRITE
+  );
+  pControlChar->setCallbacks(new ControlCallbacks());
+
+  pTelemetryChar = pService->createCharacteristic(
+      TELEMETRY_CHAR_UUID,
+      BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  pTelemetryChar->addDescriptor(new BLE2902());
+
+  pService->start();
+
+  BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
+  pAdvertising->addServiceUUID(SERVICE_UUID);
+  pAdvertising->setScanResponse(true);
+  pAdvertising->setMinPreferred(0x06);
+  BLEDevice::startAdvertising();
+
+  Serial.println("[SCX30] XIAO ESP32-C6 BLE RC + 3x TOF400C Receiver Ready");
+}
+
+void loop() {
+  uint32_t now = millis();
+  pollD500LidarUart();
+
+  if (now - lastTofPollMs >= TOF_POLL_INTERVAL_MS) {
+    lastTofPollMs = now;
+    pollPerimeterToFSensors();
+  }
+
+  if (now - lastPwmTickMs >= PWM_TICK_MS) {
+    lastPwmTickMs = now;
+    updatePwmOutputs(now);
+
+    if (sysState == SystemState::READY) {
+      digitalWrite(PIN_STATUS_LED, LOW);
+    } else {
+      digitalWrite(PIN_STATUS_LED, ((now / 150) % 2) ? HIGH : LOW);
+    }
+  }
+
+  if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
+    lastTelemetryMs = now;
+    publishTelemetry(now);
+  }
+}

@@ -1,0 +1,1840 @@
+/**
+ * Photorealistic WebGL2 Indoor Room & Photogrammetry Rock-Crawler Simulator
+ * + Binary glTF 2.0 (.glb) Room Scan Loader for Axial SCX30 Telepresence
+ *
+ * Features:
+ *   - WebGL2 hardware rasterizer with 1024x1024 PCF soft shadow mapping
+ *   - Per-pixel Blinn-Phong / PBR-inspired shader with normal mapping,
+ *     specular wood-plank reflections, hemisphere GI, and ACES filmic tone mapping
+ *   - High-polygon displaced photogrammetry-style rock meshes (~900 tris/rock)
+ *     with ridged multifractal strata + 512x512 granite/sandstone/moss textures
+ *   - Detailed indoor room architecture: oak hardwood planks, woven area rug,
+ *     plastered walls with baseboards, sunlit window, door, sofa, coffee table,
+ *     and stacked crawler books
+ *   - Native binary glTF 2.0 (.glb) parser for loading external room scans
+ *     (Polycam, Scaniverse, Sketchfab CC0, Three.js examples)
+ */
+
+import { clamp, PWM_NEUTRAL_US } from './protocol.js';
+
+export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
+export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y = +4.6m
+export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y = +2.0m)
+export const DOORWAY_X_MAX = -0.45;
+export const VEHICLE_RADIUS = 0.11;
+export const WHEELBASE = 0.115;
+export const CAM_HEIGHT = 0.125;
+export const CAM_PITCH_DOWN = 0.21;
+export const CAM_FOV_H_DEG = 68;
+export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
+export const TOF8X8_MOUNT_Z = 0.110;  // 110mm height (15mm below Bluefox NX1 lens)
+export const D500_MOUNT_Z = 0.142;    // 142mm top turret height for D500 360° LiDAR
+
+function seededRandom(seed) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s * 1664525 + 1013904223) >>> 0;
+    return s / 4294967296;
+  };
+}
+
+function gaussianNoise(rng) {
+  const u1 = Math.max(1e-7, rng());
+  const u2 = rng();
+  return Math.sqrt(-2.0 * Math.log(u1)) * Math.cos(2.0 * Math.PI * u2);
+}
+
+// Fast deterministic 3D value noise for procedural photogrammetry displacement & textures
+function hash3(x, y, z) {
+  let h = (x * 374761393 + y * 668265263 + z * 2147483647) | 0;
+  h = (h ^ (h >> 13)) * 1274126177;
+  return ((h ^ (h >> 16)) >>> 0) / 4294967296;
+}
+
+function smoothstep(t) {
+  return t * t * (3 - 2 * t);
+}
+
+function lerp(a, b, t) {
+  return a + (b - a) * t;
+}
+
+function noise3D(x, y, z) {
+  const ix = Math.floor(x);
+  const iy = Math.floor(y);
+  const iz = Math.floor(z);
+  const fx = smoothstep(x - ix);
+  const fy = smoothstep(y - iy);
+  const fz = smoothstep(z - iz);
+
+  const n000 = hash3(ix, iy, iz);
+  const n100 = hash3(ix + 1, iy, iz);
+  const n010 = hash3(ix, iy + 1, iz);
+  const n110 = hash3(ix + 1, iy + 1, iz);
+  const n001 = hash3(ix, iy, iz + 1);
+  const n101 = hash3(ix + 1, iy, iz + 1);
+  const n011 = hash3(ix, iy + 1, iz + 1);
+  const n111 = hash3(ix + 1, iy + 1, iz + 1);
+
+  const nx00 = lerp(n000, n100, fx);
+  const nx10 = lerp(n010, n110, fx);
+  const nx01 = lerp(n001, n101, fx);
+  const nx11 = lerp(n011, n111, fx);
+  const nxy0 = lerp(nx00, nx10, fy);
+  const nxy1 = lerp(nx01, nx11, fy);
+  return lerp(nxy0, nxy1, fz);
+}
+
+function fbm3(x, y, z, octaves = 4) {
+  let val = 0;
+  let amp = 0.5;
+  let freq = 1.0;
+  for (let i = 0; i < octaves; i++) {
+    val += amp * noise3D(x * freq, y * freq, z * freq);
+    freq *= 2.03;
+    amp *= 0.5;
+  }
+  return val;
+}
+
+// --- Matrix Math (Column-Major Float32Array(16) for WebGL) ---
+function mat4Identity() {
+  const m = new Float32Array(16);
+  m[0] = 1; m[5] = 1; m[10] = 1; m[15] = 1;
+  return m;
+}
+
+function mat4Multiply(a, b) {
+  const out = new Float32Array(16);
+  for (let c = 0; c < 4; c++) {
+    for (let r = 0; r < 4; r++) {
+      out[c * 4 + r] =
+        a[0 * 4 + r] * b[c * 4 + 0] +
+        a[1 * 4 + r] * b[c * 4 + 1] +
+        a[2 * 4 + r] * b[c * 4 + 2] +
+        a[3 * 4 + r] * b[c * 4 + 3];
+    }
+  }
+  return out;
+}
+
+function mat4Perspective(fovYRad, aspect, near, far) {
+  const f = 1.0 / Math.tan(fovYRad * 0.5);
+  const nf = 1.0 / (near - far);
+  const out = new Float32Array(16);
+  out[0] = f / aspect;
+  out[5] = f;
+  out[10] = (far + near) * nf;
+  out[11] = -1;
+  out[14] = 2 * far * near * nf;
+  return out;
+}
+
+function mat4Ortho(left, right, bottom, top, near, far) {
+  const lr = 1 / (left - right);
+  const bt = 1 / (bottom - top);
+  const nf = 1 / (near - far);
+  const out = new Float32Array(16);
+  out[0] = -2 * lr;
+  out[5] = -2 * bt;
+  out[10] = 2 * nf;
+  out[12] = (left + right) * lr;
+  out[13] = (top + bottom) * bt;
+  out[14] = (far + near) * nf;
+  out[15] = 1;
+  return out;
+}
+
+function mat4LookAt(eye, center, up) {
+  let zx = eye[0] - center[0];
+  let zy = eye[1] - center[1];
+  let zz = eye[2] - center[2];
+  let len = Math.hypot(zx, zy, zz) || 1;
+  zx /= len; zy /= len; zz /= len;
+
+  let xx = up[1] * zz - up[2] * zy;
+  let xy = up[2] * zx - up[0] * zz;
+  let xz = up[0] * zy - up[1] * zx;
+  len = Math.hypot(xx, xy, xz) || 1;
+  xx /= len; xy /= len; xz /= len;
+
+  const yx = zy * xz - zz * xy;
+  const yy = zz * xx - zx * xz;
+  const yz = zx * xy - zy * xx;
+
+  const out = new Float32Array(16);
+  out[0] = xx; out[1] = yx; out[2] = zx; out[3] = 0;
+  out[4] = xy; out[5] = yy; out[6] = zy; out[7] = 0;
+  out[8] = xz; out[9] = yz; out[10] = zz; out[11] = 0;
+  out[12] = -(xx * eye[0] + xy * eye[1] + xz * eye[2]);
+  out[13] = -(yx * eye[0] + yy * eye[1] + yz * eye[2]);
+  out[14] = -(zx * eye[0] + zy * eye[1] + zz * eye[2]);
+  out[15] = 1;
+  return out;
+}
+
+function mat4FromTRS(tx, ty, tz, yaw, pitch, roll, sx = 1, sy = 1, sz = 1) {
+  // Z-up ENU world: yaw around Z, pitch around local Y, roll around local X
+  const cz = Math.cos(yaw), sz_ = Math.sin(yaw);
+  const cy = Math.cos(pitch), sy_ = Math.sin(pitch);
+  const cx = Math.cos(roll), sx_ = Math.sin(roll);
+
+  const r00 = cz * cy;
+  const r10 = sz_ * cy;
+  const r20 = -sy_;
+
+  const r01 = cz * sy_ * sx_ - sz_ * cx;
+  const r11 = sz_ * sy_ * sx_ + cz * cx;
+  const r21 = cy * sx_;
+
+  const r02 = cz * sy_ * cx + sz_ * sx_;
+  const r12 = sz_ * sy_ * cx - cz * sx_;
+  const r22 = cy * cx;
+
+  const out = new Float32Array(16);
+  out[0] = r00 * sx; out[1] = r10 * sx; out[2] = r20 * sx; out[3] = 0;
+  out[4] = r01 * sy; out[5] = r11 * sy; out[6] = r21 * sy; out[7] = 0;
+  out[8] = r02 * sz; out[9] = r12 * sz; out[10] = r22 * sz; out[11] = 0;
+  out[12] = tx;      out[13] = ty;      out[14] = tz;      out[15] = 1;
+  return out;
+}
+
+// --- Geometry Builders (Interleaved: pos(3), normal(3), uv(2), color(3) = 11 floats/vertex) ---
+class MeshBuilder {
+  constructor() {
+    this.verts = [];
+    this.indices = [];
+  }
+
+  addVertex(x, y, z, nx, ny, nz, u, v, r = 1, g = 1, b = 1) {
+    const idx = this.verts.length / 11;
+    this.verts.push(x, y, z, nx, ny, nz, u, v, r, g, b);
+    return idx;
+  }
+
+  addQuad(p0, p1, p2, p3, uvScaleU = 1, uvScaleV = 1, color = [1, 1, 1]) {
+    const ux = p1[0] - p0[0], uy = p1[1] - p0[1], uz = p1[2] - p0[2];
+    const vx = p3[0] - p0[0], vy = p3[1] - p0[1], vz = p3[2] - p0[2];
+    let nx = uy * vz - uz * vy;
+    let ny = uz * vx - ux * vz;
+    let nz = ux * vy - uy * vx;
+    const len = Math.hypot(nx, ny, nz) || 1;
+    nx /= len; ny /= len; nz /= len;
+
+    const [r, g, b] = color;
+    const i0 = this.addVertex(p0[0], p0[1], p0[2], nx, ny, nz, 0, 0, r, g, b);
+    const i1 = this.addVertex(p1[0], p1[1], p1[2], nx, ny, nz, uvScaleU, 0, r, g, b);
+    const i2 = this.addVertex(p2[0], p2[1], p2[2], nx, ny, nz, uvScaleU, uvScaleV, r, g, b);
+    const i3 = this.addVertex(p3[0], p3[1], p3[2], nx, ny, nz, 0, uvScaleV, r, g, b);
+    this.indices.push(i0, i1, i2, i0, i2, i3);
+  }
+
+  addBox(x0, x1, y0, y1, z0, z1, color = [1, 1, 1], uvTile = 1) {
+    // Top (+Z)
+    this.addQuad([x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1], uvTile, uvTile, color);
+    // Bottom (-Z)
+    this.addQuad([x0, y1, z0], [x1, y1, z0], [x1, y0, z0], [x0, y0, z0], uvTile, uvTile, color);
+    // Front (+X)
+    this.addQuad([x1, y0, z0], [x1, y1, z0], [x1, y1, z1], [x1, y0, z1], uvTile, uvTile, color);
+    // Back (-X)
+    this.addQuad([x0, y1, z0], [x0, y0, z0], [x0, y0, z1], [x0, y1, z1], uvTile, uvTile, color);
+    // Right (-Y)
+    this.addQuad([x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1], uvTile, uvTile, color);
+    // Left (+Y)
+    this.addQuad([x1, y1, z0], [x0, y1, z0], [x0, y1, z1], [x1, y1, z1], uvTile, uvTile, color);
+  }
+
+  /**
+   * Builds a high-detail photogrammetry-style sculpted rock boulder mesh (~860 triangles)
+   * with sedimentary ledges, fractal crevices, and vertex ambient occlusion.
+   */
+  addPhotogrammetryRock(cx, cy, radius, height, seed, baseTint = [1, 1, 1]) {
+    const rings = 14;
+    const sectors = 28;
+    const grid = [];
+
+    const sxOff = (seed * 13.37) % 100;
+    const syOff = (seed * 29.71) % 100;
+
+    for (let r = 0; r <= rings; r++) {
+      const v = r / rings; // 0 (bottom skirt) .. 1 (summit center)
+      const elevAngle = v * Math.PI * 0.5;
+      const ringRadiusNorm = Math.cos(elevAngle);
+      const baseZ = Math.sin(elevAngle) * height;
+      const row = [];
+
+      for (let s = 0; s <= sectors; s++) {
+        const u = s / sectors;
+        const az = u * Math.PI * 2;
+        const dirX = Math.cos(az) * ringRadiusNorm;
+        const dirY = Math.sin(az) * ringRadiusNorm;
+
+        // Multi-scale ridged noise + terrace stratification for realistic rock scan geometry
+        const n1 = fbm3(dirX * 2.2 + sxOff, dirY * 2.2 + syOff, v * 2.5, 4);
+        const ridge = 1.0 - Math.abs(2.0 * n1 - 1.0);
+        const strata = Math.sin(v * 16.0 + n1 * 4.0) * 0.04;
+        const radialScale = 0.74 + 0.36 * n1 + 0.14 * ridge + strata;
+
+        const px = cx + dirX * radius * radialScale;
+        const py = cy + dirY * radius * radialScale;
+        const pz = v === 0 ? 0 : Math.max(0.0, baseZ * (0.82 + 0.28 * ridge) + strata * height * 0.5);
+
+        // Ambient occlusion darkening near base & deep crevices
+        const ao = clamp(0.48 + 0.52 * (v * 0.55 + ridge * 0.45), 0.38, 1.08);
+        row.push({
+          pos: [px, py, pz],
+          uv: [u * 2.5, v * 2.0],
+          color: [baseTint[0] * ao, baseTint[1] * ao, baseTint[2] * ao],
+          norm: [0, 0, 1],
+        });
+      }
+      grid.push(row);
+    }
+
+    // Compute smooth + faceted vertex normals from finite differences
+    for (let r = 0; r <= rings; r++) {
+      for (let s = 0; s <= sectors; s++) {
+        const pL = grid[r][(s - 1 + sectors) % sectors].pos;
+        const pR = grid[r][(s + 1) % sectors].pos;
+        const pD = grid[Math.max(0, r - 1)][s].pos;
+        const pU = grid[Math.min(rings, r + 1)][s].pos;
+
+        const tx = pR[0] - pL[0], ty = pR[1] - pL[1], tz = pR[2] - pL[2];
+        const bx = pU[0] - pD[0], by = pU[1] - pD[1], bz = pU[2] - pD[2];
+        let nx = ty * bz - tz * by;
+        let ny = tz * bx - tx * bz;
+        let nz = tx * by - ty * bx;
+        const len = Math.hypot(nx, ny, nz) || 1;
+        grid[r][s].norm = [nx / len, ny / len, nz / len];
+      }
+    }
+
+    const idxGrid = [];
+    for (let r = 0; r <= rings; r++) {
+      const rowIdx = [];
+      for (let s = 0; s <= sectors; s++) {
+        const g = grid[r][s];
+        rowIdx.push(
+          this.addVertex(
+            g.pos[0], g.pos[1], g.pos[2],
+            g.norm[0], g.norm[1], g.norm[2],
+            g.uv[0], g.uv[1],
+            g.color[0], g.color[1], g.color[2]
+          )
+        );
+      }
+      idxGrid.push(rowIdx);
+    }
+
+    for (let r = 0; r < rings; r++) {
+      for (let s = 0; s < sectors; s++) {
+        const i00 = idxGrid[r][s];
+        const i10 = idxGrid[r][s + 1];
+        const i11 = idxGrid[r + 1][s + 1];
+        const i01 = idxGrid[r + 1][s];
+        this.indices.push(i00, i10, i11, i00, i11, i01);
+      }
+    }
+  }
+}
+
+// --- Procedural High-Resolution PBR Texture Generators ---
+function generateHardwoodAndRugTexture(size = 512) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const v = y / size;
+      // 8 planks across texture, staggered joints
+      const plankIdx = Math.floor(v * 8);
+      const plankLocalV = (v * 8) - plankIdx;
+      const jointShift = (plankIdx * 0.37) % 1.0;
+      const plankU = (u + jointShift) % 1.0;
+
+      // Seam darkening between oak planks
+      const seamV = plankLocalV < 0.035 || plankLocalV > 0.965;
+      const seamU = plankU < 0.012 || plankU > 0.988;
+
+      // Wood grain fiber noise
+      const grain = fbm3(u * 6.0 + plankIdx * 3.1, v * 48.0, plankIdx * 1.7, 4);
+      const ring = Math.sin((u * 14.0 + grain * 3.5) * Math.PI);
+      const plankTone = 0.86 + 0.14 * hash3(plankIdx, 11, 3);
+
+      let r = (148 + grain * 38 + ring * 11) * plankTone;
+      let g = (104 + grain * 28 + ring * 8) * plankTone;
+      let b = (68 + grain * 18 + ring * 5) * plankTone;
+
+      if (seamV || seamU) {
+        r *= 0.35;
+        g *= 0.35;
+        b *= 0.35;
+      }
+
+      const idx = (y * size + x) * 4;
+      data[idx] = clamp(Math.round(r), 0, 255);
+      data[idx + 1] = clamp(Math.round(g), 0, 255);
+      data[idx + 2] = clamp(Math.round(b), 0, 255);
+      data[idx + 3] = 255;
+    }
+  }
+  return { data, size };
+}
+
+function generateDesertSlickrockTexture(size = 512) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const v = y / size;
+      const n = fbm3(u * 12, v * 12, 1.5, 5);
+      const strata = Math.sin((u * 8 + v * 4 + n * 2.5) * Math.PI * 2) * 0.5 + 0.5;
+      const grit = hash3(x, y, 9) * 16 - 8;
+
+      const r = 166 + n * 42 - strata * 24 + grit;
+      const g = 102 + n * 28 - strata * 16 + grit * 0.8;
+      const b = 72 + n * 20 - strata * 10 + grit * 0.6;
+
+      const idx = (y * size + x) * 4;
+      data[idx] = clamp(Math.round(r), 0, 255);
+      data[idx + 1] = clamp(Math.round(g), 0, 255);
+      data[idx + 2] = clamp(Math.round(b), 0, 255);
+      data[idx + 3] = 255;
+    }
+  }
+  return { data, size };
+}
+
+function generatePhotogrammetryRockTexture(size = 512) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const v = y / size;
+      const n1 = fbm3(u * 14, v * 14, 4.2, 5);
+      const n2 = fbm3(u * 36, v * 36, 9.1, 3);
+      const crack = Math.pow(Math.abs(n1 - 0.5) * 2.0, 0.35);
+      const speck = (hash3(x, y, 42) - 0.5) * 22;
+
+      // Subtle lichen / mineral variation
+      const mossMask = clamp((n1 - 0.64) * 4.5, 0, 1);
+
+      let r = (128 * crack + 35 * n2 + speck) * (1 - mossMask * 0.25) + mossMask * 88;
+      let g = (118 * crack + 32 * n2 + speck) * (1 - mossMask * 0.15) + mossMask * 108;
+      let b = (106 * crack + 28 * n2 + speck) * (1 - mossMask * 0.35) + mossMask * 68;
+
+      const idx = (y * size + x) * 4;
+      data[idx] = clamp(Math.round(r), 0, 255);
+      data[idx + 1] = clamp(Math.round(g), 0, 255);
+      data[idx + 2] = clamp(Math.round(b), 0, 255);
+      data[idx + 3] = 255;
+    }
+  }
+  return { data, size };
+}
+
+function generateWovenRugTexture(size = 512) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const v = y / size;
+      const weave = ((x % 3 === 0) ^ (y % 3 === 0)) ? 8 : -6;
+      const borderDist = Math.min(u, 1 - u, v, 1 - v);
+
+      // Geometric medallion & border pattern (great natural fiducials for KLT VSLAM!)
+      const dx = u - 0.5;
+      const dy = v - 0.5;
+      const diamond = Math.abs(dx) + Math.abs(dy);
+      const gridPattern = ((Math.floor(u * 16) + Math.floor(v * 16)) % 2 === 0);
+
+      let r = 56, g = 74, b = 94; // Deep slate-indigo weave
+      if (borderDist < 0.045 || (borderDist > 0.065 && borderDist < 0.085)) {
+        r = 178; g = 148; b = 108; // Warm cream-gold border
+      } else if (Math.abs(diamond - 0.28) < 0.022 || Math.abs(diamond - 0.14) < 0.018) {
+        r = 164; g = 76; b = 62;   // Terracotta geometric diamond
+      } else if (gridPattern) {
+        r += 14; g += 16; b += 18;
+      }
+
+      const idx = (y * size + x) * 4;
+      data[idx] = clamp(r + weave, 0, 255);
+      data[idx + 1] = clamp(g + weave, 0, 255);
+      data[idx + 2] = clamp(b + weave, 0, 255);
+      data[idx + 3] = 255;
+    }
+  }
+  return { data, size };
+}
+
+function generateWallAndDecorTexture(size = 256) {
+  const data = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const u = x / size;
+      const v = y / size;
+      const stucco = (hash3(x, y, 7) - 0.5) * 10 + fbm3(u * 18, v * 18, 2.0, 3) * 14;
+      let r = 212 + stucco;
+      let g = 208 + stucco;
+      let b = 198 + stucco;
+
+      // Baseboard trim at bottom 12% of wall
+      if (v < 0.12) {
+        r = 235; g = 232; b = 225;
+        if (Math.abs(v - 0.115) < 0.008) {
+          r = 160; g = 155; b = 148;
+        }
+      }
+      const idx = (y * size + x) * 4;
+      data[idx] = clamp(Math.round(r), 0, 255);
+      data[idx + 1] = clamp(Math.round(g), 0, 255);
+      data[idx + 2] = clamp(Math.round(b), 0, 255);
+      data[idx + 3] = 255;
+    }
+  }
+  return { data, size };
+}
+
+// --- WebGL2 Shaders ---
+const SHADOW_VS = `#version 300 es
+layout(location = 0) in vec3 aPos;
+uniform mat4 uLightMVP;
+void main() {
+  gl_Position = uLightMVP * vec4(aPos, 1.0);
+}
+`;
+
+const SHADOW_FS = `#version 300 es
+precision highp float;
+void main() {}
+`;
+
+const MAIN_VS = `#version 300 es
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUV;
+layout(location = 3) in vec3 aColor;
+
+uniform mat4 uModel;
+uniform mat4 uVP;
+uniform mat4 uLightVP;
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUV;
+out vec3 vColor;
+out vec4 vLightSpacePos;
+
+void main() {
+  vec4 worldPos = uModel * vec4(aPos, 1.0);
+  vWorldPos = worldPos.xyz;
+  vNormal = normalize(mat3(uModel) * aNormal);
+  vUV = aUV;
+  vColor = aColor;
+  vLightSpacePos = uLightVP * worldPos;
+  gl_Position = uVP * worldPos;
+}
+`;
+
+const MAIN_FS = `#version 300 es
+precision highp float;
+
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUV;
+in vec3 vColor;
+in vec4 vLightSpacePos;
+
+uniform sampler2D uAlbedoMap;
+uniform sampler2D uShadowMap;
+uniform int uUseTexture;
+uniform float uRoughness;
+uniform vec3 uCameraPos;
+uniform vec3 uLightDir;
+uniform vec3 uSkyColor;
+uniform vec3 uGroundBounce;
+
+out vec4 fragColor;
+
+float computeShadow(vec4 lightSpacePos, vec3 N, vec3 L) {
+  vec3 proj = lightSpacePos.xyz / lightSpacePos.w;
+  proj = proj * 0.5 + 0.5;
+  if (proj.z > 0.999 || proj.x < 0.0 || proj.x > 1.0 || proj.y < 0.0 || proj.y > 1.0) {
+    return 1.0;
+  }
+  float bias = max(0.0035 * (1.0 - dot(N, L)), 0.0012);
+  float shadow = 0.0;
+  vec2 texelSize = vec2(1.0 / 1024.0);
+  for (int x = -1; x <= 1; x++) {
+    for (int y = -1; y <= 1; y++) {
+      float pcfDepth = texture(uShadowMap, proj.xy + vec2(x, y) * texelSize).r;
+      shadow += (proj.z - bias > pcfDepth) ? 0.32 : 1.0;
+    }
+  }
+  return shadow / 9.0;
+}
+
+vec3 acesToneMap(vec3 x) {
+  const float a = 2.51;
+  const float b = 0.03;
+  const float c = 2.43;
+  const float d = 0.59;
+  const float e = 0.14;
+  return clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+void main() {
+  vec3 baseAlbedo = vColor;
+  if (uUseTexture == 1) {
+    vec3 texCol = texture(uAlbedoMap, vUV).rgb;
+    // sRGB to linear approx
+    baseAlbedo *= pow(texCol, vec3(2.1));
+  } else {
+    baseAlbedo = pow(baseAlbedo, vec3(2.1));
+  }
+
+  // Derive micro-surface normal detail from UV derivatives of texture luminance
+  vec3 N = normalize(vNormal);
+  if (uUseTexture == 1) {
+    float lum = dot(texture(uAlbedoMap, vUV).rgb, vec3(0.333));
+    float dlu = dFdx(lum);
+    float dlv = dFdy(lum);
+    N = normalize(N + vec3(-dlu * 1.6, -dlv * 1.6, 0.0));
+  }
+
+  vec3 L = normalize(uLightDir);
+  vec3 V = normalize(uCameraPos - vWorldPos);
+  vec3 H = normalize(L + V);
+
+  float NdotL = max(dot(N, L), 0.0);
+  float shadow = computeShadow(vLightSpacePos, N, L);
+
+  // Hemisphere sky/ground ambient + warm indoor window fill light
+  float hemi = N.z * 0.5 + 0.5;
+  vec3 ambient = mix(uGroundBounce, uSkyColor, hemi) * 0.52;
+
+  // Secondary warm indoor lamp fill from opposite corner
+  vec3 L2 = normalize(vec3(-0.6, -0.5, 0.7));
+  float fillDiff = max(dot(N, L2), 0.0) * 0.24;
+
+  // Blinn-Phong / GGX-like specular reflection
+  float shininess = mix(96.0, 10.0, uRoughness);
+  float specStrength = mix(0.45, 0.04, uRoughness);
+  float spec = pow(max(dot(N, H), 0.0), shininess) * specStrength * shadow;
+
+  vec3 sunColor = vec3(1.38, 1.28, 1.14);
+  vec3 radiance = baseAlbedo * (ambient + sunColor * NdotL * shadow + vec3(0.95, 0.85, 0.72) * fillDiff) + vec3(spec);
+
+  // Subtle atmospheric room depth cue
+  float dist = length(uCameraPos - vWorldPos);
+  float fog = clamp(exp(-dist * 0.065), 0.0, 1.0);
+  radiance = mix(vec3(0.08, 0.10, 0.14), radiance, fog);
+
+  vec3 mapped = pow(acesToneMap(radiance), vec3(1.0 / 2.2));
+  fragColor = vec4(mapped, 1.0);
+}
+`;
+
+export class SyntheticSCX30World {
+  constructor() {
+    this.rng = seededRandom(42069);
+    this.time = 0;
+    this.preset = 'living_room'; // 'living_room' | 'red_rock' | 'custom_glb'
+    this.customGlbName = null;
+
+    // Ground-truth obstacles (impassable photogrammetry rock boulders + low rocks)
+    this.obstacles = [
+      { id: 'rock-1', x: -0.42, y: -0.22, radius: 0.22, height: 0.085, color: [0.95, 0.92, 0.88], seed: 101 }, // Low 8.5cm rock (below 14.2cm D500 turret!)
+      { id: 'rock-2', x: 0.45, y: 0.18, radius: 0.25, height: 0.28, color: [0.88, 0.86, 0.84], seed: 202 },
+      { id: 'rock-3', x: -0.15, y: 0.88, radius: 0.24, height: 0.25, color: [0.96, 0.90, 0.82], seed: 303 },
+      { id: 'rock-4', x: 1.05, y: -0.58, radius: 0.23, height: 0.11, color: [0.84, 0.84, 0.86], seed: 404 }, // Mid 11cm rock
+      { id: 'rock-5', x: -1.08, y: 0.55, radius: 0.22, height: 0.22, color: [0.92, 0.87, 0.80], seed: 505 },
+      { id: 'rock-6', x: 1.12, y: 0.92, radius: 0.24, height: 0.30, color: [0.90, 0.88, 0.84], seed: 606 },
+      { id: 'rock-7', x: 0.18, y: -1.12, radius: 0.21, height: 0.075, color: [0.94, 0.89, 0.82], seed: 707 }, // Low 7.5cm rock
+      { id: 'rock-8', x: -1.35, y: -0.12, radius: 0.19, height: 0.20, color: [0.86, 0.83, 0.79], seed: 808 },
+      // Connected North Annex Room boulders (beyond y = +2.0m doorway)
+      { id: 'rock-9', x: -0.25, y: 3.15, radius: 0.23, height: 0.26, color: [0.92, 0.88, 0.82], seed: 909 },
+      { id: 'rock-10', x: 0.88, y: 3.55, radius: 0.25, height: 0.28, color: [0.87, 0.85, 0.81], seed: 1010 },
+    ];
+
+    this.terrainBumps = [
+      { x: -0.65, y: -0.68, radius: 0.28, height: 0.025 },
+      { x: 0.12, y: 0.42, radius: 0.30, height: 0.028 },
+      { x: 0.72, y: -0.15, radius: 0.26, height: 0.024 },
+      { x: -0.55, y: 1.18, radius: 0.30, height: 0.026 },
+    ];
+
+    this._initWebGL2();
+    this.reset();
+  }
+
+  setEnvironmentPreset(presetName) {
+    this.preset = presetName;
+  }
+
+  _initWebGL2() {
+    this.glCanvas = document.createElement('canvas');
+    this.glCanvas.width = 640;
+    this.glCanvas.height = 400;
+    const gl = this.glCanvas.getContext('webgl2', { antialias: true, preserveDrawingBuffer: true });
+    this.gl = gl;
+    if (!gl) return;
+
+    gl.enable(gl.DEPTH_TEST);
+    gl.enable(gl.CULL_FACE);
+    gl.cullFace(gl.BACK);
+
+    this.shadowProg = this._createProgram(gl, SHADOW_VS, SHADOW_FS);
+    this.mainProg = this._createProgram(gl, MAIN_VS, MAIN_FS);
+
+    // Shadow Map FBO (1024x1024 depth texture)
+    this.shadowSize = 1024;
+    this.shadowTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.DEPTH_COMPONENT24, this.shadowSize, this.shadowSize, 0, gl.DEPTH_COMPONENT, gl.UNSIGNED_INT, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+
+    this.shadowFbo = gl.createFramebuffer();
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, this.shadowTex, 0);
+    gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+    // Procedural PBR Textures
+    this.texWood = this._uploadTexture(gl, generateHardwoodAndRugTexture(512));
+    this.texRug = this._uploadTexture(gl, generateWovenRugTexture(512));
+    this.texRock = this._uploadTexture(gl, generatePhotogrammetryRockTexture(512));
+    this.texWall = this._uploadTexture(gl, generateWallAndDecorTexture(256));
+    this.texDesert = this._uploadTexture(gl, generateDesertSlickrockTexture(512));
+
+    // Build Static Scene Batches
+    this._buildSceneBatches(gl);
+    this.customGlbBatches = [];
+  }
+
+  _createProgram(gl, vsSrc, fsSrc) {
+    const compile = (type, src) => {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+        console.error('Shader error:', gl.getShaderInfoLog(s));
+      }
+      return s;
+    };
+    const p = gl.createProgram();
+    gl.attachShader(p, compile(gl.VERTEX_SHADER, vsSrc));
+    gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fsSrc));
+    gl.linkProgram(p);
+    return p;
+  }
+
+  _uploadTexture(gl, { data, size }) {
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, size, size, 0, gl.RGBA, gl.UNSIGNED_BYTE, data);
+    gl.generateMipmap(gl.TEXTURE_2D);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    return tex;
+  }
+
+  _uploadMeshBatch(gl, builder, { texture = null, roughness = 0.6, castShadow = true, cull = true } = {}) {
+    const vao = gl.createVertexArray();
+    gl.bindVertexArray(vao);
+
+    const vbo = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(builder.verts), gl.STATIC_DRAW);
+
+    const stride = 11 * 4;
+    gl.enableVertexAttribArray(0);
+    gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, 0);
+    gl.enableVertexAttribArray(1);
+    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 3 * 4);
+    gl.enableVertexAttribArray(2);
+    gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, 6 * 4);
+    gl.enableVertexAttribArray(3);
+    gl.vertexAttribPointer(3, 3, gl.FLOAT, false, stride, 8 * 4);
+
+    const ibo = gl.createBuffer();
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(builder.indices), gl.STATIC_DRAW);
+
+    gl.bindVertexArray(null);
+    return {
+      vao,
+      count: builder.indices.length,
+      texture,
+      roughness,
+      castShadow,
+      cull,
+      model: mat4Identity(),
+    };
+  }
+
+  _buildSceneBatches(gl) {
+    const S = ARENA_HALF_SIZE;
+
+    // 1. Hardwood Floor Batch (covers Main Room [-2..+2] AND North Annex Room [+2..+4.6m]!)
+    const floorB = new MeshBuilder();
+    const divX = 40;
+    const divY = 66;
+    const yMin = -S;
+    const yMax = ANNEX_NORTH_Y;
+    for (let ix = 0; ix < divX; ix++) {
+      for (let iy = 0; iy < divY; iy++) {
+        const x0 = -S + (ix / divX) * (2 * S);
+        const x1 = -S + ((ix + 1) / divX) * (2 * S);
+        const y0 = yMin + (iy / divY) * (yMax - yMin);
+        const y1 = yMin + ((iy + 1) / divY) * (yMax - yMin);
+
+        const z00 = this.getGroundElevation(x0, y0);
+        const z10 = this.getGroundElevation(x1, y0);
+        const z11 = this.getGroundElevation(x1, y1);
+        const z01 = this.getGroundElevation(x0, y1);
+
+        const u0 = (x0 + S) * 1.4, u1 = (x1 + S) * 1.4;
+        const v0 = (y0 + S) * 1.4, v1 = (y1 + S) * 1.4;
+
+        const i0 = floorB.addVertex(x0, y0, z00, 0, 0, 1, u0, v0, 1, 1, 1);
+        const i1 = floorB.addVertex(x1, y0, z10, 0, 0, 1, u1, v0, 1, 1, 1);
+        const i2 = floorB.addVertex(x1, y1, z11, 0, 0, 1, u1, v1, 1, 1, 1);
+        const i3 = floorB.addVertex(x0, y1, z01, 0, 0, 1, u0, v1, 1, 1, 1);
+        floorB.indices.push(i0, i1, i2, i0, i2, i3);
+      }
+    }
+    this.batchFloor = this._uploadMeshBatch(gl, floorB, {
+      texture: this.texWood,
+      roughness: 0.32, // Polished oak floor sheen
+      castShadow: false,
+    });
+
+    // 2. Woven Living-Room Area Rug (center of room, great visual texture for KLT)
+    const rugB = new MeshBuilder();
+    const rDiv = 24;
+    const rx0 = -1.15, rx1 = 1.15, ry0 = -0.95, ry1 = 0.95;
+    for (let ix = 0; ix < rDiv; ix++) {
+      for (let iy = 0; iy < rDiv; iy++) {
+        const u0 = ix / rDiv, u1 = (ix + 1) / rDiv;
+        const v0 = iy / rDiv, v1 = (iy + 1) / rDiv;
+        const x0 = lerp(rx0, rx1, u0), x1 = lerp(rx0, rx1, u1);
+        const y0 = lerp(ry0, ry1, v0), y1 = lerp(ry0, ry1, v1);
+        const zOff = 0.004;
+        const i0 = rugB.addVertex(x0, y0, this.getGroundElevation(x0, y0) + zOff, 0, 0, 1, u0, v0, 1, 1, 1);
+        const i1 = rugB.addVertex(x1, y0, this.getGroundElevation(x1, y0) + zOff, 0, 0, 1, u1, v0, 1, 1, 1);
+        const i2 = rugB.addVertex(x1, y1, this.getGroundElevation(x1, y1) + zOff, 0, 0, 1, u1, v1, 1, 1, 1);
+        const i3 = rugB.addVertex(x0, y1, this.getGroundElevation(x0, y1) + zOff, 0, 0, 1, u0, v1, 1, 1, 1);
+        rugB.indices.push(i0, i1, i2, i0, i2, i3);
+      }
+    }
+    this.batchRug = this._uploadMeshBatch(gl, rugB, {
+      texture: this.texRug,
+      roughness: 0.88,
+      castShadow: false,
+    });
+
+    // 3. Room Walls, Open North Doorway into Annex Room, Baseboards, Window, Door & Furniture
+    const roomB = new MeshBuilder();
+    const wallH = 1.35;
+    const NY = ANNEX_NORTH_Y;
+    // Partition Wall at y = +2.0m with an Open Doorway at x in [DOORWAY_X_MIN, DOORWAY_X_MAX]
+    roomB.addBox(-S, DOORWAY_X_MIN, S - 0.04, S + 0.04, 0, wallH, [0.94, 0.93, 0.89]);
+    roomB.addBox(DOORWAY_X_MAX, S, S - 0.04, S + 0.04, 0, wallH, [0.94, 0.93, 0.89]);
+    // Doorway header lintel & wooden doorframe jambs
+    roomB.addBox(DOORWAY_X_MIN, DOORWAY_X_MAX, S - 0.045, S + 0.045, 0.92, wallH, [0.94, 0.93, 0.89]);
+    roomB.addBox(DOORWAY_X_MIN - 0.03, DOORWAY_X_MIN + 0.02, S - 0.055, S + 0.055, 0, 0.94, [0.58, 0.39, 0.24]);
+    roomB.addBox(DOORWAY_X_MAX - 0.02, DOORWAY_X_MAX + 0.03, S - 0.055, S + 0.055, 0, 0.94, [0.58, 0.39, 0.24]);
+
+    // Far North Wall of Annex Room (+Y = ANNEX_NORTH_Y)
+    roomB.addQuad([-S, NY, 0], [S, NY, 0], [S, NY, wallH], [-S, NY, wallH], 4, 1, [0.95, 0.94, 0.90]);
+    // South Wall (-Y = -2.0)
+    roomB.addQuad([S, -S, 0], [-S, -S, 0], [-S, -S, wallH], [S, -S, wallH], 4, 1, [0.90, 0.89, 0.86]);
+    // East Wall (+X = +2.0, extending to ANNEX_NORTH_Y)
+    roomB.addQuad([S, NY, 0], [S, -S, 0], [S, -S, wallH], [S, NY, wallH], 6, 1, [0.92, 0.91, 0.88]);
+    // West Wall (-X = -2.0, extending to ANNEX_NORTH_Y)
+    roomB.addQuad([-S, -S, 0], [-S, NY, 0], [-S, NY, wallH], [-S, -S, wallH], 6, 1, [0.88, 0.87, 0.84]);
+
+    // White Wood Baseboards
+    const bbH = 0.09, bbT = 0.025;
+    roomB.addBox(-S, DOORWAY_X_MIN, S - bbT - 0.03, S + 0.05, 0, bbH, [0.96, 0.96, 0.95]);
+    roomB.addBox(DOORWAY_X_MAX, S, S - bbT - 0.03, S + 0.05, 0, bbH, [0.96, 0.96, 0.95]);
+    roomB.addBox(-S, S, NY - bbT, NY, 0, bbH, [0.96, 0.96, 0.95]);
+    roomB.addBox(-S, S, -S, -S + bbT, 0, bbH, [0.96, 0.96, 0.95]);
+    roomB.addBox(S - bbT, S, -S, NY, 0, bbH, [0.96, 0.96, 0.95]);
+    roomB.addBox(-S, -S + bbT, -S, NY, 0, bbH, [0.96, 0.96, 0.95]);
+
+    // Sunlit Window on Partition Wall right of doorway (+Y = 2.0, x in [-0.15, 1.35])
+    roomB.addBox(-0.15, 1.35, S - 0.055, S - 0.02, 0.38, 1.18, [0.88, 0.94, 1.0]);
+    roomB.addBox(-0.19, 1.39, S - 0.065, S - 0.03, 0.35, 0.39, [0.95, 0.95, 0.94]); // Window sill
+    roomB.addBox(0.58, 0.62, S - 0.06, S - 0.02, 0.38, 1.18, [0.92, 0.92, 0.90]); // Center mullion
+
+    // Wooden Interior Door on West Wall (-X)
+    roomB.addBox(-S + 0.01, -S + 0.04, 0.65, 1.45, 0.0, 1.22, [0.54, 0.36, 0.22]);
+    // Brass Door Handle
+    roomB.addBox(-S + 0.04, -S + 0.08, 0.72, 0.76, 0.56, 0.60, [0.88, 0.72, 0.32]);
+
+    // Living Room Sofa along East Wall (outside obstacle path, adds authentic room scale)
+    roomB.addBox(1.58, 1.96, -0.85, 0.65, 0.06, 0.34, [0.28, 0.34, 0.42]); // Seat cushion
+    roomB.addBox(1.82, 1.98, -0.85, 0.65, 0.34, 0.68, [0.25, 0.30, 0.38]); // Backrest
+    roomB.addBox(1.56, 1.98, -0.92, -0.80, 0.06, 0.46, [0.24, 0.29, 0.36]); // Right armrest
+    roomB.addBox(1.56, 1.98, 0.60, 0.72, 0.06, 0.46, [0.24, 0.29, 0.36]);   // Left armrest
+
+    // Hobby Cardboard Box & Stacked Books along South Wall
+    roomB.addBox(-0.85, -0.42, -1.94, -1.58, 0.0, 0.28, [0.74, 0.56, 0.38]); // Cardboard box
+    roomB.addBox(0.65, 1.02, -1.92, -1.64, 0.0, 0.07, [0.72, 0.18, 0.18]);   // Red book
+    roomB.addBox(0.68, 0.99, -1.90, -1.66, 0.07, 0.13, [0.16, 0.42, 0.64]);  // Blue book
+
+    this.batchRoom = this._uploadMeshBatch(gl, roomB, {
+      texture: this.texWall,
+      roughness: 0.75,
+      castShadow: true,
+      cull: false,
+    });
+
+    // 4. High-Detail Photogrammetry Rock Boulders Batch (~6,800 triangles total)
+    const rocksB = new MeshBuilder();
+    for (const obs of this.obstacles) {
+      rocksB.addPhotogrammetryRock(obs.x, obs.y, obs.radius, obs.height, obs.seed, obs.color);
+    }
+    this.batchRocks = this._uploadMeshBatch(gl, rocksB, {
+      texture: this.texRock,
+      roughness: 0.82,
+      castShadow: true,
+    });
+
+    // 5. Axial SCX30 Chassis + Mounted Bluefox NX1 + Tires Batches (for Chase View)
+    const carBodyB = new MeshBuilder();
+    // Chassis rails
+    carBodyB.addBox(-0.085, 0.085, -0.032, 0.032, 0.028, 0.055, [0.18, 0.22, 0.28]);
+    // GOUPRC Aluminum Transmission + 5000KV Motor
+    carBodyB.addBox(-0.025, 0.025, -0.022, 0.022, 0.055, 0.076, [0.75, 0.78, 0.82]);
+    // XIAO ESP32-C6 PCB (rear deck)
+    carBodyB.addBox(-0.068, -0.036, -0.016, 0.016, 0.056, 0.068, [0.08, 0.58, 0.52]);
+    // Chassis-mounted Bluefox NX1 Smartphone
+    carBodyB.addBox(-0.022, 0.054, -0.026, 0.026, 0.080, 0.114, [0.12, 0.16, 0.24]);
+    // Glowing cyan camera bezel on front of NX1
+    carBodyB.addBox(0.052, 0.057, -0.012, 0.012, 0.090, 0.108, [0.22, 0.74, 0.98]);
+    // D500 360° LiDAR Turret Puck mounted behind NX1
+    carBodyB.addBox(-0.028, 0.012, -0.020, 0.020, 0.114, 0.142, [0.09, 0.11, 0.15]);
+    carBodyB.addBox(-0.024, 0.008, -0.016, 0.016, 0.142, 0.148, [0.16, 0.65, 0.92]);
+    this.batchCarBody = this._uploadMeshBatch(gl, carBodyB, {
+      texture: null,
+      roughness: 0.35,
+      castShadow: true,
+    });
+
+    const wheelB = new MeshBuilder();
+    wheelB.addBox(-0.027, 0.027, -0.012, 0.012, -0.027, 0.027, [0.10, 0.12, 0.15]);
+    wheelB.addBox(-0.015, 0.015, -0.014, 0.014, -0.015, 0.015, [0.65, 0.68, 0.72]); // Rim hub
+    this.batchWheel = this._uploadMeshBatch(gl, wheelB, {
+      texture: null,
+      roughness: 0.85,
+      castShadow: true,
+    });
+  }
+
+  /**
+   * Parses a binary glTF 2.0 (.glb) file ArrayBuffer and uploads its triangle meshes
+   * into the WebGL2 scene (scaling automatically to fit the 4m x 4m room).
+   */
+  async loadCustomGlb(arrayBuffer, fileName = 'custom-room.glb') {
+    const gl = this.gl;
+    if (!gl) throw new Error('WebGL2 not available');
+
+    const view = new DataView(arrayBuffer);
+    const magic = view.getUint32(0, true);
+    if (magic !== 0x46546C67) { // 'glTF'
+      throw new Error('Invalid .glb header magic');
+    }
+
+    const totalLen = view.getUint32(8, true);
+    let offset = 12;
+    let jsonChunk = null;
+    let binChunk = null;
+
+    while (offset < totalLen) {
+      const chunkLen = view.getUint32(offset, true);
+      const chunkType = view.getUint32(offset + 4, true);
+      offset += 8;
+      if (chunkType === 0x4E4F534A) { // JSON
+        const txt = new TextDecoder().decode(new Uint8Array(arrayBuffer, offset, chunkLen));
+        jsonChunk = JSON.parse(txt);
+      } else if (chunkType === 0x004E4942) { // BIN
+        binChunk = new Uint8Array(arrayBuffer, offset, chunkLen);
+      }
+      offset += chunkLen;
+    }
+
+    if (!jsonChunk || !binChunk) {
+      throw new Error('Incomplete .glb chunks');
+    }
+
+    const getAccessorFloats = (accIdx) => {
+      const acc = jsonChunk.accessors[accIdx];
+      const bv = jsonChunk.bufferViews[acc.bufferView];
+      const byteOffset = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+      const numComponents = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[acc.type] || 3;
+      const count = acc.count * numComponents;
+      return new Float32Array(binChunk.buffer, binChunk.byteOffset + byteOffset, count);
+    };
+
+    const getIndices = (accIdx) => {
+      const acc = jsonChunk.accessors[accIdx];
+      const bv = jsonChunk.bufferViews[acc.bufferView];
+      const byteOffset = (bv.byteOffset || 0) + (acc.byteOffset || 0);
+      if (acc.componentType === 5123) { // UNSIGNED_SHORT
+        return new Uint16Array(binChunk.buffer, binChunk.byteOffset + byteOffset, acc.count);
+      }
+      if (acc.componentType === 5125) { // UNSIGNED_INT
+        return new Uint32Array(binChunk.buffer, binChunk.byteOffset + byteOffset, acc.count);
+      }
+      return new Uint8Array(binChunk.buffer, binChunk.byteOffset + byteOffset, acc.count);
+    };
+
+    const builder = new MeshBuilder();
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
+    const rawPrimitives = [];
+
+    for (const mesh of jsonChunk.meshes || []) {
+      for (const prim of mesh.primitives || []) {
+        if (prim.attributes?.POSITION === undefined) continue;
+        const pos = getAccessorFloats(prim.attributes.POSITION);
+        const norm = prim.attributes.NORMAL !== undefined ? getAccessorFloats(prim.attributes.NORMAL) : null;
+        const uv = prim.attributes.TEXCOORD_0 !== undefined ? getAccessorFloats(prim.attributes.TEXCOORD_0) : null;
+        const idx = prim.indices !== undefined ? getIndices(prim.indices) : null;
+
+        for (let i = 0; i < pos.length; i += 3) {
+          // glTF is Y-up (X, Y_up, Z); convert to Z-up (X, -Z, Y_up)
+          const gx = pos[i], gy = -pos[i + 2], gz = pos[i + 1];
+          if (gx < minX) minX = gx; if (gx > maxX) maxX = gx;
+          if (gy < minY) minY = gy; if (gy > maxY) maxY = gy;
+          if (gz < minZ) minZ = gz; if (gz > maxZ) maxZ = gz;
+        }
+        rawPrimitives.push({ pos, norm, uv, idx });
+      }
+    }
+
+    const span = Math.max(maxX - minX, maxY - minY, 0.001);
+    const scale = (ARENA_HALF_SIZE * 1.9) / span;
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+
+    for (const p of rawPrimitives) {
+      const baseV = builder.verts.length / 11;
+      const vCount = p.pos.length / 3;
+      for (let i = 0; i < vCount; i++) {
+        const wx = (p.pos[i * 3] - cx) * scale;
+        const wy = (-p.pos[i * 3 + 2] - cy) * scale;
+        const wz = (p.pos[i * 3 + 1] - minZ) * scale;
+        const nx = p.norm ? p.norm[i * 3] : 0;
+        const ny = p.norm ? -p.norm[i * 3 + 2] : 0;
+        const nz = p.norm ? p.norm[i * 3 + 1] : 1;
+        const u = p.uv ? p.uv[i * 2] : (wx + 2) * 0.5;
+        const v = p.uv ? p.uv[i * 2 + 1] : (wy + 2) * 0.5;
+        builder.addVertex(wx, wy, wz, nx, ny, nz, u, v, 0.92, 0.90, 0.88);
+      }
+      if (p.idx) {
+        for (let i = 0; i < p.idx.length; i++) {
+          builder.indices.push(baseV + p.idx[i]);
+        }
+      } else {
+        for (let i = 0; i < vCount; i++) {
+          builder.indices.push(baseV + i);
+        }
+      }
+    }
+
+    this.customGlbBatches = [
+      this._uploadMeshBatch(gl, builder, {
+        texture: this.texRock,
+        roughness: 0.7,
+        castShadow: true,
+        cull: false,
+      }),
+    ];
+    this.customGlbName = fileName;
+    this.preset = 'custom_glb';
+    return { triangles: Math.round(builder.indices.length / 3), fileName };
+  }
+
+  reset() {
+    this.time = 0;
+    this.vehicle = {
+      x: -1.18,
+      y: -1.05,
+      z: 0,
+      theta: 0.58,
+      v: 0,
+      omega: 0,
+      steerAngle: 0,
+      pitch: 0,
+      roll: 0,
+      wheelSpin: 0,
+      collision: false,
+    };
+
+    this.gtTrail = [{ x: this.vehicle.x, y: this.vehicle.y }];
+    this._trailAccum = 0;
+    this.gyroBiasZ = 0.0025;
+    this.accelBiasX = 0.02;
+
+    this.lastImu = {
+      t: 0,
+      gyro: { x: 0, y: 0, z: 0 },
+      accel: { x: 0, y: 0, z: 9.81 },
+    };
+  }
+
+  getGroundElevation(x, y) {
+    let z = 0;
+    for (const b of this.terrainBumps) {
+      const dx = x - b.x;
+      const dy = y - b.y;
+      const r2 = dx * dx + dy * dy;
+      const sig2 = b.radius * b.radius * 0.35;
+      z += b.height * Math.exp(-r2 / sig2);
+    }
+    return z;
+  }
+
+  step(escPwmUs, servoPwmUs, dt, { crawlMode = true } = {}) {
+    const dtClamped = clamp(dt, 0.001, 0.08);
+    this.time += dtClamped;
+
+    const vPrev = this.vehicle.v;
+    const pitchPrev = this.vehicle.pitch;
+    const rollPrev = this.vehicle.roll;
+
+    const throtNorm = clamp((escPwmUs - PWM_NEUTRAL_US) / 500, -1, 1);
+    const steerNorm = clamp((servoPwmUs - PWM_NEUTRAL_US) / 350, -1, 1);
+
+    const maxSpeed = crawlMode ? 0.52 : 1.05;
+    const targetSpeed = Math.abs(throtNorm) < 0.03 ? 0 : throtNorm * maxSpeed;
+
+    const accelTau = Math.abs(targetSpeed) < 0.01 ? 0.10 : 0.18;
+    const alphaV = 1 - Math.exp(-dtClamped / accelTau);
+    this.vehicle.v += (targetSpeed - this.vehicle.v) * alphaV;
+
+    const targetSteerRad = steerNorm * 0.56;
+    const alphaS = 1 - Math.exp(-dtClamped / 0.08);
+    this.vehicle.steerAngle += (targetSteerRad - this.vehicle.steerAngle) * alphaS;
+
+    const omega = -(this.vehicle.v / WHEELBASE) * Math.tan(this.vehicle.steerAngle);
+    this.vehicle.omega = omega;
+
+    const midTheta = this.vehicle.theta + 0.5 * omega * dtClamped;
+    let nextX = this.vehicle.x + this.vehicle.v * Math.cos(midTheta) * dtClamped;
+    let nextY = this.vehicle.y + this.vehicle.v * Math.sin(midTheta) * dtClamped;
+    let nextTheta = this.vehicle.theta + omega * dtClamped;
+
+    while (nextTheta > Math.PI) nextTheta -= Math.PI * 2;
+    while (nextTheta < -Math.PI) nextTheta += Math.PI * 2;
+
+    let collided = false;
+    const wallLimit = ARENA_HALF_SIZE - VEHICLE_RADIUS - 0.04;
+    const northLimit = ANNEX_NORTH_Y - VEHICLE_RADIUS - 0.04;
+    if (nextX < -wallLimit) { nextX = -wallLimit; collided = true; }
+    if (nextX > wallLimit)  { nextX = wallLimit;  collided = true; }
+    if (nextY < -wallLimit) { nextY = -wallLimit; collided = true; }
+    if (nextY > northLimit) { nextY = northLimit; collided = true; }
+
+    // Partition wall at y = +2.0m (open doorway at x in [DOORWAY_X_MIN, DOORWAY_X_MAX])
+    const inDoorway =
+      nextX > DOORWAY_X_MIN + VEHICLE_RADIUS &&
+      nextX < DOORWAY_X_MAX - VEHICLE_RADIUS;
+    const partHalfThick = 0.05 + VEHICLE_RADIUS;
+    if (!inDoorway && Math.abs(nextY - ARENA_HALF_SIZE) < partHalfThick) {
+      collided = true;
+      if (this.vehicle.y <= ARENA_HALF_SIZE) {
+        nextY = ARENA_HALF_SIZE - partHalfThick;
+      } else {
+        nextY = ARENA_HALF_SIZE + partHalfThick;
+      }
+    }
+
+    for (const obs of this.obstacles) {
+      const dx = nextX - obs.x;
+      const dy = nextY - obs.y;
+      const dist = Math.hypot(dx, dy);
+      const minDist = obs.radius + VEHICLE_RADIUS;
+      if (dist < minDist) {
+        collided = true;
+        const nx = dist > 1e-5 ? dx / dist : 1;
+        const ny = dist > 1e-5 ? dy / dist : 0;
+        nextX = obs.x + nx * minDist;
+        nextY = obs.y + ny * minDist;
+      }
+    }
+
+    if (collided) {
+      this.vehicle.v *= 0.2;
+    }
+
+    this.vehicle.x = nextX;
+    this.vehicle.y = nextY;
+    this.vehicle.theta = nextTheta;
+    this.vehicle.collision = collided;
+    this.vehicle.wheelSpin += (this.vehicle.v / 0.025) * dtClamped;
+
+    const cosT = Math.cos(nextTheta);
+    const sinT = Math.sin(nextTheta);
+    const zFront = this.getGroundElevation(nextX + cosT * 0.06, nextY + sinT * 0.06);
+    const zRear = this.getGroundElevation(nextX - cosT * 0.06, nextY - sinT * 0.06);
+    const zLeft = this.getGroundElevation(nextX - sinT * 0.045, nextY + cosT * 0.045);
+    const zRight = this.getGroundElevation(nextX + sinT * 0.045, nextY - cosT * 0.045);
+
+    this.vehicle.z = this.getGroundElevation(nextX, nextY);
+    const targetPitch = Math.atan2(zFront - zRear, 0.12) - (this.vehicle.v - vPrev) * 0.04;
+    const targetRoll = Math.atan2(zLeft - zRight, 0.09);
+    this.vehicle.pitch += (targetPitch - this.vehicle.pitch) * 0.35;
+    this.vehicle.roll += (targetRoll - this.vehicle.roll) * 0.35;
+
+    this._trailAccum += Math.abs(this.vehicle.v) * dtClamped;
+    if (this._trailAccum > 0.04) {
+      this._trailAccum = 0;
+      this.gtTrail.push({ x: nextX, y: nextY });
+      if (this.gtTrail.length > 600) this.gtTrail.shift();
+    }
+
+    const axTrue = (this.vehicle.v - vPrev) / dtClamped;
+    const ayTrue = this.vehicle.v * omega;
+    const azTrue = 9.81 * Math.cos(this.vehicle.pitch) * Math.cos(this.vehicle.roll);
+
+    this.gyroBiasZ = clamp(this.gyroBiasZ + gaussianNoise(this.rng) * 0.0002, -0.015, 0.015);
+    this.accelBiasX = clamp(this.accelBiasX + gaussianNoise(this.rng) * 0.001, -0.08, 0.08);
+
+    const gyroX = (this.vehicle.roll - rollPrev) / dtClamped + gaussianNoise(this.rng) * 0.012;
+    const gyroY = (this.vehicle.pitch - pitchPrev) / dtClamped + gaussianNoise(this.rng) * 0.012;
+    const gyroZ = omega + this.gyroBiasZ + gaussianNoise(this.rng) * 0.015;
+
+    // Simulate Bluefox NX1 3-axis Magnetometer / Geomagnetic Compass heading
+    // Includes realistic indoor magnetic disturbance (~1.3° RMS) + subtle GOUPRC motor current interference
+    const motorMagDisturbance = Math.abs(throtNorm) * 0.018 * Math.sin(this.time * 14.0);
+    let compassHeadingRad = nextTheta + motorMagDisturbance + gaussianNoise(this.rng) * 0.022;
+    while (compassHeadingRad > Math.PI) compassHeadingRad -= Math.PI * 2;
+    while (compassHeadingRad < -Math.PI) compassHeadingRad += Math.PI * 2;
+
+    this.lastImu = {
+      t: this.time,
+      gyro: { x: gyroX, y: gyroY, z: gyroZ },
+      accel: {
+        x: axTrue + 9.81 * Math.sin(this.vehicle.pitch) + this.accelBiasX + gaussianNoise(this.rng) * 0.06,
+        y: ayTrue - 9.81 * Math.sin(this.vehicle.roll) + gaussianNoise(this.rng) * 0.06,
+        z: azTrue + gaussianNoise(this.rng) * 0.08,
+      },
+      compassHeadingRad,
+      compassAccuracyDeg: 4.5 + Math.abs(throtNorm) * 3.5,
+    };
+
+    return {
+      vehicle: { ...this.vehicle },
+      imu: this.lastImu,
+    };
+  }
+
+  _getCarBatches() {
+    const v = this.vehicle;
+    this.batchCarBody.model = mat4FromTRS(v.x, v.y, v.z, v.theta, -v.pitch, v.roll);
+
+    const cosT = Math.cos(v.theta);
+    const sinT = Math.sin(v.theta);
+    const wheelSpecs = [
+      { lx: 0.058, ly: 0.044, yaw: v.theta - v.steerAngle },
+      { lx: 0.058, ly: -0.044, yaw: v.theta - v.steerAngle },
+      { lx: -0.058, ly: 0.044, yaw: v.theta },
+      { lx: -0.058, ly: -0.044, yaw: v.theta },
+    ];
+
+    const wheelInstances = wheelSpecs.map((w) => {
+      const wx = v.x + w.lx * cosT - w.ly * sinT;
+      const wy = v.y + w.lx * sinT + w.ly * cosT;
+      const wz = v.z + 0.027;
+      return {
+        ...this.batchWheel,
+        model: mat4FromTRS(wx, wy, wz, w.yaw, v.wheelSpin, 0),
+      };
+    });
+
+    return [this.batchCarBody, ...wheelInstances];
+  }
+
+  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false } = {}) {
+    const gl = this.gl;
+    if (!gl) return;
+
+    // Convert horizontal FOV to vertical FOV
+    const fovHRad = (fovHDeg * Math.PI) / 180;
+    const fovYRad = 2 * Math.atan(Math.tan(fovHRad * 0.5) / aspect);
+
+    const proj = mat4Perspective(fovYRad, aspect, 0.04, 14.0);
+    const view = mat4LookAt(eye, target, up);
+    const vp = mat4Multiply(proj, view);
+
+    // Sun/Window directional light matrix for shadow map
+    const lightDir = [0.38, 0.62, 0.78];
+    const lightView = mat4LookAt([1.5, 2.4, 3.1], [0, 0, 0], [0, 0, 1]);
+    const lightProj = mat4Ortho(-2.6, 2.6, -2.6, 2.6, 0.5, 7.5);
+    const lightVP = mat4Multiply(lightProj, lightView);
+
+    // Assemble active batches
+    this.batchFloor.texture = this.preset === 'red_rock' ? this.texDesert : this.texWood;
+    this.batchFloor.roughness = this.preset === 'red_rock' ? 0.85 : 0.30;
+
+    let batches = [];
+    if (this.preset === 'custom_glb' && this.customGlbBatches.length > 0) {
+      batches = [this.batchFloor, ...this.customGlbBatches, this.batchRocks];
+    } else if (this.preset === 'red_rock') {
+      batches = [this.batchFloor, this.batchRocks];
+    } else {
+      batches = [this.batchFloor, this.batchRug, this.batchRoom, this.batchRocks];
+    }
+
+    if (drawCar) {
+      batches.push(...this._getCarBatches());
+    }
+
+    // --- PASS 1: 1024x1024 Shadow Map ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, this.shadowFbo);
+    gl.viewport(0, 0, this.shadowSize, this.shadowSize);
+    gl.clear(gl.DEPTH_BUFFER_BIT);
+    gl.useProgram(this.shadowProg);
+    const uLightMvpLoc = gl.getUniformLocation(this.shadowProg, 'uLightMVP');
+
+    for (const b of batches) {
+      if (!b.castShadow) continue;
+      const lightMvp = mat4Multiply(lightVP, b.model);
+      gl.uniformMatrix4fv(uLightMvpLoc, false, lightMvp);
+      gl.bindVertexArray(b.vao);
+      gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
+    }
+
+    // --- PASS 2: Main Camera Render ---
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
+    if (this.preset === 'red_rock') {
+      gl.clearColor(0.58, 0.72, 0.88, 1.0);
+    } else {
+      gl.clearColor(0.10, 0.13, 0.18, 1.0);
+    }
+    gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+
+    gl.useProgram(this.mainProg);
+    gl.uniformMatrix4fv(gl.getUniformLocation(this.mainProg, 'uVP'), false, vp);
+    gl.uniformMatrix4fv(gl.getUniformLocation(this.mainProg, 'uLightVP'), false, lightVP);
+    gl.uniform3fv(gl.getUniformLocation(this.mainProg, 'uCameraPos'), eye);
+    gl.uniform3fv(gl.getUniformLocation(this.mainProg, 'uLightDir'), lightDir);
+
+    if (this.preset === 'red_rock') {
+      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uSkyColor'), 0.78, 0.85, 0.96);
+      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uGroundBounce'), 0.55, 0.34, 0.22);
+    } else {
+      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uSkyColor'), 0.75, 0.82, 0.92);
+      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uGroundBounce'), 0.42, 0.32, 0.24);
+    }
+
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
+    gl.uniform1i(gl.getUniformLocation(this.mainProg, 'uShadowMap'), 1);
+
+    const uModelLoc = gl.getUniformLocation(this.mainProg, 'uModel');
+    const uUseTexLoc = gl.getUniformLocation(this.mainProg, 'uUseTexture');
+    const uRoughLoc = gl.getUniformLocation(this.mainProg, 'uRoughness');
+    const uAlbedoLoc = gl.getUniformLocation(this.mainProg, 'uAlbedoMap');
+
+    for (const b of batches) {
+      if (b.cull) gl.enable(gl.CULL_FACE);
+      else gl.disable(gl.CULL_FACE);
+
+      gl.uniformMatrix4fv(uModelLoc, false, b.model);
+      gl.uniform1f(uRoughLoc, b.roughness);
+      if (b.texture) {
+        gl.activeTexture(gl.TEXTURE0);
+        gl.bindTexture(gl.TEXTURE_2D, b.texture);
+        gl.uniform1i(uAlbedoLoc, 0);
+        gl.uniform1i(uUseTexLoc, 1);
+      } else {
+        gl.uniform1i(uUseTexLoc, 0);
+      }
+
+      gl.bindVertexArray(b.vao);
+      gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
+    }
+    gl.bindVertexArray(null);
+  }
+
+  /**
+   * Renders the first-person Bluefox NX1 camera view via WebGL2 PBR + Shadows.
+   */
+  renderOnboardCamera(ctx, w, h) {
+    const v = this.vehicle;
+    const camZ = CAM_HEIGHT + v.z;
+    const camX = v.x + Math.cos(v.theta) * 0.03;
+    const camY = v.y + Math.sin(v.theta) * 0.03;
+    const pitchDown = CAM_PITCH_DOWN - v.pitch;
+
+    const fwdX = Math.cos(v.theta) * Math.cos(pitchDown);
+    const fwdY = Math.sin(v.theta) * Math.cos(pitchDown);
+    const fwdZ = -Math.sin(pitchDown);
+
+    const rightX = Math.sin(v.theta);
+    const rightY = -Math.cos(v.theta);
+    const upX = -rightX * Math.sin(v.roll);
+    const upY = -rightY * Math.sin(v.roll);
+    const upZ = Math.cos(v.roll);
+
+    this._renderWebGLScene(
+      [camX, camY, camZ],
+      [camX + fwdX, camY + fwdY, camZ + fwdZ],
+      [upX, upY, upZ],
+      CAM_FOV_H_DEG,
+      w / h,
+      { drawCar: false }
+    );
+
+    ctx.drawImage(this.glCanvas, 0, 0, w, h);
+  }
+
+  /**
+   * Renders the 3rd-person Chase Camera showing the SCX30, Bluefox NX1, and room.
+   */
+  renderChaseCamera(ctx, w, h, vslamOverlay = null) {
+    const v = this.vehicle;
+    const chaseDist = 0.68;
+    const chaseHeight = 0.38 + v.z;
+    const camX = v.x - Math.cos(v.theta) * chaseDist;
+    const camY = v.y - Math.sin(v.theta) * chaseDist;
+    const pitchDown = 0.42;
+
+    const fwdX = Math.cos(v.theta) * Math.cos(pitchDown);
+    const fwdY = Math.sin(v.theta) * Math.cos(pitchDown);
+    const fwdZ = -Math.sin(pitchDown);
+
+    this._renderWebGLScene(
+      [camX, camY, chaseHeight],
+      [camX + fwdX, camY + fwdY, chaseHeight + fwdZ],
+      [0, 0, 1],
+      72,
+      w / h,
+      { drawCar: true }
+    );
+
+    ctx.drawImage(this.glCanvas, 0, 0, w, h);
+
+    // Project A* path & Goal indicator onto 3D Chase View
+    if (vslamOverlay && (vslamOverlay.plannedPath?.length > 1 || vslamOverlay.goal)) {
+      const cam = this._buildProjectionHelper(camX, camY, chaseHeight, v.theta, pitchDown, 0, w, h, 72);
+      ctx.save();
+      if (vslamOverlay.plannedPath && vslamOverlay.plannedPath.length > 1) {
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        let started = false;
+        for (const pt of vslamOverlay.plannedPath) {
+          const p = this._projectPoint(pt.x, pt.y, 0.015, cam);
+          if (!p) continue;
+          if (!started) { ctx.moveTo(p.u, p.v); started = true; }
+          else ctx.lineTo(p.u, p.v);
+        }
+        ctx.stroke();
+      }
+      if (vslamOverlay.goal) {
+        const gp = this._projectPoint(vslamOverlay.goal.x, vslamOverlay.goal.y, 0.02, cam);
+        const gpTop = this._projectPoint(vslamOverlay.goal.x, vslamOverlay.goal.y, 0.24, cam);
+        if (gp && gpTop) {
+          ctx.strokeStyle = '#22d3ee';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          ctx.moveTo(gp.u, gp.v);
+          ctx.lineTo(gpTop.u, gpTop.v);
+          ctx.stroke();
+          ctx.fillStyle = '#22d3ee';
+          ctx.beginPath();
+          ctx.arc(gpTop.u, gpTop.v, 5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+      ctx.restore();
+    }
+  }
+
+  _buildProjectionHelper(x, y, z, theta, pitchDown, roll, w, h, fovHDeg) {
+    const fovRad = (fovHDeg * Math.PI) / 180;
+    const fx = (w * 0.5) / Math.tan(fovRad * 0.5);
+    return {
+      x, y, z, w, h, fx, fy: fx, cx: w * 0.5, cy: h * 0.5,
+      cosT: Math.cos(theta), sinT: Math.sin(theta),
+      cosP: Math.cos(pitchDown), sinP: Math.sin(pitchDown),
+      cosR: Math.cos(roll), sinR: Math.sin(roll),
+    };
+  }
+
+  _projectPoint(wx, wy, wz, cam) {
+    const dx = wx - cam.x, dy = wy - cam.y, dz = wz - cam.z;
+    const fwd = dx * cam.cosT + dy * cam.sinT;
+    const left = -dx * cam.sinT + dy * cam.cosT;
+    const zc = fwd * cam.cosP - dz * cam.sinP;
+    if (zc <= 0.04) return null;
+    const xc = -left;
+    const yc = -fwd * cam.sinP - dz * cam.cosP;
+    return { u: cam.cx + cam.fx * (xc / zc), v: cam.cy + cam.fy * (yc / zc), z: zc };
+  }
+
+  /**
+   * Simulates an ST VL53L5CX 8x8 (64-zone) Multizone Time-of-Flight LiDAR sensor
+   * mounted 15mm below the Bluefox NX1 rear camera lens (45° x 45° square FOV).
+   */
+  sampleToFGrid8x8() {
+    const v = this.vehicle;
+    const tofZ = (CAM_HEIGHT - 0.015) + v.z; // 15mm below camera lens
+    const tofX = v.x + Math.cos(v.theta) * 0.03;
+    const tofY = v.y + Math.sin(v.theta) * 0.03;
+    const pitchDown = CAM_PITCH_DOWN - v.pitch;
+
+    const cosT = Math.cos(v.theta);
+    const sinT = Math.sin(v.theta);
+    const cosP = Math.cos(pitchDown);
+    const sinP = Math.sin(pitchDown);
+
+    const fovRad = (45 * Math.PI) / 180;
+    const maxRange = 2.40;
+    const zones = [];
+
+    for (let r = 0; r < 8; r++) {
+      const angY = ((r + 0.5) / 8 - 0.5) * fovRad; // +down in sensor frame
+      const ty = Math.tan(angY);
+      for (let c = 0; c < 8; c++) {
+        const angX = ((c + 0.5) / 8 - 0.5) * fovRad; // +right in sensor frame
+        const tx = Math.tan(angX);
+        const invLen = 1.0 / Math.hypot(tx, ty, 1.0);
+
+        // Sensor optical frame: xc (+right), yc (+down), zc (+forward)
+        const xc = tx * invLen;
+        const yc = ty * invLen;
+        const zc = invLen;
+
+        // Convert to vehicle frame (fwd, left, up) then world ray (dx, dy, dz)
+        const fwd = zc * cosP - yc * sinP;
+        const up = -zc * sinP - yc * cosP;
+        const left = -xc;
+
+        const rdx = fwd * cosT - left * sinT;
+        const rdy = fwd * sinT + left * cosT;
+        const rdz = up;
+
+        let bestT = maxRange;
+        let hitType = 'max';
+
+        // 1. Ground plane intersection (z = 0)
+        if (rdz < -0.01) {
+          const tG = tofZ / -rdz;
+          if (tG > 0.05 && tG < bestT) {
+            bestT = tG;
+            hitType = 'floor';
+          }
+        }
+
+        // 2. Room perimeter walls & partition wall at y = +2.0m (open doorway at [DOORWAY_X_MIN, DOORWAY_X_MAX])
+        const S = ARENA_HALF_SIZE;
+        const NY = ANNEX_NORTH_Y;
+        if (Math.abs(rdx) > 1e-4) {
+          const wallX = rdx > 0 ? S : -S;
+          const tW = (wallX - tofX) / rdx;
+          if (tW > 0.05 && tW < bestT) {
+            const hy = tofY + tW * rdy;
+            const hz = tofZ + tW * rdz;
+            if (hy >= -S - 0.02 && hy <= NY + 0.02 && hz >= -0.02 && hz <= 1.35) {
+              bestT = tW;
+              hitType = 'wall';
+            }
+          }
+        }
+        if (Math.abs(rdy) > 1e-4) {
+          // Outer South (-S) & North (NY) walls
+          const wallY = rdy > 0 ? NY : -S;
+          const tW = (wallY - tofY) / rdy;
+          if (tW > 0.05 && tW < bestT) {
+            const hx = tofX + tW * rdx;
+            const hz = tofZ + tW * rdz;
+            if (Math.abs(hx) <= S + 0.02 && hz >= -0.02 && hz <= 1.35) {
+              bestT = tW;
+              hitType = 'wall';
+            }
+          }
+          // Partition wall at y = +S (with doorway opening)
+          const tPart = (S - tofY) / rdy;
+          if (tPart > 0.05 && tPart < bestT) {
+            const hx = tofX + tPart * rdx;
+            const hz = tofZ + tPart * rdz;
+            const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX && hz < 0.92;
+            if (!throughDoor && Math.abs(hx) <= S + 0.02 && hz >= -0.02 && hz <= 1.35) {
+              bestT = tPart;
+              hitType = 'wall';
+            }
+          }
+        }
+
+        // 3. 3D Rock Boulder ellipsoid domes
+        for (const obs of this.obstacles) {
+          const rx = obs.radius * 0.90;
+          const rz = obs.height * 0.95;
+          const ox = (tofX - obs.x) / rx;
+          const oy = (tofY - obs.y) / rx;
+          const oz = tofZ / rz;
+          const vx = rdx / rx;
+          const vy = rdy / rx;
+          const vz = rdz / rz;
+
+          const A = vx * vx + vy * vy + vz * vz;
+          const B = 2 * (ox * vx + oy * vy + oz * vz);
+          const C = ox * ox + oy * oy + oz * oz - 1.0;
+          const disc = B * B - 4 * A * C;
+          if (disc >= 0) {
+            const tHit = (-B - Math.sqrt(disc)) / (2 * A);
+            if (tHit > 0.05 && tHit < bestT) {
+              const hz = tofZ + tHit * rdz;
+              if (hz >= 0.0) {
+                bestT = tHit;
+                hitType = 'rock';
+              }
+            }
+          }
+        }
+
+        zones.push({
+          row: r,
+          col: c,
+          distM: bestT,
+          hitType,
+        });
+      }
+    }
+    return zones;
+  }
+
+  /**
+   * Simulates the 4x TOF400C (VL53L1X 4m) perimeter laser sensors wired to the XIAO ESP32-C6
+   * at mounting height z = 40mm (TOF400C_MOUNT_Z):
+   *   - Front-Low (I2C 0x33, XSHUT D8): angled 0 deg (front bumper lower skid)
+   *   - Left      (I2C 0x30, XSHUT D3): angled +65 deg (front-left rock slider)
+   *   - Right     (I2C 0x31, XSHUT D6): angled -65 deg (front-right rock slider)
+   *   - Rear      (I2C 0x32, XSHUT D7): angled 180 deg (rear bumper center)
+   */
+  samplePerimeterToF3() {
+    const v = this.vehicle;
+    const sensorSpecs = [
+      { id: 'front', relAngle: 0.0, lx: 0.082, ly: 0.0 },
+      { id: 'left', relAngle: (65 * Math.PI) / 180, lx: 0.03, ly: 0.038 },
+      { id: 'right', relAngle: (-65 * Math.PI) / 180, lx: 0.03, ly: -0.038 },
+      { id: 'rear', relAngle: Math.PI, lx: -0.08, ly: 0.0 },
+    ];
+
+    const cosT = Math.cos(v.theta);
+    const sinT = Math.sin(v.theta);
+    const maxRange = 2.55;
+    const S = ARENA_HALF_SIZE;
+    const NY = ANNEX_NORTH_Y;
+    const result = {};
+
+    for (const sp of sensorSpecs) {
+      const sx = v.x + sp.lx * cosT - sp.ly * sinT;
+      const sy = v.y + sp.lx * sinT + sp.ly * cosT;
+      const sz = v.z + TOF400C_MOUNT_Z;
+      const worldAng = v.theta + sp.relAngle;
+      const rdx = Math.cos(worldAng);
+      const rdy = Math.sin(worldAng);
+      // Tilt ray vertically by vehicle pitch and roll along beam direction
+      const rayTilt = -v.pitch * Math.cos(sp.relAngle) + v.roll * Math.sin(sp.relAngle);
+      const rdz = Math.sin(rayTilt);
+
+      let bestT = maxRange;
+      let hitType = 'max';
+
+      // 1. Outer walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
+      if (Math.abs(rdx) > 1e-4) {
+        const wallX = rdx > 0 ? S : -S;
+        const tW = (wallX - sx) / rdx;
+        if (tW > 0.03 && tW < bestT) {
+          const hy = sy + tW * rdy;
+          if (hy >= -S - 0.02 && hy <= NY + 0.02) {
+            bestT = tW;
+            hitType = 'wall';
+          }
+        }
+      }
+      if (Math.abs(rdy) > 1e-4) {
+        const wallY = rdy > 0 ? NY : -S;
+        const tW = (wallY - sy) / rdy;
+        if (tW > 0.03 && tW < bestT) {
+          const hx = sx + tW * rdx;
+          if (Math.abs(hx) <= S + 0.02) {
+            bestT = tW;
+            hitType = 'wall';
+          }
+        }
+        const tPart = (S - sy) / rdy;
+        if (tPart > 0.03 && tPart < bestT) {
+          const hx = sx + tPart * rdx;
+          const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX;
+          if (!throughDoor && Math.abs(hx) <= S + 0.02) {
+            bestT = tPart;
+            hitType = 'wall';
+          }
+        }
+      }
+
+      // 2. 3D ellipsoid intersection against rock boulders at z = 40mm height tier
+      for (const obs of this.obstacles) {
+        const hzAtCenter = sz + Math.hypot(obs.x - sx, obs.y - sy) * rdz;
+        if (hzAtCenter > obs.height * 0.98) continue;
+        const heightRatio = clamp(hzAtCenter / Math.max(0.04, obs.height), 0, 0.96);
+        const rSlice = obs.radius * 0.92 * Math.sqrt(Math.max(0.15, 1.0 - heightRatio * heightRatio));
+        const ox = sx - obs.x;
+        const oy = sy - obs.y;
+        const B = 2 * (ox * rdx + oy * rdy);
+        const C = ox * ox + oy * oy - rSlice * rSlice;
+        const disc = B * B - 4 * C;
+        if (disc >= 0) {
+          const tHit = (-B - Math.sqrt(disc)) * 0.5;
+          if (tHit > 0.03 && tHit < bestT) {
+            bestT = tHit;
+            hitType = 'rock';
+          }
+        }
+      }
+
+      const hitZ = clamp(sz + bestT * rdz, 0.01, 1.35);
+      result[sp.id] = {
+        distM: bestT,
+        hit: bestT < maxRange - 0.05,
+        hitType,
+        mountZ: TOF400C_MOUNT_Z,
+        worldZ: hitZ,
+        sx,
+        sy,
+        sz,
+        ex: sx + bestT * rdx,
+        ey: sy + bestT * rdy,
+        relAngle: sp.relAngle,
+      };
+    }
+
+    return result;
+  }
+
+  /**
+   * Simulates the LDROBOT D500 360° DTOF Laser Scanner (0.03m - 12.0m range, 10 Hz rotation)
+   * mounted at top turret height z = 142mm (D500_MOUNT_Z).
+   * Accounts for 3D beam elevation tilt when the SCX30 pitches/rolls over terrain bumps,
+   * and skips low rocks whose summit height is below the D500 laser plane!
+   */
+  sampleD500Lidar360(numRays = 90) {
+    const v = this.vehicle;
+    const sx = v.x;
+    const sy = v.y;
+    const sz = v.z + D500_MOUNT_Z;
+    const maxRange = 12.0;
+    const S = ARENA_HALF_SIZE;
+    const NY = ANNEX_NORTH_Y;
+    const rays = [];
+
+    for (let i = 0; i < numRays; i++) {
+      const relAngle = (i / numRays) * Math.PI * 2 - Math.PI;
+      const worldAng = v.theta + relAngle;
+      const rdx = Math.cos(worldAng);
+      const rdy = Math.sin(worldAng);
+      // 3D pitch/roll tilt of the 360° laser plane along ray azimuth
+      const rayTilt = -v.pitch * Math.cos(relAngle) + v.roll * Math.sin(relAngle);
+      const rdz = Math.sin(rayTilt);
+
+      let bestT = maxRange;
+      let hitType = 'max';
+
+      // 1. Room walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
+      if (Math.abs(rdx) > 1e-4) {
+        const wallX = rdx > 0 ? S : -S;
+        const tW = (wallX - sx) / rdx;
+        if (tW > 0.03 && tW < bestT) {
+          const hy = sy + tW * rdy;
+          if (hy >= -S - 0.02 && hy <= NY + 0.02) {
+            bestT = tW;
+            hitType = 'wall';
+          }
+        }
+      }
+      if (Math.abs(rdy) > 1e-4) {
+        const wallY = rdy > 0 ? NY : -S;
+        const tW = (wallY - sy) / rdy;
+        if (tW > 0.03 && tW < bestT) {
+          const hx = sx + tW * rdx;
+          if (Math.abs(hx) <= S + 0.02) {
+            bestT = tW;
+            hitType = 'wall';
+          }
+        }
+        const tPart = (S - sy) / rdy;
+        if (tPart > 0.03 && tPart < bestT) {
+          const hx = sx + tPart * rdx;
+          const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX;
+          if (!throughDoor && Math.abs(hx) <= S + 0.02) {
+            bestT = tPart;
+            hitType = 'wall';
+          }
+        }
+      }
+
+      // 2. Living Room Sofa Overhang along East Wall (x in [1.58, 1.96], y in [-0.85, 0.65], z in [0.06, 0.34])
+      if (this.preset === 'living_room' && rdx > 0.05) {
+        const tSofa = (1.58 - sx) / rdx;
+        if (tSofa > 0.04 && tSofa < bestT) {
+          const hy = sy + tSofa * rdy;
+          const hz = sz + tSofa * rdz;
+          if (hy >= -0.88 && hy <= 0.68 && hz >= 0.06 && hz <= 0.45) {
+            bestT = tSofa;
+            hitType = 'overhang';
+          }
+        }
+      }
+
+      // 3. Rock boulders at D500 turret height (~14.2cm + tilt):
+      // Rocks shorter than the beam's 3D Z height at that distance are NOT hit by the D500 (laser shoots right over them!)
+      for (const obs of this.obstacles) {
+        const approxDist = Math.hypot(obs.x - sx, obs.y - sy);
+        const beamZAtRock = sz + approxDist * rdz;
+        if (beamZAtRock > obs.height * 0.96) {
+          continue; // Low rock sits underneath the D500 360° laser plane!
+        }
+        const heightRatio = clamp(beamZAtRock / Math.max(0.05, obs.height), 0, 0.96);
+        const rEff = obs.radius * 0.90 * Math.sqrt(Math.max(0.12, 1.0 - heightRatio * heightRatio));
+        const ox = sx - obs.x;
+        const oy = sy - obs.y;
+        const B = 2 * (ox * rdx + oy * rdy);
+        const C = ox * ox + oy * oy - rEff * rEff;
+        const disc = B * B - 4 * C;
+        if (disc >= 0) {
+          const tHit = (-B - Math.sqrt(disc)) * 0.5;
+          if (tHit > 0.03 && tHit < bestT) {
+            bestT = tHit;
+            hitType = 'rock';
+          }
+        }
+      }
+
+      const worldZ = clamp(sz + bestT * rdz, 0.02, 1.35);
+      rays.push({
+        relAngle,
+        distM: bestT,
+        hit: bestT < maxRange - 0.05,
+        hitType,
+        mountZ: D500_MOUNT_Z,
+        worldZ,
+      });
+    }
+    return rays;
+  }
+}
