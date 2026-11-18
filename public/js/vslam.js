@@ -1,13 +1,15 @@
 /**
- * Monocular + IMU VSLAM, Occupancy Grid Mapping, A* Path Planning & Pure Pursuit Autonomy
+ * Monocular + IMU + multi-range-sensor SLAM, 3D voxel mapping, A* planning & Pure Pursuit autonomy
  *
- * Pipeline:
- *   1. 160x120 grayscale luminance + spatial gradients (Ix, Iy)
- *   2. Shi-Tomasi corner detection in 8x6 spatial buckets (up to 65 keypoints)
- *   3. Iterative Lucas-Kanade (KLT) optical flow tracking with bilinear interpolation
- *   4. 6-state Visual-Inertial EKF [x, y, theta, v, b_omega, scale]
- *   5. Parallax triangulation + ground-homography residual -> 2D Log-Odds Occupancy Grid
- *   6. Inflated 8-connected A* planner + string-pulled path + Pure Pursuit controller
+ * Pipeline per frame:
+ *   1. 160x120 grayscale + KLT optical flow (Bluefox NX1 camera, optional)
+ *   2. Visual-inertial EKF prediction [x, y, theta, v, b_omega] + compass yaw + attitude (pitch/roll, z)
+ *   3. Range tick (20 Hz): every sensor return becomes a 3D ray (D500, 4x TOF400C, 8x8 ToF, camera fallback)
+ *        -> scan-to-map matching against a likelihood field of the current map (pose correction)
+ *        -> 3D DDA ray casting into a log-odds voxel map; the 2D navigation grid is derived from it
+ *   4. Keyframes (~0.3 m) keep their deduplicated rays; geometric loop closures feed an SE(2) pose graph,
+ *      after which the whole map is rebuilt from the keyframes at their optimized poses
+ *   5. Inflated A* + string pulling + Pure Pursuit with reverse manoeuvres
  */
 
 import { clamp } from './protocol.js';
@@ -20,15 +22,22 @@ import {
   CAM_HEIGHT,
   CAM_PITCH_DOWN,
   TOF400C_MOUNT_Z,
-  TOF8X8_MOUNT_Z,
   D500_MOUNT_Z,
   WHEELBASE,
 } from './sim-world.js';
-
-// 3D Vertical Sensor Tier Bitmask Flags (layered over the 2D Occupancy Grid)
-export const TIER_LOW_40MM = 1;  // 4x TOF400C VL53L1X at z = 40mm (Front-Low, Left +65°, Right -65°, Rear 180°)
-export const TIER_MID_8X8  = 2;  // Front VL53L5CX 8x8 Multizone ToF at z = 110mm (45°x45° 3D rays)
-export const TIER_HIGH_D500 = 4; // D500 360° Spinning LiDAR at z = 142mm (+ IMU pitch/roll 3D tilt sweep)
+import {
+  VoxelMap,
+  LikelihoodField,
+  matchScan,
+  optimizePoseGraph,
+  relativePose,
+  composePose,
+  BAND_LO,
+  BAND_HI,
+  HEIGHT_LUT_RGB,
+  HEIGHT_LUT_CSS,
+  heightIndex,
+} from './mapping.js';
 
 export const VSLAM_IMG_W = 160;
 export const VSLAM_IMG_H = 120;
@@ -37,36 +46,44 @@ export const MAP_SIZE_M = MAP_HALF_M * 2;     // 16.0m
 export const GRID_RES_M = 0.05;               // 5 cm/cell
 export const GRID_DIM = Math.round(MAP_SIZE_M / GRID_RES_M); // 320x320
 
+// Range pipeline
+const RANGE_PERIOD_S = 0.05;      // 20 Hz scan matching + insertion (D500 spins at 10 Hz)
+const MAX_RAYS = 1024;
+const RAY_STRIDE = 8;             // ox, oy, oz, ex, ey, ez, hit, src (levelled vehicle frame)
+const KF_RAY_STRIDE = 8;          // ox, oy, oz, ex, ey, ez, flags, count (keyframe frame)
+const RAY_EVIDENCE_CAP = 3;       // identical rays stop adding evidence after this many repeats
+const CARVE_STOP_M = 0.06;        // free space stops this short of a hit (keeps thin walls)
+const D500_MAX_HIT_M = 6.0;
+const D500_MAX_FREE_M = 5.0;
+const KF_SPACING_M = 0.30;
+const KF_SPACING_RAD = 0.35;
+const MAX_KEYFRAMES = 900;
+const MAX_LC_PTS = 4000;
+const Z_LEAK_TAU_S = 6.0;
+
+// Ray sources (3 bits) and endpoint classes (3 bits)
+const SRC_D500 = 0;
+const SRC_TOF4 = 1;
+const SRC_TOF8 = 2;
+const SRC_CAM = 3;
+const CLS_NONE = 0;
+const CLS_FLOOR = 1;
+const CLS_BAND = 2;
+const CLS_OVER = 3;
+
+// TOF400C mount points in the vehicle frame (m, x forward / y left)
+const TOF400C_MOUNTS = {
+  front: { x: 0.082, y: 0.0 },
+  left: { x: 0.03, y: 0.038 },
+  right: { x: 0.03, y: -0.038 },
+  rear: { x: -0.08, y: 0.0 },
+};
+
 function wrapAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2;
   while (a < -Math.PI) a += Math.PI * 2;
   return a;
 }
-
-function popcount32(v) {
-  v = v - ((v >>> 1) & 0x55555555);
-  v = (v & 0x33333333) + ((v >>> 2) & 0x33333333);
-  return (((v + (v >>> 4)) & 0x0F0F0F0F) * 0x01010101) >>> 24;
-}
-
-function buildBriefPattern(numPairs = 256) {
-  let s = 1337420 >>> 0;
-  const rng = () => {
-    s = (s * 1664525 + 1013904223) >>> 0;
-    return s / 4294967296;
-  };
-  const pairs = [];
-  for (let i = 0; i < numPairs; i++) {
-    const dx1 = Math.round((rng() - 0.5) * 8);
-    const dy1 = Math.round((rng() - 0.5) * 8);
-    const dx2 = Math.round((rng() - 0.5) * 8);
-    const dy2 = Math.round((rng() - 0.5) * 8);
-    pairs.push([dx1, dy1, dx2, dy2]);
-  }
-  return pairs;
-}
-
-const BRIEF_PAIRS_256 = buildBriefPattern(256);
 
 class MinHeap {
   constructor() {
@@ -165,55 +182,74 @@ export class MonocularIMUVSLAM {
     this.trackedCount = 0;
     this.inlierFlowCount = 0;
 
-    // 320x320 sliding-window occupancy log-odds grid + 3D Multi-Tier Voxel Elevation Layers
+    // 3D voxel map (5 x 5 x 4 cm) with the 2D navigation layers derived from it
+    if (!this.voxelMap) {
+      this.voxelMap = new VoxelMap(GRID_DIM, GRID_RES_M);
+      this.likelihood = new LikelihoodField(224, 0.025);
+      this._lcField = new LikelihoodField(224, 0.025);
+      this._lcFieldCoarse = new LikelihoodField(112, 0.05);
+      this._rays = new Float32Array(MAX_RAYS * RAY_STRIDE);
+      this._rayClass = new Uint8Array(MAX_RAYS);
+      this._matchPts = new Float32Array(MAX_RAYS * 2);
+      this._lcRef = new Float32Array(MAX_LC_PTS * 4);
+      this._lcSrc = new Float32Array(MAX_LC_PTS * 2);
+      this._lcTmp = new Float32Array(MAX_LC_PTS * 2);
+      this._heightHist = new Uint32Array(160);
+    }
+    this.voxelMap.originX = 0;
+    this.voxelMap.originY = 0;
+    this.voxelMap.clear();
     this.gridOriginX = 0;
     this.gridOriginY = 0;
-    this.logOdds = new Float32Array(GRID_DIM * GRID_DIM);
-    this.maxHeightGrid = new Float32Array(GRID_DIM * GRID_DIM); // Max observed 3D obstacle height Z_max (meters)
-    this.minHeightGrid = new Float32Array(GRID_DIM * GRID_DIM).fill(99.0); // Min observed solid height Z_min (meters)
-    this.tierMaskGrid = new Uint8Array(GRID_DIM * GRID_DIM); // Bitmask of TIER_LOW_40MM | TIER_MID_8X8 | TIER_HIGH_D500
-    if (this.show3DOverlay === undefined) {
-      this.show3DOverlay = true;
-    }
+    this._aliasMapLayers();
+    this.heightRange = { lo: -0.02, hi: 0.30, init: false };
+    this._heightRangeT = 0;
+    this._mapImageKey = null;
     this.voxel3DCount = 0;
-    this.lowHazardCount = 0;
-    this.overhangCount = 0;
+    this.lastScanWorld = [];
+    this.scanMatch = { attempted: false, ok: false, score: 0, inlierFrac: 0, corrCm: 0 };
+    this._lastMatchPose = null;
+    this._rangeTimer = RANGE_PERIOD_S;
+    this.odomScale = 1.0;
+    this._odomAcc = { pred: 0, true: 0 };
+    this.attitude = { pitch: 0, roll: 0, prevV: 0, aLin: 0 };
+    this.pose.z = 0;
     this.exploredBounds = {
-      minX: Math.min(-1.8, initialPose.x - 0.6),
-      maxX: Math.max(1.8, initialPose.x + 0.6),
-      minY: Math.min(-1.8, initialPose.y - 0.6),
-      maxY: Math.max(1.8, initialPose.y + 0.6),
+      minX: initialPose.x - 1.0,
+      maxX: initialPose.x + 1.0,
+      minY: initialPose.y - 1.0,
+      maxY: initialPose.y + 1.0,
     };
     if (!this.mapView) {
       this.mapView = {
         mode: 'auto_fit', // 'auto_fit' | 'follow' | 'manual'
-        cx: 0,
-        cy: 0,
+        cx: initialPose.x,
+        cy: initialPose.y,
         spanM: 4.3,
         is3D: false,
         orbitYaw: -0.68,
-        orbitPitch: 0.62, // radians above ground plane (0.18..1.42)
+        orbitPitch: 0.70, // radians above ground plane
       };
     } else {
-      this.mapView.cx = 0;
-      this.mapView.cy = 0;
+      this.mapView.cx = initialPose.x;
+      this.mapView.cy = initialPose.y;
       this.mapView.spanM = 4.3;
     }
-    this.landmarks = [];
-    this.vioTrail = [{ x: this.pose.x, y: this.pose.y }];
-    this._trailAccum = 0;
     this.cumDist = 0;
     this.keyframes = [];
+    this.poseEdges = [];
+    this.loopStats = { tried: 0, noAnchor: 0, fewRef: 0, fewSrc: 0, lowScore: 0, degenerate: 0, ok: 0 };
     this.loopClosures = [];
     this.mapStitchCount = 0;
     this.lastMapStitch = null;
     this.loopClosureBannerTimer = 0;
     this.lastLoopClosure = null;
-    this._loopCheckTimer = 0;
     this.activeFrontier = null;
 
-    // Seed initial root keyframe K1 so all sensor observations belong to a keyframe submap
-    this._createKeyframe(new Float32Array(64), []);
+    // Root keyframe so every observation belongs to a keyframe
+    this._createKeyframe();
+    this.vioTrail = [this._trailPoint()];
+    this._trailAccum = 0;
 
     // Autonomy, Collision & Reverse Maneuver state
     this.goal = null;
@@ -274,6 +310,24 @@ export class MonocularIMUVSLAM {
     this.lastControlPrior = { v: 0, omega: 0 };
   }
 
+  /** Trajectory sample anchored to the active keyframe so pose-graph updates move it too. */
+  _trailPoint() {
+    const kf = this.keyframes[this.keyframes.length - 1];
+    const c = Math.cos(kf.pose.theta);
+    const sn = Math.sin(kf.pose.theta);
+    const dx = this.pose.x - kf.pose.x;
+    const dy = this.pose.y - kf.pose.y;
+    return {
+      x: this.pose.x,
+      y: this.pose.y,
+      z: this.pose.z,
+      theta: this.pose.theta,
+      kf,
+      lx: dx * c + dy * sn,
+      ly: -dx * sn + dy * c,
+    };
+  }
+
   /**
    * Captures a frame from any HTMLCanvasElement or HTMLVideoElement and processes
    * the full Monocular + IMU VSLAM update.
@@ -299,18 +353,18 @@ export class MonocularIMUVSLAM {
     // 2. Visual-Inertial EKF Fusion (respects nx1Camera and nx1Imu toggles)
     this._updateVIO(tracked, imuSample, this.lastControlPrior, dtClamped);
 
-    // 3. Multi-Sensor Obstacle & Map Fusion (Camera + Front 8x8 ToF + 3x TOF400C + D500 360° LiDAR)
+    // 3. Attitude + range-sensor mapping (scan matching, 3D voxel insertion)
+    this._updateAttitude(imuSample, dtClamped);
     this.tofAssistEnabled = Boolean(this.sensorConfig.frontTof8x8);
     this.lastPerimeterToF = this.sensorConfig.tof400c3x ? (groundTruth?.perimeterToF || null) : null;
     this.lastD500Scan = this.sensorConfig.d500Lidar360 ? (groundTruth?.d500Scan || null) : null;
-    this._updateOccupancyAndLandmarks(
-      tracked,
+    this._updateRangeMapping(
       dtClamped,
-      groundTruth?.tofZones || null,
-      groundTruth?.pitch || 0,
-      groundTruth?.roll || 0,
+      this.tofAssistEnabled ? (groundTruth?.tofZones || null) : null,
       this.lastPerimeterToF,
-      this.lastD500Scan
+      this.lastD500Scan,
+      this.attitude.pitch,
+      this.attitude.roll
     );
 
     // 5. Record VIO trajectory & cumulative distance
@@ -319,8 +373,8 @@ export class MonocularIMUVSLAM {
     this._trailAccum += stepDist;
     if (this._trailAccum > 0.04) {
       this._trailAccum = 0;
-      this.vioTrail.push({ x: this.pose.x, y: this.pose.y });
-      if (this.vioTrail.length > 600) this.vioTrail.shift();
+      this.vioTrail.push(this._trailPoint());
+      if (this.vioTrail.length > 8000) this.vioTrail.shift();
     }
 
     // 6. Keyframe Place Recognition & Pose-Graph Loop Closure
@@ -352,13 +406,12 @@ export class MonocularIMUVSLAM {
       pose: { ...this.pose },
       trackedCount: this.trackedCount,
       inlierFlowCount: this.inlierFlowCount,
-      landmarkCount: this.landmarks.length,
       keyframeCount: this.keyframes.length,
       loopClosureCount: this.loopClosures.length,
       mapStitchCount: this.mapStitchCount,
       voxel3DCount: this.voxel3DCount,
-      lowHazardCount: this.lowHazardCount,
-      overhangCount: this.overhangCount,
+      scanMatch: { ...this.scanMatch },
+      odomScale: this.odomScale,
       lastLoopClosure: this.lastLoopClosure,
       lastMapStitch: this.lastMapStitch,
       loopClosureActive: this.loopClosureBannerTimer > 0,
@@ -682,7 +735,7 @@ export class MonocularIMUVSLAM {
 
     // 1. Stationary Zero-Velocity Update (ZUPT) & Online IMU Gyro Bias Calibration
     // Check BEFORE integrating noisy IMU/accel/compass samples so the map & pose stay rock-solid when parked!
-    const vPrior = controlPrior ? controlPrior.v : this.pose.v;
+    const vPrior = controlPrior ? controlPrior.v * (this.odomScale || 1) : this.pose.v;
     const omegaPrior = controlPrior ? (controlPrior.omega || 0) : 0;
     let medFlowMag = 0;
     if (trackedPairs.length >= 4) {
@@ -708,7 +761,7 @@ export class MonocularIMUVSLAM {
     const omegaImu = useImu
       ? (imuSample?.gyro?.z || 0) - this.pose.bOmega
       : (useCam ? omegaVisualOnly : omegaPrior * 0.85);
-    const accelX = useImu ? (imuSample?.accel?.x || 0) : 0;
+    const accelX = useImu ? (imuSample?.accel?.x || 0) - 9.81 * Math.sin(this.attitude?.pitch || 0) : 0;
 
     // EKF Prediction using IMU (if enabled) + wheel/ESC speed prior
     const vPred = useImu
@@ -848,28 +901,10 @@ export class MonocularIMUVSLAM {
     if (wy > this.exploredBounds.maxY) this.exploredBounds.maxY = wy;
   }
 
-  _addLogOdds(wx, wy, delta, worldZ = null, tierMask = 0) {
-    const { gx, gy, inBounds } = this._worldToGrid(wx, wy);
-    if (!inBounds) return;
-    const idx = gy * GRID_DIM + gx;
-    this.logOdds[idx] = clamp(this.logOdds[idx] + delta, -3.5, 4.5);
-    if (delta > 0 && worldZ !== null && worldZ > 0.015) {
-      if (worldZ > this.maxHeightGrid[idx]) {
-        this.maxHeightGrid[idx] = worldZ;
-      }
-      if (worldZ < this.minHeightGrid[idx]) {
-        this.minHeightGrid[idx] = worldZ;
-      }
-      if (tierMask > 0) {
-        this.tierMaskGrid[idx] |= tierMask;
-      }
-    }
-    this._expandExploredBounds(wx, wy);
-  }
-
   /**
-   * Automatically shifts the 16m x 16m occupancy & 3D elevation grids if the truck drives
-   * within 2.0m of the window edge, allowing unbounded multi-room/outdoor mapping.
+   * Slides the 16m x 16m window (2D layers + voxel map) by 4 m when the truck nears an edge,
+   * allowing unbounded multi-room mapping. Keyframes are stored in their own frames, so nothing
+   * is lost; anything outside the new window simply drops out of the grid.
    */
   _checkAndShiftGridOrigin() {
     const margin = MAP_HALF_M - 2.0;
@@ -878,34 +913,19 @@ export class MonocularIMUVSLAM {
     const shiftX = Math.abs(dx) > margin ? Math.sign(dx) * 4.0 : 0;
     const shiftY = Math.abs(dy) > margin ? Math.sign(dy) * 4.0 : 0;
     if (shiftX === 0 && shiftY === 0) return;
+    const cellsX = Math.round(shiftX / GRID_RES_M);
+    const cellsY = Math.round(shiftY / GRID_RES_M);
+    this.voxelMap.shift(cellsX, cellsY);
+    this.gridOriginX = this.voxelMap.originX;
+    this.gridOriginY = this.voxelMap.originY;
+    this._aliasMapLayers();
+    this._mapImageKey = null;
+  }
 
-    const shiftCellsX = Math.round(shiftX / GRID_RES_M);
-    const shiftCellsY = Math.round(shiftY / GRID_RES_M);
-    const nextGrid = new Float32Array(GRID_DIM * GRID_DIM);
-    const nextMaxZ = new Float32Array(GRID_DIM * GRID_DIM);
-    const nextMinZ = new Float32Array(GRID_DIM * GRID_DIM).fill(99.0);
-    const nextTier = new Uint8Array(GRID_DIM * GRID_DIM);
-
-    for (let ny = 0; ny < GRID_DIM; ny++) {
-      const oy = ny + shiftCellsY;
-      if (oy < 0 || oy >= GRID_DIM) continue;
-      for (let nx = 0; nx < GRID_DIM; nx++) {
-        const ox = nx + shiftCellsX;
-        if (ox < 0 || ox >= GRID_DIM) continue;
-        const nIdx = ny * GRID_DIM + nx;
-        const oIdx = oy * GRID_DIM + ox;
-        nextGrid[nIdx] = this.logOdds[oIdx];
-        nextMaxZ[nIdx] = this.maxHeightGrid[oIdx];
-        nextMinZ[nIdx] = this.minHeightGrid[oIdx];
-        nextTier[nIdx] = this.tierMaskGrid[oIdx];
-      }
-    }
-    this.logOdds = nextGrid;
-    this.maxHeightGrid = nextMaxZ;
-    this.minHeightGrid = nextMinZ;
-    this.tierMaskGrid = nextTier;
-    this.gridOriginX += shiftCellsX * GRID_RES_M;
-    this.gridOriginY += shiftCellsY * GRID_RES_M;
+  _aliasMapLayers() {
+    this.logOdds = this.voxelMap.logOdds2D;
+    this.maxHeightGrid = this.voxelMap.maxZ;
+    this.minHeightGrid = this.voxelMap.minZ;
   }
 
   setMapViewMode(mode) {
@@ -1073,1186 +1093,726 @@ export class MonocularIMUVSLAM {
     return projected;
   }
 
+  /* ======================================================================================== */
+  /* Range-sensor mapping: attitude, 3D rays, scan-to-map matching, voxel insertion            */
+  /* ======================================================================================== */
+
   /**
-   * Updates 2D Occupancy Grid & Landmarks from:
-   *   1. Calibrated 8x8 VL53L5CX ToF LiDAR zones (when enabled)
-   *   2. Strict Horizon-Crossing Monocular Rangefinder (only neutral mineral boulders > 0.30m ahead)
+   * Pitch / roll from IMU (complementary filter: gyro integration + gravity direction) and
+   * vehicle height from integrating speed along the pitched heading.
+   * Convention: pitch > 0 = nose up, roll > 0 = left side up.
    */
-  _updateOccupancyAndLandmarks(
-    trackedPairs,
-    dt,
-    tofZones = null,
-    vehiclePitch = 0,
-    vehicleRoll = 0,
-    perimeterToF = null,
-    d500Scan = null
-  ) {
-    const cosT = Math.cos(this.pose.theta);
-    const sinT = Math.sin(this.pose.theta);
+  _updateAttitude(imuSample, dt) {
+    const att = this.attitude;
+    if (!this.sensorConfig?.nx1Imu || !imuSample?.accel) {
+      att.pitch *= 0.95;
+      att.roll *= 0.95;
+      return;
+    }
+    const g = 9.81;
+    const aLin = (this.pose.v - att.prevV) / Math.max(1e-3, dt);
+    att.prevV = this.pose.v;
+    att.aLin = 0.8 * att.aLin + 0.2 * aLin;
+    const omega = (imuSample.gyro?.z || 0) - this.pose.bOmega;
+    const pitchAcc = Math.asin(clamp(((imuSample.accel.x || 0) - att.aLin) / g, -0.6, 0.6));
+    const rollAcc = Math.asin(clamp((this.pose.v * omega - (imuSample.accel.y || 0)) / g, -0.6, 0.6));
+    const k = 0.04;
+    att.pitch = (1 - k) * (att.pitch + (imuSample.gyro?.y || 0) * dt) + k * pitchAcc;
+    att.roll = (1 - k) * (att.roll + (imuSample.gyro?.x || 0) * dt) + k * rollAcc;
+    // Integrate height along the pitched heading; leak toward 0 (indoor floors are level on average)
+    // so a small accelerometer bias cannot walk the whole map up or down.
+    this.pose.z += this.pose.v * Math.sin(att.pitch) * dt - (this.pose.z / Z_LEAK_TAU_S) * dt;
+  }
 
-    // Always clear the 15cm footprint directly around the truck
-    for (let dx = -0.14; dx <= 0.14; dx += GRID_RES_M) {
-      for (let dy = -0.14; dy <= 0.14; dy += GRID_RES_M) {
-        const { gx, gy, inBounds } = this._worldToGrid(this.pose.x + dx, this.pose.y + dy);
-        if (inBounds) {
-          this.logOdds[gy * GRID_DIM + gx] = Math.min(this.logOdds[gy * GRID_DIM + gx], -1.8);
-        }
+  /**
+   * Collects every range return of this frame as a 3D ray in the *levelled* vehicle frame
+   * (attitude applied, yaw not applied; origin at the ground contact point under the vehicle).
+   * Each sensor only has to describe its mount point and beam direction, so new or better
+   * sensors plug in by adding another block here.
+   *
+   * Writes into this._rays (stride RAY_STRIDE) and returns the ray count.
+   */
+  _collectRays(tofZones, perimeterToF, d500Scan) {
+    const cr = Math.cos(this.attitude.roll);
+    const sr = Math.sin(this.attitude.roll);
+    const cp = Math.cos(this.attitude.pitch);
+    const sp = Math.sin(this.attitude.pitch);
+    const buf = this._rays;
+    let n = 0;
+    const push = (bx0, by0, bz0, bx1, by1, bz1, hit, src) => {
+      if (n >= MAX_RAYS) return;
+      // roll about +x, then pitch about +y (nose-up positive)
+      let y = by0 * cr - bz0 * sr;
+      let z = by0 * sr + bz0 * cr;
+      const o = n * RAY_STRIDE;
+      buf[o] = bx0 * cp - z * sp;
+      buf[o + 1] = y;
+      buf[o + 2] = bx0 * sp + z * cp;
+      y = by1 * cr - bz1 * sr;
+      z = by1 * sr + bz1 * cr;
+      buf[o + 3] = bx1 * cp - z * sp;
+      buf[o + 4] = y;
+      buf[o + 5] = bx1 * sp + z * cp;
+      buf[o + 6] = hit ? 1 : 0;
+      buf[o + 7] = src;
+      n++;
+    };
+
+    // D500 360° LiDAR (top turret)
+    if (this.sensorConfig?.d500Lidar360 && d500Scan?.length) {
+      for (const ray of d500Scan) {
+        const c = Math.cos(ray.relAngle);
+        const s = Math.sin(ray.relAngle);
+        const isHit = ray.hit && ray.distM <= D500_MAX_HIT_M && ray.distM > 0.05;
+        const len = isHit ? ray.distM : Math.min(ray.distM, D500_MAX_FREE_M);
+        if (len < 0.05) continue;
+        push(0, 0, D500_MOUNT_Z, c * len, s * len, D500_MOUNT_Z, isHit, SRC_D500);
       }
     }
 
-    const obstacleHits = [];
-    const freeRayEndpoints = [];
-
-    // 0A. Fuse LDROBOT D500 360° 12m Spinning DTOF LiDAR (Tier 3: z = 142mm + IMU pitch/roll 3D tilt sweep)
-    if (this.sensorConfig?.d500Lidar360 && d500Scan && d500Scan.length > 0) {
-      for (let i = 0; i < d500Scan.length; i++) {
-        const ray = d500Scan[i];
-        const worldAng = this.pose.theta + ray.relAngle;
-        const rc = Math.cos(worldAng);
-        const rs = Math.sin(worldAng);
-        // Raycast free space along every 2nd ray up to 2.6m (or hit distance) for fast 60fps updates
-        if (i % 2 === 0) {
-          const clearDist = Math.min(2.6, ray.distM - 0.05);
-          if (clearDist > 0.16) {
-            freeRayEndpoints.push({
-              wx: this.pose.x + clearDist * rc,
-              wy: this.pose.y + clearDist * rs,
-            });
-          }
-          for (let d = 0.14; d <= clearDist; d += GRID_RES_M * 1.5) {
-            this._addLogOdds(this.pose.x + d * rc, this.pose.y + d * rs, -0.07);
-          }
-        }
-        if (ray.hit && ray.distM < 5.5) {
-          const hitX = this.pose.x + ray.distM * rc;
-          const hitY = this.pose.y + ray.distM * rs;
-          const rayTilt = -vehiclePitch * Math.cos(ray.relAngle) + vehicleRoll * Math.sin(ray.relAngle);
-          const hitZ = ray.worldZ !== undefined
-            ? ray.worldZ
-            : clamp(D500_MOUNT_Z + ray.distM * Math.sin(rayTilt), 0.02, 1.35);
-          obstacleHits.push({
-            wx: hitX,
-            wy: hitY,
-            worldZ: hitZ,
-            tierMask: TIER_HIGH_D500,
-            strength: 0.46,
-          });
-        }
-      }
-    }
-
-    // 0B. Fuse 4x TOF400C (VL53L1X) Low Perimeter Laser Sensors (Tier 1: z = 40mm: Front-Low 0°, Left +65°, Right -65°, Rear 180°)
+    // 4x TOF400C perimeter beams (40 mm)
     if (this.sensorConfig?.tof400c3x && perimeterToF) {
       for (const key of ['front', 'left', 'right', 'rear']) {
         const beam = perimeterToF[key];
         if (!beam) continue;
-        const beamAng = this.pose.theta + beam.relAngle;
-        const rc = Math.cos(beamAng);
-        const rs = Math.sin(beamAng);
-        const clearDist = Math.min(1.45, beam.distM - 0.05);
-        if (clearDist > 0.16) {
-          freeRayEndpoints.push({
-            wx: this.pose.x + clearDist * rc,
-            wy: this.pose.y + clearDist * rs,
-          });
-        }
-        for (let d = 0.12; d <= clearDist; d += GRID_RES_M) {
-          this._addLogOdds(this.pose.x + d * rc, this.pose.y + d * rs, -0.10);
-        }
-        if (beam.hit && beam.distM < 1.85) {
-          const hitX = this.pose.x + beam.distM * rc;
-          const hitY = this.pose.y + beam.distM * rs;
-          const rayTilt = -vehiclePitch * Math.cos(beam.relAngle) + vehicleRoll * Math.sin(beam.relAngle);
-          const hitZ = beam.worldZ !== undefined
-            ? beam.worldZ
-            : clamp(TOF400C_MOUNT_Z + beam.distM * Math.sin(rayTilt), 0.015, 1.35);
-          obstacleHits.push({
-            wx: hitX,
-            wy: hitY,
-            worldZ: hitZ,
-            tierMask: TIER_LOW_40MM,
-            strength: 0.55,
-          });
-        }
+        const m = TOF400C_MOUNTS[key];
+        const c = Math.cos(beam.relAngle);
+        const s = Math.sin(beam.relAngle);
+        const isHit = beam.hit && beam.distM <= 2.4;
+        const len = isHit ? beam.distM : Math.min(beam.distM, 2.0);
+        push(m.x, m.y, TOF400C_MOUNT_Z, m.x + c * len, m.y + s * len, TOF400C_MOUNT_Z, isHit, SRC_TOF4);
       }
     }
 
-    // 1. Project & Fuse 8x8 VL53L5CX Multizone ToF LiDAR (Tier 2: z = 110mm, 45°x45° 3D elevation matrix)
-    const projZones = this.projectToFZones(tofZones, vehiclePitch, vehicleRoll);
-    if (this.tofAssistEnabled && projZones.length > 0) {
-      for (const pz of projZones) {
-        if (pz.fwd < 0.14 || pz.fwd > 1.65) continue;
-        if (pz.isObstacle) {
-          // Clear free ray up to obstacle face
-          const dist = Math.hypot(pz.fwd, pz.left);
-          const dirX = (pz.wx - this.pose.x) / dist;
-          const dirY = (pz.wy - this.pose.y) / dist;
-          const clearDist = Math.max(0.15, dist - 0.06);
-          freeRayEndpoints.push({
-            wx: this.pose.x + clearDist * dirX,
-            wy: this.pose.y + clearDist * dirY,
-          });
-          for (let d = 0.15; d < clearDist; d += GRID_RES_M) {
-            this._addLogOdds(this.pose.x + d * dirX, this.pose.y + d * dirY, -0.10);
-          }
-          if (
-            Math.abs(pz.wx - this.gridOriginX) < MAP_HALF_M - 0.15 &&
-            Math.abs(pz.wy - this.gridOriginY) < MAP_HALF_M - 0.15
-          ) {
-            // Also tag low/high tier bits if the 8x8 3D ray hits at low (< 7cm) or high (> 13cm) elevation
-            let tMask = TIER_MID_8X8;
-            if (pz.worldZ < 0.075) tMask |= TIER_LOW_40MM;
-            if (pz.worldZ > 0.130) tMask |= TIER_HIGH_D500;
-            obstacleHits.push({
-              wx: pz.wx,
-              wy: pz.wy,
-              worldZ: clamp(pz.worldZ, 0.02, 1.35),
-              tierMask: tMask,
-              strength: 0.45,
-            });
-          }
-        } else if (pz.worldZ <= 0.042 && pz.fwd < 1.35) {
-          // Confirmed flat ground zone -> carve out free floor
-          this._addLogOdds(pz.wx, pz.wy, -0.12);
-          freeRayEndpoints.push({ wx: pz.wx, wy: pz.wy });
-        }
+    // VL53L5CX 8x8 multizone (calibrated extrinsics, 3D fan)
+    this._tofRayIndex = -1;
+    if (this.tofAssistEnabled && tofZones?.length) {
+      this._tofRayIndex = n;
+      const cal = this.tofCalibration;
+      const fovRad = (cal.fovDeg * Math.PI) / 180;
+      const yawRad = (cal.yawDeg * Math.PI) / 180;
+      const ptRad = (cal.pitchDeg * Math.PI) / 180;
+      const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
+      const cpt = Math.cos(ptRad), spt = Math.sin(ptRad);
+      const cc = Math.cos(CAM_PITCH_DOWN), sc = Math.sin(CAM_PITCH_DOWN);
+      const offZ = cal.offsetMm / 1000;
+      for (const zn of tofZones) {
+        const tx = Math.tan(((zn.col + 0.5) / 8 - 0.5) * fovRad);
+        const ty = Math.tan(((zn.row + 0.5) / 8 - 0.5) * fovRad);
+        const inv = 1 / Math.hypot(tx, ty, 1);
+        const isHit = zn.distM < 2.0;
+        const d = isHit ? zn.distM : Math.min(zn.distM, 1.8);
+        // sensor optical frame: x right, y down, z forward
+        const lx = d * tx * inv;
+        const ly = d * ty * inv;
+        const lz = d * inv;
+        const rx = lx * cy + lz * sy;
+        const rz1 = -lx * sy + lz * cy;
+        const ry = ly * cpt - rz1 * spt;
+        const rz = ly * spt + rz1 * cpt;
+        const fwd = rz * cc - ry * sc;
+        const up = -rz * sc - ry * cc;
+        const ox = 0.03;
+        const oz = CAM_HEIGHT + offZ;
+        push(ox, 0, oz, ox + fwd, -rx, oz + up, isHit, SRC_TOF8);
       }
     }
 
-    // 2. Monocular Horizon-Contact Scan (only when Bluefox NX1 Camera is enabled)
-    const numCols = this.sensorConfig?.nx1Camera ? 18 : 0;
-    const halfFovRad = ((CAM_FOV_H_DEG * 0.46) * Math.PI) / 180;
+    // Monocular camera fallback when no forward depth sensor is fitted
+    if (this.sensorConfig?.nx1Camera && !this.sensorConfig?.d500Lidar360 && !this.tofAssistEnabled) {
+      this._collectCameraRays(push);
+    }
+    return n;
+  }
 
+  /** Horizon-contact monocular detector converted to rays (hit at contact, free floor otherwise). */
+  _collectCameraRays(push) {
+    const numCols = 14;
     const isStrictBoulderPixel = (idx) => {
       const lum = this.currGray[idx];
       const r = this.currR[idx];
       const g = this.currG[idx];
       const b = this.currB[idx];
-      // Oak planks & seams have r > b * 1.35; blue rug has b > r + 4; granite boulders have r/b ~ 1.05..1.25
       const isNeutralStone = r >= b && r < b * 1.28 && Math.abs(r - g) < 18;
       return lum > 26 && lum < 112 && isNeutralStone;
     };
-
+    const camX = 0.03;
     for (let c = 0; c < numCols; c++) {
       const u = Math.round(12 + (c / (numCols - 1)) * (this.w - 24));
       let horizonHits = 0;
       for (let y = 24; y <= 36; y += 2) {
         if (isStrictBoulderPixel(y * this.w + u)) horizonHits++;
       }
-
-      let maxFreeDist = 1.10;
-      if (horizonHits >= 4 && !this.tofAssistEnabled) {
+      let contact = null;
+      if (horizonHits >= 4) {
         let yBase = 36;
-        let missCount = 0;
+        let miss = 0;
         for (let y = 38; y <= 88; y += 2) {
-          if (isStrictBoulderPixel(y * this.w + u)) {
-            yBase = y;
-            missCount = 0;
-          } else {
-            missCount++;
-            if (missCount >= 2) break;
-          }
+          if (isStrictBoulderPixel(y * this.w + u)) { yBase = y; miss = 0; } else if (++miss >= 2) break;
         }
         if (yBase >= 44 && yBase <= 86) {
-          const gContact = this._projectPixelToGround(u, yBase);
-          if (gContact && gContact.fwd > 0.30 && gContact.fwd < 1.30) {
-            maxFreeDist = gContact.fwd - 0.05;
-            const scaleRatio = (gContact.fwd + 0.10) / gContact.fwd;
-            const wx = this.pose.x + gContact.fwd * scaleRatio * cosT - gContact.left * scaleRatio * sinT;
-            const wy = this.pose.y + gContact.fwd * scaleRatio * sinT + gContact.left * scaleRatio * cosT;
-            if (
-              Math.abs(wx - this.gridOriginX) < MAP_HALF_M - 0.15 &&
-              Math.abs(wy - this.gridOriginY) < MAP_HALF_M - 0.15
-            ) {
-              obstacleHits.push({
-                wx,
-                wy,
-                worldZ: 0.12,
-                tierMask: TIER_MID_8X8,
-                strength: 0.38,
-              });
+          const g = this._projectPixelToGround(u, yBase);
+          if (g && g.fwd > 0.30 && g.fwd < 1.30) contact = g;
+        }
+      }
+      if (contact) {
+        push(camX, 0, CAM_HEIGHT, contact.fwd + 0.05, contact.left, 0.06, true, SRC_CAM);
+      } else {
+        const g = this._projectPixelToGround(u, 78);
+        if (g) {
+          const s = 1.0 / Math.max(0.2, Math.hypot(g.fwd, g.left));
+          push(camX, 0, CAM_HEIGHT, g.fwd * s * 0.9, g.left * s * 0.9, 0.0, false, SRC_CAM);
+        }
+      }
+    }
+  }
+
+  /**
+   * Full range pipeline for one sensor tick:
+   *   rays -> classify -> scan-to-map match (pose correction) -> voxel insertion -> keyframe record
+   */
+  _updateRangeMapping(dt, tofZones, perimeterToF, d500Scan, vehiclePitch, vehicleRoll) {
+    // Overlay projection for the 8x8 grid on the camera feed (pure visualisation)
+    const projZones = this.projectToFZones(tofZones, vehiclePitch, vehicleRoll);
+
+    this._rangeTimer += dt;
+    const haveSensors = (d500Scan?.length || perimeterToF || tofZones?.length || this.sensorConfig?.nx1Camera);
+    if (!haveSensors || this._rangeTimer < RANGE_PERIOD_S) return;
+    const tickDt = this._rangeTimer;
+    this._rangeTimer = 0;
+
+    const n = this._collectRays(tofZones, perimeterToF, d500Scan);
+    if (n === 0) return;
+    const vm = this.voxelMap;
+    // Columns with no ground evidence are assumed level with the vehicle (local planarity)
+    vm.defaultGround = this.pose.z;
+    const buf = this._rays;
+
+    // 1. Classify ray endpoints with the predicted pose (floor / obstacle band / overhang)
+    let c = Math.cos(this.pose.theta);
+    let s = Math.sin(this.pose.theta);
+    const cls = this._rayClass;
+    let nm = 0;
+    const mp = this._matchPts;
+    for (let i = 0; i < n; i++) {
+      const o = i * RAY_STRIDE;
+      cls[i] = CLS_NONE;
+      if (!buf[o + 6]) continue;
+      const wx = this.pose.x + buf[o + 3] * c - buf[o + 4] * s;
+      const wy = this.pose.y + buf[o + 3] * s + buf[o + 4] * c;
+      const wz = this.pose.z + buf[o + 5];
+      const col = vm.worldToCol(wx, wy);
+      const g = col >= 0 ? vm.groundAt(col) : this.pose.z;
+      const zRel = wz - g;
+      if (zRel < BAND_LO) cls[i] = CLS_FLOOR;
+      else if (zRel <= BAND_HI) cls[i] = CLS_BAND;
+      else cls[i] = CLS_OVER;
+      if (cls[i] === CLS_BAND && buf[o + 7] !== SRC_CAM && nm < MAX_RAYS) {
+        mp[2 * nm] = buf[o + 3];
+        mp[2 * nm + 1] = buf[o + 4];
+        nm++;
+      }
+    }
+
+    // Colour 8x8 overlay by the 3D classification
+    if (this._tofRayIndex >= 0 && projZones.length) {
+      for (let k = 0; k < projZones.length; k++) {
+        const ci = cls[this._tofRayIndex + k];
+        projZones[k].isObstacle = ci === CLS_BAND || ci === CLS_OVER;
+      }
+    }
+
+    // 2. Scan-to-map matching against the likelihood field of the current map
+    const moving =
+      Math.abs(this.pose.v) > 0.015 ||
+      Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
+      Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
+    this.scanMatch.attempted = false;
+    if (moving && nm >= 10) {
+      const vm0 = this.voxelMap;
+      this.likelihood.buildFromGridCentroids(
+        this.logOdds, vm0.colFx, vm0.colFy, GRID_DIM,
+        this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M, GRID_RES_M,
+        this.pose.x, this.pose.y, 0.6, 0.045
+      );
+      if (this.likelihood.occupiedCount >= 25) {
+        this.scanMatch.attempted = true;
+        const pred = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
+        const m = matchScan(this.likelihood, mp, nm, pred, {
+          xyWindow: 0.075, xyStep: 0.015, thWindow: 0.044, thStep: 0.0087,
+        });
+        const ok = m && m.score > 0.30 && m.inlierFrac > 0.45;
+        this.scanMatch.ok = Boolean(ok);
+        const kfm = this.keyframes[this.keyframes.length - 1];
+        kfm.matchTries++;
+        if (ok) kfm.matchOk++;
+        this.scanMatch.score = m ? m.score : 0;
+        this.scanMatch.inlierFrac = m ? m.inlierFrac : 0;
+        if (ok) {
+          // Learn the ESC-speed -> true-speed scale (no wheel encoder on the SCX30) over >= 30 cm windows
+          const ref = this._lastMatchPose;
+          if (ref) {
+            const hx = Math.cos(pred.theta);
+            const hy = Math.sin(pred.theta);
+            const dPred = Math.abs((pred.x - ref.x) * hx + (pred.y - ref.y) * hy);
+            const dTrue = Math.abs((m.x - ref.x) * hx + (m.y - ref.y) * hy);
+            if (dPred < 0.2) {
+              this._odomAcc.pred += dPred;
+              this._odomAcc.true += dTrue;
+            }
+            if (this._odomAcc.pred > 0.30) {
+              const ratio = clamp(this._odomAcc.true / this._odomAcc.pred, 0.7, 1.4);
+              this.odomScale = clamp(this.odomScale * (1 + 0.5 * (ratio - 1)), 0.6, 1.6);
+              this._odomAcc.pred = 0;
+              this._odomAcc.true = 0;
             }
           }
-        }
-      }
-
-      const gCol = this._projectPixelToGround(u, 78);
-      const colAngle = gCol
-        ? this.pose.theta + Math.atan2(gCol.left, gCol.fwd)
-        : this.pose.theta + (-halfFovRad + (c / (numCols - 1)) * 2 * halfFovRad);
-      const rc = Math.cos(colAngle);
-      const rs = Math.sin(colAngle);
-
-      let reachedDist = 0.14;
-      for (let dist = 0.14; dist <= maxFreeDist; dist += GRID_RES_M) {
-        const wx = this.pose.x + dist * rc;
-        const wy = this.pose.y + dist * rs;
-        const { gx, gy, inBounds } = this._worldToGrid(wx, wy);
-        if (!inBounds) break;
-        const cellIdx = gy * GRID_DIM + gx;
-        if (this.logOdds[cellIdx] > 1.4) break;
-        this.logOdds[cellIdx] = clamp(this.logOdds[cellIdx] - 0.08, -3.5, 4.5);
-        this._expandExploredBounds(wx, wy);
-        reachedDist = dist;
-      }
-      if (reachedDist > 0.22) {
-        freeRayEndpoints.push({
-          wx: this.pose.x + reachedDist * rc,
-          wy: this.pose.y + reachedDist * rs,
-        });
-      }
-    }
-
-    // 3. Scan-to-Map ICP Pose Correction (only when vehicle is actively moving so stationary pose never slides!)
-    const isVehicleMoving =
-      Math.abs(this.pose.v) > 0.02 ||
-      Math.abs(this.lastControlPrior?.v || 0) > 0.02 ||
-      Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
-    if (isVehicleMoving && obstacleHits.length >= 2 && this.landmarks.length >= 4) {
-      let sumDx = 0;
-      let sumDy = 0;
-      let matches = 0;
-      for (const hit of obstacleHits) {
-        let bestDist = 0.22;
-        let bestLm = null;
-        for (const lm of this.landmarks) {
-          if (lm.obs < 3) continue;
-          const d = Math.hypot(lm.x - hit.wx, lm.y - hit.wy);
-          if (d < bestDist) {
-            bestDist = d;
-            bestLm = lm;
-          }
-        }
-        if (bestLm) {
-          sumDx += bestLm.x - hit.wx;
-          sumDy += bestLm.y - hit.wy;
-          matches++;
-        }
-      }
-      if (matches >= 2) {
-        // Stronger omnidirectional ICP lock when D500 360° LiDAR is active
-        const icpGain = this.sensorConfig?.d500Lidar360 ? 0.18 : 0.08;
-        const shiftX = (sumDx / matches) * icpGain;
-        const shiftY = (sumDy / matches) * icpGain;
-        this.pose.x += shiftX;
-        this.pose.y += shiftY;
-        for (const hit of obstacleHits) {
-          hit.wx += shiftX;
-          hit.wy += shiftY;
-        }
-        for (const ep of freeRayEndpoints) {
-          ep.wx += shiftX;
-          ep.wy += shiftY;
+          this.scanMatch.corrCm = Math.hypot(m.x - pred.x, m.y - pred.y) * 100;
+          this.pose.x = m.x;
+          this.pose.y = m.y;
+          this.pose.theta = wrapAngle(m.theta);
+          this.P[0] = Math.min(this.P[0], 0.0004);
+          this.P[7] = Math.min(this.P[7], 0.0004);
+          this.P[14] = Math.min(this.P[14], 0.0002);
+          this._lastMatchPose = { x: m.x, y: m.y };
         }
       }
     }
+    if (!this._lastMatchPose || !this.scanMatch.ok) {
+      this._lastMatchPose = { x: this.pose.x, y: this.pose.y };
+    }
 
-    // 4. Integrate confirmed obstacle hits into 2D Occupancy Grid, 3D Multi-Tier Voxel Layers, Landmarks & Active Keyframe Ego-Submap
-    for (const hit of obstacleHits) {
-      this._addLogOdds(hit.wx, hit.wy, hit.strength, hit.worldZ ?? 0.10, hit.tierMask ?? 0);
-
-      let merged = false;
-      for (let i = this.landmarks.length - 1; i >= Math.max(0, this.landmarks.length - 60); i--) {
-        const lm = this.landmarks[i];
-        if (Math.hypot(lm.x - hit.wx, lm.y - hit.wy) < 0.14) {
-          lm.x = 0.85 * lm.x + 0.15 * hit.wx;
-          lm.y = 0.85 * lm.y + 0.15 * hit.wy;
-          lm.maxZ = Math.max(lm.maxZ || 0.08, hit.worldZ || 0.08);
-          lm.minZ = Math.min(lm.minZ || 0.99, hit.worldZ || 0.08);
-          lm.tierMask = (lm.tierMask || 0) | (hit.tierMask || 0);
-          lm.obs++;
-          merged = true;
-          break;
-        }
-      }
-      if (!merged) {
-        this.landmarks.push({
-          x: hit.wx,
-          y: hit.wy,
-          maxZ: hit.worldZ || 0.10,
-          minZ: hit.worldZ || 0.10,
-          tierMask: hit.tierMask || 0,
-          obs: 1,
-        });
-        if (this.landmarks.length > 260) {
-          this.landmarks.shift();
-        }
+    // 3. Insert rays at the (corrected) pose into the voxel map + active keyframe
+    c = Math.cos(this.pose.theta);
+    s = Math.sin(this.pose.theta);
+    const kf = this.keyframes[this.keyframes.length - 1];
+    const kc = Math.cos(kf.pose.theta);
+    const ks = Math.sin(kf.pose.theta);
+    this.lastScanWorld.length = 0;
+    for (let i = 0; i < n; i++) {
+      const o = i * RAY_STRIDE;
+      const ox = this.pose.x + buf[o] * c - buf[o + 1] * s;
+      const oy = this.pose.y + buf[o] * s + buf[o + 1] * c;
+      const oz = this.pose.z + buf[o + 2];
+      const ex = this.pose.x + buf[o + 3] * c - buf[o + 4] * s;
+      const ey = this.pose.y + buf[o + 3] * s + buf[o + 4] * c;
+      const ez = this.pose.z + buf[o + 5];
+      const hit = buf[o + 6] > 0;
+      const src = buf[o + 7];
+      if (hit) this.lastScanWorld.push(ex, ey, ez, cls[i], src);
+      if (hit && cls[i] === CLS_FLOOR && src === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
+      // Record into the keyframe (local frame) and only apply to the grid while under the evidence cap
+      const lox = (ox - kf.pose.x) * kc + (oy - kf.pose.y) * ks;
+      const loy = -(ox - kf.pose.x) * ks + (oy - kf.pose.y) * kc;
+      const lex = (ex - kf.pose.x) * kc + (ey - kf.pose.y) * ks;
+      const ley = -(ex - kf.pose.x) * ks + (ey - kf.pose.y) * kc;
+      const flags = (hit ? 1 : 0) | (cls[i] << 1) | (src << 4);
+      if (this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags)) {
+        vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, 1);
       }
     }
 
-    // Attach ego-frame observations to the active keyframe submap so pose-graph optimization
-    // can re-stitch and rebuild historical 2D + 3D map sections whenever a loop or scan-match closes
-    this._recordEgoSubmapToActiveKeyframe(obstacleHits, freeRayEndpoints);
+    // 4. Robot body occupies its footprint: ground height + clear obstacle band
+    this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
+    vm.updateDerived();
+    this._mapDirtyForRender = true;
+  }
+
+  _applyFootprint(x, y, z, theta) {
+    const vm = this.voxelMap;
+    const c = Math.cos(theta);
+    const s = Math.sin(theta);
+    for (let fx = -0.06; fx <= 0.0601; fx += 0.05 * 0.6) {
+      for (let fy = -0.035; fy <= 0.0351; fy += 0.035) {
+        const wx = x + fx * c - fy * s;
+        const wy = y + fx * s + fy * c;
+        vm.setGround(wx, wy, z, 0.5);
+        vm.clearFootprint(wx, wy);
+      }
+    }
   }
 
   /**
-   * Computes a 256-bit BRIEF binary descriptor (Uint32Array(8)) around pixel (u, v).
+   * Adds a ray (keyframe-local coordinates) to the keyframe's deduplicated ray set.
+   * Returns true while the ray's evidence count is under the cap (i.e. it should update the grid).
    */
-  _computeBriefDescriptor(u, v) {
-    const ix = clamp(Math.round(u), 5, this.w - 6);
-    const iy = clamp(Math.round(v), 5, this.h - 6);
-    const desc = new Uint32Array(8);
-
-    for (let i = 0; i < 256; i++) {
-      const [dx1, dy1, dx2, dy2] = BRIEF_PAIRS_256[i];
-      const p1 = (iy + dy1) * this.w + (ix + dx1);
-      const p2 = (iy + dy2) * this.w + (ix + dx2);
-      if (this.currGray[p1] > this.currGray[p2]) {
-        desc[i >>> 5] |= 1 << (i & 31);
-      }
+  _kfRecordRay(kf, ox, oy, oz, ex, ey, ez, flags) {
+    const qx = Math.round(ex / 0.05);
+    const qy = Math.round(ey / 0.05);
+    const qz = Math.round(ez / 0.04);
+    const qox = Math.round(ox / 0.10);
+    const qoy = Math.round(oy / 0.10);
+    const src = (flags >> 4) & 7;
+    const key = (((((qx + 512) * 1024 + (qy + 512)) * 128 + (qz + 64)) * 64 + (qox + 32)) * 64 + (qoy + 32)) * 8 + src
+      + (flags & 1 ? 0.5 : 0);
+    const idx = kf.rayKeys.get(key);
+    if (idx !== undefined) {
+      const o = idx * KF_RAY_STRIDE;
+      if (kf.rays[o + 7] >= RAY_EVIDENCE_CAP) return false;
+      kf.rays[o + 7] += 1;
+      return true;
     }
-    return desc;
+    if (kf.rayCount * KF_RAY_STRIDE >= kf.rays.length) {
+      const grown = new Float32Array(kf.rays.length * 2);
+      grown.set(kf.rays);
+      kf.rays = grown;
+    }
+    const o = kf.rayCount * KF_RAY_STRIDE;
+    kf.rays[o] = ox; kf.rays[o + 1] = oy; kf.rays[o + 2] = oz;
+    kf.rays[o + 3] = ex; kf.rays[o + 4] = ey; kf.rays[o + 5] = ez;
+    kf.rays[o + 6] = flags;
+    kf.rays[o + 7] = 1;
+    kf.rayKeys.set(key, kf.rayCount);
+    kf.rayCount++;
+    return true;
   }
 
-  /**
-   * Extracts a 64-float illumination-normalized spatial appearance + gradient descriptor
-   * over an 8x4 grid covering rows 16..104 of the 160x120 camera frame.
-   */
-  _extractGlobalAppearanceDescriptor() {
-    const desc = new Float32Array(64);
-    const cols = 8;
-    const rows = 4;
-    const cellW = Math.floor(this.w / cols);
-    const cellH = Math.floor(88 / rows);
-
-    for (let r = 0; r < rows; r++) {
-      const y0 = 16 + r * cellH;
-      for (let c = 0; c < cols; c++) {
-        const x0 = c * cellW;
-        let sumLum = 0;
-        let sumGrad = 0;
-        let count = 0;
-        for (let y = y0; y < y0 + cellH; y += 2) {
-          const rowOff = y * this.w;
-          for (let x = x0; x < x0 + cellW; x += 2) {
-            const idx = rowOff + x;
-            sumLum += this.currGray[idx];
-            sumGrad += Math.abs(this.currIx[idx]) + Math.abs(this.currIy[idx]);
-            count++;
-          }
-        }
-        const cellIdx = (r * cols + c) * 2;
-        desc[cellIdx] = sumLum / Math.max(1, count);
-        desc[cellIdx + 1] = sumGrad / Math.max(1, count);
-      }
+  /** Collision bumper stamp: marks the obstacle band at (wx, wy) and records it in the keyframe. */
+  _addLogOdds(wx, wy, strength = 1) {
+    this.voxelMap.stampObstacle(wx, wy, clamp(strength, 0.3, 2.5));
+    const kf = this.keyframes[this.keyframes.length - 1];
+    if (kf) {
+      const kc = Math.cos(kf.pose.theta);
+      const ks = Math.sin(kf.pose.theta);
+      const lx = (wx - kf.pose.x) * kc + (wy - kf.pose.y) * ks;
+      const ly = -(wx - kf.pose.x) * ks + (wy - kf.pose.y) * kc;
+      kf.stamps.push({ lx, ly, strength: clamp(strength, 0.3, 2.5) });
     }
-
-    // Zero-mean and L2-normalize for lighting invariance
-    let mean = 0;
-    for (let i = 0; i < 64; i++) mean += desc[i];
-    mean /= 64;
-    let norm = 0;
-    for (let i = 0; i < 64; i++) {
-      desc[i] -= mean;
-      norm += desc[i] * desc[i];
-    }
-    norm = Math.sqrt(norm) || 1;
-    for (let i = 0; i < 64; i++) desc[i] /= norm;
-    return desc;
+    this.voxelMap.updateDerived();
+    this._expandExploredBounds(wx, wy);
   }
 
-  _buildCurrentBriefFeatures() {
-    const sorted = [...this.features].sort((a, b) => b.score - a.score).slice(0, 24);
-    const list = [];
-    for (const f of sorted) {
-      const g = this._projectPixelToGround(f.x, f.y);
-      if (!g || g.fwd > 1.8) continue;
-      list.push({
-        u: f.x,
-        v: f.y,
-        fwd: g.fwd,
-        left: g.left,
-        desc: this._computeBriefDescriptor(f.x, f.y),
-      });
-    }
-    return list;
-  }
+  /* ======================================================================================== */
+  /* Keyframes, loop closure & pose graph                                                     */
+  /* ======================================================================================== */
 
-  _matchBriefFeatures(currList, kfList) {
-    const matches = [];
-    for (const a of currList) {
-      let bestDist = 256;
-      let secondDist = 256;
-      let bestB = null;
-      for (const b of kfList) {
-        let hd = 0;
-        for (let w = 0; w < 8; w++) {
-          hd += popcount32(a.desc[w] ^ b.desc[w]);
-        }
-        if (hd < bestDist) {
-          secondDist = bestDist;
-          bestDist = hd;
-          bestB = b;
-        } else if (hd < secondDist) {
-          secondDist = hd;
-        }
-      }
-      if (bestB && bestDist <= 62 && bestDist < secondDist * 0.85) {
-        matches.push({ a, b: bestB, hd: bestDist });
-      }
-    }
-    return matches;
-  }
-
-  /**
-   * Creates a Keyframe Submap node with ego-frame obstacle points and 36-sector free-space rays.
-   * Storing observations in the keyframe's local ego frame (lx, ly) allows historical map
-   * sections that aren't currently being watched to be deformed, rotated, and re-stitched
-   * into a globally consistent occupancy grid whenever pose-graph optimization runs.
-   */
-  _createKeyframe(globalDesc = new Float32Array(64), briefList = []) {
+  _createKeyframe() {
+    const prev = this.keyframes[this.keyframes.length - 1] || null;
     const kf = {
-      id: (this.keyframes.length > 0 ? this.keyframes[this.keyframes.length - 1].id : 0) + 1,
+      id: (prev ? prev.id : 0) + 1,
       pose: { x: this.pose.x, y: this.pose.y, theta: this.pose.theta },
+      z: this.pose.z,
       cumDist: this.cumDist,
-      trailIndex: Math.max(0, this.vioTrail.length - 1),
-      globalDesc,
-      briefList,
-      egoObstacles: [], // [{ lx, ly, strength, hits }] in keyframe local frame
-      egoFreeRays: new Float32Array(36), // max cleared range (m) in 36 x 10° angular sectors around keyframe
+      rays: new Float32Array(1024 * KF_RAY_STRIDE),
+      rayCount: 0,
+      rayKeys: new Map(),
+      stamps: [],
+      matchTries: 0,
+      matchOk: 0,
     };
     this.keyframes.push(kf);
-    if (this.keyframes.length > 160) {
-      this.keyframes.shift();
+    if (prev) {
+      const z = relativePose(prev.pose, kf.pose);
+      const d = Math.hypot(z.x, z.y);
+      // Scan-matched segments are accurate to millimetres; dead-reckoned ones are not
+      const matchedFrac = prev.matchTries > 0 ? prev.matchOk / prev.matchTries : 0;
+      const tight = matchedFrac > 0.8;
+      const sXY = tight ? 0.004 + 0.01 * d : 0.02 + 0.05 * d;
+      const sTh = tight ? 0.002 + 0.01 * Math.abs(z.theta) : 0.01 + 0.05 * Math.abs(z.theta) + 0.02 * d;
+      this.poseEdges.push({
+        i: this.keyframes.length - 2,
+        j: this.keyframes.length - 1,
+        z,
+        info: [1 / (sXY * sXY), 1 / (sTh * sTh)],
+        type: 'odom',
+      });
     }
     return kf;
   }
 
-  /**
-   * Projects world-frame obstacle hits and free-space ray endpoints into the active keyframe's
-   * local coordinate frame (lx, ly) and merges them into its submap.
-   */
-  _recordEgoSubmapToActiveKeyframe(obstacleHits, freeRayEndpoints) {
-    if (this.keyframes.length === 0) {
-      this._createKeyframe(new Float32Array(64), []);
+  _kfPointsWorld(kf, out, start, classMask = 1 << CLS_BAND) {
+    const c = Math.cos(kf.pose.theta);
+    const s = Math.sin(kf.pose.theta);
+    let k = start;
+    const r = kf.rays;
+    for (let i = 0; i < kf.rayCount; i++) {
+      const o = i * KF_RAY_STRIDE;
+      const flags = r[o + 6];
+      if (!(flags & 1)) continue;
+      if (!((1 << ((flags >> 1) & 7)) & classMask)) continue;
+      if (((flags >> 4) & 7) === SRC_CAM) continue;
+      if (2 * k + 1 >= out.length) break;
+      out[2 * k] = kf.pose.x + r[o + 3] * c - r[o + 4] * s;
+      out[2 * k + 1] = kf.pose.y + r[o + 3] * s + r[o + 4] * c;
+      k++;
     }
-    const kf = this.keyframes[this.keyframes.length - 1];
-    const cosK = Math.cos(kf.pose.theta);
-    const sinK = Math.sin(kf.pose.theta);
-
-    // 1. Update 36-sector ego free-space ray fans around keyframe
-    if (freeRayEndpoints && freeRayEndpoints.length > 0) {
-      for (const ep of freeRayEndpoints) {
-        const dx = ep.wx - kf.pose.x;
-        const dy = ep.wy - kf.pose.y;
-        const lx = dx * cosK + dy * sinK;
-        const ly = -dx * sinK + dy * cosK;
-        const dist = Math.hypot(lx, ly);
-        if (dist < 0.14 || dist > 3.2) continue;
-        const ang = Math.atan2(ly, lx); // [-pi, pi]
-        const sector = clamp(Math.floor(((ang + Math.PI) / (Math.PI * 2)) * 36), 0, 35);
-        if (dist > kf.egoFreeRays[sector]) {
-          kf.egoFreeRays[sector] = dist;
-        }
-      }
-    }
-
-    // 2. Merge obstacle hits into keyframe local coordinates (deduplicated within 6cm, preserving 3D height & tier bitmask)
-    if (obstacleHits && obstacleHits.length > 0) {
-      for (const hit of obstacleHits) {
-        const dx = hit.wx - kf.pose.x;
-        const dy = hit.wy - kf.pose.y;
-        const lx = dx * cosK + dy * sinK;
-        const ly = -dx * sinK + dy * cosK;
-        if (Math.hypot(lx, ly) > 4.8) continue;
-        const hitZ = hit.worldZ ?? 0.10;
-        const tMask = hit.tierMask ?? 0;
-
-        let merged = false;
-        for (let i = 0; i < kf.egoObstacles.length; i++) {
-          const eo = kf.egoObstacles[i];
-          if (Math.hypot(eo.lx - lx, eo.ly - ly) < 0.065) {
-            eo.lx = 0.80 * eo.lx + 0.20 * lx;
-            eo.ly = 0.80 * eo.ly + 0.20 * ly;
-            eo.maxZ = Math.max(eo.maxZ || 0.04, hitZ);
-            eo.minZ = Math.min(eo.minZ || 0.99, hitZ);
-            eo.tierMask = (eo.tierMask || 0) | tMask;
-            eo.strength = clamp(eo.strength + hit.strength * 0.45, 0.35, 2.6);
-            eo.hits = (eo.hits || 1) + 1;
-            merged = true;
-            break;
-          }
-        }
-        if (!merged) {
-          if (kf.egoObstacles.length < 96) {
-            kf.egoObstacles.push({
-              lx,
-              ly,
-              maxZ: hitZ,
-              minZ: hitZ,
-              tierMask: tMask,
-              strength: clamp(hit.strength * 1.35, 0.40, 2.4),
-              hits: 1,
-            });
-          }
-        }
-      }
-    }
+    return k;
   }
 
   /**
-   * Builds a fast 5cm-cell spatial hash index (`Map<intKey, {wx, wy}>`) of reference world
-   * obstacle points so nearest-neighbor lookups in 2D ICP run in O(1) time instead of O(N_ref).
-   * Also downsamples redundant points falling into the same 5cm grid cell.
+   * Geometric loop closure for keyframe index `qi`: matches the recent local scan cloud against
+   * the map built only from older, spatially close keyframes. Returns an edge or null.
    */
-  _buildSpatialRefIndex(refWorldPts) {
-    const cellMap = new Map();
-    const dedupPts = [];
-    const invCell = 1.0 / GRID_RES_M; // 20 cells/meter (5cm)
-    for (let i = 0; i < refWorldPts.length; i++) {
-      const p = refWorldPts[i];
-      const cx = Math.floor(p.wx * invCell);
-      const cy = Math.floor(p.wy * invCell);
-      const key = ((cx + 4096) << 13) | ((cy + 4096) & 0x1FFF);
-      if (!cellMap.has(key)) {
-        cellMap.set(key, p);
-        dedupPts.push(p);
+  _findLoopClosure(qi, { minPathSep = 2.0, maxDist = 1.6 } = {}) {
+    const q = this.keyframes[qi];
+    if (!q) return null;
+    // Loop closure needs a surround scanner (D500 today; any future 360° sensor qualifies)
+    if (!this.sensorConfig?.d500Lidar360) return null;
+    const st = this.loopStats;
+    st.tried++;
+    // Candidate anchor: closest older keyframe with enough travelled distance in between
+    let anchor = -1;
+    let bestD = maxDist;
+    for (let j = 0; j < qi; j++) {
+      const kf = this.keyframes[j];
+      if (q.cumDist - kf.cumDist < minPathSep) continue;
+      const d = Math.hypot(kf.pose.x - q.pose.x, kf.pose.y - q.pose.y);
+      if (d < bestD) {
+        bestD = d;
+        anchor = j;
       }
     }
-    return { cellMap, dedupPts, invCell };
-  }
+    if (anchor < 0) { st.noAnchor++; return null; }
 
-  /**
-   * O(1) spatial hash nearest-neighbor lookup within `maxDist` (checks up to 5x5 = 25 local 5cm cells).
-   */
-  _findNearestInSpatialIndex(wx, wy, spatialIndex, maxDist) {
-    const { cellMap, invCell } = spatialIndex;
-    const cx0 = Math.floor(wx * invCell);
-    const cy0 = Math.floor(wy * invCell);
-    const rCells = Math.min(4, Math.ceil(maxDist * invCell));
-    let bestD2 = maxDist * maxDist;
-    let bestPt = null;
+    // Reference cloud: older keyframes near the anchor (world frame)
+    const ref = this._lcRef;
+    let nr = 0;
+    const anchorKf = this.keyframes[anchor];
+    for (let j = 0; j < qi; j++) {
+      const kf = this.keyframes[j];
+      if (q.cumDist - kf.cumDist < minPathSep * 0.75) continue;
+      if (Math.abs(kf.cumDist - anchorKf.cumDist) > 2.0) continue;
+      if (Math.hypot(kf.pose.x - q.pose.x, kf.pose.y - q.pose.y) > 2.6) continue;
+      nr = this._kfPointsWorld(kf, ref, nr);
+    }
+    if (nr < 40) { st.fewRef++; return null; }
 
-    for (let dy = -rCells; dy <= rCells; dy++) {
-      const cy = (cy0 + dy + 4096) & 0x1FFF;
-      for (let dx = -rCells; dx <= rCells; dx++) {
-        const key = ((cx0 + dx + 4096) << 13) | cy;
-        const rp = cellMap.get(key);
-        if (rp) {
-          const ddx = rp.wx - wx;
-          const ddy = rp.wy - wy;
-          const d2 = ddx * ddx + ddy * ddy;
-          if (d2 < bestD2) {
-            bestD2 = d2;
-            bestPt = rp;
-          }
-        }
+    // Source cloud: this keyframe + its two predecessors, expressed in q's frame
+    const src = this._lcSrc;
+    let ns = 0;
+    const tmp = this._lcTmp;
+    const qc = Math.cos(q.pose.theta);
+    const qs = Math.sin(q.pose.theta);
+    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+    let octants = 0;
+    for (let j = Math.max(0, qi - 2); j <= qi; j++) {
+      const m = this._kfPointsWorld(this.keyframes[j], tmp, 0);
+      for (let k = 0; k < m && ns < MAX_LC_PTS; k++) {
+        const dx = tmp[2 * k] - q.pose.x;
+        const dy = tmp[2 * k + 1] - q.pose.y;
+        const lx = dx * qc + dy * qs;
+        const ly = -dx * qs + dy * qc;
+        src[2 * ns] = lx;
+        src[2 * ns + 1] = ly;
+        ns++;
+        octants |= 1 << (((Math.atan2(ly, lx) + Math.PI) / (Math.PI / 4)) & 7);
+        if (lx < minX) minX = lx; if (lx > maxX) maxX = lx;
+        if (ly < minY) minY = ly; if (ly > maxY) maxY = ly;
       }
     }
-    return bestPt ? { pt: bestPt, dist: Math.sqrt(bestD2) } : null;
-  }
+    let octCount = 0;
+    for (let b = 0; b < 8; b++) if (octants & (1 << b)) octCount++;
+    // Needs surround coverage: narrow forward-only clouds (8x8 / 4x ToF only) give false matches
+    if (ns < 80 || octCount < 6 || maxX - minX < 0.6 || maxY - minY < 0.6) { st.fewSrc++; return null; }
 
-  /**
-   * 2D Correlative + Point-to-Point ICP Submap Scan Matcher (Spatial-Hash Accelerated):
-   * Aligns a source keyframe's ego-obstacles (around candidate pose) against a reference
-   * historical submap's world-frame obstacle points in < 0.4ms using O(1) spatial grid lookups.
-   */
-  _matchSubmapToHistory(srcKf, refWorldPts, maxCorrespDist = 0.36, prebuiltIndex = null) {
-    if (!srcKf || srcKf.egoObstacles.length < 4 || refWorldPts.length < 6) {
+    this._lcField.buildFromPoints(ref, nr, q.pose.x, q.pose.y, 0.045);
+    this._lcFieldCoarse.buildFromPoints(ref, nr, q.pose.x, q.pose.y, 0.09);
+    const m = matchScan(this._lcField, src, ns, q.pose, {
+      xyWindow: 0.30, xyStep: 0.015, thWindow: 0.12, thStep: 0.01, maxCoarsePts: 90, gnIters: 10,
+      coarseField: this._lcFieldCoarse, coarseXYStep: 0.05, coarseThStep: 0.03,
+    });
+    if (!m || m.score < 0.55 || m.inlierFrac < 0.65) {
+      st.lowScore++;
+      st.lastScore = m ? +m.score.toFixed(2) : 0;
+      st.lastInlier = m ? +m.inlierFrac.toFixed(2) : 0;
       return null;
     }
-
-    const spatialIndex = prebuiltIndex || this._buildSpatialRefIndex(refWorldPts);
-    if (spatialIndex.dedupPts.length < 5) return null;
-
-    // Subsample source obstacles if > 32 points for ultra-fast real-time execution
-    const srcObs = srcKf.egoObstacles.length > 32
-      ? srcKf.egoObstacles.filter((_, idx) => idx % 2 === 0)
-      : srcKf.egoObstacles;
-
-    // Coarse angular search over [-16°, +16°] in 4° steps to handle heading drift
-    let bestInitDTheta = 0;
-    let bestInitDx = 0;
-    let bestInitDy = 0;
-    let bestInitInliers = 0;
-    let bestInitErr = Infinity;
-
-    for (let degStep = -16; degStep <= 16; degStep += 4) {
-      const testTheta = wrapAngle(srcKf.pose.theta + (degStep * Math.PI) / 180);
-      const cosT = Math.cos(testTheta);
-      const sinT = Math.sin(testTheta);
-      let sumDx = 0;
-      let sumDy = 0;
-      let sumErr = 0;
-      let inliers = 0;
-
-      for (let i = 0; i < srcObs.length; i++) {
-        const eo = srcObs[i];
-        const wx = srcKf.pose.x + eo.lx * cosT - eo.ly * sinT;
-        const wy = srcKf.pose.y + eo.lx * sinT + eo.ly * cosT;
-        const hit = this._findNearestInSpatialIndex(wx, wy, spatialIndex, maxCorrespDist);
-        if (hit) {
-          sumDx += hit.pt.wx - wx;
-          sumDy += hit.pt.wy - wy;
-          sumErr += hit.dist;
-          inliers++;
-        }
-      }
-
-      if (
-        inliers > bestInitInliers ||
-        (inliers === bestInitInliers && inliers > 0 && sumErr / inliers < bestInitErr)
-      ) {
-        bestInitInliers = inliers;
-        bestInitErr = sumErr / Math.max(1, inliers);
-        bestInitDTheta = (degStep * Math.PI) / 180;
-        bestInitDx = sumDx / Math.max(1, inliers);
-        bestInitDy = sumDy / Math.max(1, inliers);
-      }
+    // Reject degenerate (corridor-like) geometry: weakest translational curvature must be strong
+    const H = m.hessian;
+    if (H) {
+      const tr = H[0] + H[3];
+      const det = H[0] * H[3] - H[1] * H[1];
+      const disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+      const minEig = tr / 2 - disc;
+      const maxEig = tr / 2 + disc;
+      st.lastEig = +(minEig / ns).toFixed(1);
+      st.lastEigRatio = +(minEig / Math.max(1e-9, maxEig)).toFixed(2);
+      if (minEig / ns < 1.5 || minEig / Math.max(1e-9, maxEig) < 0.12) { st.degenerate++; return null; }
     }
-
-    if (bestInitInliers < 4) return null;
-
-    // 3-iteration 2D Rigid SVD/Closed-Form ICP Refinement (x, y, theta)
-    let curX = srcKf.pose.x + bestInitDx;
-    let curY = srcKf.pose.y + bestInitDy;
-    let curTheta = wrapAngle(srcKf.pose.theta + bestInitDTheta);
-    let finalInliers = bestInitInliers;
-    let meanResidual = bestInitErr;
-
-    for (let iter = 0; iter < 3; iter++) {
-      const cosT = Math.cos(curTheta);
-      const sinT = Math.sin(curTheta);
-      const pairs = [];
-      let sumPx = 0, sumPy = 0, sumQx = 0, sumQy = 0;
-      const iterMaxD = maxCorrespDist * (iter === 0 ? 1.0 : 0.82);
-
-      for (let i = 0; i < srcObs.length; i++) {
-        const eo = srcObs[i];
-        const px = curX + eo.lx * cosT - eo.ly * sinT;
-        const py = curY + eo.lx * sinT + eo.ly * cosT;
-        const hit = this._findNearestInSpatialIndex(px, py, spatialIndex, iterMaxD);
-        if (hit) {
-          pairs.push({ px, py, qx: hit.pt.wx, qy: hit.pt.wy, d: hit.dist });
-          sumPx += px;
-          sumPy += py;
-          sumQx += hit.pt.wx;
-          sumQy += hit.pt.wy;
-        }
-      }
-
-      if (pairs.length < 4) break;
-      const n = pairs.length;
-      const cPx = sumPx / n;
-      const cPy = sumPy / n;
-      const cQx = sumQx / n;
-      const cQy = sumQy / n;
-
-      let sxxPlusSyy = 0;
-      let sxyMinusSyx = 0;
-      let errAccum = 0;
-      for (let i = 0; i < n; i++) {
-        const p = pairs[i];
-        const dpx = p.px - cPx;
-        const dpy = p.py - cPy;
-        const dqx = p.qx - cQx;
-        const dqy = p.qy - cQy;
-        sxxPlusSyy += dpx * dqx + dpy * dqy;
-        sxyMinusSyx += dpx * dqy - dpy * dqx;
-        errAccum += p.d;
-      }
-
-      const dAng = clamp(Math.atan2(sxyMinusSyx, sxxPlusSyy), -0.14, 0.14);
-      const cd = Math.cos(dAng);
-      const sd = Math.sin(dAng);
-
-      // Rotate keyframe center around centroid cP and translate by (cQ - cP)
-      const relCx = curX - cPx;
-      const relCy = curY - cPy;
-      curX = cQx + (relCx * cd - relCy * sd);
-      curY = cQy + (relCx * sd + relCy * cd);
-      curTheta = wrapAngle(curTheta + dAng);
-      finalInliers = n;
-      meanResidual = errAccum / n;
-    }
-
-    const overlapRatio = finalInliers / Math.max(1, srcObs.length);
-    if (finalInliers < 4 || overlapRatio < 0.35 || meanResidual > 0.22) {
-      return null;
-    }
-
+    const matched = { x: m.x, y: m.y, theta: m.theta };
+    st.ok++;
     return {
-      targetX: curX,
-      targetY: curY,
-      targetTheta: curTheta,
-      errX: curX - srcKf.pose.x,
-      errY: curY - srcKf.pose.y,
-      errTheta: wrapAngle(curTheta - srcKf.pose.theta),
-      inliers: finalInliers,
-      overlapRatio,
-      meanResidual,
+      i: anchor,
+      j: qi,
+      z: relativePose(anchorKf.pose, matched),
+      info: [1 / (0.03 * 0.03), 1 / (0.015 * 0.015)],
+      type: 'loop',
+      corrM: Math.hypot(matched.x - q.pose.x, matched.y - q.pose.y),
+      corrRad: Math.abs(wrapAngle(matched.theta - q.pose.theta)),
+      score: m.score,
     };
   }
 
+  /** Runs the pose graph, moves the live pose/trail with the last keyframe and rebuilds the map. */
+  _optimizeAndRebuild() {
+    const t0 = performance.now();
+    const nodes = this.keyframes.map((kf) => kf.pose);
+    const last = this.keyframes[this.keyframes.length - 1];
+    const lastOld = { ...last.pose };
+    const rel = relativePose(lastOld, this.pose);
+    optimizePoseGraph(nodes, this.poseEdges, { iterations: 6, cgIters: 500 });
+    const np = composePose(last.pose, rel);
+    this.pose.x = np.x;
+    this.pose.y = np.y;
+    this.pose.theta = np.theta;
+    this._lastMatchPose = { x: np.x, y: np.y };
+    this._refreshTrail();
+    this._rebuildGlobalMapFromKeyframes();
+    return performance.now() - t0;
+  }
+
+  _refreshTrail() {
+    for (const pt of this.vioTrail) {
+      const kf = pt.kf;
+      if (!kf) continue;
+      const c = Math.cos(kf.pose.theta);
+      const s = Math.sin(kf.pose.theta);
+      pt.x = kf.pose.x + pt.lx * c - pt.ly * s;
+      pt.y = kf.pose.y + pt.lx * s + pt.ly * c;
+    }
+  }
+
   /**
-   * Rebuilds the entire global 2D Occupancy Grid (`this.logOdds`) and `this.landmarks`
-   * from scratch using every keyframe's stored ego-frame observations (`egoFreeRays` and
-   * `egoObstacles`) transformed by each keyframe's optimized pose-graph coordinates.
-   *
-   * Optimized to execute in < 2ms even with 160+ keyframes so the UI never stutters.
+   * Rebuilds the voxel map (and every derived 2D layer) from the keyframes' stored rays at their
+   * optimized poses. Live insertion uses the same rays with the same evidence cap, so a rebuild
+   * reproduces the live map exactly, just re-aligned.
    */
   _rebuildGlobalMapFromKeyframes() {
-    if (this.keyframes.length === 0) return;
-
-    this.logOdds.fill(0);
-    this.maxHeightGrid.fill(0);
-    this.minHeightGrid.fill(99.0);
-    this.tierMaskGrid.fill(0);
-    this.landmarks = [];
-    this.exploredBounds = {
-      minX: this.pose.x - 0.6,
-      maxX: this.pose.x + 0.6,
-      minY: this.pose.y - 0.6,
-      maxY: this.pose.y + 0.6,
-    };
-
-    // When many keyframes exist, step by 1.5x cell size along free rays so total ray steps stay bounded
-    const rayStep = this.keyframes.length > 45 ? GRID_RES_M * 1.5 : GRID_RES_M;
-    const freeDelta = this.keyframes.length > 45 ? -0.52 : -0.42;
-
-    // Pass 1: Carve free-space ray sectors and robot footprints for all keyframes
-    for (let k = 0; k < this.keyframes.length; k++) {
-      const kf = this.keyframes[k];
-      // Clear 14cm footprint at keyframe pose
-      for (let dx = -0.10; dx <= 0.10; dx += GRID_RES_M) {
-        for (let dy = -0.10; dy <= 0.10; dy += GRID_RES_M) {
-          const { gx, gy, inBounds } = this._worldToGrid(kf.pose.x + dx, kf.pose.y + dy);
-          if (inBounds) {
-            this.logOdds[gy * GRID_DIM + gx] = Math.min(this.logOdds[gy * GRID_DIM + gx], -1.6);
-          }
-        }
+    const vm = this.voxelMap;
+    vm.clear();
+    // Footprints first: they define local ground height for every driven-over column
+    for (const pt of this.vioTrail) this._applyFootprintGroundOnly(pt.x, pt.y, pt.z ?? 0);
+    for (const kf of this.keyframes) {
+      const c = Math.cos(kf.pose.theta);
+      const s = Math.sin(kf.pose.theta);
+      const r = kf.rays;
+      for (let i = 0; i < kf.rayCount; i++) {
+        const o = i * KF_RAY_STRIDE;
+        const flags = r[o + 6];
+        const hit = (flags & 1) === 1;
+        const ox = kf.pose.x + r[o] * c - r[o + 1] * s;
+        const oy = kf.pose.y + r[o] * s + r[o + 1] * c;
+        const ex = kf.pose.x + r[o + 3] * c - r[o + 4] * s;
+        const ey = kf.pose.y + r[o + 3] * s + r[o + 4] * c;
+        const oz = kf.z + r[o + 2];
+        const ez = kf.z + r[o + 5];
+        if (hit && ((flags >> 1) & 7) === CLS_FLOOR && ((flags >> 4) & 7) === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
+        vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, Math.min(RAY_EVIDENCE_CAP, r[o + 7]));
       }
-
-      // Raycast the 36 angular free-space sectors stored in this keyframe's ego frame
-      for (let s = 0; s < 36; s++) {
-        const maxDist = kf.egoFreeRays[s];
-        if (maxDist < 0.16) continue;
-        const localAng = -Math.PI + ((s + 0.5) / 36) * (Math.PI * 2);
-        const worldAng = kf.pose.theta + localAng;
-        const rc = Math.cos(worldAng);
-        const rs = Math.sin(worldAng);
-        for (let d = 0.14; d <= maxDist; d += rayStep) {
-          this._addLogOdds(kf.pose.x + d * rc, kf.pose.y + d * rs, freeDelta);
-        }
+      for (const st of kf.stamps) {
+        vm.stampObstacle(kf.pose.x + st.lx * c - st.ly * s, kf.pose.y + st.lx * s + st.ly * c, st.strength);
       }
     }
-
-    // Clear free footprint along the optimized VIO trajectory trail
-    for (let i = 0; i < this.vioTrail.length; i += 2) {
-      const pt = this.vioTrail[i];
-      const { gx, gy, inBounds } = this._worldToGrid(pt.x, pt.y);
-      if (inBounds) {
-        this.logOdds[gy * GRID_DIM + gx] = Math.min(this.logOdds[gy * GRID_DIM + gx], -1.5);
+    for (const pt of this.vioTrail) {
+      const c = Math.cos(pt.theta ?? 0);
+      const s = Math.sin(pt.theta ?? 0);
+      for (let fx = -0.06; fx <= 0.0601; fx += 0.03) {
+        vm.clearFootprint(pt.x + fx * c, pt.y + fx * s);
       }
     }
-
-    // Pass 2: Stamp all keyframes' ego-frame obstacles & 3D Elevation Tiers at their optimized world poses
-    // using an O(1) spatial grid hash to reconstruct the deduplicated global landmark list
-    const lmCellMap = new Map();
-    const invLmCell = 1.0 / 0.12; // 12cm landmark clustering grid
-
-    for (let k = 0; k < this.keyframes.length; k++) {
-      const kf = this.keyframes[k];
-      const cosK = Math.cos(kf.pose.theta);
-      const sinK = Math.sin(kf.pose.theta);
-
-      for (let e = 0; e < kf.egoObstacles.length; e++) {
-        const eo = kf.egoObstacles[e];
-        const wx = kf.pose.x + eo.lx * cosK - eo.ly * sinK;
-        const wy = kf.pose.y + eo.lx * sinK + eo.ly * cosK;
-        const weight = clamp((eo.strength || 0.9) * Math.min(2.2, 0.85 + 0.25 * (eo.hits || 1)), 0.75, 3.2);
-        this._addLogOdds(wx, wy, weight, eo.maxZ ?? 0.10, eo.tierMask ?? 0);
-        if (eo.minZ !== undefined && eo.minZ < 90) {
-          const { gx, gy, inBounds } = this._worldToGrid(wx, wy);
-          if (inBounds) {
-            const idx = gy * GRID_DIM + gx;
-            if (eo.minZ < this.minHeightGrid[idx]) this.minHeightGrid[idx] = eo.minZ;
-          }
-        }
-
-        const lcx = Math.floor(wx * invLmCell);
-        const lcy = Math.floor(wy * invLmCell);
-        const lKey = ((lcx + 4096) << 13) | ((lcy + 4096) & 0x1FFF);
-        const existingLm = lmCellMap.get(lKey);
-        if (existingLm) {
-          existingLm.x = 0.80 * existingLm.x + 0.20 * wx;
-          existingLm.y = 0.80 * existingLm.y + 0.20 * wy;
-          existingLm.maxZ = Math.max(existingLm.maxZ || 0.08, eo.maxZ || 0.08);
-          existingLm.minZ = Math.min(existingLm.minZ || 0.99, eo.minZ || 0.08);
-          existingLm.tierMask = (existingLm.tierMask || 0) | (eo.tierMask || 0);
-          existingLm.obs += eo.hits || 1;
-        } else if (this.landmarks.length < 280) {
-          const newLm = {
-            x: wx,
-            y: wy,
-            maxZ: eo.maxZ || 0.10,
-            minZ: eo.minZ || 0.10,
-            tierMask: eo.tierMask || 0,
-            obs: Math.max(2, eo.hits || 1),
-          };
-          lmCellMap.set(lKey, newLm);
-          this.landmarks.push(newLm);
-        }
-      }
-    }
-
+    vm.updateAllColumns();
+    this._recomputeExploredBounds();
     this.mapStitchCount++;
+    this._mapDirtyForRender = true;
+  }
+
+  _applyFootprintGroundOnly(x, y, z) {
+    this.voxelMap.setGround(x, y, z, 0.5);
+  }
+
+  _recomputeExploredBounds() {
+    const b = { minX: this.pose.x - 0.6, maxX: this.pose.x + 0.6, minY: this.pose.y - 0.6, maxY: this.pose.y + 0.6 };
+    const dim = GRID_DIM;
+    const x0 = this.gridOriginX - MAP_HALF_M;
+    const y0 = this.gridOriginY - MAP_HALF_M;
+    for (let gy = 0; gy < dim; gy++) {
+      for (let gx = 0; gx < dim; gx++) {
+        if (this.logOdds[gy * dim + gx] === 0) continue;
+        const wx = x0 + (gx + 0.5) * GRID_RES_M;
+        const wy = y0 + (gy + 0.5) * GRID_RES_M;
+        if (wx < b.minX) b.minX = wx;
+        if (wx > b.maxX) b.maxX = wx;
+        if (wy < b.minY) b.minY = wy;
+        if (wy > b.maxY) b.maxY = wy;
+      }
+    }
+    this.exploredBounds = b;
+  }
+
+  _recordLoopClosure(edge, elapsedMs, mode = 'LOOP') {
+    const rec = {
+      id: this.loopClosures.length + 1,
+      a: this.keyframes[edge.i],
+      b: this.keyframes[edge.j],
+      corrCm: edge.corrM * 100,
+      corrDeg: (edge.corrRad * 180) / Math.PI,
+      cumDist: this.cumDist,
+      mode,
+      elapsedMs,
+    };
+    this.loopClosures.push(rec);
+    this.lastLoopClosure = rec;
+    this.lastMapStitch = rec;
+    this.loopClosureBannerTimer = 2.4;
+    return rec;
   }
 
   /**
-   * Runs a non-blocking, spatial-hash-accelerated multi-keyframe submap scan-matching pass
-   * across the pose graph, relaxes all historical keyframes where overlapping sections were
-   * offset, and rebuilds the global occupancy map in < 4 milliseconds (zero frame freeze!).
+   * Manual "re-optimize": searches loop closures for every keyframe, solves the pose graph once
+   * and rebuilds the map.
    */
   stitchMapNow() {
     const t0 = performance.now();
-    if (this.keyframes.length < 2) {
-      this._rebuildGlobalMapFromKeyframes();
-      return { stitched: 0, mapStitchCount: this.mapStitchCount, elapsedMs: performance.now() - t0 };
-    }
-
-    let stitchEdges = 0;
+    let added = 0;
     let maxShiftCm = 0;
-
-    // Sample up to 16 evenly-spaced query keyframes across the trajectory so runtime is O(1)
-    // regardless of whether there are 8 keyframes or 160 keyframes!
-    const numKfs = this.keyframes.length;
-    const step = Math.max(1, Math.floor((numKfs - 2) / 14));
-
-    for (let i = 2; i < numKfs; i += step) {
-      // Always include the latest keyframe on the final iteration
-      const kfIdx = (i + step >= numKfs) ? (numKfs - 1) : i;
-      const srcKf = this.keyframes[kfIdx];
-      if (srcKf.egoObstacles.length < 4) continue;
-
-      // Gather reference world obstacle points from older keyframes within 2.2m
-      const refPts = [];
-      let anchorKf = null;
-      let bestDist = Infinity;
-      for (let j = 0; j < kfIdx - 1; j++) {
-        const oldKf = this.keyframes[j];
-        // Require path separation >= 0.65m or non-adjacent index so we align distinct passes
-        if (srcKf.cumDist - oldKf.cumDist < 0.45 && kfIdx - j < 3) continue;
-        const dKf = Math.hypot(srcKf.pose.x - oldKf.pose.x, srcKf.pose.y - oldKf.pose.y);
-        if (dKf > 2.2) continue;
-        if (dKf < bestDist && oldKf.egoObstacles.length >= 4) {
-          bestDist = dKf;
-          anchorKf = oldKf;
-        }
-        const cosO = Math.cos(oldKf.pose.theta);
-        const sinO = Math.sin(oldKf.pose.theta);
-        for (let e = 0; e < oldKf.egoObstacles.length; e++) {
-          const eo = oldKf.egoObstacles[e];
-          refPts.push({
-            wx: oldKf.pose.x + eo.lx * cosO - eo.ly * sinO,
-            wy: oldKf.pose.y + eo.lx * sinO + eo.ly * cosO,
-          });
-        }
-      }
-
-      if (refPts.length < 6 || !anchorKf) continue;
-      const spatialIndex = this._buildSpatialRefIndex(refPts);
-      const match = this._matchSubmapToHistory(srcKf, refPts, 0.38, spatialIndex);
-      if (!match) continue;
-
-      const corrM = Math.hypot(match.errX, match.errY);
-      const corrDeg = (Math.abs(match.errTheta) * 180) / Math.PI;
-      if (corrM < 0.015 && corrDeg < 0.8) continue;
-
-      const errX = clamp(match.errX * 0.85, -0.35, 0.35);
-      const errY = clamp(match.errY * 0.85, -0.35, 0.35);
-      const errTheta = clamp(match.errTheta * 0.85, -0.25, 0.25);
-
-      // Propagate rigid correction across pose graph from anchorKf through srcKf and downstream nodes
-      const spanDist = Math.max(0.15, srcKf.cumDist - anchorKf.cumDist);
-      for (let k = 0; k < this.keyframes.length; k++) {
-        const kf = this.keyframes[k];
-        if (kf.cumDist <= anchorKf.cumDist) continue;
-        const w = kf.cumDist >= srcKf.cumDist
-          ? 1.0
-          : clamp((kf.cumDist - anchorKf.cumDist) / spanDist, 0, 1);
-        const dxP = kf.pose.x - srcKf.pose.x;
-        const dyP = kf.pose.y - srcKf.pose.y;
-        const dAng = errTheta * w;
-        const cd = Math.cos(dAng);
-        const sd = Math.sin(dAng);
-        kf.pose.x = srcKf.pose.x + (dxP * cd - dyP * sd) + errX * w;
-        kf.pose.y = srcKf.pose.y + (dxP * sd + dyP * cd) + errY * w;
-        kf.pose.theta = wrapAngle(kf.pose.theta + dAng);
-      }
-
-      // Relax VIO trajectory trail
-      const startTrailIdx = clamp(anchorKf.trailIndex, 0, this.vioTrail.length - 1);
-      const trailSpan = Math.max(1, srcKf.trailIndex - startTrailIdx);
-      for (let tIdx = startTrailIdx; tIdx < this.vioTrail.length; tIdx++) {
-        const w = tIdx >= srcKf.trailIndex ? 1.0 : clamp((tIdx - startTrailIdx) / trailSpan, 0, 1);
-        this.vioTrail[tIdx].x += errX * w;
-        this.vioTrail[tIdx].y += errY * w;
-      }
-
-      this.pose.x += errX;
-      this.pose.y += errY;
-      this.pose.theta = wrapAngle(this.pose.theta + errTheta);
-
-      stitchEdges++;
-      maxShiftCm = Math.max(maxShiftCm, corrM * 100);
+    const existing = new Set(this.poseEdges.filter((e) => e.type === 'loop').map((e) => `${e.i}:${e.j}`));
+    const stepQ = Math.max(1, Math.floor(this.keyframes.length / 60));
+    for (let qi = 3; qi < this.keyframes.length; qi += stepQ) {
+      const edge = this._findLoopClosure(qi, { minPathSep: 1.6, maxDist: 1.8 });
+      if (!edge || existing.has(`${edge.i}:${edge.j}`)) continue;
+      this.poseEdges.push(edge);
+      existing.add(`${edge.i}:${edge.j}`);
+      added++;
+      maxShiftCm = Math.max(maxShiftCm, edge.corrM * 100);
     }
-
-    this._rebuildGlobalMapFromKeyframes();
+    const elapsedOpt = this._optimizeAndRebuild();
     const elapsedMs = performance.now() - t0;
-
-    if (stitchEdges > 0) {
-      const lastKf = this.keyframes[this.keyframes.length - 1];
-      const firstKf = this.keyframes[0];
-      const closureRecord = {
-        id: this.loopClosures.length + 1,
-        fromId: firstKf.id,
-        toId: lastKf.id,
-        x0: firstKf.pose.x,
-        y0: firstKf.pose.y,
-        x1: this.pose.x,
-        y1: this.pose.y,
-        corrCm: maxShiftCm,
-        cumDist: this.cumDist,
-        mode: 'SUBMAP_ICP',
-        elapsedMs,
-      };
-      this.loopClosures.push(closureRecord);
-      this.lastLoopClosure = closureRecord;
-      this.lastMapStitch = closureRecord;
-      this.loopClosureBannerTimer = 2.6;
+    if (added > 0) {
+      const lastEdge = this.poseEdges[this.poseEdges.length - 1];
+      this._recordLoopClosure({ ...lastEdge, corrM: maxShiftCm / 100, corrRad: 0 }, elapsedMs, 'REOPTIMIZE');
     }
-    return { stitched: stitchEdges, maxShiftCm, mapStitchCount: this.mapStitchCount, elapsedMs };
+    return { stitched: added, maxShiftCm, mapStitchCount: this.mapStitchCount, elapsedMs, rebuildMs: elapsedOpt };
   }
 
   /**
-   * Keyframe Place Recognition, 2D Submap Scan-Matching & Pose-Graph Loop Closure Backend:
-   *   1. Inserts keyframes every ~0.26m or ~25 deg, storing local ego-frame obstacle & free-ray submaps
-   *   2. Searches older keyframes separated by >= 0.85m path length
-   *   3. Dual-mode verification:
-   *      - Visual Place Recognition (Global Appearance Cosine + BRIEF-256 Hamming matches)
-   *      - 2D Geometric Submap ICP Scan Matching (aligns overlapping offset walls/boulders even from opposite viewing angles)
-   *   4. Performs Pose-Graph trajectory relaxation AND calls `_rebuildGlobalMapFromKeyframes()`
-   *      so unwatched, previously mapped areas visibly shift, rotate, and stitch together.
+   * Inserts keyframes every ~0.3 m / 20° and checks each new keyframe for a geometric loop closure.
    */
   _updateKeyframesAndLoopClosure(dt) {
     if (this.loopClosureBannerTimer > 0) {
       this.loopClosureBannerTimer = Math.max(0, this.loopClosureBannerTimer - dt);
     }
+    const last = this.keyframes[this.keyframes.length - 1];
+    const d = Math.hypot(this.pose.x - last.pose.x, this.pose.y - last.pose.y);
+    const a = Math.abs(wrapAngle(this.pose.theta - last.pose.theta));
+    const spacing = KF_SPACING_M * (1 + Math.floor(this.keyframes.length / 300));
+    if (!(d >= spacing || a >= KF_SPACING_RAD || last.rayCount > 9000)) return;
+    if (this.keyframes.length >= MAX_KEYFRAMES) return;
 
-    const lastKf = this.keyframes[this.keyframes.length - 1];
-    const distFromLast = lastKf
-      ? Math.hypot(this.pose.x - lastKf.pose.x, this.pose.y - lastKf.pose.y)
-      : Infinity;
-    const angFromLast = lastKf
-      ? Math.abs(wrapAngle(this.pose.theta - lastKf.pose.theta))
-      : Infinity;
-
-    const hasSensorForKf =
-      this.trackedCount >= 10 ||
-      (this.sensorConfig?.d500Lidar360 && this.lastD500Scan?.length > 0) ||
-      this.sensorConfig?.frontTof8x8 ||
-      this.sensorConfig?.tof400c3x;
-    const shouldInsertKf =
-      hasSensorForKf && (distFromLast >= 0.26 || angFromLast >= 0.44);
-
-    this._loopCheckTimer += dt;
-    if (!shouldInsertKf && this._loopCheckTimer < 0.40) return;
-    this._loopCheckTimer = 0;
-
-    const globalDesc = this.sensorConfig?.nx1Camera
-      ? this._extractGlobalAppearanceDescriptor()
-      : new Float32Array(64);
-    const briefList = this.sensorConfig?.nx1Camera
-      ? this._buildCurrentBriefFeatures()
-      : [];
-
-    const prevKf = lastKf;
-    let currentKf = lastKf;
-    if (shouldInsertKf) {
-      currentKf = this._createKeyframe(globalDesc, briefList);
-    }
-
-    // Evaluate Submap Scan-Matching & Visual Loop Closure on the completed keyframe (or active keyframe)
-    const queryKf = (shouldInsertKf && prevKf && prevKf.egoObstacles.length >= 4) ? prevKf : currentKf;
-    if (!queryKf || this.keyframes.length < 3) return;
-
-    // Avoid re-closing the exact same loop within 0.45m of last closure
-    if (this.lastLoopClosure && this.cumDist - this.lastLoopClosure.cumDist < 0.45) {
-      return;
-    }
-
-    let bestCandidate = null;
-    let bestScore = 0;
-    let bestMatches = [];
-    let bestSubmapMatch = null;
-
-    // Collect historical reference obstacles from older keyframes separated by >= 0.85m of travel
-    const refWorldPts = [];
-    for (let i = 0; i < this.keyframes.length - 2; i++) {
-      const kf = this.keyframes[i];
-      const pathSep = queryKf.cumDist - kf.cumDist;
-      if (pathSep < 0.85) continue;
-
-      const spatialDist = Math.hypot(queryKf.pose.x - kf.pose.x, queryKf.pose.y - kf.pose.y);
-      if (spatialDist > 2.2) continue;
-
-      // Accumulate older keyframe obstacles for 2D Geometric Submap ICP
-      const cosK = Math.cos(kf.pose.theta);
-      const sinK = Math.sin(kf.pose.theta);
-      for (const eo of kf.egoObstacles) {
-        refWorldPts.push({
-          wx: kf.pose.x + eo.lx * cosK - eo.ly * sinK,
-          wy: kf.pose.y + eo.lx * sinK + eo.ly * cosK,
-          kf,
-        });
-      }
-
-      // Visual Place Recognition check (when camera is enabled and viewing direction is comparable)
-      const headingDiff = Math.abs(wrapAngle(queryKf.pose.theta - kf.pose.theta));
-      if (this.sensorConfig?.nx1Camera && spatialDist <= 0.85 && headingDiff <= 0.95) {
-        let dot = 0;
-        for (let k = 0; k < 64; k++) {
-          dot += globalDesc[k] * kf.globalDesc[k];
-        }
-        const matches = this._matchBriefFeatures(briefList, kf.briefList);
-        const combinedScore = dot + matches.length * 0.035;
-
-        if ((dot >= 0.72 && matches.length >= 3) || dot >= 0.84) {
-          if (combinedScore > bestScore) {
-            bestScore = combinedScore;
-            bestCandidate = kf;
-            bestMatches = matches;
-          }
-        }
-      }
-    }
-
-    // Run 2D Geometric Submap-to-Submap Scan Matching (works regardless of camera heading!)
-    if (queryKf.egoObstacles.length >= 5 && refWorldPts.length >= 8) {
-      const submapMatch = this._matchSubmapToHistory(queryKf, refWorldPts, 0.36);
-      if (
-        submapMatch &&
-        submapMatch.inliers >= 5 &&
-        submapMatch.overlapRatio >= 0.42 &&
-        (Math.hypot(submapMatch.errX, submapMatch.errY) >= 0.025 ||
-          Math.abs(submapMatch.errTheta) >= 0.02)
-      ) {
-        bestSubmapMatch = submapMatch;
-        if (!bestCandidate) {
-          // Pick the closest historical keyframe that contributed to refWorldPts
-          let minD = Infinity;
-          for (let i = 0; i < this.keyframes.length - 2; i++) {
-            const kf = this.keyframes[i];
-            if (queryKf.cumDist - kf.cumDist < 0.85) continue;
-            const d = Math.hypot(queryKf.pose.x - kf.pose.x, queryKf.pose.y - kf.pose.y);
-            if (d < minD) {
-              minD = d;
-              bestCandidate = kf;
-            }
-          }
-        }
-      }
-    }
-
-    if (!bestCandidate) return;
-
-    let errX = 0;
-    let errY = 0;
-    let errTheta = 0;
-    let closureMode = 'VISUAL_BRIEF';
-
-    if (bestSubmapMatch) {
-      // Geometric Submap ICP gives exact 2D translation + rotation alignment of walls & boulders
-      errX = clamp(bestSubmapMatch.errX * 0.80, -0.28, 0.28);
-      errY = clamp(bestSubmapMatch.errY * 0.80, -0.28, 0.28);
-      errTheta = clamp(bestSubmapMatch.errTheta * 0.75, -0.22, 0.22);
-      closureMode = 'SUBMAP_ICP';
+    this._createKeyframe();
+    const qi = this.keyframes.length - 2; // the keyframe that just completed
+    if (qi < 3) return;
+    if (this.lastLoopClosure && this.cumDist - this.lastLoopClosure.cumDist < 0.6) return;
+    const edge = this._findLoopClosure(qi);
+    if (!edge) return;
+    this.poseEdges.push(edge);
+    if (edge.corrM > 0.04 || edge.corrRad > 0.02) {
+      const ms = this._optimizeAndRebuild();
+      this._recordLoopClosure(edge, ms);
     } else {
-      // Visual BRIEF + Keyframe Anchor alignment
-      let estTargetX = bestCandidate.pose.x;
-      let estTargetY = bestCandidate.pose.y;
-      const estTargetTheta = bestCandidate.pose.theta;
-
-      if (bestMatches.length >= 3) {
-        const cosKf = Math.cos(bestCandidate.pose.theta);
-        const sinKf = Math.sin(bestCandidate.pose.theta);
-        const cosCurr = Math.cos(queryKf.pose.theta);
-        const sinCurr = Math.sin(queryKf.pose.theta);
-        let sumShiftX = 0;
-        let sumShiftY = 0;
-        for (const m of bestMatches) {
-          const wxKf = bestCandidate.pose.x + m.b.fwd * cosKf - m.b.left * sinKf;
-          const wyKf = bestCandidate.pose.y + m.b.fwd * sinKf + m.b.left * cosKf;
-          const relCurrX = m.a.fwd * cosCurr - m.a.left * sinCurr;
-          const relCurrY = m.a.fwd * sinCurr + m.a.left * cosCurr;
-          sumShiftX += wxKf - relCurrX;
-          sumShiftY += wyKf - relCurrY;
-        }
-        estTargetX = 0.65 * (sumShiftX / bestMatches.length) + 0.35 * queryKf.pose.x;
-        estTargetY = 0.65 * (sumShiftY / bestMatches.length) + 0.35 * queryKf.pose.y;
-      } else {
-        estTargetX = 0.35 * bestCandidate.pose.x + 0.65 * queryKf.pose.x;
-        estTargetY = 0.35 * bestCandidate.pose.y + 0.65 * queryKf.pose.y;
-      }
-
-      errX = clamp(estTargetX - queryKf.pose.x, -0.22, 0.22);
-      errY = clamp(estTargetY - queryKf.pose.y, -0.22, 0.22);
-      errTheta = clamp(wrapAngle(estTargetTheta - queryKf.pose.theta) * 0.30, -0.18, 0.18);
+      // Consistent already: keep the constraint, no rebuild needed
+      this._recordLoopClosure(edge, 0, 'LOOP_OK');
+      this.loopClosureBannerTimer = 0;
     }
-
-    // 1. Pose-Graph Trajectory Relaxation across vioTrail & all intermediate keyframes
-    const startTrailIdx = clamp(bestCandidate.trailIndex, 0, this.vioTrail.length - 1);
-    const trailSpan = Math.max(1, this.vioTrail.length - 1 - startTrailIdx);
-    for (let tIdx = startTrailIdx; tIdx < this.vioTrail.length; tIdx++) {
-      const w = (tIdx - startTrailIdx) / trailSpan;
-      this.vioTrail[tIdx].x += errX * w;
-      this.vioTrail[tIdx].y += errY * w;
-    }
-
-    const distSpan = Math.max(0.1, queryKf.cumDist - bestCandidate.cumDist);
-    for (const kf of this.keyframes) {
-      if (kf.cumDist > bestCandidate.cumDist) {
-        const w = clamp((kf.cumDist - bestCandidate.cumDist) / distSpan, 0, 1);
-        const dxP = kf.pose.x - queryKf.pose.x;
-        const dyP = kf.pose.y - queryKf.pose.y;
-        const dAng = errTheta * w;
-        const cd = Math.cos(dAng);
-        const sd = Math.sin(dAng);
-        kf.pose.x = queryKf.pose.x + (dxP * cd - dyP * sd) + errX * w;
-        kf.pose.y = queryKf.pose.y + (dxP * sd + dyP * cd) + errY * w;
-        kf.pose.theta = wrapAngle(kf.pose.theta + dAng);
-      }
-    }
-
-    // 2. Apply correction to current EKF pose & shrink uncertainty covariance P
-    this.pose.x += errX;
-    this.pose.y += errY;
-    this.pose.theta = wrapAngle(this.pose.theta + errTheta);
-    this.P[0] *= 0.45;
-    this.P[7] *= 0.45;
-    this.P[14] *= 0.50;
-
-    // 3. Rebuild the Global Occupancy Map & Landmarks from all optimized Keyframe Submaps!
-    // Unwatched historical map regions now deform, rotate, and stitch cleanly into alignment.
-    this._rebuildGlobalMapFromKeyframes();
-
-    const closureRecord = {
-      id: this.loopClosures.length + 1,
-      fromId: bestCandidate.id,
-      toId: queryKf.id,
-      x0: bestCandidate.pose.x,
-      y0: bestCandidate.pose.y,
-      x1: queryKf.pose.x,
-      y1: queryKf.pose.y,
-      corrCm: Math.hypot(errX, errY) * 100,
-      cumDist: this.cumDist,
-      mode: closureMode,
-    };
-    this.loopClosures.push(closureRecord);
-    this.lastLoopClosure = closureRecord;
-    this.lastMapStitch = closureRecord;
-    this.loopClosureBannerTimer = 2.4;
   }
 
   /**
@@ -2982,27 +2542,138 @@ export class MonocularIMUVSLAM {
     };
   }
 
+  /* ======================================================================================== */
+  /* Rendering                                                                                */
+  /* ======================================================================================== */
+
   /**
-   * Renders the interactive Top-Down Monocular + IMU VSLAM Occupancy Map
-   * with Automatic (Auto-Fit / Follow Truck) and User Pan & Zoom viewport support.
+   * Robust colour range for the height ramp: 1st..99th percentile of every occupied voxel
+   * (including floor returns), smoothed over time. New sensors that see higher or lower
+   * surfaces automatically widen the ramp.
+   */
+  _updateHeightRange() {
+    const now = performance.now();
+    if (now - this._heightRangeT < 500) return;
+    this._heightRangeT = now;
+    const bins = this._heightHist;
+    bins.fill(0);
+    let total = 0;
+    const b = this.exploredBounds;
+    const zMin = -0.30;
+    const binW = 0.01;
+    this.voxelMap.forEachOccupied(b.minX - 0.5, b.minY - 0.5, b.maxX + 0.5, b.maxY + 0.5, (x, y, z) => {
+      const k = Math.max(0, Math.min(bins.length - 1, Math.floor((z - zMin) / binW)));
+      bins[k]++;
+      total++;
+    });
+    this.voxel3DCount = total;
+    if (total < 20) return;
+    const pick = (q) => {
+      let acc = 0;
+      const target = q * total;
+      for (let k = 0; k < bins.length; k++) {
+        acc += bins[k];
+        if (acc >= target) return zMin + (k + 0.5) * binW;
+      }
+      return zMin + bins.length * binW;
+    };
+    let lo = Math.min(pick(0.01), this.pose.z);
+    let hi = pick(0.99);
+    if (hi - lo < 0.20) hi = lo + 0.20;
+    const r = this.heightRange;
+    const a = r.init ? 0.35 : 1;
+    r.lo += (lo - r.lo) * a;
+    r.hi += (hi - r.hi) * a;
+    r.init = true;
+  }
+
+  /** Rasterises the 2D floor plan (free floor + height-coloured obstacles) into a cached image. */
+  _refreshMapImage() {
+    const vm = this.voxelMap;
+    const key = `${vm.version}|${this.heightRange.lo.toFixed(3)}|${this.heightRange.hi.toFixed(3)}`;
+    if (this._mapImageKey === key) return;
+    this._mapImageKey = key;
+    if (!this._mapImageCanvas) {
+      this._mapImageCanvas = document.createElement('canvas');
+      this._mapImageCanvas.width = GRID_DIM;
+      this._mapImageCanvas.height = GRID_DIM;
+      this._mapImageCtx = this._mapImageCanvas.getContext('2d');
+      this._mapImageData = this._mapImageCtx.createImageData(GRID_DIM, GRID_DIM);
+      this._mapImagePix = new Uint32Array(this._mapImageData.data.buffer);
+    }
+    const pix = this._mapImagePix;
+    const lo = this.heightRange.lo;
+    const hi = this.heightRange.hi;
+    const lut = HEIGHT_LUT_RGB;
+    const floorStrong = (0xff << 24) | (0x3a << 16) | (0x2e << 8) | 0x26; // #262e3a
+    const floorWeak = (0xff << 24) | (0x2b << 16) | (0x23 << 8) | 0x1c;   // #1c232b
+    for (let gy = 0; gy < GRID_DIM; gy++) {
+      const row = (GRID_DIM - 1 - gy) * GRID_DIM;
+      for (let gx = 0; gx < GRID_DIM; gx++) {
+        const col = gy * GRID_DIM + gx;
+        const l = this.logOdds[col];
+        let px = 0;
+        if (l > 0.65) {
+          const k = heightIndex(this.maxHeightGrid[col] || 0.05, lo, hi) * 3;
+          px = (0xff << 24) | (lut[k + 2] << 16) | (lut[k + 1] << 8) | lut[k];
+        } else if (this.maxHeightGrid[col] > 0 && l <= 0) {
+          // Overhang only (drivable underneath): translucent height colour over the floor
+          const k = heightIndex(this.maxHeightGrid[col], lo, hi) * 3;
+          px = (0x70 << 24) | (lut[k + 2] << 16) | (lut[k + 1] << 8) | lut[k];
+        } else if (l < -0.35) {
+          px = floorStrong;
+        } else if (l < -0.05) {
+          px = floorWeak;
+        }
+        pix[row + gx] = px;
+      }
+    }
+    this._mapImageCtx.putImageData(this._mapImageData, 0, 0);
+  }
+
+  _drawHeightLegend(ctx, x, y, h) {
+    const lo = this.heightRange.lo;
+    const hi = this.heightRange.hi;
+    const w = 10;
+    ctx.save();
+    ctx.fillStyle = 'rgba(8, 12, 22, 0.78)';
+    ctx.fillRect(x - 6, y - 18, 62, h + 30);
+    ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+    ctx.fillStyle = '#94a3b8';
+    ctx.textAlign = 'left';
+    ctx.fillText('Height', x, y - 6);
+    const steps = 64;
+    for (let i = 0; i < steps; i++) {
+      const t = 1 - i / (steps - 1);
+      ctx.fillStyle = HEIGHT_LUT_CSS[Math.round(t * (HEIGHT_LUT_CSS.length - 1))];
+      ctx.fillRect(x, y + (i * h) / steps, w, h / steps + 1);
+    }
+    ctx.fillStyle = '#cbd5e1';
+    const label = (z) => `${Math.round(z * 100)} cm`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText(label(hi), x + w + 5, y + 2);
+    ctx.fillText(label((lo + hi) / 2), x + w + 5, y + h / 2);
+    ctx.fillText(label(lo), x + w + 5, y + h - 2);
+    ctx.restore();
+  }
+
+  /**
+   * Renders the map: 2D floor plan or 3D point cloud, depending on mapView.is3D.
+   * layers: { trajectory, keyframes, scan, loops }
    */
   renderTopDownMap(ctx, width, height, {
     groundTruth = null,
     gtObstacles = null,
     gtTrail = null,
     showGroundTruth = true,
-    showLandmarks = true,
+    layers = {},
   } = {}) {
     this._updateMapCamera();
+    this._updateHeightRange();
+    const L = { trajectory: true, keyframes: false, scan: true, loops: true, ...layers };
 
     if (this.mapView.is3D) {
-      this._render3DOrbitMap(ctx, width, height, {
-        groundTruth,
-        gtObstacles,
-        gtTrail,
-        showGroundTruth,
-        showLandmarks,
-      });
+      this._render3DOrbitMap(ctx, width, height, { groundTruth, gtObstacles, showGroundTruth, layers: L });
       return;
     }
 
@@ -3011,411 +2682,183 @@ export class MonocularIMUVSLAM {
     const scale = size / spanM;
     const camCx = this.mapView.cx;
     const camCy = this.mapView.cy;
-
     const toPx = (wx, wy) => ({
       px: width * 0.5 + (wx - camCx) * scale,
-      py: height * 0.5 - (wy - camCy) * scale, // +Y is UP on map
+      py: height * 0.5 - (wy - camCy) * scale,
     });
 
     ctx.save();
-    ctx.fillStyle = '#070b14';
+    ctx.fillStyle = '#0a0f1a';
     ctx.fillRect(0, 0, width, height);
 
-    // 1. Occupancy grid cells + 3D Multi-Tier Voxel Elevation & Extruded Pillar Overlay (culled to visible viewport window)
+    // Metric grid (under the map)
     const viewMinX = camCx - (width / scale) * 0.55;
     const viewMaxX = camCx + (width / scale) * 0.55;
     const viewMinY = camCy - (height / scale) * 0.55;
     const viewMaxY = camCy + (height / scale) * 0.55;
-
-    const gMin = this._worldToGrid(viewMinX, viewMinY);
-    const gMax = this._worldToGrid(viewMaxX, viewMaxY);
-    const cellPx = GRID_RES_M * scale;
-
-    let voxel3DCount = 0;
-    let lowHazardCount = 0;
-    let overhangCount = 0;
-    const pillars3D = [];
-
-    for (let gy = gMin.gy; gy <= gMax.gy; gy++) {
-      for (let gx = gMin.gx; gx <= gMax.gx; gx++) {
-        const cellIdx = gy * GRID_DIM + gx;
-        const lo = this.logOdds[cellIdx];
-        if (Math.abs(lo) < 0.08) continue;
-
-        const wx = this.gridOriginX - MAP_HALF_M + gx * GRID_RES_M;
-        const wy = this.gridOriginY - MAP_HALF_M + (gy + 1) * GRID_RES_M;
-        const p = toPx(wx, wy);
-
-        if (lo > 0.65) {
-          const alpha = clamp(lo / 2.2, 0.32, 0.95);
-          const maxZ = this.maxHeightGrid[cellIdx] || 0.10;
-          const minZ = this.minHeightGrid[cellIdx] < 90 ? this.minHeightGrid[cellIdx] : maxZ;
-          const tMask = this.tierMaskGrid[cellIdx] || 0;
-          voxel3DCount++;
-
-          const isOverhang = (tMask === TIER_HIGH_D500) && minZ >= 0.125;
-          const isLowHazard = (maxZ <= 0.115) && ((tMask & TIER_HIGH_D500) === 0);
-          if (isOverhang) overhangCount++;
-          else if (isLowHazard) lowHazardCount++;
-
-          if (this.show3DOverlay) {
-            let fillRgb = '249, 115, 22'; // Mid Rock (11-22cm): orange
-            let topHex = '#fb923c';
-            if (isOverhang) {
-              fillRgb = '168, 85, 247'; // Overhang (>13cm, clear below): violet
-              topHex = '#c084fc';
-            } else if (maxZ <= 0.115) {
-              fillRgb = '234, 179, 8';  // Low Rock (<11.5cm, below D500 turret!): amber/gold
-              topHex = '#facc15';
-            } else if (maxZ >= 0.22) {
-              fillRgb = '244, 63, 94';  // Tall Wall/Boulder (>22cm): coral/crimson
-              topHex = '#fb7185';
-            }
-            ctx.fillStyle = `rgba(${fillRgb}, ${alpha.toFixed(2)})`;
-            ctx.fillRect(p.px, p.py, Math.ceil(cellPx), Math.ceil(cellPx));
-            pillars3D.push({
-              px: p.px,
-              py: p.py,
-              maxZ,
-              minZ,
-              tMask,
-              isOverhang,
-              isLowHazard,
-              topHex,
-              fillRgb,
-            });
-          } else {
-            ctx.fillStyle = `rgba(249, 115, 22, ${alpha.toFixed(2)})`;
-            ctx.fillRect(p.px, p.py, Math.ceil(cellPx), Math.ceil(cellPx));
-          }
-        } else if (lo < -0.1) {
-          const alpha = clamp(-lo / 2.5, 0.12, 0.45);
-          ctx.fillStyle = `rgba(20, 184, 166, ${alpha.toFixed(2)})`;
-          ctx.fillRect(p.px, p.py, Math.ceil(cellPx), Math.ceil(cellPx));
-        }
-      }
-    }
-
-    this.voxel3DCount = voxel3DCount;
-    this.lowHazardCount = lowHazardCount;
-    this.overhangCount = overhangCount;
-
-    // 1B. Render 2.5D Isometric Extruded Voxel Columns & Multi-Tier Elevation Caps over the 2D Map
-    if (this.show3DOverlay && pillars3D.length > 0 && cellPx >= 2.2) {
-      const cSz = Math.ceil(cellPx);
-      for (let i = 0; i < pillars3D.length; i++) {
-        const v = pillars3D[i];
-        const liftPx = clamp(v.maxZ * scale * 0.24, 1.5, 14.0);
-        const topX = v.px + liftPx * 0.42;
-        const topY = v.py - liftPx;
-
-        // Vertical 3D extrusion side pillar connecting 2D base footprint (v.px, v.py) to 3D roof (topX, topY)
-        if (!v.isOverhang) {
-          ctx.fillStyle = `rgba(${v.fillRgb}, 0.28)`;
-          ctx.beginPath();
-          ctx.moveTo(v.px, v.py);
-          ctx.lineTo(topX, topY);
-          ctx.lineTo(topX + cSz, topY);
-          ctx.lineTo(v.px + cSz, v.py);
-          ctx.closePath();
-          ctx.fill();
-        }
-
-        // Elevated 3D voxel roof cap
-        ctx.fillStyle = v.topHex;
-        ctx.fillRect(topX, topY, Math.max(2, cSz - 0.5), Math.max(2, cSz - 0.5));
-      }
-    }
-
-    // 2. Metric grid lines (0.5m / 1.0m intervals across visible viewport)
     const gridStep = spanM > 9.0 ? 1.0 : 0.5;
-    const startGridX = Math.floor(viewMinX / gridStep) * gridStep;
-    const startGridY = Math.floor(viewMinY / gridStep) * gridStep;
-
     ctx.lineWidth = 1;
-    for (let mx = startGridX; mx <= viewMaxX; mx += gridStep) {
-      const isMajor = Math.abs(mx - Math.round(mx)) < 0.01;
-      ctx.strokeStyle = isMajor ? 'rgba(148, 163, 184, 0.18)' : 'rgba(148, 163, 184, 0.08)';
-      const a = toPx(mx, viewMinY);
-      const b = toPx(mx, viewMaxY);
+    for (let mx = Math.floor(viewMinX / gridStep) * gridStep; mx <= viewMaxX; mx += gridStep) {
+      const major = Math.abs(mx - Math.round(mx)) < 0.01;
+      ctx.strokeStyle = major ? 'rgba(148, 163, 184, 0.10)' : 'rgba(148, 163, 184, 0.05)';
+      const a = toPx(mx, 0);
       ctx.beginPath();
       ctx.moveTo(a.px, 0);
-      ctx.lineTo(b.px, height);
+      ctx.lineTo(a.px, height);
       ctx.stroke();
     }
-    for (let my = startGridY; my <= viewMaxY; my += gridStep) {
-      const isMajor = Math.abs(my - Math.round(my)) < 0.01;
-      ctx.strokeStyle = isMajor ? 'rgba(148, 163, 184, 0.18)' : 'rgba(148, 163, 184, 0.08)';
-      const c = toPx(viewMinX, my);
-      const d = toPx(viewMaxX, my);
+    for (let my = Math.floor(viewMinY / gridStep) * gridStep; my <= viewMaxY; my += gridStep) {
+      const major = Math.abs(my - Math.round(my)) < 0.01;
+      ctx.strokeStyle = major ? 'rgba(148, 163, 184, 0.10)' : 'rgba(148, 163, 184, 0.05)';
+      const a = toPx(0, my);
       ctx.beginPath();
-      ctx.moveTo(0, c.py);
-      ctx.lineTo(width, d.py);
+      ctx.moveTo(0, a.py);
+      ctx.lineTo(width, a.py);
       ctx.stroke();
     }
 
-    // 3. Ground Truth Multi-Room House Walls & Open North Doorway Outline
+    // Floor plan image
+    this._refreshMapImage();
+    const tl = toPx(this.gridOriginX - MAP_HALF_M, this.gridOriginY + MAP_HALF_M);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(this._mapImageCanvas, tl.px, tl.py, GRID_DIM * GRID_RES_M * scale, GRID_DIM * GRID_RES_M * scale);
+    ctx.imageSmoothingEnabled = true;
+
+    // Ground truth outline
     if (showGroundTruth) {
       const S = ARENA_HALF_SIZE;
       const NY = ANNEX_NORTH_Y;
-      ctx.strokeStyle = '#475569';
-      ctx.lineWidth = 2;
-
-      // Outer perimeter: South (-S) -> East (+S, up to NY) -> North (NY) -> West (-S)
-      const sw = toPx(-S, -S);
-      const se = toPx(S, -S);
-      const ne = toPx(S, NY);
-      const nw = toPx(-S, NY);
-      ctx.beginPath();
-      ctx.moveTo(sw.px, sw.py);
-      ctx.lineTo(se.px, se.py);
-      ctx.lineTo(ne.px, ne.py);
-      ctx.lineTo(nw.px, nw.py);
-      ctx.closePath();
-      ctx.stroke();
-
-      // Partition wall at y = +2.0m with open doorway gap [DOORWAY_X_MIN .. DOORWAY_X_MAX]
-      const pwL0 = toPx(-S, S);
-      const pwL1 = toPx(DOORWAY_X_MIN, S);
-      const pwR0 = toPx(DOORWAY_X_MAX, S);
-      const pwR1 = toPx(S, S);
-      ctx.beginPath();
-      ctx.moveTo(pwL0.px, pwL0.py);
-      ctx.lineTo(pwL1.px, pwL1.py);
-      ctx.moveTo(pwR0.px, pwR0.py);
-      ctx.lineTo(pwR1.px, pwR1.py);
-      ctx.stroke();
-    }
-
-    // 4. Optional Ground Truth overlay (obstacles + trail + car silhouette)
-    if (showGroundTruth && gtObstacles) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.38)';
-      ctx.setLineDash([4, 3]);
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.30)';
+      ctx.setLineDash([5, 4]);
       ctx.lineWidth = 1.2;
-      for (const o of gtObstacles) {
-        const c = toPx(o.x, o.y);
-        ctx.beginPath();
-        ctx.arc(c.px, c.py, o.radius * scale, 0, Math.PI * 2);
-        ctx.stroke();
+      const path = [[-S, -S], [S, -S], [S, NY], [-S, NY]];
+      ctx.beginPath();
+      path.forEach(([x, y], i) => {
+        const p = toPx(x, y);
+        if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
+      });
+      ctx.closePath();
+      const a0 = toPx(-S, S), a1 = toPx(DOORWAY_X_MIN, S), b0 = toPx(DOORWAY_X_MAX, S), b1 = toPx(S, S);
+      ctx.moveTo(a0.px, a0.py); ctx.lineTo(a1.px, a1.py);
+      ctx.moveTo(b0.px, b0.py); ctx.lineTo(b1.px, b1.py);
+      ctx.stroke();
+      if (gtObstacles) {
+        for (const o of gtObstacles) {
+          const c = toPx(o.x, o.y);
+          ctx.beginPath();
+          ctx.arc(c.px, c.py, o.radius * 0.92 * scale, 0, Math.PI * 2);
+          ctx.stroke();
+        }
       }
       ctx.setLineDash([]);
+      if (gtTrail && gtTrail.length > 1) {
+        ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
+        ctx.lineWidth = 1.2;
+        ctx.beginPath();
+        gtTrail.forEach((pt, i) => {
+          const p = toPx(pt.x, pt.y);
+          if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
+        });
+        ctx.stroke();
+      }
     }
 
-    if (showGroundTruth && gtTrail && gtTrail.length > 1) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
-      ctx.lineWidth = 1.5;
+    // Trajectory
+    if (L.trajectory && this.vioTrail.length > 1) {
+      ctx.strokeStyle = 'rgba(56, 189, 248, 0.85)';
+      ctx.lineWidth = 1.6;
       ctx.beginPath();
-      gtTrail.forEach((pt, idx) => {
+      this.vioTrail.forEach((pt, i) => {
         const p = toPx(pt.x, pt.y);
-        if (idx === 0) ctx.moveTo(p.px, p.py);
-        else ctx.lineTo(p.px, p.py);
+        if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
       });
       ctx.stroke();
     }
 
-    // 5. Triangulated VSLAM landmarks
-    if (showLandmarks && this.landmarks.length > 0) {
-      ctx.fillStyle = '#fbbf24';
-      for (const lm of this.landmarks) {
-        const p = toPx(lm.x, lm.y);
+    if (L.keyframes) {
+      ctx.fillStyle = '#c4b5fd';
+      for (const kf of this.keyframes) {
+        const p = toPx(kf.pose.x, kf.pose.y);
         ctx.fillRect(p.px - 1.5, p.py - 1.5, 3, 3);
       }
     }
 
-    // 6. VIO estimated trajectory, Keyframe Graph Nodes & Loop Closure Constraints
-    if (this.vioTrail.length > 1) {
-      ctx.strokeStyle = '#2dd4bf';
-      ctx.lineWidth = 2;
-      ctx.beginPath();
-      this.vioTrail.forEach((pt, idx) => {
-        const p = toPx(pt.x, pt.y);
-        if (idx === 0) ctx.moveTo(p.px, p.py);
-        else ctx.lineTo(p.px, p.py);
-      });
-      ctx.stroke();
-    }
-
-    // Keyframe pose-graph nodes (violet diamonds)
-    if (this.keyframes.length > 0) {
-      ctx.fillStyle = '#a855f7';
-      ctx.strokeStyle = '#0f172a';
-      ctx.lineWidth = 1;
-      for (const kf of this.keyframes) {
-        const p = toPx(kf.pose.x, kf.pose.y);
-        ctx.beginPath();
-        ctx.moveTo(p.px, p.py - 3.5);
-        ctx.lineTo(p.px + 3.5, p.py);
-        ctx.lineTo(p.px, p.py + 3.5);
-        ctx.lineTo(p.px - 3.5, p.py);
-        ctx.closePath();
-        ctx.fill();
-        ctx.stroke();
-      }
-    }
-
-    // Loop Closure Constraint Edges (magenta/emerald links between matched keyframes)
-    if (this.loopClosures.length > 0) {
-      ctx.save();
-      ctx.strokeStyle = '#ec4899';
-      ctx.lineWidth = 2.2;
+    if (L.loops && this.loopClosures.length) {
+      ctx.strokeStyle = 'rgba(236, 72, 153, 0.75)';
+      ctx.lineWidth = 1.4;
       ctx.setLineDash([3, 3]);
       for (const lc of this.loopClosures) {
-        const p0 = toPx(lc.x0, lc.y0);
-        const p1 = toPx(lc.x1, lc.y1);
+        if (!lc.a || !lc.b) continue;
+        const p0 = toPx(lc.a.pose.x, lc.a.pose.y);
+        const p1 = toPx(lc.b.pose.x, lc.b.pose.y);
         ctx.beginPath();
         ctx.moveTo(p0.px, p0.py);
         ctx.lineTo(p1.px, p1.py);
         ctx.stroke();
       }
-      ctx.restore();
+      ctx.setLineDash([]);
     }
 
-    if (this.lastLoopClosure && this.loopClosureBannerTimer > 0) {
-      const lp = toPx(this.lastLoopClosure.x1, this.lastLoopClosure.y1);
-      ctx.save();
-      ctx.strokeStyle = '#10b981';
-      ctx.fillStyle = 'rgba(16, 185, 129, 0.25)';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(lp.px, lp.py, 13, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
+    // Live scan returns
+    if (L.scan && this.lastScanWorld.length) {
+      const sw = this.lastScanWorld;
+      for (let i = 0; i < sw.length; i += 5) {
+        const cl = sw[i + 3];
+        ctx.fillStyle = cl === CLS_FLOOR ? 'rgba(148, 163, 184, 0.55)' : 'rgba(255, 255, 255, 0.9)';
+        const p = toPx(sw[i], sw[i + 1]);
+        ctx.fillRect(p.px - 1.2, p.py - 1.2, 2.4, 2.4);
+      }
     }
 
-    // 7. A* Planned Path & Click-to-Drive Target
+    // A* path & goal
     if (this.plannedPath && this.plannedPath.length > 1) {
       ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2.5;
+      ctx.lineWidth = 2.2;
       ctx.setLineDash([6, 4]);
       ctx.beginPath();
-      this.plannedPath.forEach((pt, idx) => {
+      this.plannedPath.forEach((pt, i) => {
         const p = toPx(pt.x, pt.y);
-        if (idx === 0) ctx.moveTo(p.px, p.py);
-        else ctx.lineTo(p.px, p.py);
+        if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
       });
       ctx.stroke();
       ctx.setLineDash([]);
     }
-
     if (this.goal) {
       const gp = toPx(this.goal.x, this.goal.y);
       ctx.strokeStyle = this.goalReached ? '#22c55e' : '#38bdf8';
       ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(gp.px, gp.py, 8, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(gp.px - 12, gp.py);
-      ctx.lineTo(gp.px + 12, gp.py);
-      ctx.moveTo(gp.px, gp.py - 12);
-      ctx.lineTo(gp.px, gp.py + 12);
+      ctx.arc(gp.px, gp.py, 7, 0, Math.PI * 2);
+      ctx.moveTo(gp.px - 11, gp.py); ctx.lineTo(gp.px + 11, gp.py);
+      ctx.moveTo(gp.px, gp.py - 11); ctx.lineTo(gp.px, gp.py + 11);
       ctx.stroke();
     }
 
-    if (this.lookaheadPt && this.autonomyActive) {
-      const lp = toPx(this.lookaheadPt.x, this.lookaheadPt.y);
-      ctx.fillStyle = '#f43f5e';
+    if (this.lastCollisionPoint && this.collisionBannerTimer > 0) {
+      const cp = toPx(this.lastCollisionPoint.x, this.lastCollisionPoint.y);
+      ctx.strokeStyle = '#f43f5e';
+      ctx.lineWidth = 2;
       ctx.beginPath();
-      ctx.arc(lp.px, lp.py, 4, 0, Math.PI * 2);
-      ctx.fill();
+      ctx.arc(cp.px, cp.py, 9, 0, Math.PI * 2);
+      ctx.stroke();
     }
 
-    // 8. Ground Truth Ghost Vehicle (if enabled)
     if (showGroundTruth && groundTruth) {
       const gp = toPx(groundTruth.x, groundTruth.y);
       ctx.save();
       ctx.translate(gp.px, gp.py);
       ctx.rotate(-groundTruth.theta);
       ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = 1.2;
       ctx.strokeRect(-0.08 * scale, -0.05 * scale, 0.16 * scale, 0.10 * scale);
       ctx.restore();
     }
 
-    // 9. Collision Point Marker (if recent collision occurred)
-    if (this.lastCollisionPoint && this.collisionBannerTimer > 0) {
-      const cp = toPx(this.lastCollisionPoint.x, this.lastCollisionPoint.y);
-      ctx.save();
-      ctx.strokeStyle = '#f43f5e';
-      ctx.fillStyle = 'rgba(244, 63, 94, 0.32)';
-      ctx.lineWidth = 2.5;
-      ctx.beginPath();
-      ctx.arc(cp.px, cp.py, 10, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // 10. VIO Estimated SCX30 + Camera Frustum Cone
+    // Vehicle
     const rp = toPx(this.pose.x, this.pose.y);
     ctx.save();
     ctx.translate(rp.px, rp.py);
-    ctx.rotate(-this.pose.theta); // Canvas Y is flipped relative to world +Y
-
-    // Camera FOV cone (when Bluefox NX1 Camera is active)
-    if (this.sensorConfig?.nx1Camera) {
-      const fovHalf = ((CAM_FOV_H_DEG * 0.5) * Math.PI) / 180;
-      const coneLen = 0.85 * scale;
-      const coneGrad = ctx.createRadialGradient(0, 0, 2, 0, 0, coneLen);
-      coneGrad.addColorStop(0, 'rgba(56, 189, 248, 0.34)');
-      coneGrad.addColorStop(1, 'rgba(56, 189, 248, 0.02)');
-      ctx.fillStyle = coneGrad;
-      ctx.beginPath();
-      ctx.moveTo(0, 0);
-      ctx.arc(0, 0, coneLen, -fovHalf, fovHalf);
-      ctx.closePath();
-      ctx.fill();
-    }
-
-    // Draw D500 360° Spinning DTOF LiDAR Scan Ring & Radial Beams (when enabled)
-    if (this.sensorConfig?.d500Lidar360 && this.lastD500Scan) {
-      ctx.strokeStyle = 'rgba(163, 230, 53, 0.14)';
-      ctx.lineWidth = 1;
-      for (let i = 0; i < this.lastD500Scan.length; i += 2) {
-        const ray = this.lastD500Scan[i];
-        const rLen = Math.min(3.5, ray.distM) * scale;
-        const rx = Math.cos(ray.relAngle) * rLen;
-        const ry = -Math.sin(ray.relAngle) * rLen;
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.lineTo(rx, ry);
-        ctx.stroke();
-      }
-      ctx.fillStyle = '#a3e635';
-      for (const ray of this.lastD500Scan) {
-        if (!ray.hit || ray.distM > 4.5) continue;
-        const rLen = ray.distM * scale;
-        const rx = Math.cos(ray.relAngle) * rLen;
-        const ry = -Math.sin(ray.relAngle) * rLen;
-        ctx.fillRect(rx - 1.4, ry - 1.4, 2.8, 2.8);
-      }
-    }
-
-    // Draw 4x TOF400C (VL53L1X) Low Perimeter Laser Beams (z=40mm: 0° Front-Low, +65° Left, -65° Right, 180° Rear)
-    if (this.sensorConfig?.tof400c3x && this.lastPerimeterToF) {
-      for (const key of ['front', 'left', 'right', 'rear']) {
-        const beam = this.lastPerimeterToF[key];
-        if (!beam) continue;
-        const beamLen = Math.min(1.4, beam.distM) * scale;
-        const bx = Math.cos(beam.relAngle) * beamLen;
-        const by = -Math.sin(beam.relAngle) * beamLen; // Canvas Y is flipped
-        ctx.strokeStyle = beam.distM < 0.25 ? 'rgba(244, 63, 94, 0.85)' : 'rgba(16, 185, 129, 0.55)';
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.moveTo(0, 0);
-        ctx.lineTo(bx, by);
-        ctx.stroke();
-        if (beam.hit && beam.distM < 1.4) {
-          ctx.fillStyle = beam.distM < 0.25 ? '#f43f5e' : '#10b981';
-          ctx.beginPath();
-          ctx.arc(bx, by, 2.5, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
-    }
-
-    // SCX30 truck footprint (amber/red when reversing or recovering from collision)
+    ctx.rotate(-this.pose.theta);
     const carL = Math.max(10, 0.16 * scale);
     const carW = Math.max(6, 0.10 * scale);
     const isReversing = this.lastCmdThrottle < -0.05 || this.maneuverState.includes('REVERSE');
@@ -3424,533 +2867,314 @@ export class MonocularIMUVSLAM {
     ctx.lineWidth = 1.5;
     ctx.fillRect(-carL * 0.5, -carW * 0.5, carL, carW);
     ctx.strokeRect(-carL * 0.5, -carW * 0.5, carL, carW);
-
-    if (isReversing) {
-      ctx.fillStyle = '#fbbf24';
-      ctx.beginPath();
-      ctx.moveTo(-carL * 0.5 - 6, 0);
-      ctx.lineTo(-carL * 0.22, -4);
-      ctx.lineTo(-carL * 0.22, 4);
-      ctx.closePath();
-      ctx.fill();
-    } else {
-      ctx.fillStyle = '#f8fafc';
-      ctx.beginPath();
-      ctx.moveTo(carL * 0.5 + 4, 0);
-      ctx.lineTo(carL * 0.25, -4);
-      ctx.lineTo(carL * 0.25, 4);
-      ctx.closePath();
-      ctx.fill();
-    }
+    ctx.fillStyle = '#f8fafc';
+    ctx.beginPath();
+    ctx.moveTo(carL * 0.5 + 4, 0);
+    ctx.lineTo(carL * 0.22, -4);
+    ctx.lineTo(carL * 0.22, 4);
+    ctx.closePath();
+    ctx.fill();
     ctx.restore();
 
-    // 11. 3D Multi-Tier Elevation Legend & Scale Bar
-    if (this.show3DOverlay && width >= 300) {
-      ctx.save();
-      ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-      ctx.strokeStyle = 'rgba(56, 189, 248, 0.32)';
-      ctx.lineWidth = 1;
-      ctx.fillRect(10, 10, 178, 66);
-      ctx.strokeRect(10, 10, 178, 66);
-
-      ctx.font = '700 9.5px "JetBrains Mono", monospace';
-      ctx.textAlign = 'left';
-      ctx.fillStyle = '#38bdf8';
-      ctx.fillText('3D HEIGHT TIERS (40/110/142mm)', 16, 23);
-
-      const tiers = [
-        { color: '#facc15', label: `Low <11cm (${this.lowHazardCount} under D500)` },
-        { color: '#fb923c', label: 'Mid 11–22cm (8×8 + 4×ToF)' },
-        { color: '#fb7185', label: 'Tall >22cm  (Wall / Boulder)' },
-        { color: '#c084fc', label: `Overhang >13cm (${this.overhangCount} clear low)` },
-      ];
-      ctx.font = '600 9px "JetBrains Mono", monospace';
-      for (let i = 0; i < tiers.length; i++) {
-        const y = 34 + i * 11;
-        ctx.fillStyle = tiers[i].color;
-        ctx.fillRect(16, y - 6, 7, 7);
-        ctx.fillStyle = '#cbd5e1';
-        ctx.fillText(tiers[i].label, 27, y);
-      }
-      ctx.restore();
-    }
-
-    // Scale Bar & Viewport Span Readout (bottom-right of map)
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.82)';
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    ctx.lineWidth = 1;
-    ctx.fillRect(width - 124, height - 26, 116, 18);
-    ctx.strokeRect(width - 124, height - 26, 116, 18);
-    ctx.fillStyle = '#cbd5e1';
-    ctx.font = '600 10px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    const modeTag = { auto_fit: 'AUTO', follow: 'FOLLOW', manual: 'PAN' }[this.mapView.mode] || 'AUTO';
-    ctx.fillText(`${modeTag} · ${spanM.toFixed(1)}m view`, width - 14, height - 13);
-
+    if (width >= 260) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
+    this._drawMapBadge(ctx, width, height, `${spanM.toFixed(1)} m view`);
     ctx.restore();
   }
 
-  /**
-   * Builds a 3D perspective camera transform around look-at target (cx, cy, 0)
-   * using orbitYaw, orbitPitch, and spanM.
-   */
+  _drawMapBadge(ctx, width, height, text) {
+    ctx.save();
+    ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+    const w = ctx.measureText(text).width + 14;
+    ctx.fillStyle = 'rgba(8, 12, 22, 0.78)';
+    ctx.fillRect(width - w - 8, height - 24, w, 16);
+    ctx.fillStyle = '#cbd5e1';
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, width - 15, height - 16);
+    ctx.restore();
+  }
+
   _get3DCameraParams(width, height) {
     const yaw = this.mapView.orbitYaw;
     const pitch = this.mapView.orbitPitch;
     const spanM = this.mapView.spanM;
-    const dist = Math.max(2.2, spanM * 1.18);
-    const focalPx = Math.min(width, height) * 1.08;
-    const cx = this.mapView.cx;
-    const cy = this.mapView.cy;
-
-    const cosY = Math.cos(yaw);
-    const sinY = Math.sin(yaw);
-    const cosP = Math.cos(pitch);
-    const sinP = Math.sin(pitch);
-
-    return { width, height, cx, cy, dist, focalPx, cosY, sinY, cosP, sinP, spanM };
-  }
-
-  _project3D(wx, wy, wz, cam) {
-    // Translate relative to orbit target (cx, cy, 0)
-    const dx = wx - cam.cx;
-    const dy = wy - cam.cy;
-    const dz = wz;
-
-    // Rotate around Z by -yaw so camera looks along +Y_view
-    const rx = dx * cam.cosY + dy * cam.sinY;
-    const ry = -dx * cam.sinY + dy * cam.cosY;
-
-    // Rotate around X by pitch: camera sits at (0, -dist * cosP, +dist * sinP) looking at origin
-    // Forward depth along camera optical axis:
-    const zCam = cam.dist - ry * cam.cosP - dz * cam.sinP;
-    if (zCam <= 0.25) return null;
-    const xCam = rx;
-    const yCam = -ry * cam.sinP + dz * cam.cosP; // +up in camera plane
-
-    const s = cam.focalPx / zCam;
     return {
-      px: cam.width * 0.5 + xCam * s,
-      py: cam.height * 0.5 - yCam * s,
-      depth: zCam,
-      scale: s,
+      width,
+      height,
+      cx: this.mapView.cx,
+      cy: this.mapView.cy,
+      cz: 0,
+      dist: Math.max(1.6, spanM * 1.15),
+      focalPx: Math.min(width, height) * 1.05,
+      cosY: Math.cos(yaw),
+      sinY: Math.sin(yaw),
+      cosP: Math.cos(pitch),
+      sinP: Math.sin(pitch),
+      spanM,
     };
   }
 
+  _project3D(wx, wy, wz, cam) {
+    const dx = wx - cam.cx;
+    const dy = wy - cam.cy;
+    const dz = wz - cam.cz;
+    const rx = dx * cam.cosY + dy * cam.sinY;
+    const ry = -dx * cam.sinY + dy * cam.cosY;
+    const zCam = cam.dist - ry * cam.cosP - dz * cam.sinP;
+    if (zCam <= 0.15) return null;
+    const yCam = -ry * cam.sinP + dz * cam.cosP;
+    const s = cam.focalPx / zCam;
+    return { px: cam.width * 0.5 + rx * s, py: cam.height * 0.5 - yCam * s, depth: zCam, scale: s };
+  }
+
+  _ensureSplatBuffers(w, h) {
+    if (this._splat && this._splat.w === w && this._splat.h === h) return this._splat;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const cctx = canvas.getContext('2d');
+    const img = cctx.createImageData(w, h);
+    this._splat = { w, h, canvas, ctx: cctx, img, pix: new Uint32Array(img.data.buffer), zbuf: new Float32Array(w * h) };
+    return this._splat;
+  }
+
   /**
-   * Renders an actual interactive 3D Perspective Point-Cloud & Voxel Map on #map-canvas
-   * with orbit yaw/pitch, 3D room walls, 3D multi-tier obstacle columns, live 3D LiDAR/ToF
-   * hit points, 3D trajectory, and 3D SCX30 chassis.
+   * True 3D point-cloud view: every occupied voxel is splatted with a z-buffer and coloured by
+   * its refined height on a continuous ramp; free floor is drawn as a dim ground layer.
    */
-  _render3DOrbitMap(ctx, width, height, {
-    groundTruth = null,
-    gtObstacles = null,
-    gtTrail = null,
-    showGroundTruth = true,
-    showLandmarks = true,
-  } = {}) {
+  _render3DOrbitMap(ctx, width, height, { groundTruth = null, gtObstacles = null, showGroundTruth = true, layers = {} } = {}) {
     const cam = this._get3DCameraParams(width, height);
+    const sp = this._ensureSplatBuffers(width, height);
+    const { pix, zbuf } = sp;
+    pix.fill(0);
+    zbuf.fill(1e9);
 
     ctx.save();
-    const bgGrad = ctx.createLinearGradient(0, 0, 0, height);
-    bgGrad.addColorStop(0, '#040812');
-    bgGrad.addColorStop(1, '#0b1324');
-    ctx.fillStyle = bgGrad;
+    const bg = ctx.createLinearGradient(0, 0, 0, height);
+    bg.addColorStop(0, '#05080f');
+    bg.addColorStop(1, '#0c1322');
+    ctx.fillStyle = bg;
     ctx.fillRect(0, 0, width, height);
 
-    // 1. 3D Ground Plane Metric Grid (z = 0)
-    const halfSpan = cam.spanM * 0.65;
-    const gridMinX = Math.floor((cam.cx - halfSpan) * 2) * 0.5;
-    const gridMaxX = Math.ceil((cam.cx + halfSpan) * 2) * 0.5;
-    const gridMinY = Math.floor((cam.cy - halfSpan) * 2) * 0.5;
-    const gridMaxY = Math.ceil((cam.cy + halfSpan) * 2) * 0.5;
-
+    // Ground grid
+    const half = cam.spanM * 0.75;
+    const g0x = Math.floor((cam.cx - half) * 2) / 2;
+    const g1x = Math.ceil((cam.cx + half) * 2) / 2;
+    const g0y = Math.floor((cam.cy - half) * 2) / 2;
+    const g1y = Math.ceil((cam.cy + half) * 2) / 2;
     ctx.lineWidth = 1;
-    for (let mx = gridMinX; mx <= gridMaxX; mx += 0.5) {
-      const p0 = this._project3D(mx, gridMinY, 0, cam);
-      const p1 = this._project3D(mx, gridMaxY, 0, cam);
-      if (!p0 || !p1) continue;
-      const isMajor = Math.abs(mx - Math.round(mx)) < 0.01;
-      ctx.strokeStyle = isMajor ? 'rgba(148, 163, 184, 0.22)' : 'rgba(148, 163, 184, 0.09)';
+    const seg = (x0, y0, z0, x1, y1, z1) => {
+      const a = this._project3D(x0, y0, z0, cam);
+      const b = this._project3D(x1, y1, z1, cam);
+      if (!a || !b) return;
       ctx.beginPath();
-      ctx.moveTo(p0.px, p0.py);
-      ctx.lineTo(p1.px, p1.py);
+      ctx.moveTo(a.px, a.py);
+      ctx.lineTo(b.px, b.py);
       ctx.stroke();
+    };
+    for (let x = g0x; x <= g1x + 1e-6; x += 0.5) {
+      ctx.strokeStyle = Math.abs(x - Math.round(x)) < 0.01 ? 'rgba(148,163,184,0.12)' : 'rgba(148,163,184,0.05)';
+      seg(x, g0y, 0, x, g1y, 0);
     }
-    for (let my = gridMinY; my <= gridMaxY; my += 0.5) {
-      const p0 = this._project3D(gridMinX, my, 0, cam);
-      const p1 = this._project3D(gridMaxX, my, 0, cam);
-      if (!p0 || !p1) continue;
-      const isMajor = Math.abs(my - Math.round(my)) < 0.01;
-      ctx.strokeStyle = isMajor ? 'rgba(148, 163, 184, 0.22)' : 'rgba(148, 163, 184, 0.09)';
-      ctx.beginPath();
-      ctx.moveTo(p0.px, p0.py);
-      ctx.lineTo(p1.px, p1.py);
-      ctx.stroke();
+    for (let y = g0y; y <= g1y + 1e-6; y += 0.5) {
+      ctx.strokeStyle = Math.abs(y - Math.round(y)) < 0.01 ? 'rgba(148,163,184,0.12)' : 'rgba(148,163,184,0.05)';
+      seg(g0x, y, 0, g1x, y, 0);
     }
 
-    // 2. Ground Truth 3D Room Walls Wireframe (if enabled)
-    if (showGroundTruth) {
-      const S = ARENA_HALF_SIZE;
-      const NY = ANNEX_NORTH_Y;
-      const wallH = 0.55; // Visual 3D wall reference height
-      const drawSeg3D = (x0, y0, z0, x1, y1, z1) => {
-        const a = this._project3D(x0, y0, z0, cam);
-        const b = this._project3D(x1, y1, z1, cam);
-        if (!a || !b) return;
-        ctx.beginPath();
-        ctx.moveTo(a.px, a.py);
-        ctx.lineTo(b.px, b.py);
-        ctx.stroke();
-      };
-      ctx.strokeStyle = 'rgba(100, 116, 139, 0.45)';
-      ctx.lineWidth = 1.3;
-      // Floor & upper wall outlines
-      for (const z of [0, wallH]) {
-        drawSeg3D(-S, -S, z, S, -S, z);
-        drawSeg3D(S, -S, z, S, NY, z);
-        drawSeg3D(S, NY, z, -S, NY, z);
-        drawSeg3D(-S, NY, z, -S, -S, z);
-        drawSeg3D(-S, S, z, DOORWAY_X_MIN, S, z);
-        drawSeg3D(DOORWAY_X_MAX, S, z, S, S, z);
-      }
-      // Vertical corners & doorway jambs
-      for (const [cx, cy] of [[-S, -S], [S, -S], [S, NY], [-S, NY], [DOORWAY_X_MIN, S], [DOORWAY_X_MAX, S]]) {
-        drawSeg3D(cx, cy, 0, cx, cy, wallH);
-      }
-    }
-
-    // 3. Gather Free Floor Tiles (drawn first) & 3D Occupied Voxel Pillars (depth-sorted back-to-front)
-    const gMin = this._worldToGrid(cam.cx - halfSpan * 1.4, cam.cy - halfSpan * 1.4);
-    const gMax = this._worldToGrid(cam.cx + halfSpan * 1.4, cam.cy + halfSpan * 1.4);
-
-    const drawables = [];
-    let voxel3DCount = 0;
-    let lowHazardCount = 0;
-    let overhangCount = 0;
-
-    // Free floor dots at z = 0
-    ctx.fillStyle = 'rgba(20, 184, 166, 0.24)';
-    for (let gy = gMin.gy; gy <= gMax.gy; gy += 2) {
-      for (let gx = gMin.gx; gx <= gMax.gx; gx += 2) {
-        const cellIdx = gy * GRID_DIM + gx;
-        if (this.logOdds[cellIdx] >= -0.15) continue;
-        const wx = this.gridOriginX - MAP_HALF_M + (gx + 0.5) * GRID_RES_M;
-        const wy = this.gridOriginY - MAP_HALF_M + (gy + 0.5) * GRID_RES_M;
-        const p = this._project3D(wx, wy, 0, cam);
-        if (!p) continue;
-        const sz = Math.max(2, GRID_RES_M * 1.8 * p.scale);
-        ctx.fillRect(p.px - sz * 0.5, p.py - sz * 0.5, sz, sz);
-      }
-    }
-
-    // Occupied 3D voxel columns
-    for (let gy = gMin.gy; gy <= gMax.gy; gy++) {
-      for (let gx = gMin.gx; gx <= gMax.gx; gx++) {
-        const cellIdx = gy * GRID_DIM + gx;
-        const lo = this.logOdds[cellIdx];
-        if (lo <= 0.65) continue;
-
-        const wx = this.gridOriginX - MAP_HALF_M + (gx + 0.5) * GRID_RES_M;
-        const wy = this.gridOriginY - MAP_HALF_M + (gy + 0.5) * GRID_RES_M;
-        const maxZ = this.maxHeightGrid[cellIdx] || 0.10;
-        const minZ = this.minHeightGrid[cellIdx] < 90 ? this.minHeightGrid[cellIdx] : maxZ;
-        const tMask = this.tierMaskGrid[cellIdx] || 0;
-
-        voxel3DCount++;
-        const isOverhang = (tMask === TIER_HIGH_D500) && minZ >= 0.125;
-        const isLowHazard = (maxZ <= 0.115) && ((tMask & TIER_HIGH_D500) === 0);
-        if (isOverhang) overhangCount++;
-        else if (isLowHazard) lowHazardCount++;
-
-        const baseZ = isOverhang ? Math.max(0.11, minZ - 0.02) : 0;
-        const pBot = this._project3D(wx, wy, baseZ, cam);
-        const pTop = this._project3D(wx, wy, maxZ, cam);
-        if (!pBot || !pTop) continue;
-
-        let colorTop = '#fb923c';
-        let colorSide = 'rgba(249, 115, 22, 0.45)';
-        if (isOverhang) {
-          colorTop = '#c084fc';
-          colorSide = 'rgba(168, 85, 247, 0.42)';
-        } else if (maxZ <= 0.115) {
-          colorTop = '#facc15';
-          colorSide = 'rgba(234, 179, 8, 0.45)';
-        } else if (maxZ >= 0.22) {
-          colorTop = '#fb7185';
-          colorSide = 'rgba(244, 63, 94, 0.48)';
-        }
-
-        drawables.push({
-          depth: (pBot.depth + pTop.depth) * 0.5,
-          pBot,
-          pTop,
-          colorTop,
-          colorSide,
-          isOverhang,
-        });
-      }
-    }
-
-    this.voxel3DCount = voxel3DCount;
-    this.lowHazardCount = lowHazardCount;
-    this.overhangCount = overhangCount;
-
-    // Sort back-to-front (largest depth first)
-    drawables.sort((a, b) => b.depth - a.depth);
-    for (let i = 0; i < drawables.length; i++) {
-      const d = drawables[i];
-      const w = clamp(GRID_RES_M * 0.92 * d.pTop.scale, 2.2, 14);
-      if (!d.isOverhang) {
-        ctx.strokeStyle = d.colorSide;
-        ctx.lineWidth = Math.max(1.5, w * 0.72);
-        ctx.beginPath();
-        ctx.moveTo(d.pBot.px, d.pBot.py);
-        ctx.lineTo(d.pTop.px, d.pTop.py);
-        ctx.stroke();
-      }
-      ctx.fillStyle = d.colorTop;
-      ctx.fillRect(d.pTop.px - w * 0.5, d.pTop.py - w * 0.35, w, Math.max(2, w * 0.7));
-    }
-
-    // 4. Live 3D Sensor Point Clouds (8x8 ToF @ 110mm, 4x TOF400C @ 40mm, D500 360° @ 142mm)
-    // 4A. 8x8 VL53L5CX 3D Point Cloud
-    if (this.tofAssistEnabled && this.projectedTofZones?.length > 0) {
-      for (const pz of this.projectedTofZones) {
-        if (pz.fwd < 0.14 || pz.fwd > 1.8) continue;
-        const p3 = this._project3D(pz.wx, pz.wy, Math.max(0, pz.worldZ), cam);
-        if (!p3) continue;
-        ctx.fillStyle = pz.isObstacle ? '#22d3ee' : 'rgba(45, 212, 191, 0.45)';
-        const r = pz.isObstacle ? 3.0 : 1.8;
-        ctx.fillRect(p3.px - r * 0.5, p3.py - r * 0.5, r, r);
-      }
-    }
-
-    // 4B. D500 360° LiDAR 3D Ring at z = worldZ (~142mm + pitch/roll)
-    if (this.sensorConfig?.d500Lidar360 && this.lastD500Scan) {
-      const pTurret = this._project3D(this.pose.x, this.pose.y, D500_MOUNT_Z, cam);
-      ctx.fillStyle = '#a3e635';
-      for (let i = 0; i < this.lastD500Scan.length; i++) {
-        const ray = this.lastD500Scan[i];
-        if (!ray.hit || ray.distM > 5.0) continue;
-        const ang = this.pose.theta + ray.relAngle;
-        const hx = this.pose.x + ray.distM * Math.cos(ang);
-        const hy = this.pose.y + ray.distM * Math.sin(ang);
-        const hz = ray.worldZ ?? D500_MOUNT_Z;
-        const p3 = this._project3D(hx, hy, hz, cam);
-        if (!p3) continue;
-        if (pTurret && i % 4 === 0) {
-          ctx.strokeStyle = 'rgba(163, 230, 53, 0.16)';
-          ctx.lineWidth = 1;
-          ctx.beginPath();
-          ctx.moveTo(pTurret.px, pTurret.py);
-          ctx.lineTo(p3.px, p3.py);
-          ctx.stroke();
-        }
-        ctx.fillRect(p3.px - 1.8, p3.py - 1.8, 3.6, 3.6);
-      }
-    }
-
-    // 4C. 4x TOF400C Low-Tier Beams at z = 40mm
-    if (this.sensorConfig?.tof400c3x && this.lastPerimeterToF) {
-      const pOrig = this._project3D(this.pose.x, this.pose.y, TOF400C_MOUNT_Z, cam);
-      for (const key of ['front', 'left', 'right', 'rear']) {
-        const beam = this.lastPerimeterToF[key];
-        if (!beam) continue;
-        const ang = this.pose.theta + beam.relAngle;
-        const len = Math.min(1.6, beam.distM);
-        const hx = this.pose.x + len * Math.cos(ang);
-        const hy = this.pose.y + len * Math.sin(ang);
-        const pEnd = this._project3D(hx, hy, beam.worldZ ?? TOF400C_MOUNT_Z, cam);
-        if (pOrig && pEnd) {
-          ctx.strokeStyle = beam.distM < 0.25 ? '#f43f5e' : '#10b981';
-          ctx.lineWidth = 1.6;
-          ctx.beginPath();
-          ctx.moveTo(pOrig.px, pOrig.py);
-          ctx.lineTo(pEnd.px, pEnd.py);
-          ctx.stroke();
-          if (beam.hit) {
-            ctx.fillStyle = beam.distM < 0.25 ? '#f43f5e' : '#10b981';
-            ctx.beginPath();
-            ctx.arc(pEnd.px, pEnd.py, 2.8, 0, Math.PI * 2);
-            ctx.fill();
+    // Splat helper (inline projection for speed)
+    const W = width;
+    const Hh = height;
+    const near = Math.max(0.2, cam.dist - cam.spanM * 0.9);
+    const far = cam.dist + cam.spanM * 0.9;
+    const splat = (wx, wy, wz, r, g, b, sizeM, minPx) => {
+      const dx = wx - cam.cx;
+      const dy = wy - cam.cy;
+      const dz = wz - cam.cz;
+      const rx = dx * cam.cosY + dy * cam.sinY;
+      const ry = -dx * cam.sinY + dy * cam.cosY;
+      const zc = cam.dist - ry * cam.cosP - dz * cam.sinP;
+      if (zc <= 0.15) return false;
+      const s = cam.focalPx / zc;
+      const px = W * 0.5 + rx * s;
+      const py = Hh * 0.5 - (-ry * cam.sinP + dz * cam.cosP) * s;
+      let sz = sizeM * s;
+      if (sz < minPx) sz = minPx;
+      if (sz > 9) sz = 9;
+      const x0 = Math.max(0, Math.round(px - sz * 0.5));
+      const y0 = Math.max(0, Math.round(py - sz * 0.5));
+      const x1 = Math.min(W, Math.round(px + sz * 0.5) + (sz < 1.5 ? 1 : 0));
+      const y1 = Math.min(Hh, Math.round(py + sz * 0.5) + (sz < 1.5 ? 1 : 0));
+      if (x1 <= x0 || y1 <= y0) return false;
+      const fog = 1 - 0.5 * Math.min(1, Math.max(0, (zc - near) / (far - near)));
+      const val = (0xff << 24) | ((b * fog) << 16) | ((g * fog) << 8) | (r * fog);
+      for (let yy = y0; yy < y1; yy++) {
+        let idx = yy * W + x0;
+        for (let xx = x0; xx < x1; xx++, idx++) {
+          if (zc < zbuf[idx]) {
+            zbuf[idx] = zc;
+            pix[idx] = val;
           }
         }
       }
+      return true;
+    };
+
+    // Free floor layer (dim), on the locally estimated ground height
+    const vm = this.voxelMap;
+    const viewR = cam.spanM * 1.25;
+    const gA = this._worldToGrid(cam.cx - viewR, cam.cy - viewR);
+    const gB = this._worldToGrid(cam.cx + viewR, cam.cy + viewR);
+    const x0w = this.gridOriginX - MAP_HALF_M;
+    const y0w = this.gridOriginY - MAP_HALF_M;
+    for (let gy = gA.gy; gy <= gB.gy; gy++) {
+      for (let gx = gA.gx; gx <= gB.gx; gx++) {
+        const col = gy * GRID_DIM + gx;
+        if (this.logOdds[col] >= -0.3) continue;
+        splat(x0w + (gx + 0.5) * GRID_RES_M, y0w + (gy + 0.5) * GRID_RES_M, vm.groundAt(col) - 0.005, 38, 48, 62, GRID_RES_M, 1);
+      }
     }
 
-    // 5. 3D VIO Trail, Keyframes, A* Path & Goal Beacon
-    if (this.vioTrail.length > 1) {
-      ctx.strokeStyle = '#2dd4bf';
-      ctx.lineWidth = 2;
+    // Occupied voxels coloured by height
+    const lo = this.heightRange.lo;
+    const hi = this.heightRange.hi;
+    const lut = HEIGHT_LUT_RGB;
+    let drawn = 0;
+    vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z) => {
+      const k = heightIndex(z, lo, hi) * 3;
+      if (splat(x, y, z, lut[k], lut[k + 1], lut[k + 2], GRID_RES_M * 0.95, 1.5)) drawn++;
+    });
+
+    // Live scan returns (white) on top of the cloud
+    if (layers.scan && this.lastScanWorld.length) {
+      const sw = this.lastScanWorld;
+      for (let i = 0; i < sw.length; i += 5) splat(sw[i], sw[i + 1], sw[i + 2] + 0.004, 255, 255, 255, 0.018, 2);
+    }
+
+    sp.ctx.putImageData(sp.img, 0, 0);
+    ctx.drawImage(sp.canvas, 0, 0);
+
+    // Vector overlays
+    const line3 = (pts, color, widthPx, dash = null) => {
+      ctx.strokeStyle = color;
+      ctx.lineWidth = widthPx;
+      if (dash) ctx.setLineDash(dash);
       ctx.beginPath();
       let started = false;
-      for (const pt of this.vioTrail) {
-        const p = this._project3D(pt.x, pt.y, 0.02, cam);
-        if (!p) continue;
-        if (!started) { ctx.moveTo(p.px, p.py); started = true; }
-        else ctx.lineTo(p.px, p.py);
+      for (const [x, y, z] of pts) {
+        const p = this._project3D(x, y, z, cam);
+        if (!p) { started = false; continue; }
+        if (!started) { ctx.moveTo(p.px, p.py); started = true; } else ctx.lineTo(p.px, p.py);
       }
       ctx.stroke();
-    }
+      if (dash) ctx.setLineDash([]);
+    };
 
-    for (const kf of this.keyframes) {
-      const p = this._project3D(kf.pose.x, kf.pose.y, 0.08, cam);
-      if (!p) continue;
-      ctx.fillStyle = '#a855f7';
-      ctx.fillRect(p.px - 2.5, p.py - 2.5, 5, 5);
-    }
-
-    if (this.plannedPath && this.plannedPath.length > 1) {
-      ctx.strokeStyle = '#38bdf8';
-      ctx.lineWidth = 2.4;
-      ctx.setLineDash([5, 4]);
-      ctx.beginPath();
-      let started = false;
-      for (const pt of this.plannedPath) {
-        const p = this._project3D(pt.x, pt.y, 0.03, cam);
-        if (!p) continue;
-        if (!started) { ctx.moveTo(p.px, p.py); started = true; }
-        else ctx.lineTo(p.px, p.py);
-      }
-      ctx.stroke();
+    if (showGroundTruth) {
+      const S = ARENA_HALF_SIZE;
+      const NY = ANNEX_NORTH_Y;
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.18)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([4, 4]);
+      seg(-S, -S, 0, S, -S, 0); seg(S, -S, 0, S, NY, 0); seg(S, NY, 0, -S, NY, 0); seg(-S, NY, 0, -S, -S, 0);
+      seg(-S, S, 0, DOORWAY_X_MIN, S, 0); seg(DOORWAY_X_MAX, S, 0, S, S, 0);
       ctx.setLineDash([]);
     }
 
+    if (layers.trajectory && this.vioTrail.length > 1) {
+      line3(this.vioTrail.map((p) => [p.x, p.y, (p.z || 0) + 0.01]), 'rgba(56, 189, 248, 0.85)', 1.6);
+    }
+    if (layers.loops) {
+      for (const lc of this.loopClosures) {
+        if (!lc.a || !lc.b) continue;
+        line3([[lc.a.pose.x, lc.a.pose.y, lc.a.z + 0.05], [lc.b.pose.x, lc.b.pose.y, lc.b.z + 0.05]], 'rgba(236,72,153,0.7)', 1.2, [3, 3]);
+      }
+    }
+    if (this.plannedPath && this.plannedPath.length > 1) {
+      line3(this.plannedPath.map((p) => [p.x, p.y, this.pose.z + 0.02]), '#38bdf8', 2.2, [5, 4]);
+    }
     if (this.goal) {
-      const gBot = this._project3D(this.goal.x, this.goal.y, 0, cam);
-      const gTop = this._project3D(this.goal.x, this.goal.y, 0.28, cam);
-      if (gBot && gTop) {
-        ctx.strokeStyle = this.goalReached ? '#22c55e' : '#38bdf8';
-        ctx.lineWidth = 2.2;
+      line3([[this.goal.x, this.goal.y, 0], [this.goal.x, this.goal.y, 0.25]], this.goalReached ? '#22c55e' : '#38bdf8', 2);
+    }
+
+    // Vehicle wireframe (pitched/rolled by the estimated attitude)
+    {
+      const ct = Math.cos(this.pose.theta), st = Math.sin(this.pose.theta);
+      const cp = Math.cos(this.attitude.pitch), spp = Math.sin(this.attitude.pitch);
+      const cr = Math.cos(this.attitude.roll), sr = Math.sin(this.attitude.roll);
+      const hl = 0.08, hw = 0.05, hh = 0.148;
+      const corners = [
+        [-hl, -hw, 0.01], [hl, -hw, 0.01], [hl, hw, 0.01], [-hl, hw, 0.01],
+        [-hl, -hw, hh], [hl, -hw, hh], [hl, hw, hh], [-hl, hw, hh],
+      ].map(([bx, by, bz]) => {
+        const y1 = by * cr - bz * sr;
+        const z1 = by * sr + bz * cr;
+        const x2 = bx * cp - z1 * spp;
+        const z2 = bx * spp + z1 * cp;
+        return this._project3D(this.pose.x + x2 * ct - y1 * st, this.pose.y + x2 * st + y1 * ct, this.pose.z + z2, cam);
+      });
+      if (corners.every(Boolean)) {
+        ctx.strokeStyle = this.collisionDetected ? '#f43f5e' : '#38bdf8';
+        ctx.lineWidth = 1.6;
         ctx.beginPath();
-        ctx.moveTo(gBot.px, gBot.py);
-        ctx.lineTo(gTop.px, gTop.py);
+        for (const [a, b] of [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]]) {
+          ctx.moveTo(corners[a].px, corners[a].py);
+          ctx.lineTo(corners[b].px, corners[b].py);
+        }
         ctx.stroke();
-        ctx.fillStyle = this.goalReached ? '#22c55e' : '#38bdf8';
-        ctx.beginPath();
-        ctx.arc(gTop.px, gTop.py, 5, 0, Math.PI * 2);
-        ctx.fill();
+        const nose = this._project3D(this.pose.x + 0.12 * ct, this.pose.y + 0.12 * st, this.pose.z + 0.06, cam);
+        if (nose) {
+          ctx.fillStyle = '#f8fafc';
+          ctx.beginPath();
+          ctx.arc(nose.px, nose.py, 3, 0, Math.PI * 2);
+          ctx.fill();
+        }
       }
     }
 
-    // 6. 3D SCX30 Wireframe Chassis Box (0.16m x 0.10m x 0.14m)
-    const cosT = Math.cos(this.pose.theta);
-    const sinT = Math.sin(this.pose.theta);
-    const hl = 0.08, hw = 0.05, hh = 0.14;
-    const cornersLocal = [
-      [-hl, -hw, 0.01], [hl, -hw, 0.01], [hl, hw, 0.01], [-hl, hw, 0.01],
-      [-hl, -hw, hh],   [hl, -hw, hh],   [hl, hw, hh],   [-hl, hw, hh],
-    ];
-    const cProj = cornersLocal.map(([lx, ly, lz]) => {
-      const wx = this.pose.x + lx * cosT - ly * sinT;
-      const wy = this.pose.y + lx * sinT + ly * cosT;
-      return this._project3D(wx, wy, lz, cam);
-    });
-    if (cProj.every(Boolean)) {
-      ctx.strokeStyle = this.collisionDetected ? '#f43f5e' : '#38bdf8';
-      ctx.lineWidth = 1.8;
-      const edges = [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]];
-      ctx.beginPath();
-      for (const [a, b] of edges) {
-        ctx.moveTo(cProj[a].px, cProj[a].py);
-        ctx.lineTo(cProj[b].px, cProj[b].py);
-      }
-      ctx.stroke();
-      // Front nose indicator
-      const pNose = this._project3D(this.pose.x + 0.13 * cosT, this.pose.y + 0.13 * sinT, 0.06, cam);
-      if (pNose) {
-        ctx.fillStyle = '#f8fafc';
-        ctx.beginPath();
-        ctx.arc(pNose.px, pNose.py, 3.2, 0, Math.PI * 2);
-        ctx.fill();
-      }
-    }
-
-    // 7. 3D Legend & Orbit Telemetry Badge
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    ctx.lineWidth = 1;
-    ctx.fillRect(10, 10, 186, 66);
-    ctx.strokeRect(10, 10, 186, 66);
-    ctx.font = '700 9.5px "JetBrains Mono", monospace';
-    ctx.textAlign = 'left';
-    ctx.fillStyle = '#38bdf8';
-    ctx.fillText('3D POINT CLOUD & VOXEL ORBIT', 16, 23);
-    const tiers = [
-      { color: '#facc15', label: `Low <11cm (${lowHazardCount} under D500)` },
-      { color: '#fb923c', label: 'Mid 11–22cm (8×8 + 4×ToF)' },
-      { color: '#fb7185', label: 'Tall >22cm  (Wall / Boulder)' },
-      { color: '#c084fc', label: `Overhang >13cm (${overhangCount} clear low)` },
-    ];
-    ctx.font = '600 9px "JetBrains Mono", monospace';
-    for (let i = 0; i < tiers.length; i++) {
-      const y = 34 + i * 11;
-      ctx.fillStyle = tiers[i].color;
-      ctx.fillRect(16, y - 6, 7, 7);
-      ctx.fillStyle = '#cbd5e1';
-      ctx.fillText(tiers[i].label, 27, y);
-    }
-
-    const yawDeg = Math.round(((cam.cosY >= 0 ? Math.acos(cam.cosY) : -Math.acos(cam.cosY)) * 180) / Math.PI);
+    if (width >= 260) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
     const pitchDeg = Math.round((this.mapView.orbitPitch * 180) / Math.PI);
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-    ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
-    ctx.fillRect(width - 156, height - 26, 148, 18);
-    ctx.strokeRect(width - 156, height - 26, 148, 18);
-    ctx.fillStyle = '#cbd5e1';
-    ctx.font = '600 10px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText(`3D ${pitchDeg}° tilt · ${cam.spanM.toFixed(1)}m`, width - 14, height - 13);
-
+    this._drawMapBadge(ctx, width, height, `${drawn.toLocaleString()} pts · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
     ctx.restore();
   }
 
   /**
-   * Converts canvas click (client/canvas local px) to world (x, y) meters
-   * respecting current pan/zoom viewport camera (and 3D ground-plane raycast in 3D Orbit mode).
+   * Converts a canvas pixel to world (x, y). In 3D the view ray is intersected with the z = 0 floor.
    */
   canvasToWorld(canvasX, canvasY, width, height) {
     let wx;
     let wy;
     if (this.mapView.is3D) {
       const cam = this._get3DCameraParams(width, height);
-      const xCam = (canvasX - width * 0.5) / cam.focalPx;
-      const yCam = -(canvasY - height * 0.5) / cam.focalPx;
-      // Ray in rotated camera frame: dir = (xCam, 1, yCam) before pitch rotation
-      // Intersect with ground plane z = 0:
-      // z_world = dist*sinP - zCam_pt*sinP + yCam_pt*cosP = 0
-      const denom = cam.sinP - yCam * cam.cosP;
-      if (Math.abs(denom) > 0.05) {
-        const zCamHit = (cam.dist * cam.sinP) / denom;
-        const rx = xCam * zCamHit;
-        const ry = (cam.dist - zCamHit * cam.cosP) / Math.max(0.15, cam.cosP) - yCam * zCamHit * cam.sinP;
-        wx = cam.cx + rx * cam.cosY - ry * cam.sinY;
-        wy = cam.cy + rx * cam.sinY + ry * cam.cosY;
-      } else {
-        wx = cam.cx;
-        wy = cam.cy;
+      const u = (canvasX - width * 0.5) / cam.focalPx;
+      const w = -(canvasY - height * 0.5) / cam.focalPx;
+      // On the floor (dz = -cz = 0):  w * (dist - ry cosP) = -ry sinP  ->  ry = w dist / (w cosP - sinP)
+      const denom = w * cam.cosP - cam.sinP;
+      let ry = 0;
+      let rx = 0;
+      if (denom < -1e-4) {
+        ry = (w * cam.dist) / denom;
+        const zc = cam.dist - ry * cam.cosP;
+        rx = u * zc;
       }
+      wx = cam.cx + rx * cam.cosY - ry * cam.sinY;
+      wy = cam.cy + rx * cam.sinY + ry * cam.cosY;
     } else {
       const size = Math.min(width, height);
       const scale = size / this.mapView.spanM;
       wx = this.mapView.cx + (canvasX - width * 0.5) / scale;
       wy = this.mapView.cy - (canvasY - height * 0.5) / scale;
     }
-    const minX = this.gridOriginX - MAP_HALF_M + 0.20;
-    const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
-    const minY = this.gridOriginY - MAP_HALF_M + 0.20;
-    const maxY = this.gridOriginY + MAP_HALF_M - 0.20;
     return {
-      x: clamp(wx, minX, maxX),
-      y: clamp(wy, minY, maxY),
+      x: clamp(wx, this.gridOriginX - MAP_HALF_M + 0.20, this.gridOriginX + MAP_HALF_M - 0.20),
+      y: clamp(wy, this.gridOriginY - MAP_HALF_M + 0.20, this.gridOriginY + MAP_HALF_M - 0.20),
     };
   }
 
-  /**
-   * Projects world (x, y) meters to canvas pixel (px, py) (exact inverse of canvasToWorld).
-   */
   worldToCanvas(wx, wy, width, height) {
+    if (this.mapView.is3D) {
+      const p = this._project3D(wx, wy, 0, this._get3DCameraParams(width, height));
+      return p ? { px: p.px, py: p.py } : { px: -1, py: -1 };
+    }
     const size = Math.min(width, height);
     const scale = size / this.mapView.spanM;
     return {

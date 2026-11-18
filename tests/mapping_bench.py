@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""
+Headless mapping benchmark runner.
+
+Spawns server.py, opens /bench.html in headless Firefox, and waits for the page to post its
+{type: 'bench_result'} message through the WebSocket relay (we connect as role=phone).
+
+Usage:
+  python3 tests/mapping_bench.py [--port 18090] [--seconds 260] [--camera] [--no-noise]
+  python3 tests/mapping_bench.py --assert   # fail if map/pose quality regresses below thresholds
+"""
+
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import test_suite as ts  # noqa: E402
+
+PROJECT_DIR = Path(__file__).resolve().parent.parent
+
+THRESHOLDS = {
+    "poseRmseCm": ("<=", 6.0),
+    "final.precision": (">=", 0.85),
+    "final.recall": (">=", 0.80),
+    "final.ghostFrac": ("<=", 0.05),
+}
+
+
+def lookup(result, dotted):
+    cur = result
+    for part in dotted.split("."):
+        cur = cur[part]
+    return cur
+
+
+async def wait_for_result(timeout):
+    reader, writer = await ts.connect_ws("phone")
+    try:
+        while True:
+            opcode, text = await asyncio.wait_for(ts.read_unmasked_ws_frame(reader), timeout=timeout)
+            if opcode != 1:
+                continue
+            msg = json.loads(text)
+            if msg.get("type") == "bench_result":
+                return msg
+    finally:
+        writer.close()
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=18090)
+    ap.add_argument("--seconds", type=float, default=260)
+    ap.add_argument("--camera", action="store_true")
+    ap.add_argument("--no-noise", action="store_true")
+    ap.add_argument("--trace", action="store_true")
+    ap.add_argument("--extra", default="", help="extra query string, e.g. odomScale=1.0")
+    ap.add_argument("--timeout", type=float, default=600)
+    ap.add_argument("--assert", dest="do_assert", action="store_true")
+    args = ap.parse_args()
+
+    ts.PORT = args.port
+    firefox = shutil.which("firefox")
+    if not firefox:
+        print("[SKIP] firefox not found; mapping benchmark needs a headless browser")
+        return 0
+
+    server = subprocess.Popen(
+        [sys.executable, str(PROJECT_DIR / "server.py"), "--port", str(args.port), "--host", ts.HOST],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    profile = tempfile.mkdtemp(prefix="scx30-bench-ff-")
+    browser = None
+    try:
+        assert ts.wait_for_port(ts.HOST, args.port, timeout=5.0), "server failed to start"
+        qs = f"seconds={args.seconds}&camera={'1' if args.camera else '0'}&noise={'0' if args.no_noise else '1'}&trace={'1' if args.trace else '0'}"
+        if args.extra:
+            qs += "&" + args.extra
+        url = f"http://{ts.HOST}:{args.port}/bench.html?{qs}"
+
+        async def runner():
+            nonlocal browser
+            fut = asyncio.ensure_future(wait_for_result(args.timeout))
+            await asyncio.sleep(0.3)
+            browser = subprocess.Popen(
+                [firefox, "--headless", "--no-remote", "--profile", profile, url],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                env={**os.environ, "MOZ_HEADLESS": "1"},
+            )
+            return await fut
+
+        msg = asyncio.run(runner())
+    finally:
+        if browser:
+            browser.terminate()
+            try:
+                browser.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                browser.kill()
+        server.terminate()
+        shutil.rmtree(profile, ignore_errors=True)
+
+    if "error" in msg:
+        print("[FAIL] bench page error:\n" + msg["error"])
+        return 1
+    result = msg["result"]
+    trace = result.pop("trace", None)
+    print(json.dumps(result, indent=2))
+    if trace:
+        print("t  errCm headDeg score inlier odomScale KFs")
+        for row in trace:
+            print(" ".join(str(v) for v in row))
+
+    if args.do_assert:
+        failed = []
+        for key, (op, limit) in THRESHOLDS.items():
+            val = lookup(result, key)
+            ok = val <= limit if op == "<=" else val >= limit
+            if not ok:
+                failed.append(f"{key}={val} (want {op} {limit})")
+        if not result.get("routeCompleted"):
+            failed.append("route not completed")
+        if failed:
+            print("[FAIL] mapping benchmark: " + "; ".join(failed))
+            return 1
+        print("[PASS] mapping benchmark within thresholds")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>SCX30 Mapping Benchmark</title>
+  <style>body { background: #0b1120; color: #e2e8f0; font: 13px monospace; padding: 16px; }</style>
+</head>
+<body>
+  <pre id="out">Running mapping benchmark…
+</pre>
+  <script>
+    // Surface module load / parse errors to the runner instead of hanging
+    function __benchReport(msg) {
+      try {
+        const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+        ws.onopen = () => ws.send(JSON.stringify({ type: 'bench_result', error: msg }));
+      } catch (e) { /* ignore */ }
+    }
+    window.addEventListener('error', (e) => __benchReport(`${e.message} @ ${e.filename}:${e.lineno}:${e.colno}`));
+    window.addEventListener('unhandledrejection', (e) => __benchReport(String(e.reason && e.reason.stack || e.reason)));
+  </script>
+  <script type="module" src="/js/bench.js"></script>
+</body>
+</html>

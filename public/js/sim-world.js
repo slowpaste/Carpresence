@@ -1649,7 +1649,7 @@ export class SyntheticSCX30World {
       const rdx = Math.cos(worldAng);
       const rdy = Math.sin(worldAng);
       // Tilt ray vertically by vehicle pitch and roll along beam direction
-      const rayTilt = -v.pitch * Math.cos(sp.relAngle) + v.roll * Math.sin(sp.relAngle);
+      const rayTilt = v.pitch * Math.cos(sp.relAngle) + v.roll * Math.sin(sp.relAngle);
       const rdz = Math.sin(rayTilt);
 
       let bestT = maxRange;
@@ -1749,7 +1749,7 @@ export class SyntheticSCX30World {
       const rdx = Math.cos(worldAng);
       const rdy = Math.sin(worldAng);
       // 3D pitch/roll tilt of the 360° laser plane along ray azimuth
-      const rayTilt = -v.pitch * Math.cos(relAngle) + v.roll * Math.sin(relAngle);
+      const rayTilt = v.pitch * Math.cos(relAngle) + v.roll * Math.sin(relAngle);
       const rdz = Math.sin(rayTilt);
 
       let bestT = maxRange;
