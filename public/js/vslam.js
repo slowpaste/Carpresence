@@ -130,6 +130,10 @@ class MinHeap {
   }
 }
 
+// Map zoom limits (metres of floor across the shorter canvas side)
+const MAP_MIN_SPAN_M = 1.8;
+const MAP_MAX_SPAN_M = 16.0;
+
 export class MonocularIMUVSLAM {
   constructor() {
     this.w = VSLAM_IMG_W;
@@ -240,11 +244,14 @@ export class MonocularIMUVSLAM {
         velX: 0,
         velY: 0,
         lastT: 0,
+        spanTarget: null, // animated zoom target (car view zooms fully in)
+        mapSpanM: null,   // zoom to restore when leaving car view
       };
     } else {
       this.mapView.cx = initialPose.x;
       this.mapView.cy = initialPose.y;
-      this.mapView.spanM = 4.3;
+      this.mapView.spanM = this.mapView.orient === 'car' ? MAP_MIN_SPAN_M : 4.3;
+      this.mapView.spanTarget = null;
     }
     this.cumDist = 0;
     this.keyframes = [];
@@ -951,11 +958,20 @@ export class MonocularIMUVSLAM {
   setMapOrientation(orient, { keepMode = false } = {}) {
     const mv = this.mapView;
     const next = orient === 'car' ? 'car' : 'map';
-    if (next !== mv.orient) mv.rotVel = 0;
+    const changed = next !== mv.orient;
+    if (changed) mv.rotVel = 0;
     mv.orient = next;
     if (mv.orient === 'car') {
       mv.carYawOffset = 0;
-      if (!keepMode) mv.mode = 'follow';
+      // Car view starts fully zoomed in; Fit would immediately undo that, so it becomes Follow
+      if (!keepMode || mv.mode === 'auto_fit') mv.mode = 'follow';
+      if (changed) {
+        mv.mapSpanM = mv.spanM;
+        mv.spanTarget = MAP_MIN_SPAN_M;
+      }
+    } else if (changed) {
+      if (mv.mapSpanM !== null && mv.mode !== 'auto_fit') mv.spanTarget = mv.mapSpanM;
+      mv.mapSpanM = null;
     }
   }
 
@@ -984,7 +1000,8 @@ export class MonocularIMUVSLAM {
 
   zoomMap(factor, anchorCanvasX = null, anchorCanvasY = null, width = 520, height = 520) {
     const oldSpan = this.mapView.spanM;
-    const newSpan = clamp(oldSpan * factor, 1.8, 16.0);
+    const newSpan = clamp(oldSpan * factor, MAP_MIN_SPAN_M, MAP_MAX_SPAN_M);
+    this.mapView.spanTarget = null; // manual zoom overrides any zoom animation
     if (!this.mapView.is3D && anchorCanvasX !== null && anchorCanvasY !== null) {
       const worldBefore = this.canvasToWorld(anchorCanvasX, anchorCanvasY, width, height);
       this.mapView.spanM = newSpan;
@@ -1047,6 +1064,19 @@ export class MonocularIMUVSLAM {
     } else {
       mv.rotVel = 0;
     }
+    // Animated zoom (entering / leaving car view); Fit manages its own span
+    if (mv.spanTarget !== null) {
+      if (mv.mode === 'auto_fit') {
+        mv.spanTarget = null;
+      } else {
+        mv.spanM += (mv.spanTarget - mv.spanM) * (1 - Math.exp(-5 * dt));
+        if (Math.abs(mv.spanTarget - mv.spanM) < 0.005) {
+          mv.spanM = mv.spanTarget;
+          mv.spanTarget = null;
+        }
+      }
+    }
+
     // 2D keeps easing back to north when switching to 3D and back
     if (mv.is3D && !carLocked && mv.rot2D !== 0) mv.rot2D = 0;
 

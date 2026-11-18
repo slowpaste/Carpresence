@@ -162,7 +162,7 @@ const state = {
   orientPref: { desk: 'map', gamepad: 'car' },
 };
 
-window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad };
+window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, applyInputProfile: (...a) => applyInputProfile(...a) };
 
 // --- Small UI helpers ---
 function setSeg(activeBtn, ...others) {

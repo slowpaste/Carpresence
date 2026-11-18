@@ -31,6 +31,12 @@
         const d = w.document;
         const app = w.__SCX30_APP__;
         if (!app) throw new Error('app handle missing');
+        // Hide any real controller attached to this machine so the run is deterministic
+        Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        app.gamepad.gamepadIndex = null;
+        app.gamepad.connectedGamepadName = null;
+        await sleep(100);
+        app.applyInputProfile('desk', { force: true });
         const defaults = {
           primary: app.state.primaryView, is3D: app.vslam.mapView.is3D,
           mode: app.vslam.mapView.mode, orient: app.vslam.mapView.orient, profile: app.state.inputProfile,
@@ -50,7 +56,7 @@
         await sleep(3500);
         const vv = app.vslam;
         const headUpErrDeg = Math.abs(((vv.mapView.rot2D - (vv.pose.theta - Math.PI / 2) + 3 * Math.PI) % (2 * Math.PI)) - Math.PI) * 180 / Math.PI;
-        const carLockState = { orient: vv.mapView.orient, mode: vv.mapView.mode, headUpErrDeg: +headUpErrDeg.toFixed(1) };
+        const carLockState = { orient: vv.mapView.orient, mode: vv.mapView.mode, headUpErrDeg: +headUpErrDeg.toFixed(1), spanM: +vv.mapView.spanM.toFixed(2) };
         {
           const W = map.width, H = map.height, cx = vv.mapView.cx, cy = vv.mapView.cy;
           let e = 0;
@@ -62,9 +68,11 @@
           carLockState.clickRoundTripErrCm = +e.toFixed(3);
         }
         shots.map2d_carlock = map.toDataURL('image/png');
+        d.getElementById('btn-map-follow').click();
         d.getElementById('btn-map-compass').click();
         await sleep(2500);
         carLockState.rot2DAfterUnlock = +vv.mapView.rot2D.toFixed(4);
+        carLockState.spanAfterUnlock = +vv.mapView.spanM.toFixed(2);
         d.getElementById('btn-map-3d').click();
         await sleep(800);
         shots.map3d = map.toDataURL('image/png');
@@ -92,12 +100,12 @@
           const wpt = v.canvasToWorld(c.px, c.py, W, H);
           clickErrCm = Math.max(clickErrCm, Math.hypot(wpt.x - cx - ox, wpt.y - cy - oy) * 100);
         }
-        // Simulated gamepad: right stick pushed right + up, R1 held, left stick centred
+        // Simulated gamepad: right stick pushed right + up, L1 held, left stick centred
         const mkBtn = (pressed) => ({ pressed, value: pressed ? 1 : 0 });
         const fakePad = {
           index: 0, id: 'Fake Standard Pad', connected: true, mapping: 'standard',
           axes: [0, 0, 0.9, -0.6],
-          buttons: Array.from({ length: 17 }, (_, i) => mkBtn(i === 5)),
+          buttons: Array.from({ length: 17 }, (_, i) => mkBtn(i === 4)), // L1 held: zoom out
         };
         Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [fakePad] });
         v.clearGoal();
@@ -106,6 +114,7 @@
         const before = { yaw: v.mapView.orbitYaw, pitch: v.mapView.orbitPitch, span: v.mapView.spanM, offset: v.mapView.carYawOffset };
         await sleep(700);
         const gp = {
+          spanBefore: +before.span.toFixed(2),
           profile: app.state.inputProfile,
           orient: v.mapView.orient,
           mode: v.mapView.mode,
