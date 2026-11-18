@@ -269,7 +269,7 @@ async function run() {
       trace.push([+t.toFixed(0), +(e * 100).toFixed(1), +((he * 180) / Math.PI).toFixed(1),
         vslam.scanMatch ? +vslam.scanMatch.score.toFixed(2) : null,
         vslam.scanMatch ? +vslam.scanMatch.inlierFrac.toFixed(2) : null,
-        vslam.odomScale ? +vslam.odomScale.toFixed(3) : null, vslam.keyframes.length,
+        vslam.odomScale ? +vslam.odomScale.toFixed(3) : null, vslam.scanMatch?.weakAxis ?? null,
         vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2)]);
     }
     t += DT;

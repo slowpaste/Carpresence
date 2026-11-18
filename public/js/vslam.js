@@ -60,6 +60,8 @@ const KF_SPACING_RAD = 0.35;
 const MAX_KEYFRAMES = 900;
 const MAX_LC_PTS = 4000;
 const Z_LEAK_TAU_S = 6.0;
+const SCAN_PRIOR_INFO = 0.4;     // per-point prior information (xy) when fusing a scan match
+const SCAN_PRIOR_INFO_TH = 0.004; // per-point prior information (theta)
 
 // Ray sources (3 bits) and endpoint classes (3 bits)
 const SRC_D500 = 0;
@@ -1328,7 +1330,7 @@ export class MonocularIMUVSLAM {
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
       Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
     this.scanMatch.attempted = false;
-    if (moving && nm >= 10) {
+    if (moving && nm >= 10 && this._hasSurroundScanner()) {
       const vm0 = this.voxelMap;
       this.likelihood.buildFromGridCentroids(
         this.logOdds, vm0.colFx, vm0.colFy, GRID_DIM,
@@ -1349,13 +1351,41 @@ export class MonocularIMUVSLAM {
         this.scanMatch.score = m ? m.score : 0;
         this.scanMatch.inlierFrac = m ? m.inlierFrac : 0;
         if (ok) {
-          // Learn the ESC-speed -> true-speed scale (no wheel encoder on the SCX30) over >= 30 cm windows
+          // Information-weighted fusion: correct fully along well-constrained directions, barely
+          // along degenerate ones (e.g. a forward-only 8x8 view of a flat wall).
+          const H = m.hessian;
+          const prior = nm * SCAN_PRIOR_INFO;
+          const tr = H[0] + H[3];
+          const disc = Math.sqrt(Math.max(0, ((H[0] - H[3]) * (H[0] - H[3])) / 4 + H[1] * H[1]));
+          const l1 = tr / 2 + disc;
+          const l2 = tr / 2 - disc;
+          // Eigenvector of l1
+          let e1x = H[1];
+          let e1y = l1 - H[0];
+          if (Math.abs(e1x) + Math.abs(e1y) < 1e-12) { e1x = H[0] >= H[3] ? 1 : 0; e1y = H[0] >= H[3] ? 0 : 1; }
+          const en = Math.hypot(e1x, e1y);
+          e1x /= en; e1y /= en;
+          const w1 = l1 / (l1 + prior);
+          const w2 = Math.max(0, l2) / (Math.max(0, l2) + prior);
+          const dx = m.x - pred.x;
+          const dy = m.y - pred.y;
+          const a1 = dx * e1x + dy * e1y;
+          const a2 = -dx * e1y + dy * e1x;
+          const cx = w1 * a1 * e1x - w2 * a2 * e1y;
+          const cy = w1 * a1 * e1y + w2 * a2 * e1x;
+          const wTh = H[5] / (H[5] + nm * SCAN_PRIOR_INFO_TH);
+          const fused = { x: pred.x + cx, y: pred.y + cy, theta: wrapAngle(pred.theta + wTh * wrapAngle(m.theta - pred.theta)) };
+          this.scanMatch.weakAxis = +(w2).toFixed(2);
+
+          // Learn the ESC-speed -> true-speed scale (no wheel encoder on the SCX30) over >= 30 cm
+          // windows, only while the driving direction itself is well constrained.
+          const hx = Math.cos(pred.theta);
+          const hy = Math.sin(pred.theta);
+          const fwdInfo = H[0] * hx * hx + 2 * H[1] * hx * hy + H[3] * hy * hy;
           const ref = this._lastMatchPose;
-          if (ref) {
-            const hx = Math.cos(pred.theta);
-            const hy = Math.sin(pred.theta);
+          if (ref && fwdInfo / (fwdInfo + prior) > 0.85) {
             const dPred = Math.abs((pred.x - ref.x) * hx + (pred.y - ref.y) * hy);
-            const dTrue = Math.abs((m.x - ref.x) * hx + (m.y - ref.y) * hy);
+            const dTrue = Math.abs((fused.x - ref.x) * hx + (fused.y - ref.y) * hy);
             if (dPred < 0.2) {
               this._odomAcc.pred += dPred;
               this._odomAcc.true += dTrue;
@@ -1366,15 +1396,18 @@ export class MonocularIMUVSLAM {
               this._odomAcc.pred = 0;
               this._odomAcc.true = 0;
             }
+          } else {
+            this._odomAcc.pred = 0;
+            this._odomAcc.true = 0;
           }
-          this.scanMatch.corrCm = Math.hypot(m.x - pred.x, m.y - pred.y) * 100;
-          this.pose.x = m.x;
-          this.pose.y = m.y;
-          this.pose.theta = wrapAngle(m.theta);
+          this.scanMatch.corrCm = Math.hypot(fused.x - pred.x, fused.y - pred.y) * 100;
+          this.pose.x = fused.x;
+          this.pose.y = fused.y;
+          this.pose.theta = fused.theta;
           this.P[0] = Math.min(this.P[0], 0.0004);
           this.P[7] = Math.min(this.P[7], 0.0004);
           this.P[14] = Math.min(this.P[14], 0.0002);
-          this._lastMatchPose = { x: m.x, y: m.y };
+          this._lastMatchPose = { x: fused.x, y: fused.y };
         }
       }
     }
@@ -1416,6 +1449,15 @@ export class MonocularIMUVSLAM {
     this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
     vm.updateDerived();
     this._mapDirtyForRender = true;
+  }
+
+  /**
+   * Scan matching and loop closure need returns all around the vehicle. With forward-only depth
+   * (8x8) and four single beams the map is built from the same drifting pose it would correct,
+   * which measurably does more harm than dead reckoning. Any future 360° scanner qualifies here.
+   */
+  _hasSurroundScanner() {
+    return Boolean(this.sensorConfig?.d500Lidar360 && this.lastD500Scan?.length);
   }
 
   _applyFootprint(x, y, z, theta) {
@@ -1546,8 +1588,7 @@ export class MonocularIMUVSLAM {
   _findLoopClosure(qi, { minPathSep = 2.0, maxDist = 1.6 } = {}) {
     const q = this.keyframes[qi];
     if (!q) return null;
-    // Loop closure needs a surround scanner (D500 today; any future 360° sensor qualifies)
-    if (!this.sensorConfig?.d500Lidar360) return null;
+    if (!this._hasSurroundScanner()) return null;
     const st = this.loopStats;
     st.tried++;
     // Candidate anchor: closest older keyframe with enough travelled distance in between
