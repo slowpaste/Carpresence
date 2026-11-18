@@ -2917,7 +2917,7 @@ export class MonocularIMUVSLAM {
     ctx.fill();
     ctx.restore();
 
-    if (width >= 260) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
+    if (width >= 380) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
     this._drawMapBadge(ctx, width, height, `${spanM.toFixed(1)} m view`);
     ctx.restore();
   }
@@ -3071,7 +3071,7 @@ export class MonocularIMUVSLAM {
       for (let gx = gA.gx; gx <= gB.gx; gx++) {
         const col = gy * GRID_DIM + gx;
         if (this.logOdds[col] >= -0.3) continue;
-        splat(x0w + (gx + 0.5) * GRID_RES_M, y0w + (gy + 0.5) * GRID_RES_M, vm.groundAt(col) - 0.005, 38, 48, 62, GRID_RES_M, 1);
+        splat(x0w + (gx + 0.5) * GRID_RES_M, y0w + (gy + 0.5) * GRID_RES_M, vm.groundAt(col) - 0.005, 38, 48, 62, GRID_RES_M * 1.12, 1);
       }
     }
 
@@ -3080,7 +3080,9 @@ export class MonocularIMUVSLAM {
     const hi = this.heightRange.hi;
     const lut = HEIGHT_LUT_RGB;
     let drawn = 0;
-    vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z) => {
+    vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, l, isFloor) => {
+      // Floor returns are already represented by the ground layer; drawing them adds speckle
+      if (isFloor) return;
       const k = heightIndex(z, lo, hi) * 3;
       if (splat(x, y, z, lut[k], lut[k + 1], lut[k + 2], GRID_RES_M * 0.95, 1.5)) drawn++;
     });
@@ -3172,7 +3174,7 @@ export class MonocularIMUVSLAM {
       }
     }
 
-    if (width >= 260) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
+    if (width >= 380) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
     const pitchDeg = Math.round((this.mapView.orbitPitch * 180) / Math.PI);
     this._drawMapBadge(ctx, width, height, `${drawn.toLocaleString()} pts · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
     ctx.restore();

@@ -3,286 +3,230 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SCX30 Telepresence // BLE + Monocular VSLAM Cockpit</title>
+  <title>SCX30 Cockpit</title>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-badge">SCX30 · BLE · VSLAM</span>
-      <div>
-        <h1>Axial SCX30 Telepresence Cockpit</h1>
-        <div class="brand-sub">Bluefox NX1 (Camera + IMU) → XIAO ESP32-C6 (BLE) → GOUPRC GP-M32 30A ESC</div>
-      </div>
+      <span class="brand-badge">SCX30</span>
+      <h1>Telepresence Cockpit</h1>
     </div>
 
     <div class="topbar-controls">
-      <div class="pill-group" role="group" aria-label="Operating Mode">
-        <button id="btn-mode-sim" class="pill-btn active" type="button">Synthetic 3D Sim</button>
-        <button id="btn-mode-live" class="pill-btn" type="button">Live NX1 + BLE</button>
+      <div class="seg" role="group" aria-label="Data source">
+        <button id="btn-mode-sim" class="seg-btn active" type="button" aria-pressed="true">Simulator</button>
+        <button id="btn-mode-live" class="seg-btn" type="button" aria-pressed="false">Live hardware</button>
       </div>
 
-      <div id="esp-status-pill" class="status-pill arming">
+      <div id="esp-status-pill" class="status-pill arming" title="XIAO ESP32-C6 receiver state">
         <span class="dot"></span>
-        <span id="esp-status-text">ESP32: ARMING</span>
+        <span id="esp-status-text">ESC arming</span>
       </div>
-      <button id="btn-skip-arm" class="btn btn-amber" type="button" title="Bypass 3s ESC arming timer in simulator">Arm Now</button>
+      <button id="btn-skip-arm" class="btn btn-small" type="button" title="Skip the 3 s ESC arming wait (simulator only)">Arm now</button>
 
-      <div id="gamepad-status-pill" class="status-pill">
+      <div id="gamepad-status-pill" class="status-pill" title="Active input device">
         <span class="dot"></span>
-        <span id="gamepad-status-text">Input: Keyboard / Stick</span>
+        <span id="gamepad-status-text">Keyboard</span>
       </div>
 
-      <button id="btn-crawl-mode" class="btn active-toggle" type="button">Crawl: ON (45%)</button>
-      <button id="btn-estop" class="btn btn-danger" type="button">E-STOP</button>
-      <a class="btn" href="/phone.html" target="_blank" rel="noopener">NX1 Phone Bridge ↗</a>
+      <div class="seg" role="group" aria-label="Throttle limit" title="Throttle limit (M)">
+        <button id="btn-speed-crawl" class="seg-btn active" type="button" aria-pressed="true">Crawl 45%</button>
+        <button id="btn-speed-full" class="seg-btn" type="button" aria-pressed="false">Full</button>
+      </div>
+
+      <a class="btn btn-ghost" href="/phone.html" target="_blank" rel="noopener">Phone bridge ↗</a>
+      <button id="btn-estop" class="btn btn-danger" type="button" title="Space">E-STOP</button>
     </div>
   </header>
 
-  <main class="cockpit-pip-layout">
-    <!-- Left / Main Area: Picture-in-Picture Stage (Onboard Camera <-> Top-Down VSLAM Map) -->
-    <section class="panel pip-stage-panel">
-      <div class="panel-header">
-        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-          <span class="panel-title">Telepresence &amp; VSLAM Picture-in-Picture Stage</span>
-          <button id="btn-swap-pip" class="btn btn-primary" type="button" title="Swap Primary Viewport and Picture-in-Picture Corner View (Shortcut: V)">
-            ⇄ Swap Primary / PiP (<span id="primary-view-label">Camera Primary</span>)
-          </button>
+  <main class="cockpit">
+    <section class="stage-col">
+      <div class="stage-toolbar">
+        <div class="seg" role="group" aria-label="Main view" title="Which view fills the stage (V)">
+          <button id="btn-primary-camera" class="seg-btn active" type="button" aria-pressed="true">Camera</button>
+          <button id="btn-primary-map" class="seg-btn" type="button" aria-pressed="false">Map</button>
+        </div>
+        <div class="seg" role="group" aria-label="Camera" title="Camera perspective (C)">
+          <button id="btn-cam-onboard" class="seg-btn active" type="button" aria-pressed="true">Onboard</button>
+          <button id="btn-cam-chase" class="seg-btn" type="button" aria-pressed="false">Chase</button>
         </div>
 
-        <div class="toolbar">
-          <select id="select-scene-preset" class="btn" title="Select 3D Photogrammetry / Room Environment">
-            <option value="living_room">Scene: Living Room Scan (WebGL2)</option>
-            <option value="red_rock">Scene: Red-Rock Outcrop Scan</option>
-            <option value="scanned_glb">Scene: Contoured .glb Room Scan</option>
+        <div class="toolbar-spacer"></div>
+
+        <div class="sim-only toolbar-group">
+          <select id="select-scene-preset" class="select" title="Simulated environment">
+            <option value="living_room">Living room</option>
+            <option value="red_rock">Red rock outcrop</option>
+            <option value="scanned_glb">Scanned room (.glb)</option>
           </select>
-          <button id="btn-load-glb" class="btn" type="button" title="Import any .glb photogrammetry room scan">Load .glb Scan</button>
-          <input id="input-glb-file" type="file" accept=".glb" style="display: none;">
-
-          <div class="pill-group" role="group" aria-label="Camera Perspective">
-            <button id="btn-cam-onboard" class="pill-btn active" type="button">NX1 Onboard</button>
-            <button id="btn-cam-chase" class="pill-btn" type="button">3rd-Person Chase</button>
-          </div>
-          <button id="btn-klt-overlay" class="btn active-toggle" type="button">KLT Flow: ON</button>
-          <button id="btn-tof-overlay" class="btn active-toggle" type="button" title="Toggle VL53L5CX 8x8 ToF LiDAR Zone Grid Overlay on Camera">ToF 8×8 Overlay: ON</button>
-          <button id="btn-tof-assist" class="btn active-toggle" type="button" title="Fuse ST VL53L5CX 8x8 Multizone ToF LiDAR into VSLAM Occupancy Grid">ToF Depth Assist: ON</button>
+          <button id="btn-load-glb" class="btn" type="button" title="Load any .glb room scan">Load .glb…</button>
+          <input id="input-glb-file" type="file" accept=".glb" hidden>
         </div>
+
+        <details id="layers-menu" class="menu">
+          <summary class="btn">Layers</summary>
+          <div class="menu-panel">
+            <div class="menu-heading">Camera</div>
+            <label class="check"><input id="chk-klt" type="checkbox" checked> Optical-flow features</label>
+            <label class="check"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
+            <div class="menu-heading">Map</div>
+            <label class="check"><input id="chk-scan" type="checkbox" checked> Live scan</label>
+            <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
+            <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
+            <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
+            <label class="check sim-only"><input id="chk-gt" type="checkbox" checked> Ground truth</label>
+          </div>
+        </details>
       </div>
 
-      <!-- Unified Picture-in-Picture Stage -->
       <div id="pip-stage" class="pip-stage">
-        <!-- View Container A: Camera Feed -->
         <div id="view-camera-box" class="stage-view primary-view">
           <canvas id="camera-canvas" width="800" height="500"></canvas>
-          <video id="live-video" autoplay playsinline muted style="display: none;"></video>
+          <video id="live-video" autoplay playsinline muted hidden></video>
           <div class="hud-overlay-top">
-            <span id="hud-drive-mode" class="hud-chip">DRIVE: IDLE</span>
-            <span id="hud-speed" class="hud-chip">VEL: 0.00 m/s</span>
-            <span id="hud-tilt" class="hud-chip">PITCH 0.0° · ROLL 0.0°</span>
+            <span id="hud-drive-mode" class="hud-chip">Idle</span>
+            <span id="hud-speed" class="hud-chip">0.00 m/s</span>
+            <span id="hud-tilt" class="hud-chip">pitch 0.0° · roll 0.0°</span>
           </div>
-          <button id="btn-pip-badge-cam" class="pip-corner-badge" type="button" title="Click to make Camera the Primary View">
-            📷 NX1 Camera · Click to Expand ⤢
-          </button>
+          <button id="btn-pip-badge-cam" class="pip-corner-badge" type="button" title="Show the camera in the main view">Camera ⤢</button>
         </div>
 
-        <!-- View Container B: Top-Down VSLAM Map -->
         <div id="view-map-box" class="stage-view secondary-pip">
-          <canvas id="map-canvas" width="520" height="520" title="Click to set A* Goal · Drag to Pan · Scroll to Zoom"></canvas>
+          <canvas id="map-canvas" width="520" height="520"></canvas>
           <div class="map-cam-controls">
-            <button id="btn-map-3d-orbit" class="map-ctrl-btn" type="button" title="Toggle true 3D Perspective Point-Cloud &amp; Voxel Orbit View (Drag to Orbit)">🧊 3D View</button>
-            <button id="btn-map-autofit" class="map-ctrl-btn active" type="button" title="Auto-pan &amp; zoom to frame entire explored house map">⤢ Auto-Fit</button>
-            <button id="btn-map-follow" class="map-ctrl-btn" type="button" title="Lock map camera onto SCX30 truck">🎯 Follow</button>
-            <button id="btn-map-zoom-in" class="map-ctrl-btn" type="button" title="Zoom In">+</button>
-            <button id="btn-map-zoom-out" class="map-ctrl-btn" type="button" title="Zoom Out">−</button>
+            <div class="seg seg-small" role="group" aria-label="Map projection" title="Map projection (T)">
+              <button id="btn-map-2d" class="seg-btn active" type="button" aria-pressed="true">2D</button>
+              <button id="btn-map-3d" class="seg-btn" type="button" aria-pressed="false">3D</button>
+            </div>
+            <div class="seg seg-small" role="group" aria-label="Map camera">
+              <button id="btn-map-autofit" class="seg-btn active" type="button" aria-pressed="true" title="Frame the whole explored map">Fit</button>
+              <button id="btn-map-follow" class="seg-btn" type="button" aria-pressed="false" title="Keep the truck centred">Follow</button>
+              <button id="btn-map-free" class="seg-btn" type="button" aria-pressed="false" title="Free camera (drag to pan)">Free</button>
+            </div>
+            <div class="seg seg-small" role="group" aria-label="Zoom">
+              <button id="btn-map-zoom-in" class="seg-btn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
+              <button id="btn-map-zoom-out" class="seg-btn" type="button" title="Zoom out" aria-label="Zoom out">−</button>
+            </div>
           </div>
           <div class="map-overlay-bottom">
-            <span id="map-hint-chip" class="hud-chip">Click → A* Goal · Drag → Pan · Wheel → Zoom</span>
+            <span id="map-hint-chip" class="hud-chip">Click: drive here · Drag: pan · Wheel: zoom</span>
           </div>
-          <button id="btn-pip-badge-map" class="pip-corner-badge" type="button" title="Click to make VSLAM Map the Primary View">
-            🗺️ VSLAM Map · Expand ⤢
-          </button>
+          <button id="btn-pip-badge-map" class="pip-corner-badge" type="button" title="Show the map in the main view">Map ⤢</button>
         </div>
       </div>
 
-      <!-- Map & Navigation Quick Controls Bar -->
-      <div class="panel-header" style="padding-top: 2px;">
-        <div class="map-legend">
-          <span class="legend-item"><span class="swatch" style="background:#0ea5e9;"></span>VIO Pose</span>
-          <span class="legend-item"><span class="swatch" style="background:#14b8a6;"></span>Free Floor</span>
-          <span class="legend-item"><span class="swatch" style="background:#f97316;"></span>Obstacles</span>
-          <span class="legend-item"><span class="swatch" style="background:#a855f7;"></span>Keyframes</span>
-          <span class="legend-item"><span class="swatch" style="background:#ec4899;"></span>Loop Closure</span>
-        </div>
-        <div class="toolbar">
-          <button id="btn-auto-explore" class="btn btn-teal" type="button">Auto-Explore</button>
-          <button id="btn-stitch-map" class="btn btn-primary" type="button" title="Run 2D Submap ICP Scan-Matching &amp; Pose-Graph Optimization to re-stitch all keyframe submaps">Stitch Map</button>
-          <button id="btn-toggle-3d" class="btn active-toggle" type="button" title="Toggle 3D Multi-Tier Height Overlay &amp; Extruded Voxel Columns (4x TOF400C @ 40mm + 8x8 ToF @ 110mm + D500 360° @ 142mm)">3D Height Map: ON</button>
-          <button id="btn-clear-goal" class="btn" type="button">Clear Goal</button>
-          <button id="btn-reset-vslam" class="btn" type="button">Reset Map</button>
-          <button id="btn-reset-world" class="btn" type="button">Reset Car</button>
-          <button id="btn-toggle-gt" class="btn active-toggle" type="button">Ground Truth: ON</button>
-          <button id="btn-toggle-landmarks" class="btn active-toggle" type="button">Landmarks: ON</button>
-        </div>
+      <div class="action-bar">
+        <button id="btn-auto-explore" class="btn btn-teal" type="button">Explore</button>
+        <button id="btn-clear-goal" class="btn" type="button">Stop &amp; clear goal</button>
+        <span class="bar-sep"></span>
+        <button id="btn-stitch-map" class="btn" type="button" title="Search all keyframes for loop closures, re-optimize the pose graph and rebuild the map">Re-optimize map</button>
+        <button id="btn-reset-vslam" class="btn" type="button" title="Clear the map and restart SLAM at the current position (R)">Clear map</button>
+        <button id="btn-reset-world" class="btn sim-only" type="button" title="Put the simulated truck back at the start and clear the map">Reset simulation</button>
+        <span id="map-stats" class="map-stats"></span>
       </div>
     </section>
 
-    <!-- Right Sidebar: Telemetry, PWM, BLE Frame & Virtual Stick -->
-    <aside class="panel sidebar-panel">
-      <div class="panel-header">
-        <span class="panel-title">VSLAM, IMU &amp; BLE Telemetry</span>
-      </div>
-
-      <div class="telemetry-grid">
-        <div class="telem-card">
-          <div class="telem-label">KLT Features</div>
-          <div id="val-features" class="telem-val">0 tracked</div>
-          <div id="sub-features" class="telem-sub">0 ground inliers</div>
+    <aside class="side-col">
+      <div class="stats-grid">
+        <div class="stat">
+          <div class="stat-label">Pose</div>
+          <div id="val-pose" class="stat-val">0.00, 0.00 m</div>
+          <div id="sub-pose" class="stat-sub">heading 0.0°</div>
         </div>
-        <div class="telem-card">
-          <div class="telem-label">VIO Pose (X, Y, θ)</div>
-          <div id="val-pose" class="telem-val">0.00, 0.00</div>
-          <div id="sub-pose" class="telem-sub">Heading 0.0°</div>
+        <div class="stat">
+          <div id="lbl-loc" class="stat-label">Localization</div>
+          <div id="val-loc" class="stat-val">—</div>
+          <div id="sub-loc" class="stat-sub">—</div>
         </div>
-        <div class="telem-card">
-          <div class="telem-label">VIO Drift RMSE</div>
-          <div id="val-rmse" class="telem-val">0.0 cm</div>
-          <div id="sub-rmse" class="telem-sub">Δθ 0.0°</div>
+        <div class="stat">
+          <div class="stat-label">Map</div>
+          <div id="val-map" class="stat-val">0 keyframes</div>
+          <div id="sub-map" class="stat-sub">0 loops · 0 points</div>
         </div>
-        <div class="telem-card">
-          <div class="telem-label">Pose Graph / Loops</div>
-          <div id="val-scale" class="telem-val">0 KFs · 0 Loops</div>
-          <div id="sub-scale" class="telem-sub">0 landmarks</div>
-        </div>
-        <div class="telem-card">
-          <div class="telem-label">9-DOF IMU + Compass</div>
-          <div id="val-imu" class="telem-val">ωz 0.00 rad/s</div>
-          <div id="sub-imu" class="telem-sub">ax 0.00 m/s² · Ψ 0°</div>
-        </div>
-        <div class="telem-card">
-          <div class="telem-label">Autonomy</div>
-          <div id="val-autonomy" class="telem-val">IDLE</div>
-          <div id="sub-autonomy" class="telem-sub">Click map for goal</div>
+        <div class="stat">
+          <div class="stat-label">Autonomy</div>
+          <div id="val-autonomy" class="stat-val">Idle</div>
+          <div id="sub-autonomy" class="stat-sub">click map to drive</div>
         </div>
       </div>
 
-      <!-- Modular Hardware Sensor Loadout Workbench Card -->
-      <div id="sensor-loadout-card" class="card">
-        <div class="card-title">
-          <span>Hardware Sensor Loadout (Toggle Parts)</span>
-          <span id="loadout-mode-tag" style="color: var(--accent-teal);">Full Fusion</span>
+      <details class="section" open>
+        <summary>
+          <span>Sensors</span>
+          <span id="loadout-mode-tag" class="summary-meta"></span>
+        </summary>
+        <div class="switch-list">
+          <label class="switch-row"><input id="sw-d500" type="checkbox" checked><span class="switch"></span>
+            <span class="switch-name">D500 360° LiDAR</span><span class="switch-meta">45 g · 290 mA</span></label>
+          <label class="switch-row"><input id="sw-tof400c" type="checkbox" checked><span class="switch"></span>
+            <span class="switch-name">4× TOF400C perimeter</span><span class="switch-meta">5 g · 72 mA</span></label>
+          <label class="switch-row"><input id="sw-tof8x8" type="checkbox" checked><span class="switch"></span>
+            <span class="switch-name">8×8 ToF (front)</span><span class="switch-meta">2 g · 35 mA</span></label>
+          <label class="switch-row"><input id="sw-camera" type="checkbox" checked><span class="switch"></span>
+            <span class="switch-name">Phone camera</span><span class="switch-meta">visual odometry</span></label>
+          <label class="switch-row"><input id="sw-imu" type="checkbox" checked><span class="switch"></span>
+            <span class="switch-name">Phone IMU</span><span class="switch-meta">gyro · accel</span></label>
+          <label class="switch-row"><input id="sw-compass" type="checkbox" checked><span class="switch"></span>
+            <span class="switch-name">Phone compass</span><span class="switch-meta">yaw anchor</span></label>
         </div>
-        <div class="loadout-grid">
-          <button id="btn-hw-camera" class="btn active-toggle loadout-btn" type="button" title="Bluefox NX1 Rear Camera: Monocular KLT Optical Flow + BRIEF-256 Loop Closure">
-            <span>📷 NX1 Camera (Mono KLT)</span>
-            <span class="loadout-meta">Phone</span>
-          </button>
-          <button id="btn-hw-imu" class="btn active-toggle loadout-btn" type="button" title="Bluefox NX1 6-DOF IMU: Gyro + Accel EKF Fusion &amp; ZUPT Calibration">
-            <span>🧭 NX1 6-DOF IMU</span>
-            <span class="loadout-meta">Phone</span>
-          </button>
-          <button id="btn-hw-compass" class="btn active-toggle loadout-btn" type="button" title="Bluefox NX1 3-Axis Magnetometer / Geomagnetic Compass Heading EKF Yaw Anchor">
-            <span>🧲 NX1 Compass (Mag)</span>
-            <span class="loadout-meta">Phone</span>
-          </button>
-          <button id="btn-hw-tof400c" class="btn active-toggle loadout-btn" type="button" title="4pcs TOF400C VL53L1X 4m Laser Ranging Modules at z=40mm (Front-Low 0°, Left +65°, Right -65°, Rear 180°) on I2C D4/D5 + XSHUT D3/D6/D7/D8">
-            <span>📐 4× TOF400C (40mm Low Tier)</span>
-            <span class="loadout-meta">+5g · 72mA</span>
-          </button>
-          <button id="btn-hw-d500" class="btn active-toggle loadout-btn" type="button" title="D500 360° 12m Laser Scanning LiDAR Kit (5000Hz, 10Hz spin, 230400 baud UART TX -> XIAO D9)">
-            <span>🔄 D500 360° LiDAR (12m)</span>
-            <span class="loadout-meta">+45g · 290mA</span>
-          </button>
-          <button id="btn-hw-tof8x8" class="btn active-toggle loadout-btn" type="button" title="Optional Front VL53L5CX 8x8 Multizone ToF Array (45°x45°)">
-            <span>🔲 Front 8×8 ToF Grid</span>
-            <span class="loadout-meta">+2g · 35mA</span>
-          </button>
-        </div>
-        <div id="loadout-budget-text" class="mini-stats" style="padding-top: 2px;">
-          <span>Payload: <strong>+161g</strong> (on 141g SCX30)</span>
-          <span>5V BEC: <strong>460 / 2000 mA</strong></span>
-        </div>
-      </div>
+        <div id="loadout-budget-text" class="mini-stats"></div>
+      </details>
 
-      <!-- VL53L5CX 8x8 LiDAR -> NX1 Camera Extrinsic Calibration Card -->
-      <div id="tof-calib-card" class="card">
-        <div class="card-title">
-          <span>VL53L5CX 8×8 LiDAR ↔ NX1 Alignment</span>
-          <button id="btn-reset-calib" class="btn" style="padding: 2px 8px; font-size: 0.70rem;" type="button">Reset Calib</button>
-        </div>
-
+      <details class="section">
+        <summary><span>8×8 ToF alignment</span><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></summary>
         <div class="calib-grid">
           <label class="calib-row">
-            <span class="calib-label">Yaw Trim <strong id="val-calib-yaw">0.0°</strong></span>
+            <span class="calib-label">Yaw <strong id="val-calib-yaw">0.0°</strong></span>
             <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.5" value="0">
           </label>
           <label class="calib-row">
-            <span class="calib-label">Pitch Trim <strong id="val-calib-pitch">0.0°</strong></span>
+            <span class="calib-label">Pitch <strong id="val-calib-pitch">0.0°</strong></span>
             <input id="slider-tof-pitch" type="range" min="-12" max="12" step="0.5" value="0">
           </label>
           <label class="calib-row">
-            <span class="calib-label">Z Offset <strong id="val-calib-offset">-15 mm</strong></span>
+            <span class="calib-label">Z offset <strong id="val-calib-offset">-15 mm</strong></span>
             <input id="slider-tof-offset" type="range" min="-35" max="35" step="1" value="-15">
           </label>
           <label class="calib-row">
-            <span class="calib-label">ToF FOV <strong id="val-calib-fov">45°</strong></span>
+            <span class="calib-label">FOV <strong id="val-calib-fov">45°</strong></span>
             <input id="slider-tof-fov" type="range" min="32" max="58" step="1" value="45">
           </label>
         </div>
-      </div>
+      </details>
 
-      <div class="card">
-        <div class="card-title">
-          <span>XIAO ESP32-C6 PWM &amp; BLE Frame</span>
-          <span>50 Hz Binary</span>
-        </div>
-
+      <details class="section">
+        <summary><span>Link &amp; PWM</span><span id="ble-rate-text" class="summary-meta">50 Hz</span></summary>
         <div class="pwm-row">
-          <div class="pwm-labels">
-            <span>D1 · GP-M32 ESC Throttle</span>
-            <span id="esc-pwm-text">1500 µs</span>
-          </div>
-          <div class="pwm-track">
-            <div class="pwm-center-mark"></div>
-            <div id="esc-pwm-fill" class="pwm-fill throttle" style="left: 50%; width: 0%;"></div>
-          </div>
+          <div class="pwm-labels"><span>D1 · ESC throttle</span><span id="esc-pwm-text">1500 µs</span></div>
+          <div class="pwm-track"><div class="pwm-center-mark"></div><div id="esc-pwm-fill" class="pwm-fill throttle"></div></div>
         </div>
-
         <div class="pwm-row">
-          <div class="pwm-labels">
-            <span>D2 · SX112 Steering Servo</span>
-            <span id="servo-pwm-text">1500 µs</span>
-          </div>
-          <div class="pwm-track">
-            <div class="pwm-center-mark"></div>
-            <div id="servo-pwm-fill" class="pwm-fill" style="left: 50%; width: 0%;"></div>
-          </div>
+          <div class="pwm-labels"><span>D2 · steering servo</span><span id="servo-pwm-text">1500 µs</span></div>
+          <div class="pwm-track"><div class="pwm-center-mark"></div><div id="servo-pwm-fill" class="pwm-fill"></div></div>
         </div>
-
-        <div class="mini-stats" style="align-items: center;">
-          <span>Steer Trim: <strong id="trim-text">0 µs</strong></span>
-          <span style="display: inline-flex; gap: 4px;">
-            <button id="btn-trim-left" class="btn" style="padding: 2px 8px;" type="button">◀ -5</button>
-            <button id="btn-trim-right" class="btn" style="padding: 2px 8px;" type="button">+5 ▶</button>
+        <div class="mini-stats">
+          <span>Steering trim <strong id="trim-text">0 µs</strong></span>
+          <span class="inline-buttons">
+            <button id="btn-trim-left" class="btn btn-small" type="button" aria-label="Trim left 5 µs">◀ 5</button>
+            <button id="btn-trim-right" class="btn btn-small" type="button" aria-label="Trim right 5 µs">5 ▶</button>
           </span>
         </div>
-
         <div id="ble-hex-text" class="ble-hex">A5 00 00 00 00 00 83 26</div>
-        <div class="mini-stats">
-          <span id="ble-rate-text">TX/RX: 50 Hz</span>
-          <span id="ble-dropped-text">Dropped: 0 | CRC Err: 0</span>
-        </div>
-      </div>
+        <div class="mini-stats"><span id="ble-dropped-text">Dropped 0 · CRC errors 0</span></div>
+      </details>
 
-      <div class="card joystick-box">
-        <div class="card-title" style="width: 100%;">
-          <span>Virtual Stick</span>
-          <span>Gamepad / WASD</span>
-        </div>
-        <div id="joystick-pad" class="joystick-pad" title="Drag to steer & drive">
+      <div class="section stick-section">
+        <div id="joystick-pad" class="joystick-pad" title="Drag to steer and drive">
           <div id="joystick-knob" class="joystick-knob"></div>
         </div>
         <div class="kbd-hint">
-          <strong>W/S</strong> Throttle · <strong>A/D</strong> Steer · <strong>V</strong> Swap PiP · <strong>Space</strong> E-Stop · <strong>C</strong> Cam
+          <span><kbd>W</kbd><kbd>S</kbd> throttle</span>
+          <span><kbd>A</kbd><kbd>D</kbd> steer</span>
+          <span><kbd>V</kbd> swap view</span>
+          <span><kbd>T</kbd> 2D/3D</span>
+          <span><kbd>C</kbd> camera</span>
+          <span><kbd>Space</kbd> E-stop</span>
         </div>
       </div>
     </aside>

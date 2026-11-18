@@ -1,7 +1,6 @@
 /**
- * Operator Cockpit Application
- * Coordinates Gamepad/Keyboard/Click-to-Drive input, Binary BLE Protocol,
- * ESP32-C6 Emulator, 3D Synthetic SCX30 World, Live WebRTC/WS Bridge, and Monocular+IMU VSLAM.
+ * Operator cockpit: input (gamepad / keyboard / virtual stick / click-to-drive), binary BLE
+ * protocol, ESP32-C6 emulator, synthetic SCX30 world, live phone bridge and the SLAM map.
  */
 
 import {
@@ -19,132 +18,135 @@ import { SyntheticSCX30World } from './sim-world.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
 
-// DOM Elements
-const btnModeSim = document.getElementById('btn-mode-sim');
-const btnModeLive = document.getElementById('btn-mode-live');
-const espStatusPill = document.getElementById('esp-status-pill');
-const espStatusText = document.getElementById('esp-status-text');
-const btnSkipArm = document.getElementById('btn-skip-arm');
-const gamepadStatusPill = document.getElementById('gamepad-status-pill');
-const gamepadStatusText = document.getElementById('gamepad-status-text');
-const btnCrawlMode = document.getElementById('btn-crawl-mode');
-const btnEstop = document.getElementById('btn-estop');
+const $ = (id) => document.getElementById(id);
 
-const btnCamOnboard = document.getElementById('btn-cam-onboard');
-const btnCamChase = document.getElementById('btn-cam-chase');
-const btnKltOverlay = document.getElementById('btn-klt-overlay');
-const btnTofOverlay = document.getElementById('btn-tof-overlay');
-const btnTofAssist = document.getElementById('btn-tof-assist');
-const selectScenePreset = document.getElementById('select-scene-preset');
-const btnLoadGlb = document.getElementById('btn-load-glb');
-const inputGlbFile = document.getElementById('input-glb-file');
+// Header
+const btnModeSim = $('btn-mode-sim');
+const btnModeLive = $('btn-mode-live');
+const espStatusPill = $('esp-status-pill');
+const espStatusText = $('esp-status-text');
+const btnSkipArm = $('btn-skip-arm');
+const gamepadStatusPill = $('gamepad-status-pill');
+const gamepadStatusText = $('gamepad-status-text');
+const btnSpeedCrawl = $('btn-speed-crawl');
+const btnSpeedFull = $('btn-speed-full');
+const btnEstop = $('btn-estop');
 
-const sliderTofYaw = document.getElementById('slider-tof-yaw');
-const sliderTofPitch = document.getElementById('slider-tof-pitch');
-const sliderTofOffset = document.getElementById('slider-tof-offset');
-const sliderTofFov = document.getElementById('slider-tof-fov');
-const valCalibYaw = document.getElementById('val-calib-yaw');
-const valCalibPitch = document.getElementById('val-calib-pitch');
-const valCalibOffset = document.getElementById('val-calib-offset');
-const valCalibFov = document.getElementById('val-calib-fov');
-const btnResetCalib = document.getElementById('btn-reset-calib');
+// Stage toolbar
+const btnPrimaryCamera = $('btn-primary-camera');
+const btnPrimaryMap = $('btn-primary-map');
+const btnCamOnboard = $('btn-cam-onboard');
+const btnCamChase = $('btn-cam-chase');
+const selectScenePreset = $('select-scene-preset');
+const btnLoadGlb = $('btn-load-glb');
+const inputGlbFile = $('input-glb-file');
+const layersMenu = $('layers-menu');
+const chkKlt = $('chk-klt');
+const chkTofOverlay = $('chk-tof-overlay');
+const chkScan = $('chk-scan');
+const chkTrajectory = $('chk-trajectory');
+const chkLoops = $('chk-loops');
+const chkKeyframes = $('chk-keyframes');
+const chkGt = $('chk-gt');
 
-const btnHwCamera = document.getElementById('btn-hw-camera');
-const btnHwImu = document.getElementById('btn-hw-imu');
-const btnHwCompass = document.getElementById('btn-hw-compass');
-const btnHwTof400c = document.getElementById('btn-hw-tof400c');
-const btnHwD500 = document.getElementById('btn-hw-d500');
-const btnHwTof8x8 = document.getElementById('btn-hw-tof8x8');
-const loadoutModeTag = document.getElementById('loadout-mode-tag');
-const loadoutBudgetText = document.getElementById('loadout-budget-text');
-
-const btnSwapPip = document.getElementById('btn-swap-pip');
-const primaryViewLabel = document.getElementById('primary-view-label');
-const viewCameraBox = document.getElementById('view-camera-box');
-const viewMapBox = document.getElementById('view-map-box');
-const btnPipBadgeCam = document.getElementById('btn-pip-badge-cam');
-const btnPipBadgeMap = document.getElementById('btn-pip-badge-map');
-
-const cameraCanvas = document.getElementById('camera-canvas');
+// Stage
+const viewCameraBox = $('view-camera-box');
+const viewMapBox = $('view-map-box');
+const btnPipBadgeCam = $('btn-pip-badge-cam');
+const btnPipBadgeMap = $('btn-pip-badge-map');
+const cameraCanvas = $('camera-canvas');
 const cameraCtx = cameraCanvas.getContext('2d');
-const liveVideo = document.getElementById('live-video');
-
-const hudDriveMode = document.getElementById('hud-drive-mode');
-const hudSpeed = document.getElementById('hud-speed');
-const hudTilt = document.getElementById('hud-tilt');
-
-const escPwmText = document.getElementById('esc-pwm-text');
-const escPwmFill = document.getElementById('esc-pwm-fill');
-const servoPwmText = document.getElementById('servo-pwm-text');
-const servoPwmFill = document.getElementById('servo-pwm-fill');
-const trimText = document.getElementById('trim-text');
-const btnTrimLeft = document.getElementById('btn-trim-left');
-const btnTrimRight = document.getElementById('btn-trim-right');
-const bleHexText = document.getElementById('ble-hex-text');
-const bleRateText = document.getElementById('ble-rate-text');
-const bleDroppedText = document.getElementById('ble-dropped-text');
-
-const joystickPad = document.getElementById('joystick-pad');
-const joystickKnob = document.getElementById('joystick-knob');
-
-const mapCanvas = document.getElementById('map-canvas');
+const liveVideo = $('live-video');
+const hudDriveMode = $('hud-drive-mode');
+const hudSpeed = $('hud-speed');
+const hudTilt = $('hud-tilt');
+const mapCanvas = $('map-canvas');
 const mapCtx = mapCanvas.getContext('2d');
-const btnMap3DOrbit = document.getElementById('btn-map-3d-orbit');
-const btnMapAutofit = document.getElementById('btn-map-autofit');
-const btnMapFollow = document.getElementById('btn-map-follow');
-const btnMapZoomIn = document.getElementById('btn-map-zoom-in');
-const btnMapZoomOut = document.getElementById('btn-map-zoom-out');
-const mapHintChip = document.getElementById('map-hint-chip');
-const btnAutoExplore = document.getElementById('btn-auto-explore');
-const btnStitchMap = document.getElementById('btn-stitch-map');
-const btnToggle3D = document.getElementById('btn-toggle-3d');
-const btnClearGoal = document.getElementById('btn-clear-goal');
-const btnResetVslam = document.getElementById('btn-reset-vslam');
-const btnResetWorld = document.getElementById('btn-reset-world');
-const btnToggleGt = document.getElementById('btn-toggle-gt');
-const btnToggleLandmarks = document.getElementById('btn-toggle-landmarks');
+const btnMap2D = $('btn-map-2d');
+const btnMap3D = $('btn-map-3d');
+const btnMapAutofit = $('btn-map-autofit');
+const btnMapFollow = $('btn-map-follow');
+const btnMapFree = $('btn-map-free');
+const btnMapZoomIn = $('btn-map-zoom-in');
+const btnMapZoomOut = $('btn-map-zoom-out');
+const mapHintChip = $('map-hint-chip');
 
-const valFeatures = document.getElementById('val-features');
-const subFeatures = document.getElementById('sub-features');
-const valPose = document.getElementById('val-pose');
-const subPose = document.getElementById('sub-pose');
-const valRmse = document.getElementById('val-rmse');
-const subRmse = document.getElementById('sub-rmse');
-const valScale = document.getElementById('val-scale');
-const subScale = document.getElementById('sub-scale');
-const valImu = document.getElementById('val-imu');
-const subImu = document.getElementById('sub-imu');
-const valAutonomy = document.getElementById('val-autonomy');
-const subAutonomy = document.getElementById('sub-autonomy');
+// Action bar
+const btnAutoExplore = $('btn-auto-explore');
+const btnClearGoal = $('btn-clear-goal');
+const btnStitchMap = $('btn-stitch-map');
+const btnResetVslam = $('btn-reset-vslam');
+const btnResetWorld = $('btn-reset-world');
+const mapStats = $('map-stats');
 
-// Offscreen canvas for Bluefox NX1 onboard camera rendering (consumed by VSLAM + display)
+// Sidebar
+const valPose = $('val-pose');
+const subPose = $('sub-pose');
+const lblLoc = $('lbl-loc');
+const valLoc = $('val-loc');
+const subLoc = $('sub-loc');
+const valMap = $('val-map');
+const subMap = $('sub-map');
+const valAutonomy = $('val-autonomy');
+const subAutonomy = $('sub-autonomy');
+const loadoutModeTag = $('loadout-mode-tag');
+const loadoutBudgetText = $('loadout-budget-text');
+const sensorSwitches = {
+  d500Lidar360: $('sw-d500'),
+  tof400c3x: $('sw-tof400c'),
+  frontTof8x8: $('sw-tof8x8'),
+  nx1Camera: $('sw-camera'),
+  nx1Imu: $('sw-imu'),
+  nx1Compass: $('sw-compass'),
+};
+const sliderTofYaw = $('slider-tof-yaw');
+const sliderTofPitch = $('slider-tof-pitch');
+const sliderTofOffset = $('slider-tof-offset');
+const sliderTofFov = $('slider-tof-fov');
+const valCalibYaw = $('val-calib-yaw');
+const valCalibPitch = $('val-calib-pitch');
+const valCalibOffset = $('val-calib-offset');
+const valCalibFov = $('val-calib-fov');
+const btnResetCalib = $('btn-reset-calib');
+const escPwmText = $('esc-pwm-text');
+const escPwmFill = $('esc-pwm-fill');
+const servoPwmText = $('servo-pwm-text');
+const servoPwmFill = $('servo-pwm-fill');
+const trimText = $('trim-text');
+const btnTrimLeft = $('btn-trim-left');
+const btnTrimRight = $('btn-trim-right');
+const bleHexText = $('ble-hex-text');
+const bleRateText = $('ble-rate-text');
+const bleDroppedText = $('ble-dropped-text');
+const joystickPad = $('joystick-pad');
+const joystickKnob = $('joystick-knob');
+
+// Offscreen canvas for the onboard camera (consumed by SLAM + display)
 const onboardCanvas = document.createElement('canvas');
 onboardCanvas.width = 480;
 onboardCanvas.height = 300;
 const onboardCtx = onboardCanvas.getContext('2d');
 
-// Core Subsystems
+// Core subsystems
 const simWorld = new SyntheticSCX30World();
 const vslam = new MonocularIMUVSLAM();
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();
 
-// Application State
 const state = {
-  mode: 'sim',          // 'sim' | 'live'
-  primaryView: 'camera', // 'camera' | 'map' (Picture-in-Picture swap)
+  mode: 'sim',           // 'sim' | 'live'
+  primaryView: 'camera', // 'camera' | 'map'
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
   showGroundTruth: true,
-  showLandmarks: true,
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false },
   crawlMode: true,
   estop: false,
   trimUs: 0,
   seq: 0,
   lastPacketSentMs: 0,
   lastFrameMs: performance.now(),
-  // Live hardware link state
   ws: null,
   wsConnected: false,
   rtcPeer: null,
@@ -153,18 +155,27 @@ const state = {
   liveImgFallback: null,
 };
 
-// Expose debug handle for automated inspection if needed
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad };
 
-// --- UI Event Wiring ---
+// --- Small UI helpers ---
+function setSeg(activeBtn, ...others) {
+  activeBtn?.classList.add('active');
+  activeBtn?.setAttribute('aria-pressed', 'true');
+  for (const b of others) {
+    b?.classList.remove('active');
+    b?.setAttribute('aria-pressed', 'false');
+  }
+}
+
 function setMode(mode) {
   state.mode = mode;
-  btnModeSim.classList.toggle('active', mode === 'sim');
-  btnModeLive.classList.toggle('active', mode === 'live');
+  document.body.classList.toggle('mode-live', mode === 'live');
   if (mode === 'live') {
+    setSeg(btnModeLive, btnModeSim);
     connectLiveRelay();
     vslam.reset({ x: 0, y: 0, theta: 0 });
   } else {
+    setSeg(btnModeSim, btnModeLive);
     disconnectLiveRelay();
     resetSimulation();
   }
@@ -172,8 +183,8 @@ function setMode(mode) {
 
 function setCameraView(view) {
   state.cameraView = view;
-  btnCamOnboard.classList.toggle('active', view === 'onboard');
-  btnCamChase.classList.toggle('active', view === 'chase');
+  if (view === 'onboard') setSeg(btnCamOnboard, btnCamChase);
+  else setSeg(btnCamChase, btnCamOnboard);
 }
 
 function setPrimaryView(primary) {
@@ -183,27 +194,20 @@ function setPrimaryView(primary) {
   viewCameraBox.classList.toggle('secondary-pip', !camIsPrimary);
   viewMapBox.classList.toggle('primary-view', !camIsPrimary);
   viewMapBox.classList.toggle('secondary-pip', camIsPrimary);
-  if (primaryViewLabel) {
-    primaryViewLabel.textContent = camIsPrimary ? 'Camera Primary' : 'VSLAM Map Primary';
-  }
+  if (camIsPrimary) setSeg(btnPrimaryCamera, btnPrimaryMap);
+  else setSeg(btnPrimaryMap, btnPrimaryCamera);
 }
 
-function swapPipViews() {
-  setPrimaryView(state.primaryView === 'camera' ? 'map' : 'camera');
-}
-
-function toggleCrawlMode() {
-  state.crawlMode = !state.crawlMode;
-  btnCrawlMode.classList.toggle('active-toggle', state.crawlMode);
-  btnCrawlMode.textContent = state.crawlMode ? 'Crawl: ON (45%)' : 'Sport: 5000KV (100%)';
+function setCrawlMode(on) {
+  state.crawlMode = on;
+  if (on) setSeg(btnSpeedCrawl, btnSpeedFull);
+  else setSeg(btnSpeedFull, btnSpeedCrawl);
 }
 
 function toggleEstop(forceState = null) {
   state.estop = forceState !== null ? forceState : !state.estop;
-  if (state.estop) {
-    vslam.clearGoal();
-  }
-  btnEstop.textContent = state.estop ? 'E-STOP ACTIVE (Resume)' : 'E-STOP';
+  if (state.estop) vslam.clearGoal();
+  btnEstop.textContent = state.estop ? 'Release E-STOP' : 'E-STOP';
   btnEstop.classList.toggle('btn-amber', state.estop);
   btnEstop.classList.toggle('btn-danger', !state.estop);
 }
@@ -217,216 +221,148 @@ function resetSimulation() {
   simWorld.reset();
   vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
   espEmulator.reset(performance.now());
-  state.estop = false;
   toggleEstop(false);
 }
 
-btnModeSim.addEventListener('click', () => setMode('sim'));
-btnModeLive.addEventListener('click', () => setMode('live'));
+btnModeSim.addEventListener('click', () => state.mode !== 'sim' && setMode('sim'));
+btnModeLive.addEventListener('click', () => state.mode !== 'live' && setMode('live'));
 btnSkipArm.addEventListener('click', () => espEmulator.skipArming(performance.now()));
-btnCrawlMode.addEventListener('click', toggleCrawlMode);
+btnSpeedCrawl.addEventListener('click', () => setCrawlMode(true));
+btnSpeedFull.addEventListener('click', () => setCrawlMode(false));
 btnEstop.addEventListener('click', () => toggleEstop());
 
+btnPrimaryCamera.addEventListener('click', () => setPrimaryView('camera'));
+btnPrimaryMap.addEventListener('click', () => setPrimaryView('map'));
 btnCamOnboard.addEventListener('click', () => setCameraView('onboard'));
 btnCamChase.addEventListener('click', () => setCameraView('chase'));
-if (btnSwapPip) {
-  btnSwapPip.addEventListener('click', swapPipViews);
+btnPipBadgeCam.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('camera'); });
+btnPipBadgeMap.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('map'); });
+
+// Layers menu
+chkKlt.addEventListener('change', () => { state.showKltOverlay = chkKlt.checked; });
+chkTofOverlay.addEventListener('change', () => { state.showTofOverlay = chkTofOverlay.checked; });
+chkGt.addEventListener('change', () => { state.showGroundTruth = chkGt.checked; });
+for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
+  el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
 }
-if (btnPipBadgeCam) {
-  btnPipBadgeCam.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setPrimaryView('camera');
-  });
-}
-if (btnPipBadgeMap) {
-  btnPipBadgeMap.addEventListener('click', (e) => {
-    e.stopPropagation();
-    setPrimaryView('map');
-  });
-}
-function syncHardwareLoadoutUI() {
+document.addEventListener('pointerdown', (e) => {
+  if (layersMenu.open && !layersMenu.contains(e.target)) layersMenu.open = false;
+});
+
+// Sensors
+const SENSOR_BUDGET = {
+  d500Lidar360: { g: 45, ma: 290, tag: 'D500' },
+  tof400c3x: { g: 5, ma: 72, tag: '4×ToF' },
+  frontTof8x8: { g: 2, ma: 35, tag: '8×8' },
+  nx1Camera: { g: 0, ma: 0, tag: 'cam' },
+  nx1Imu: { g: 0, ma: 0, tag: 'IMU' },
+  nx1Compass: { g: 0, ma: 0, tag: 'mag' },
+};
+
+function syncSensorUI() {
   const cfg = vslam.sensorConfig;
-  if (btnHwCamera) btnHwCamera.classList.toggle('active-toggle', cfg.nx1Camera);
-  if (btnHwImu) btnHwImu.classList.toggle('active-toggle', cfg.nx1Imu);
-  if (btnHwCompass) btnHwCompass.classList.toggle('active-toggle', Boolean(cfg.nx1Compass));
-  if (btnHwTof400c) btnHwTof400c.classList.toggle('active-toggle', cfg.tof400c3x);
-  if (btnHwD500) btnHwD500.classList.toggle('active-toggle', cfg.d500Lidar360);
-  if (btnHwTof8x8) btnHwTof8x8.classList.toggle('active-toggle', cfg.frontTof8x8);
-
-  if (btnTofAssist) {
-    btnTofAssist.classList.toggle('active-toggle', cfg.frontTof8x8);
-    btnTofAssist.textContent = cfg.frontTof8x8 ? 'ToF Depth Assist: ON' : 'ToF Depth Assist: OFF';
-  }
-
-  // Calculate live payload mass (g) and 5V BEC current draw (mA)
-  // Base: XIAO ESP32-C6 + wiring (~4g, 80mA), Bluefox NX1 (106g if camera, IMU, or compass mounted)
   let grams = 4 + ((cfg.nx1Camera || cfg.nx1Imu || cfg.nx1Compass) ? 106 : 0);
   let ma = 80;
-  if (cfg.tof400c3x) { grams += 5; ma += 72; }
-  if (cfg.d500Lidar360) { grams += 45; ma += 290; }
-  if (cfg.frontTof8x8) { grams += 2; ma += 35; }
-
-  const parts = [];
-  if (cfg.nx1Camera) parts.push('Mono');
-  if (cfg.nx1Imu) parts.push('IMU');
-  if (cfg.nx1Compass) parts.push('Mag');
-  if (cfg.d500Lidar360) parts.push('D500-360°');
-  if (cfg.tof400c3x) parts.push('4×VL53L1X');
-  if (cfg.frontTof8x8) parts.push('8×8-ToF');
-
-  if (loadoutModeTag) {
-    loadoutModeTag.textContent = parts.length > 0 ? parts.join('+') : 'No Sensors!';
+  const tags = [];
+  for (const [key, el] of Object.entries(sensorSwitches)) {
+    el.checked = Boolean(cfg[key]);
+    if (cfg[key]) {
+      grams += SENSOR_BUDGET[key].g;
+      ma += SENSOR_BUDGET[key].ma;
+      tags.push(SENSOR_BUDGET[key].tag);
+    }
   }
-  if (loadoutBudgetText) {
-    loadoutBudgetText.innerHTML =
-      `<span>Payload: <strong>+${grams}g</strong> (on 141g SCX30)</span>` +
-      `<span>5V BEC: <strong>${ma} / 2000 mA</strong></span>`;
-  }
+  vslam.tofAssistEnabled = Boolean(cfg.frontTof8x8);
+  loadoutModeTag.textContent = tags.length ? tags.join(' + ') : 'none';
+  const mapping = cfg.d500Lidar360 ? 'scan-matched' : 'dead reckoning only';
+  loadoutBudgetText.innerHTML =
+    `<span>+${grams} g · ${ma}/2000 mA</span><span>${mapping}</span>`;
 }
 
-if (btnHwCamera) {
-  btnHwCamera.addEventListener('click', () => {
-    vslam.sensorConfig.nx1Camera = !vslam.sensorConfig.nx1Camera;
-    syncHardwareLoadoutUI();
-  });
-}
-if (btnHwImu) {
-  btnHwImu.addEventListener('click', () => {
-    vslam.sensorConfig.nx1Imu = !vslam.sensorConfig.nx1Imu;
-    syncHardwareLoadoutUI();
-  });
-}
-if (btnHwCompass) {
-  btnHwCompass.addEventListener('click', () => {
-    vslam.sensorConfig.nx1Compass = !vslam.sensorConfig.nx1Compass;
-    syncHardwareLoadoutUI();
-  });
-}
-if (btnHwTof400c) {
-  btnHwTof400c.addEventListener('click', () => {
-    vslam.sensorConfig.tof400c3x = !vslam.sensorConfig.tof400c3x;
-    syncHardwareLoadoutUI();
-  });
-}
-if (btnHwD500) {
-  btnHwD500.addEventListener('click', () => {
-    vslam.sensorConfig.d500Lidar360 = !vslam.sensorConfig.d500Lidar360;
-    syncHardwareLoadoutUI();
-  });
-}
-if (btnHwTof8x8) {
-  btnHwTof8x8.addEventListener('click', () => {
-    vslam.sensorConfig.frontTof8x8 = !vslam.sensorConfig.frontTof8x8;
-    vslam.tofAssistEnabled = vslam.sensorConfig.frontTof8x8;
-    syncHardwareLoadoutUI();
-  });
-}
-
-if (btnTofOverlay) {
-  btnTofOverlay.addEventListener('click', () => {
-    state.showTofOverlay = !state.showTofOverlay;
-    btnTofOverlay.classList.toggle('active-toggle', state.showTofOverlay);
-    btnTofOverlay.textContent = state.showTofOverlay ? 'ToF 8×8 Overlay: ON' : 'ToF 8×8 Overlay: OFF';
-  });
-}
-if (btnTofAssist) {
-  btnTofAssist.addEventListener('click', () => {
-    vslam.sensorConfig.frontTof8x8 = !vslam.sensorConfig.frontTof8x8;
-    vslam.tofAssistEnabled = vslam.sensorConfig.frontTof8x8;
-    syncHardwareLoadoutUI();
+for (const [key, el] of Object.entries(sensorSwitches)) {
+  el.addEventListener('change', () => {
+    vslam.sensorConfig[key] = el.checked;
+    syncSensorUI();
   });
 }
 
 function syncTofCalibrationFromSliders() {
-  const yawDeg = parseFloat(sliderTofYaw?.value || '0');
-  const pitchDeg = parseFloat(sliderTofPitch?.value || '0');
-  const offsetMm = parseFloat(sliderTofOffset?.value || '-15');
-  const fovDeg = parseFloat(sliderTofFov?.value || '45');
+  const yawDeg = parseFloat(sliderTofYaw.value);
+  const pitchDeg = parseFloat(sliderTofPitch.value);
+  const offsetMm = parseFloat(sliderTofOffset.value);
+  const fovDeg = parseFloat(sliderTofFov.value);
   vslam.tofCalibration = { yawDeg, pitchDeg, offsetMm, fovDeg };
-  if (valCalibYaw) valCalibYaw.textContent = `${yawDeg > 0 ? '+' : ''}${yawDeg.toFixed(1)}°`;
-  if (valCalibPitch) valCalibPitch.textContent = `${pitchDeg > 0 ? '+' : ''}${pitchDeg.toFixed(1)}°`;
-  if (valCalibOffset) valCalibOffset.textContent = `${offsetMm > 0 ? '+' : ''}${offsetMm} mm`;
-  if (valCalibFov) valCalibFov.textContent = `${fovDeg}°`;
+  valCalibYaw.textContent = `${yawDeg > 0 ? '+' : ''}${yawDeg.toFixed(1)}°`;
+  valCalibPitch.textContent = `${pitchDeg > 0 ? '+' : ''}${pitchDeg.toFixed(1)}°`;
+  valCalibOffset.textContent = `${offsetMm > 0 ? '+' : ''}${offsetMm} mm`;
+  valCalibFov.textContent = `${fovDeg}°`;
 }
 
 [sliderTofYaw, sliderTofPitch, sliderTofOffset, sliderTofFov].forEach((el) => {
-  if (el) el.addEventListener('input', syncTofCalibrationFromSliders);
+  el.addEventListener('input', syncTofCalibrationFromSliders);
+});
+btnResetCalib.addEventListener('click', (e) => {
+  e.preventDefault(); // don't toggle the <details>
+  sliderTofYaw.value = '0';
+  sliderTofPitch.value = '0';
+  sliderTofOffset.value = '-15';
+  sliderTofFov.value = '45';
+  syncTofCalibrationFromSliders();
 });
 
-if (btnResetCalib) {
-  btnResetCalib.addEventListener('click', () => {
-    if (sliderTofYaw) sliderTofYaw.value = '0';
-    if (sliderTofPitch) sliderTofPitch.value = '0';
-    if (sliderTofOffset) sliderTofOffset.value = '-15';
-    if (sliderTofFov) sliderTofFov.value = '45';
-    syncTofCalibrationFromSliders();
-  });
-}
-if (selectScenePreset) {
-  selectScenePreset.addEventListener('change', async (e) => {
-    const val = e.target.value;
-    if (val === 'scanned_glb') {
-      try {
-        const resp = await fetch('/assets/scanned_crawler_room.glb');
-        const buf = await resp.arrayBuffer();
-        const info = await simWorld.loadCustomGlb(buf, 'scanned_crawler_room.glb');
-        if (btnLoadGlb) {
-          btnLoadGlb.textContent = `GLB: ${info.triangles} tris`;
-          btnLoadGlb.classList.add('active-toggle');
-        }
-      } catch (err) {
-        console.error('Failed to fetch preloaded .glb:', err);
-      }
-    } else {
-      simWorld.setEnvironmentPreset(val);
-    }
-  });
-}
-if (btnLoadGlb && inputGlbFile) {
-  btnLoadGlb.addEventListener('click', () => inputGlbFile.click());
-  inputGlbFile.addEventListener('change', async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
+// Scenes
+selectScenePreset.addEventListener('change', async (e) => {
+  const val = e.target.value;
+  if (val === 'scanned_glb') {
     try {
-      const buf = await file.arrayBuffer();
-      const info = await simWorld.loadCustomGlb(buf, file.name);
-      btnLoadGlb.textContent = `GLB: ${info.fileName.slice(0, 12)} (${info.triangles}t)`;
-      btnLoadGlb.classList.add('active-toggle');
+      const resp = await fetch('/assets/scanned_crawler_room.glb');
+      const info = await simWorld.loadCustomGlb(await resp.arrayBuffer(), 'scanned_crawler_room.glb');
+      btnLoadGlb.textContent = `.glb · ${info.triangles} tris`;
     } catch (err) {
-      console.error('Failed to load .glb:', err);
-      btnLoadGlb.textContent = 'GLB Error';
+      console.error('Failed to fetch preloaded .glb:', err);
     }
-  });
-}
-btnKltOverlay.addEventListener('click', () => {
-  state.showKltOverlay = !state.showKltOverlay;
-  btnKltOverlay.classList.toggle('active-toggle', state.showKltOverlay);
-  btnKltOverlay.textContent = state.showKltOverlay ? 'KLT Flow: ON' : 'KLT Flow: OFF';
+  } else {
+    simWorld.setEnvironmentPreset(val);
+  }
+});
+btnLoadGlb.addEventListener('click', () => inputGlbFile.click());
+inputGlbFile.addEventListener('change', async (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const info = await simWorld.loadCustomGlb(await file.arrayBuffer(), file.name);
+    btnLoadGlb.textContent = `${info.fileName.slice(0, 14)} · ${info.triangles} tris`;
+  } catch (err) {
+    console.error('Failed to load .glb:', err);
+    btnLoadGlb.textContent = 'Load .glb… (failed)';
+  }
 });
 
 btnTrimLeft.addEventListener('click', () => adjustTrim(-5));
 btnTrimRight.addEventListener('click', () => adjustTrim(5));
 
+// Action bar
 btnAutoExplore.addEventListener('click', () => {
+  if (vslam.autoExplore) {
+    vslam.clearGoal();
+    return;
+  }
   if (state.estop) toggleEstop(false);
   vslam.startAutoExplore();
 });
-
-if (btnStitchMap) {
-  btnStitchMap.addEventListener('click', () => {
-    vslam.stitchMapNow();
-  });
-}
-
-if (btnToggle3D) {
-  btnToggle3D.addEventListener('click', () => {
-    vslam.show3DOverlay = !vslam.show3DOverlay;
-    btnToggle3D.classList.toggle('active-toggle', vslam.show3DOverlay);
-    btnToggle3D.textContent = vslam.show3DOverlay ? '3D Height Map: ON' : '3D Height Map: OFF';
-  });
-}
-
 btnClearGoal.addEventListener('click', () => vslam.clearGoal());
+btnStitchMap.addEventListener('click', () => {
+  btnStitchMap.disabled = true;
+  btnStitchMap.textContent = 'Optimizing…';
+  // Let the label paint before the (≈0.5 s) optimisation runs
+  setTimeout(() => {
+    const r = vslam.stitchMapNow();
+    btnStitchMap.disabled = false;
+    btnStitchMap.textContent = 'Re-optimize map';
+    mapStats.dataset.flash = `re-optimized: ${r.stitched} new loop${r.stitched === 1 ? '' : 's'} · ${Math.round(r.elapsedMs)} ms`;
+    mapStats.dataset.flashUntil = String(performance.now() + 4000);
+  }, 30);
+});
 btnResetVslam.addEventListener('click', () => {
   const pose = state.mode === 'sim'
     ? { x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta }
@@ -435,82 +371,46 @@ btnResetVslam.addEventListener('click', () => {
 });
 btnResetWorld.addEventListener('click', resetSimulation);
 
-btnToggleGt.addEventListener('click', () => {
-  state.showGroundTruth = !state.showGroundTruth;
-  btnToggleGt.classList.toggle('active-toggle', state.showGroundTruth);
-  btnToggleGt.textContent = state.showGroundTruth ? 'Ground Truth: ON' : 'Ground Truth: OFF';
-});
-
-btnToggleLandmarks.addEventListener('click', () => {
-  state.showLandmarks = !state.showLandmarks;
-  btnToggleLandmarks.classList.toggle('active-toggle', state.showLandmarks);
-  btnToggleLandmarks.textContent = state.showLandmarks ? 'Landmarks: ON' : 'Landmarks: OFF';
-});
-
-// Map Camera Mode Buttons + Interactive 3D Orbit / 2D Drag-Pan, Wheel-Zoom & Click-to-Drive
+// --- Map camera controls & interaction ---
 function syncMapCamButtons() {
   const mode = vslam.mapView?.mode || 'auto_fit';
   const is3D = Boolean(vslam.mapView?.is3D);
-  if (btnMap3DOrbit) {
-    btnMap3DOrbit.classList.toggle('active', is3D);
-    btnMap3DOrbit.textContent = is3D ? '🗺️ 2D Top' : '🧊 3D View';
-  }
-  if (btnMapAutofit) btnMapAutofit.classList.toggle('active', mode === 'auto_fit');
-  if (btnMapFollow) btnMapFollow.classList.toggle('active', mode === 'follow');
-  if (mapHintChip) {
-    mapHintChip.textContent = is3D
-      ? 'Drag → Orbit 3D · Shift+Drag → Pan · Wheel → Zoom · Click → Goal'
-      : 'Click → A* Goal · Drag → Pan · Wheel → Zoom';
-  }
+  if (is3D) setSeg(btnMap3D, btnMap2D);
+  else setSeg(btnMap2D, btnMap3D);
+  if (mode === 'auto_fit') setSeg(btnMapAutofit, btnMapFollow, btnMapFree);
+  else if (mode === 'follow') setSeg(btnMapFollow, btnMapAutofit, btnMapFree);
+  else setSeg(btnMapFree, btnMapAutofit, btnMapFollow);
+  mapHintChip.textContent = is3D
+    ? 'Drag: orbit · Shift+drag: pan · Wheel: zoom · Click: drive here'
+    : 'Click: drive here · Drag: pan · Wheel: zoom';
 }
 
-if (btnMap3DOrbit) {
-  btnMap3DOrbit.addEventListener('click', (e) => {
-    e.stopPropagation();
-    vslam.setMap3DMode(!vslam.mapView.is3D);
-    syncMapCamButtons();
-  });
+function setMap3D(on) {
+  vslam.setMap3DMode(on);
+  syncMapCamButtons();
 }
 
-if (btnMapAutofit) {
-  btnMapAutofit.addEventListener('click', (e) => {
-    e.stopPropagation();
-    vslam.setMapViewMode('auto_fit');
-    syncMapCamButtons();
-  });
-}
-if (btnMapFollow) {
-  btnMapFollow.addEventListener('click', (e) => {
-    e.stopPropagation();
-    vslam.setMapViewMode('follow');
-    syncMapCamButtons();
-  });
-}
-if (btnMapZoomIn) {
-  btnMapZoomIn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('follow');
-    vslam.zoomMap(0.78);
-    syncMapCamButtons();
-  });
-}
-if (btnMapZoomOut) {
-  btnMapZoomOut.addEventListener('click', (e) => {
-    e.stopPropagation();
-    if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
-    vslam.zoomMap(1.28);
-    syncMapCamButtons();
-  });
-}
+const stop = (fn) => (e) => { e.stopPropagation(); fn(); syncMapCamButtons(); };
+btnMap2D.addEventListener('click', stop(() => vslam.setMap3DMode(false)));
+btnMap3D.addEventListener('click', stop(() => vslam.setMap3DMode(true)));
+btnMapAutofit.addEventListener('click', stop(() => vslam.setMapViewMode('auto_fit')));
+btnMapFollow.addEventListener('click', stop(() => vslam.setMapViewMode('follow')));
+btnMapFree.addEventListener('click', stop(() => vslam.setMapViewMode('manual')));
+btnMapZoomIn.addEventListener('click', stop(() => {
+  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
+  vslam.zoomMap(0.78);
+}));
+btnMapZoomOut.addEventListener('click', stop(() => {
+  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
+  vslam.zoomMap(1.28);
+}));
 
 mapCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
-  if (vslam.mapView.mode === 'auto_fit') {
-    vslam.setMapViewMode('manual');
-  }
+  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
   vslam.zoomMap(e.deltaY > 0 ? 1.15 : 0.87, cx, cy, mapCanvas.width, mapCanvas.height);
   syncMapCamButtons();
 }, { passive: false });
@@ -530,67 +430,58 @@ mapCanvas.addEventListener('pointerdown', (e) => {
 
 mapCanvas.addEventListener('pointermove', (e) => {
   if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
-  const totalMove = Math.hypot(e.clientX - mapDragState.startX, e.clientY - mapDragState.startY);
-  if (totalMove > 5) {
+  if (Math.hypot(e.clientX - mapDragState.startX, e.clientY - mapDragState.startY) > 5) {
     mapDragState.moved = true;
   }
-  if (mapDragState.moved) {
-    const rect = mapCanvas.getBoundingClientRect();
-    const scalePxX = mapCanvas.width / Math.max(1, rect.width);
-    const scalePxY = mapCanvas.height / Math.max(1, rect.height);
-    const dPx = (e.clientX - mapDragState.lastX) * scalePxX;
-    const dPy = (e.clientY - mapDragState.lastY) * scalePxY;
-    mapDragState.lastX = e.clientX;
-    mapDragState.lastY = e.clientY;
-    if (vslam.mapView.is3D && !e.shiftKey) {
-      vslam.orbit3DMapByPixels(dPx, dPy);
-    } else {
-      vslam.panMapByPixels(dPx, dPy, mapCanvas.width, mapCanvas.height);
-    }
-    syncMapCamButtons();
+  if (!mapDragState.moved) return;
+  const rect = mapCanvas.getBoundingClientRect();
+  const dPx = (e.clientX - mapDragState.lastX) * (mapCanvas.width / Math.max(1, rect.width));
+  const dPy = (e.clientY - mapDragState.lastY) * (mapCanvas.height / Math.max(1, rect.height));
+  mapDragState.lastX = e.clientX;
+  mapDragState.lastY = e.clientY;
+  if (vslam.mapView.is3D && !e.shiftKey) {
+    vslam.orbit3DMapByPixels(dPx, dPy);
+  } else {
+    vslam.panMapByPixels(dPx, dPy, mapCanvas.width, mapCanvas.height);
   }
+  syncMapCamButtons();
 });
 
 mapCanvas.addEventListener('pointerup', (e) => {
   if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
   const wasDrag = mapDragState.moved;
   mapDragState = null;
-  if (!wasDrag) {
-    const rect = mapCanvas.getBoundingClientRect();
-    const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
-    const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
-    const worldPt = vslam.canvasToWorld(cx, cy, mapCanvas.width, mapCanvas.height);
-
-    vslam.autoExplore = false;
-    if (state.estop) toggleEstop(false);
-    vslam.planPathTo(worldPt.x, worldPt.y);
+  if (wasDrag) return;
+  // A click on the map while it is the small PiP just enlarges it
+  if (state.primaryView !== 'map') {
+    setPrimaryView('map');
+    return;
   }
+  const rect = mapCanvas.getBoundingClientRect();
+  const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
+  const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
+  const worldPt = vslam.canvasToWorld(cx, cy, mapCanvas.width, mapCanvas.height);
+  vslam.autoExplore = false;
+  if (state.estop) toggleEstop(false);
+  vslam.planPathTo(worldPt.x, worldPt.y);
 });
 
-mapCanvas.addEventListener('pointercancel', () => {
-  mapDragState = null;
-});
+mapCanvas.addEventListener('pointercancel', () => { mapDragState = null; });
 
-// On-screen Virtual Joystick Pointer Handling
+// --- Virtual joystick ---
 let joystickDragging = false;
 function updateVirtualJoystick(clientX, clientY) {
   const rect = joystickPad.getBoundingClientRect();
-  const cx = rect.left + rect.width * 0.5;
-  const cy = rect.top + rect.height * 0.5;
   const maxR = rect.width * 0.42;
-
-  let dx = clientX - cx;
-  let dy = clientY - cy;
+  let dx = clientX - (rect.left + rect.width * 0.5);
+  let dy = clientY - (rect.top + rect.height * 0.5);
   const dist = Math.hypot(dx, dy);
   if (dist > maxR) {
     dx = (dx / dist) * maxR;
     dy = (dy / dist) * maxR;
   }
-
   joystickKnob.style.transform = `translate(calc(-50% + ${dx}px), calc(-50% + ${dy}px))`;
-  const steer = dx / maxR;
-  const throt = -dy / maxR;
-  gamepad.setVirtualStick(steer, throt);
+  gamepad.setVirtualStick(dx / maxR, -dy / maxR);
 }
 
 joystickPad.addEventListener('pointerdown', (e) => {
@@ -598,19 +489,15 @@ joystickPad.addEventListener('pointerdown', (e) => {
   joystickPad.setPointerCapture(e.pointerId);
   updateVirtualJoystick(e.clientX, e.clientY);
 });
-
 joystickPad.addEventListener('pointermove', (e) => {
-  if (!joystickDragging) return;
-  updateVirtualJoystick(e.clientX, e.clientY);
+  if (joystickDragging) updateVirtualJoystick(e.clientX, e.clientY);
 });
-
 function releaseVirtualJoystick() {
   if (!joystickDragging) return;
   joystickDragging = false;
   joystickKnob.style.transform = 'translate(-50%, -50%)';
   gamepad.clearVirtualStick();
 }
-
 joystickPad.addEventListener('pointerup', releaseVirtualJoystick);
 joystickPad.addEventListener('pointercancel', releaseVirtualJoystick);
 
@@ -793,65 +680,115 @@ function updatePwmBar(fillEl, textEl, us, minUs, maxUs) {
   }
 }
 
-// --- Main 60Hz Telepresence Loop ---
+const MANEUVER_LABELS = {
+  COLLISION_REVERSE: ['Collision · reversing', '#f43f5e'],
+  REVERSE_CLEARANCE: ['Reversing for room', '#f59e0b'],
+  REVERSE_LONG_PATH: ['Reversing (corridor)', '#f59e0b'],
+  REVERSE_K_TURN: ['K-turn', '#f59e0b'],
+  REVERSE_TO_GOAL: ['Reversing to goal', '#f59e0b'],
+};
+
+function updateSidebar(vslamMetrics, imuSample) {
+  const deg = ((vslamMetrics.pose.theta * 180) / Math.PI).toFixed(1);
+  valPose.textContent = `${vslamMetrics.pose.x.toFixed(2)}, ${vslamMetrics.pose.y.toFixed(2)} m`;
+  subPose.textContent = `${deg}° · z ${((vslam.pose.z || 0) * 100).toFixed(1)} cm`;
+
+  const sm = vslam.scanMatch;
+  const smText = sm?.attempted
+    ? `scan fit ${Math.round((sm.inlierFrac || 0) * 100)}% · speed ×${(vslam.odomScale || 1).toFixed(2)}`
+    : (vslam.sensorConfig.d500Lidar360 ? 'scan matching (parked)' : 'no 360° scan: dead reckoning');
+  if (state.mode === 'sim') {
+    lblLoc.textContent = 'Drift vs truth';
+    valLoc.textContent = `${(vslamMetrics.posRmseM * 100).toFixed(1)} cm · ${vslamMetrics.headingErrDeg.toFixed(1)}°`;
+  } else {
+    lblLoc.textContent = 'Localization';
+    const compass = vslamMetrics.compassHeadingDeg;
+    valLoc.textContent = compass !== null && compass !== undefined ? `compass ${compass.toFixed(0)}°` : `ωz ${(imuSample?.gyro?.z || 0).toFixed(2)} rad/s`;
+  }
+  subLoc.textContent = smText;
+
+  const kfCount = vslamMetrics.keyframeCount || 0;
+  const lcCount = vslamMetrics.loopClosureCount || 0;
+  valMap.textContent = `${kfCount} keyframes`;
+  subMap.textContent = `${lcCount} loops · ${(vslam.voxel3DCount || 0).toLocaleString()} pts`;
+
+  if (vslam.autonomyActive && vslam.goal) {
+    const dist = Math.hypot(vslam.goal.x - vslam.pose.x, vslam.goal.y - vslam.pose.y);
+    const label = MANEUVER_LABELS[vslam.maneuverState];
+    valAutonomy.textContent = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
+    valAutonomy.style.color = label ? label[1] : '';
+    subAutonomy.textContent = `${dist.toFixed(2)} m to goal`;
+  } else if (vslam.collisionDetected) {
+    valAutonomy.textContent = 'Collision';
+    valAutonomy.style.color = '#f43f5e';
+    subAutonomy.textContent = `bump marked on map (${vslam.collisionCount})`;
+  } else if (vslam.goalReached) {
+    valAutonomy.textContent = 'Arrived';
+    valAutonomy.style.color = '#10b981';
+    subAutonomy.textContent = 'click map to drive';
+  } else {
+    valAutonomy.textContent = 'Idle';
+    valAutonomy.style.color = '';
+    subAutonomy.textContent = 'click map to drive';
+  }
+
+  const exploring = vslam.autoExplore && vslam.autonomyActive;
+  btnAutoExplore.textContent = exploring ? 'Stop exploring' : 'Explore';
+  btnAutoExplore.classList.toggle('running', exploring);
+
+  // Action-bar status line
+  const now = performance.now();
+  if (mapStats.dataset.flashUntil && now < Number(mapStats.dataset.flashUntil)) {
+    mapStats.textContent = mapStats.dataset.flash;
+  } else if (vslamMetrics.loopClosureActive && vslamMetrics.lastLoopClosure) {
+    mapStats.textContent = `loop closed · corrected ${vslamMetrics.lastLoopClosure.corrCm.toFixed(1)} cm`;
+  } else {
+    mapStats.textContent = `${vslam.heightRange ? `height ${Math.round(vslam.heightRange.lo * 100)}–${Math.round(vslam.heightRange.hi * 100)} cm` : ''}`;
+  }
+}
+
+// --- Main loop ---
 function frameLoop(nowMs) {
   const dt = clamp((nowMs - state.lastFrameMs) / 1000, 0.005, 0.05);
   state.lastFrameMs = nowMs;
 
-  // 1. Poll Gamepad / Keyboard / Virtual Stick
+  // 1. Input
   const input = gamepad.poll();
   for (const act of input.actions) {
-    if (act === 'toggleCrawl') toggleCrawlMode();
+    if (act === 'toggleCrawl') setCrawlMode(!state.crawlMode);
     if (act === 'estop') toggleEstop();
     if (act === 'resetVslam') btnResetVslam.click();
-    if (act === 'toggleCamera') {
-      setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
-    }
-    if (act === 'swapPip') {
-      swapPipViews();
-    }
+    if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
+    if (act === 'swapPip') setPrimaryView(state.primaryView === 'camera' ? 'map' : 'camera');
+    if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
     if (act === 'trimLeft') adjustTrim(-5);
     if (act === 'trimRight') adjustTrim(5);
   }
 
   // Human input cancels autonomy immediately
-  if (input.manualOverride && vslam.autonomyActive) {
-    vslam.clearGoal();
-  }
+  if (input.manualOverride && vslam.autonomyActive) vslam.clearGoal();
 
   let cmdSteering = input.steering;
   let cmdThrottle = input.throttle;
-  let driveLabel = input.manualOverride ? `MANUAL (${input.source})` : 'IDLE';
+  let driveLabel = input.manualOverride ? `Manual · ${input.source}` : 'Idle';
 
-  // 2. Pure Pursuit Autonomy (with Collision Recovery & Reverse K-Turn) when active
+  // 2. Autonomy
   if (!input.manualOverride && !state.estop && vslam.autonomyActive) {
     const autoCmd = vslam.computeAutonomyCommand(dt);
     if (autoCmd.active) {
       cmdSteering = autoCmd.steering;
       cmdThrottle = autoCmd.throttle;
-      if (autoCmd.maneuverState === 'COLLISION_REVERSE') {
-        driveLabel = '⚠️ COLLISION -> REVERSING';
-      } else if (autoCmd.maneuverState === 'REVERSE_CLEARANCE') {
-        driveLabel = '◀ REVERSE FOR TURN CLEARANCE';
-      } else if (autoCmd.maneuverState === 'REVERSE_LONG_PATH') {
-        driveLabel = '◀ LONG REVERSE (NARROW CORRIDOR)';
-      } else if (autoCmd.maneuverState === 'REVERSE_K_TURN') {
-        driveLabel = '◀ REVERSE ALIGN (K-TURN)';
-      } else if (autoCmd.maneuverState === 'REVERSE_TO_GOAL') {
-        driveLabel = '◀ REVERSE TO GOAL';
-      } else {
-        driveLabel = vslam.autoExplore ? 'AUTONOMY (EXPLORE)' : 'AUTONOMY (PURSUIT)';
-      }
+      const label = MANEUVER_LABELS[autoCmd.maneuverState];
+      driveLabel = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
     }
   } else {
     vslam.lastCmdSteering = cmdSteering;
     vslam.lastCmdThrottle = cmdThrottle;
-    if (vslam.collisionDetected) {
-      driveLabel = `⚠️ COLLISION (${driveLabel})`;
-    }
+    if (vslam.collisionDetected) driveLabel = `Collision · ${driveLabel}`;
   }
+  if (state.estop) driveLabel = 'E-STOP';
 
-  // 3. Encode 8-byte binary BLE control frame at 50 Hz (every >= 20ms)
+  // 3. 8-byte BLE control frame at 50 Hz
   let packetHex = bleHexText.textContent;
   if (nowMs - state.lastPacketSentMs >= 19) {
     state.lastPacketSentMs = nowMs;
@@ -866,7 +803,6 @@ function frameLoop(nowMs) {
       trim: state.trimUs,
     });
     packetHex = formatPacketHex(pkt);
-
     if (state.mode === 'sim') {
       espEmulator.receivePacket(pkt, nowMs);
     } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
@@ -882,17 +818,13 @@ function frameLoop(nowMs) {
   let rollDeg = 0;
 
   if (state.mode === 'sim') {
-    // Step virtual ESP32-C6 firmware + 3D SCX30 simulation
     espSnap = espEmulator.step(dt * 1000, nowMs);
-    const simStep = simWorld.step(espSnap.escPwmUs, espSnap.servoPwmUs, dt, {
-      crawlMode: state.crawlMode,
-    });
+    const simStep = simWorld.step(espSnap.escPwmUs, espSnap.servoPwmUs, dt, { crawlMode: state.crawlMode });
     imuSample = simStep.imu;
     speedMs = simStep.vehicle.v;
     pitchDeg = (simStep.vehicle.pitch * 180) / Math.PI;
     rollDeg = (simStep.vehicle.roll * 180) / Math.PI;
 
-    // Render onboard Bluefox NX1 view, sample active LiDAR/ToF sensors, and run VSLAM
     simWorld.renderOnboardCamera(onboardCtx, onboardCanvas.width, onboardCanvas.height);
     const tofZones = vslam.sensorConfig.frontTof8x8 ? simWorld.sampleToFGrid8x8() : null;
     const perimeterToF = vslam.sensorConfig.tof400c3x ? simWorld.samplePerimeterToF3() : null;
@@ -905,38 +837,27 @@ function frameLoop(nowMs) {
       { ...simStep.vehicle, tofZones, perimeterToF, d500Scan }
     );
 
-    // Render chosen camera viewport (Primary or PiP)
     const W = cameraCanvas.width;
     const H = cameraCanvas.height;
     cameraCtx.clearRect(0, 0, W, H);
-
     if (state.cameraView === 'onboard') {
       cameraCtx.drawImage(onboardCanvas, 0, 0, W, H);
-      if (state.showTofOverlay && vslam.sensorConfig.frontTof8x8) {
-        drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
-      }
+      if (state.showTofOverlay && vslam.sensorConfig.frontTof8x8) drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
       if (state.showKltOverlay && vslam.sensorConfig.nx1Camera) {
         drawKltOverlay(cameraCtx, 0, 0, W, H, simStep.vehicle.pitch, simStep.vehicle.roll);
       }
     } else {
-      simWorld.renderChaseCamera(cameraCtx, W, H, {
-        plannedPath: vslam.plannedPath,
-        goal: vslam.goal,
-      });
+      simWorld.renderChaseCamera(cameraCtx, W, H, { plannedPath: vslam.plannedPath, goal: vslam.goal });
     }
   } else {
-    // Live Bluefox NX1 + XIAO ESP32-C6 Hardware Mode
     const W = cameraCanvas.width;
     const H = cameraCanvas.height;
     cameraCtx.fillStyle = '#020617';
     cameraCtx.fillRect(0, 0, W, H);
 
     let frameSource = null;
-    if (liveVideo.readyState >= 2 && liveVideo.videoWidth > 0) {
-      frameSource = liveVideo;
-    } else if (state.liveImgFallback) {
-      frameSource = state.liveImgFallback;
-    }
+    if (liveVideo.readyState >= 2 && liveVideo.videoWidth > 0) frameSource = liveVideo;
+    else if (state.liveImgFallback) frameSource = state.liveImgFallback;
 
     if (frameSource) {
       cameraCtx.drawImage(frameSource, 0, 0, W, H);
@@ -947,17 +868,13 @@ function frameLoop(nowMs) {
         dt,
         null
       );
-      if (state.showKltOverlay) {
-        drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
-      }
+      if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
     } else {
       cameraCtx.fillStyle = '#94a3b8';
       cameraCtx.font = '600 15px Inter, sans-serif';
       cameraCtx.textAlign = 'center';
       cameraCtx.fillText(
-        state.wsConnected
-          ? 'Waiting for Bluefox NX1 camera stream (/phone.html)...'
-          : 'Connecting to WebSocket relay...',
+        state.wsConnected ? 'Waiting for the phone camera stream (/phone.html)…' : 'Connecting to the WebSocket relay…',
         W * 0.5,
         H * 0.5
       );
@@ -965,7 +882,8 @@ function frameLoop(nowMs) {
         pose: vslam.pose,
         trackedCount: 0,
         inlierFlowCount: 0,
-        landmarkCount: vslam.landmarks.length,
+        keyframeCount: vslam.keyframes.length,
+        loopClosureCount: vslam.loopClosures.length,
         posRmseM: 0,
         headingErrDeg: 0,
       };
@@ -973,6 +891,8 @@ function frameLoop(nowMs) {
 
     imuSample = state.liveImu;
     speedMs = vslam.pose.v;
+    pitchDeg = (vslam.attitude.pitch * 180) / Math.PI;
+    rollDeg = (vslam.attitude.roll * 180) / Math.PI;
     espSnap = state.liveTelemetry || {
       state: state.wsConnected ? 'LINKED' : 'OFFLINE',
       armRemainingMs: 0,
@@ -984,8 +904,7 @@ function frameLoop(nowMs) {
     };
   }
 
-  // 4. Sync Map Canvas backing resolution to its actual displayed CSS dimensions
-  // so 1 canvas pixel === 1 CSS pixel with zero aspect-ratio / letterbox distortion
+  // 4. Map (backing store matches CSS size so pixels are square)
   const mapRect = mapCanvas.getBoundingClientRect();
   const dispW = Math.max(200, Math.round(mapRect.width));
   const dispH = Math.max(200, Math.round(mapRect.height));
@@ -993,131 +912,57 @@ function frameLoop(nowMs) {
     mapCanvas.width = dispW;
     mapCanvas.height = dispH;
   }
-
-  // Render Top-Down VSLAM Map
+  const showGt = state.mode === 'sim' && state.showGroundTruth;
   vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, {
     groundTruth: state.mode === 'sim' ? simWorld.vehicle : null,
     gtObstacles: state.mode === 'sim' ? simWorld.obstacles : null,
     gtTrail: state.mode === 'sim' ? simWorld.gtTrail : null,
-    showGroundTruth: state.mode === 'sim' && state.showGroundTruth,
-    showLandmarks: state.showLandmarks,
+    showGroundTruth: showGt,
+    layers: state.mapLayers,
   });
 
-  // 5. Update DOM Telemetry & Status Pills
+  // 5. Status
   const espState = espSnap.state || 'ARMING';
   espStatusPill.classList.remove('arming', 'ready', 'failsafe', 'connected');
   if (espState === 'READY' || espState === 'LINKED') {
     espStatusPill.classList.add('ready');
-    espStatusText.textContent = `ESP32: ${espState}`;
-    btnSkipArm.style.display = 'none';
+    espStatusText.textContent = espState === 'READY' ? 'ESC ready' : 'Link up';
+    btnSkipArm.hidden = true;
   } else if (espState === 'ARMING') {
     espStatusPill.classList.add('arming');
-    const remSec = ((espSnap.armRemainingMs || 0) / 1000).toFixed(1);
-    espStatusText.textContent = `ESP32: ARMING (${remSec}s)`;
-    btnSkipArm.style.display = state.mode === 'sim' ? 'inline-flex' : 'none';
+    espStatusText.textContent = `ESC arming ${((espSnap.armRemainingMs || 0) / 1000).toFixed(1)} s`;
+    btnSkipArm.hidden = state.mode !== 'sim';
   } else {
     espStatusPill.classList.add('failsafe');
-    espStatusText.textContent = `ESP32: ${espState}`;
-    btnSkipArm.style.display = 'none';
+    espStatusText.textContent = espState === 'OFFLINE' ? 'Offline' : `ESC ${espState.toLowerCase()}`;
+    btnSkipArm.hidden = true;
   }
 
   if (input.connectedGamepadName) {
     gamepadStatusPill.classList.add('connected');
-    const shortName = input.connectedGamepadName.slice(0, 22);
-    gamepadStatusText.textContent = `Pad: ${shortName}`;
+    gamepadStatusText.textContent = input.connectedGamepadName.slice(0, 22);
   } else {
     gamepadStatusPill.classList.remove('connected');
-    gamepadStatusText.textContent = 'Input: Keyboard / Stick';
+    gamepadStatusText.textContent = 'Keyboard';
   }
 
-  hudDriveMode.textContent = `DRIVE: ${driveLabel}`;
-  hudSpeed.textContent = `VEL: ${speedMs.toFixed(2)} m/s`;
-  hudTilt.textContent = `PITCH ${pitchDeg.toFixed(1)}° · ROLL ${rollDeg.toFixed(1)}°`;
+  hudDriveMode.textContent = driveLabel;
+  hudSpeed.textContent = `${speedMs.toFixed(2)} m/s`;
+  hudTilt.textContent = `pitch ${pitchDeg.toFixed(1)}° · roll ${rollDeg.toFixed(1)}°`;
 
   updatePwmBar(escPwmFill, escPwmText, espSnap.escPwmUs, ESC_MIN_US, ESC_MAX_US);
   updatePwmBar(servoPwmFill, servoPwmText, espSnap.servoPwmUs, STEER_MIN_US, STEER_MAX_US);
-
   bleHexText.textContent = packetHex;
-  bleRateText.textContent = `TX/RX: ${espSnap.rxHz || 0} Hz`;
-  bleDroppedText.textContent = `Dropped: ${espSnap.droppedPackets || 0} | CRC Err: ${espSnap.crcErrors || 0}`;
+  bleRateText.textContent = `${espSnap.rxHz || 0} Hz`;
+  bleDroppedText.textContent = `Dropped ${espSnap.droppedPackets || 0} · CRC errors ${espSnap.crcErrors || 0}`;
 
-  // VSLAM Telemetry Cards
-  valFeatures.textContent = `${vslamMetrics.trackedCount} tracked`;
-  subFeatures.textContent = `${vslamMetrics.inlierFlowCount} ground inliers`;
-
-  const deg = ((vslamMetrics.pose.theta * 180) / Math.PI).toFixed(1);
-  valPose.textContent = `${vslamMetrics.pose.x.toFixed(2)}m, ${vslamMetrics.pose.y.toFixed(2)}m`;
-  subPose.textContent = `Heading ${deg}°`;
-
-  if (state.mode === 'sim') {
-    valRmse.textContent = `${(vslamMetrics.posRmseM * 100).toFixed(1)} cm`;
-    subRmse.textContent = `Δθ ${vslamMetrics.headingErrDeg.toFixed(1)}°`;
-  } else {
-    valRmse.textContent = 'Live Mode';
-    subRmse.textContent = 'No GT in live';
-  }
-
-  const kfCount = vslamMetrics.keyframeCount || 0;
-  const lcCount = vslamMetrics.loopClosureCount || 0;
-  const stitchCount = vslamMetrics.mapStitchCount || 0;
-  if (vslamMetrics.loopClosureActive && vslamMetrics.lastLoopClosure) {
-    const modeLabel = vslamMetrics.lastLoopClosure.mode === 'SUBMAP_ICP' ? 'MAP STITCHED' : 'LOOP CLOSED';
-    valScale.textContent = `${modeLabel} (#${lcCount})`;
-    valScale.style.color = '#10b981';
-    subScale.textContent = `Δ ${vslamMetrics.lastLoopClosure.corrCm.toFixed(1)}cm · ${kfCount} KFs`;
-  } else {
-    valScale.textContent = `${kfCount} KFs · ${lcCount} Loops`;
-    valScale.style.color = '';
-    const vox3d = vslamMetrics.voxel3DCount || 0;
-    subScale.textContent = `${vox3d} 3D Voxels · ${stitchCount} Stitches`;
-  }
-
-  valImu.textContent = `ωz ${(imuSample?.gyro?.z || 0).toFixed(2)} rad/s`;
-  const compassStr = vslamMetrics.compassHeadingDeg !== null && vslamMetrics.compassHeadingDeg !== undefined
-    ? ` · Ψ ${vslamMetrics.compassHeadingDeg.toFixed(0)}°`
-    : ' · Ψ OFF';
-  subImu.textContent = `ax ${(imuSample?.accel?.x || 0).toFixed(2)} m/s²${compassStr}`;
-
-  if (vslam.autonomyActive && vslam.goal) {
-    const dist = Math.hypot(vslam.goal.x - vslam.pose.x, vslam.goal.y - vslam.pose.y);
-    if (vslam.maneuverState === 'COLLISION_REVERSE') {
-      valAutonomy.textContent = 'COLLISION REV';
-      valAutonomy.style.color = '#f43f5e';
-    } else if (vslam.maneuverState === 'REVERSE_CLEARANCE') {
-      valAutonomy.textContent = 'REV CLEARANCE';
-      valAutonomy.style.color = '#f59e0b';
-    } else if (vslam.maneuverState === 'REVERSE_LONG_PATH') {
-      valAutonomy.textContent = 'REV CORRIDOR';
-      valAutonomy.style.color = '#f59e0b';
-    } else if (vslam.maneuverState === 'REVERSE_K_TURN') {
-      valAutonomy.textContent = 'REV K-TURN';
-      valAutonomy.style.color = '#f59e0b';
-    } else if (vslam.maneuverState === 'REVERSE_TO_GOAL') {
-      valAutonomy.textContent = 'REV TO GOAL';
-      valAutonomy.style.color = '#f59e0b';
-    } else {
-      valAutonomy.textContent = vslam.autoExplore ? 'EXPLORING' : 'PURSUIT (FWD)';
-      valAutonomy.style.color = '';
-    }
-    subAutonomy.textContent = `-> (${vslam.goal.x.toFixed(2)}, ${vslam.goal.y.toFixed(2)}) · ${dist.toFixed(2)}m`;
-  } else if (vslam.collisionDetected) {
-    valAutonomy.textContent = 'COLLISION!';
-    valAutonomy.style.color = '#f43f5e';
-    subAutonomy.textContent = `Obstacle stamped (${vslam.collisionCount})`;
-  } else if (vslam.goalReached) {
-    valAutonomy.textContent = 'ARRIVED';
-    valAutonomy.style.color = '#10b981';
-    subAutonomy.textContent = 'Goal reached!';
-  } else {
-    valAutonomy.textContent = 'IDLE';
-    valAutonomy.style.color = '';
-    subAutonomy.textContent = 'Click map for goal';
-  }
-
+  updateSidebar(vslamMetrics, imuSample);
   requestAnimationFrame(frameLoop);
 }
 
-// Initialize and start loop
+// Initialise
 vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
-syncHardwareLoadoutUI();
+syncSensorUI();
+syncMapCamButtons();
+syncTofCalibrationFromSliders();
 requestAnimationFrame(frameLoop);

@@ -35,6 +35,10 @@ def test_http_assets():
         ("/js/gamepad.js", "javascript"),
         ("/js/app.js", "javascript"),
         ("/js/phone-bridge.js", "javascript"),
+        ("/js/mapping.js", "javascript"),
+        ("/js/bench.js", "javascript"),
+        ("/bench.html", "text/html"),
+        ("/uitest.html", "text/html"),
     ]
     for path, expected_ctype in routes:
         url = f"http://{HOST}:{PORT}{path}"

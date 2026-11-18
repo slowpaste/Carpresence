@@ -62,6 +62,9 @@ def main():
     ap.add_argument("--no-noise", action="store_true")
     ap.add_argument("--trace", action="store_true")
     ap.add_argument("--extra", default="", help="extra query string, e.g. odomScale=1.0")
+    ap.add_argument("--page", default="bench.html", help="page to open (bench.html or uitest.html)")
+    ap.add_argument("--save-shots", default="", help="directory to write PNG snapshots posted by the page")
+    ap.add_argument("--window", default="1500,960", help="headless window size W,H")
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--assert", dest="do_assert", action="store_true")
     args = ap.parse_args()
@@ -84,14 +87,14 @@ def main():
         qs = f"seconds={args.seconds}&camera={'1' if args.camera else '0'}&noise={'0' if args.no_noise else '1'}&trace={'1' if args.trace else '0'}"
         if args.extra:
             qs += "&" + args.extra
-        url = f"http://{ts.HOST}:{args.port}/bench.html?{qs}"
+        url = f"http://{ts.HOST}:{args.port}/{args.page}?{qs}"
 
         async def runner():
             nonlocal browser
             fut = asyncio.ensure_future(wait_for_result(args.timeout))
             await asyncio.sleep(0.3)
             browser = subprocess.Popen(
-                [firefox, "--headless", "--no-remote", "--profile", profile, url],
+                [firefox, "--headless", "--no-remote", "--profile", profile, "--window-size", args.window, url],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 env={**os.environ, "MOZ_HEADLESS": "1"},
@@ -113,6 +116,14 @@ def main():
         print("[FAIL] bench page error:\n" + msg["error"])
         return 1
     result = msg["result"]
+    shots = msg.get("shots") or {}
+    if shots and args.save_shots:
+        import base64
+        out = Path(args.save_shots)
+        out.mkdir(parents=True, exist_ok=True)
+        for name, data_url in shots.items():
+            (out / f"{name}.png").write_bytes(base64.b64decode(data_url.split(",", 1)[1]))
+        print(f"[INFO] saved {len(shots)} snapshots to {out}")
     trace = result.pop("trace", None)
     print(json.dumps(result, indent=2))
     if trace:

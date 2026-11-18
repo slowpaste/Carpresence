@@ -13,7 +13,7 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
 ```
 [Operator Browser (/index.html)]
    ├── Gamepad / Keyboard / Click-on-VSLAM-Map (A* + Pure Pursuit)
-   ├── Monocular + IMU + LiDAR VSLAM (KLT Optical Flow + Keyframe Submaps + 2D ICP Pose-Graph Global Map Stitching)
+   ├── Monocular + IMU + LiDAR SLAM (3D voxel map + scan-to-map matching + loop-closing pose graph)
    └── WebRTC + WebSocket Relay (/ws?role=operator)
            ▲
            │ Wi-Fi or 4G LTE (Tailscale / Reverse Proxy / LAN HTTPS)
@@ -87,9 +87,11 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
 3. Wait 1.5 seconds (or click **Arm Now**) for the virtual GP-M32 ESC arming sequence (`ARMING` → `READY`).
 4. Drive using:
    - **Xbox / PlayStation / USB Gamepad** (`Left Stick X` steer, `R2/L2` or `Left Stick Y` throttle, `A` Crawl Mode, `B` E-Stop, `Y` Camera View)
-   - **Keyboard** (`W/A/S/D` or Arrow keys, `Space` E-Stop, `C` switch camera, `M` toggle Crawl Mode)
+   - **Keyboard** (`W/A/S/D` or Arrow keys, `Space` E-Stop, `C` switch camera, `M` toggle Crawl Mode, `V` swap camera/map, `T` map 2D/3D)
    - **Mouse / Touch Virtual Joystick**
-   - **Click-to-Drive on the Top-Down VSLAM Map:** Click anywhere on the right-hand occupancy map to plan an obstacle-aware **A\*** path and let **Pure Pursuit** drive the virtual SCX30 there automatically (or click **Auto-Explore**).
+   - **Click-to-Drive on the Top-Down VSLAM Map:** Choose **Map** as the main view (or click the small map), then click anywhere on it to plan an obstacle-aware **A\*** path and let **Pure Pursuit** drive the virtual SCX30 there automatically (or click **Explore**).
+5. Map views: `[2D | 3D]` and `[Fit | Follow | Free]` on the map show the *current* mode highlighted. Points are coloured by height on a smooth gradient (legend top-left). **Re-optimize map** searches all keyframes for loop closures and rebuilds the map.
+6. Mapping benchmark: `python3 tests/mapping_bench.py --assert` (headless Firefox).
 
 ---
 
@@ -113,4 +115,4 @@ python3 server.py --port 8443 --https
 1. On the **Bluefox NX1**, open Chrome to `https://<your-host>:8443/phone.html`.
 2. Tap **Pair SCX30-XIAO-C6 (BLE)** and select `SCX30-XIAO-C6`.
 3. Tap **Start Camera + IMU + Relay**.
-4. On your driving computer, open `https://<your-host>:8443`, switch the top toggle to **Live NX1 + BLE**, and drive with your gamepad!
+4. On your driving computer, open `https://<your-host>:8443`, choose **Live hardware** in the header, and drive with your gamepad!

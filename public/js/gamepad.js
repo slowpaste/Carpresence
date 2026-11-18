@@ -26,6 +26,7 @@ export class GamepadController {
         if (code === 'KeyV') this._queuedActions.push('swapPip');
         if (code === 'KeyM') this._queuedActions.push('toggleCrawl');
         if (code === 'KeyR') this._queuedActions.push('resetVslam');
+        if (code === 'KeyT') this._queuedActions.push('toggleMap3D');
       }
       this.keys.add(code);
     };

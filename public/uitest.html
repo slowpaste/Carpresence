@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>SCX30 UI Smoke Test</title>
+  <style>
+    html, body { margin: 0; background: #000; }
+    iframe { width: 1440px; height: 900px; border: 0; }
+  </style>
+</head>
+<body>
+  <iframe id="app" src="/"></iframe>
+  <script>
+    // Drives the real cockpit in an iframe, records JS errors, and posts canvas snapshots
+    // through the WebSocket relay (tests/mapping_bench.py --page uitest.html --save-shots DIR).
+    const params = new URLSearchParams(location.search);
+    const exploreSec = parseFloat(params.get('explore') || '25');
+    const errors = [];
+    const frame = document.getElementById('app');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    frame.addEventListener('load', async () => {
+      const w = frame.contentWindow;
+      w.addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason && e.reason.stack || e.reason)));
+      try {
+        await sleep(2500);
+        const d = w.document;
+        const app = w.__SCX30_APP__;
+        if (!app) throw new Error('app handle missing');
+        d.getElementById('btn-skip-arm').click();
+        d.getElementById('btn-primary-map').click();
+        await sleep(300);
+        d.getElementById('btn-auto-explore').click();
+        await sleep(exploreSec * 1000);
+        const shots = {};
+        const map = d.getElementById('map-canvas');
+        shots.map2d = map.toDataURL('image/png');
+        d.getElementById('btn-map-3d').click();
+        await sleep(800);
+        shots.map3d = map.toDataURL('image/png');
+        app.vslam.orbit3DMapByPixels(140, -60);
+        await sleep(500);
+        shots.map3d_orbit = map.toDataURL('image/png');
+        d.getElementById('btn-primary-camera').click();
+        await sleep(600);
+        shots.camera = d.getElementById('camera-canvas').toDataURL('image/png');
+        const v = app.vslam;
+        const result = {
+          errors,
+          keyframes: v.keyframes.length,
+          loops: v.loopClosures.length,
+          points: v.voxel3DCount,
+          rmseCm: +(v.posRmseM * 100).toFixed(2),
+          heightRange: v.heightRange,
+          exploring: v.autoExplore,
+          is3D: v.mapView.is3D,
+          seg3DActive: d.getElementById('btn-map-3d').classList.contains('active'),
+          seg2DActive: d.getElementById('btn-map-2d').classList.contains('active'),
+        };
+        send({ result, shots });
+      } catch (err) {
+        send({ error: `${err && err.stack || err}\nerrors: ${errors.join('\n')}` });
+      }
+    });
+  </script>
+</body>
+</html>
