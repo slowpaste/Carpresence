@@ -30,6 +30,26 @@ export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x T
 export const TOF8X8_MOUNT_Z = 0.110;  // 110mm height (15mm below Bluefox NX1 lens)
 export const D500_MOUNT_Z = 0.142;    // 142mm top turret height for D500 360° LiDAR
 
+/**
+ * Sprung chassis of a ~1/24 crawler carrying a phone (high centre of mass). Four independent
+ * spring-damper corners, ~5 Hz body modes, ζ ≈ 0.35 (crawlers are soft and underdamped),
+ * ±12 mm bump travel with stiff bump stops, and wheels that lift off when unloaded.
+ */
+export const CHASSIS = {
+  massKg: 0.45,
+  cgHeightM: 0.06,        // CG above the suspension roll/pitch centres
+  imuAboveCgM: 0.05,      // phone IMU sits above the CG
+  pitchInertia: 0.0014,   // kg·m²
+  rollInertia: 0.0008,
+  springNPerM: 110,       // per corner
+  damperNsPerM: 2.6,      // per corner
+  bumpTravelM: 0.012,
+  bumpStopNPerM: 3000,
+  halfWheelbaseM: WHEELBASE / 2,
+  halfTrackM: 0.044,
+  substepS: 0.001,
+};
+
 function seededRandom(seed) {
   let s = seed >>> 0;
   return () => {
@@ -635,6 +655,8 @@ void main() {
 `;
 
 export class SyntheticSCX30World {
+  static seededRandomFor(seed) { return seededRandom(seed); }
+
   constructor() {
     this.rng = seededRandom(42069);
     this.time = 0;
@@ -1079,9 +1101,15 @@ export class SyntheticSCX30World {
       collision: false,
     };
 
+    // Sprung-body state: heave z (m, 0 = static ride height over flat floor), pitch p (nose up +),
+    // roll r (left side up +), and their rates
+    this.chassis = { z: 0, vz: 0, az: 0, p: 0, wp: 0, ap: 0, r: 0, wr: 0, ar: 0, ground: null, wheelsDown: 4 };
+
     this.gtTrail = [{ x: this.vehicle.x, y: this.vehicle.y }];
     this._trailAccum = 0;
     this.gyroBiasZ = 0.0025;
+    this.gyroBiasX = 0.002;
+    this.gyroBiasY = -0.0015;
     this.accelBiasX = 0.02;
 
     this.lastImu = {
@@ -1182,24 +1210,29 @@ export class SyntheticSCX30World {
     this.vehicle.collision = collided;
     this.vehicle.wheelSpin += (this.vehicle.v / 0.025) * dtClamped;
 
-    const cosT = Math.cos(nextTheta);
-    const sinT = Math.sin(nextTheta);
-    const zFront = this.getGroundElevation(nextX + cosT * 0.06, nextY + sinT * 0.06);
-    const zRear = this.getGroundElevation(nextX - cosT * 0.06, nextY - sinT * 0.06);
-    const zLeft = this.getGroundElevation(nextX - sinT * 0.045, nextY + cosT * 0.045);
-    const zRight = this.getGroundElevation(nextX + sinT * 0.045, nextY - cosT * 0.045);
-
-    this.vehicle.z = this.getGroundElevation(nextX, nextY);
-    // Optional chassis realism (bench `realism=1`): suspension squat/dive under acceleration and
-    // body roll in turns, as on a soft-sprung 1/24 crawler
-    const R = this.realism || null;
-    const accel = (this.vehicle.v - vPrev) / dtClamped;
-    const squat = R ? -R.squatRadPerMs2 * accel : 0;
-    const bodyRoll = R ? R.rollRadPerMs2 * this.vehicle.v * this.vehicle.omega : 0;
-    const targetPitch = Math.atan2(zFront - zRear, 0.12) - (this.vehicle.v - vPrev) * 0.04 + squat;
-    const targetRoll = Math.atan2(zLeft - zRight, 0.09) + bodyRoll;
-    this.vehicle.pitch += (targetPitch - this.vehicle.pitch) * 0.35;
-    this.vehicle.roll += (targetRoll - this.vehicle.roll) * 0.35;
+    const accelLong = (this.vehicle.v - vPrev) / dtClamped;
+    const accelLat = this.vehicle.v * omega;
+    if (this.simpleChassis) {
+      // Legacy kinematic tilt (bench `chassis=simple`), kept for A/B comparison
+      const cosT = Math.cos(nextTheta);
+      const sinT = Math.sin(nextTheta);
+      const zFront = this.getGroundElevation(nextX + cosT * 0.06, nextY + sinT * 0.06);
+      const zRear = this.getGroundElevation(nextX - cosT * 0.06, nextY - sinT * 0.06);
+      const zLeft = this.getGroundElevation(nextX - sinT * 0.045, nextY + cosT * 0.045);
+      const zRight = this.getGroundElevation(nextX + sinT * 0.045, nextY - cosT * 0.045);
+      this.vehicle.z = this.getGroundElevation(nextX, nextY);
+      const targetPitch = Math.atan2(zFront - zRear, 0.12) - (this.vehicle.v - vPrev) * 0.04;
+      const targetRoll = Math.atan2(zLeft - zRight, 0.09);
+      this.vehicle.pitch += (targetPitch - this.vehicle.pitch) * 0.35;
+      this.vehicle.roll += (targetRoll - this.vehicle.roll) * 0.35;
+      this.vehicle.pitchRate = (this.vehicle.pitch - pitchPrev) / dtClamped;
+      this.vehicle.rollRate = (this.vehicle.roll - rollPrev) / dtClamped;
+      this._heaveAccel = 0;
+      this._pitchAccel = 0;
+      this._rollAccel = 0;
+    } else {
+      this._stepChassis(dtClamped, nextX, nextY, nextTheta, accelLong, accelLat);
+    }
 
     this._trailAccum += Math.abs(this.vehicle.v) * dtClamped;
     if (this._trailAccum > 0.04) {
@@ -1208,15 +1241,25 @@ export class SyntheticSCX30World {
       if (this.gtTrail.length > 600) this.gtTrail.shift();
     }
 
-    const axTrue = (this.vehicle.v - vPrev) / dtClamped;
-    const ayTrue = this.vehicle.v * omega;
-    const azTrue = 9.81 * Math.cos(this.vehicle.pitch) * Math.cos(this.vehicle.roll);
+    // IMU = specific force at the phone, in the body frame: chassis acceleration (driving,
+    // cornering, heave) minus gravity, plus the lever-arm term of pitch/roll angular acceleration
+    // (the phone sits above the CG, so pitching forward pushes it forward too).
+    const pitch = this.vehicle.pitch;
+    const roll = this.vehicle.roll;
+    const gUp = 9.81 + (this._heaveAccel || 0);
+    const hImu = CHASSIS.imuAboveCgM;
+    const axTrue = accelLong * Math.cos(pitch) + gUp * Math.sin(pitch) - hImu * (this._pitchAccel || 0);
+    const ayTrue = accelLat * Math.cos(roll) - gUp * Math.sin(roll) - hImu * (this._rollAccel || 0);
+    const azTrue = gUp * Math.cos(pitch) * Math.cos(roll);
 
     this.gyroBiasZ = clamp(this.gyroBiasZ + gaussianNoise(this.rng) * 0.0002, -0.015, 0.015);
+    if (this.noTiltGyroBias) { this.gyroBiasX = 0; this.gyroBiasY = 0; }
+    this.gyroBiasX = clamp(this.gyroBiasX + (this.noTiltGyroBias ? 0 : gaussianNoise(this.rng) * 0.0001), -0.01, 0.01);
+    this.gyroBiasY = clamp(this.gyroBiasY + (this.noTiltGyroBias ? 0 : gaussianNoise(this.rng) * 0.0001), -0.01, 0.01);
     this.accelBiasX = clamp(this.accelBiasX + gaussianNoise(this.rng) * 0.001, -0.08, 0.08);
 
-    const gyroX = (this.vehicle.roll - rollPrev) / dtClamped + gaussianNoise(this.rng) * 0.012;
-    const gyroY = (this.vehicle.pitch - pitchPrev) / dtClamped + gaussianNoise(this.rng) * 0.012;
+    const gyroX = this.vehicle.rollRate + this.gyroBiasX + gaussianNoise(this.rng) * 0.012;
+    const gyroY = this.vehicle.pitchRate + this.gyroBiasY + gaussianNoise(this.rng) * 0.012;
     const gyroZ = omega + this.gyroBiasZ + gaussianNoise(this.rng) * 0.015;
 
     // Simulate Bluefox NX1 3-axis Magnetometer / Geomagnetic Compass heading
@@ -1230,8 +1273,8 @@ export class SyntheticSCX30World {
       t: this.time,
       gyro: { x: gyroX, y: gyroY, z: gyroZ },
       accel: {
-        x: axTrue + 9.81 * Math.sin(this.vehicle.pitch) + this.accelBiasX + gaussianNoise(this.rng) * 0.06,
-        y: ayTrue - 9.81 * Math.sin(this.vehicle.roll) + gaussianNoise(this.rng) * 0.06,
+        x: axTrue + this.accelBiasX + gaussianNoise(this.rng) * 0.06,
+        y: ayTrue + gaussianNoise(this.rng) * 0.06,
         z: azTrue + gaussianNoise(this.rng) * 0.08,
       },
       compassHeadingRad,
@@ -1242,6 +1285,73 @@ export class SyntheticSCX30World {
       vehicle: { ...this.vehicle },
       imu: this.lastImu,
     };
+  }
+
+  /**
+   * Integrates the sprung body over one frame in 1 ms substeps. The ground under each wheel is
+   * interpolated across the frame, so mounds are driven over smoothly at any frame rate.
+   * Inertial loads: accelerating squats (nose up), braking dives, cornering rolls outward.
+   */
+  _stepChassis(dt, x, y, theta, accelLong, accelLat) {
+    const C = CHASSIS;
+    const ch = this.chassis;
+    const ct = Math.cos(theta);
+    const st = Math.sin(theta);
+    const corners = [
+      [C.halfWheelbaseM, C.halfTrackM], [C.halfWheelbaseM, -C.halfTrackM],
+      [-C.halfWheelbaseM, C.halfTrackM], [-C.halfWheelbaseM, -C.halfTrackM],
+    ];
+    const gEnd = corners.map(([lx, ly]) => this.getGroundElevation(x + lx * ct - ly * st, y + lx * st + ly * ct));
+    const gStart = ch.ground || gEnd;
+    const m = C.massKg;
+    const k = C.springNPerM;
+    const c = C.damperNsPerM;
+    const L0 = (m * 9.81) / (4 * k); // static sag
+    const nSub = Math.max(1, Math.ceil(dt / C.substepS));
+    const h = dt / nSub;
+    const pitchMoment = m * accelLong * C.cgHeightM;
+    const rollMoment = m * accelLat * C.cgHeightM;
+    let az = 0, ap = 0, ar = 0, down = 0;
+    for (let sIdx = 0; sIdx < nSub; sIdx++) {
+      const f = (sIdx + 1) / nSub;
+      let Fz = -m * 9.81;
+      let Mp = pitchMoment;
+      let Mr = rollMoment;
+      down = 0;
+      for (let i = 0; i < 4; i++) {
+        const [lx, ly] = corners[i];
+        const g = gStart[i] + (gEnd[i] - gStart[i]) * f;
+        const gRate = (gEnd[i] - gStart[i]) / dt;
+        const zc = ch.z + lx * Math.sin(ch.p) + ly * Math.sin(ch.r);
+        const vc = ch.vz + lx * Math.cos(ch.p) * ch.wp + ly * Math.cos(ch.r) * ch.wr;
+        const comp = g - zc;               // compression relative to static ride height
+        let F = k * (comp + L0) + c * (gRate - vc);
+        if (comp > C.bumpTravelM) F += C.bumpStopNPerM * (comp - C.bumpTravelM);
+        if (comp + L0 <= 0) F = 0;         // wheel hanging in the air
+        F = Math.max(0, F);                // springs push, never pull
+        if (F > 0) down++;
+        Fz += F;
+        Mp += F * lx;
+        Mr += F * ly;
+      }
+      az = Fz / m;
+      ap = Mp / C.pitchInertia;
+      ar = Mr / C.rollInertia;
+      // semi-implicit Euler
+      ch.vz += az * h; ch.z += ch.vz * h;
+      ch.wp += ap * h; ch.p += ch.wp * h;
+      ch.wr += ar * h; ch.r += ch.wr * h;
+    }
+    ch.ground = gEnd;
+    ch.wheelsDown = down;
+    this.vehicle.z = ch.z;
+    this.vehicle.pitch = ch.p;
+    this.vehicle.roll = ch.r;
+    this.vehicle.pitchRate = ch.wp;
+    this.vehicle.rollRate = ch.wr;
+    this._heaveAccel = az;
+    this._pitchAccel = ap;
+    this._rollAccel = ar;
   }
 
   _getCarBatches() {

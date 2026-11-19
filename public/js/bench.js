@@ -14,7 +14,7 @@
 
 import { SyntheticSCX30World, ARENA_HALF_SIZE, ANNEX_NORTH_Y, DOORWAY_X_MIN, DOORWAY_X_MAX } from './sim-world.js';
 import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith } from './bench-common.js';
+import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith, reseed } from './bench-common.js';
 
 const perturbScans = (d500, perim, tof) => perturbScansWith(d500, perim, tof, USE_NOISE);
 
@@ -188,6 +188,12 @@ async function run() {
   let frameNo = 0;
   const sim = new SyntheticSCX30World();
   const vslam = new MonocularIMUVSLAM();
+  if (params.get('seed')) {
+    // Different noise realisation for both the bench perturbations and the simulator IMU
+    const sd = parseInt(params.get('seed'), 10);
+    reseed(987654321 + sd * 7919);
+    sim.rng = sim.constructor.seededRandomFor ? sim.constructor.seededRandomFor(42069 + sd) : sim.rng;
+  }
   sim.reset();
   vslam.sensorConfig.nx1Camera = USE_CAMERA;
   const sensorList = (params.get('sensors') || 'd500,tof4,tof8').split(',');
@@ -196,13 +202,11 @@ async function run() {
   vslam.sensorConfig.frontTof8x8 = sensorList.includes('tof8');
   if (params.get('keep')) vslam.mapConfig.keepPerPlace = parseInt(params.get('keep'), 10);
   if (params.get('rebuildEvery')) vslam.mapConfig.rebuildEveryKf = parseInt(params.get('rebuildEvery'), 10);
+  if (params.get('chassis') === 'simple') sim.simpleChassis = true;
+  if (params.get('tiltBias') === '0') sim.noTiltGyroBias = true;
   if (params.get('realism') === '1') {
-    // Soft-sprung crawler + a lidar mounted 1° nose-down that the SLAM does not know about
-    sim.realism = {
-      squatRadPerMs2: parseFloat(params.get('squat') || '0.03'),
-      rollRadPerMs2: parseFloat(params.get('roll') || '0.05'),
-      d500MountPitchRad: (parseFloat(params.get('mountPitchDeg') || '-1.0') * Math.PI) / 180,
-    };
+    // A lidar mounted nose-down by a degree that the SLAM does not know about
+    sim.realism = { d500MountPitchRad: (parseFloat(params.get('mountPitchDeg') || '-1.0') * Math.PI) / 180 };
   }
   vslam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
 
@@ -294,6 +298,17 @@ async function run() {
     procMaxMs = Math.max(procMaxMs, pMs);
 
     const e = Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y);
+    {
+      const ep = vslam.attitude.pitch - sim.vehicle.pitch;
+      const er = vslam.attitude.roll - sim.vehicle.roll;
+      const ez = vslam.pose.z - sim.vehicle.z;
+      run._att = run._att || { p2: 0, r2: 0, z2: 0, pMax: 0, rMax: 0, zMax: 0, n: 0 };
+      const A = run._att;
+      A.p2 += ep * ep; A.r2 += er * er; A.z2 += ez * ez; A.n++;
+      A.dx = (A.dx || 0) + (vslam.pose.x - sim.vehicle.x); A.dy = (A.dy || 0) + (vslam.pose.y - sim.vehicle.y);
+      A.e2 = (A.e2 || 0) + (vslam.pose.x - sim.vehicle.x) ** 2 + (vslam.pose.y - sim.vehicle.y) ** 2;
+      A.pMax = Math.max(A.pMax, Math.abs(ep)); A.rMax = Math.max(A.rMax, Math.abs(er)); A.zMax = Math.max(A.zMax, Math.abs(ez));
+    }
     let he = vslam.pose.theta - sim.vehicle.theta;
     while (he > Math.PI) he -= 2 * Math.PI;
     while (he < -Math.PI) he += 2 * Math.PI;
@@ -347,6 +362,15 @@ async function run() {
     lap1: lap1End.score,
     d500FloorHits: run._floorHits || 0,
     maxTiltDeg: +((run._maxPitch || 0) * 57.3).toFixed(2),
+    attitudeErr: run._att ? {
+      pitchRmsDeg: +(Math.sqrt(run._att.p2 / run._att.n) * 57.3).toFixed(2), pitchMaxDeg: +(run._att.pMax * 57.3).toFixed(2),
+      rollRmsDeg: +(Math.sqrt(run._att.r2 / run._att.n) * 57.3).toFixed(2), rollMaxDeg: +(run._att.rMax * 57.3).toFixed(2),
+      zRmsCm: +(Math.sqrt(run._att.z2 / run._att.n) * 100).toFixed(2), zMaxCm: +(run._att.zMax * 100).toFixed(2),
+      // Trajectory error with the constant map offset removed: a whole map shifted a few cm is
+      // harmless to the truck (pose and map agree); this is the error navigation actually sees.
+      meanOffsetCm: [+(run._att.dx / run._att.n * 100).toFixed(2), +(run._att.dy / run._att.n * 100).toFixed(2)],
+      poseRmseAlignedCm: +(Math.sqrt(Math.max(0, run._att.e2 / run._att.n - (run._att.dx / run._att.n) ** 2 - (run._att.dy / run._att.n) ** 2)) * 100).toFixed(2),
+    } : null,
     laps: lapScores,
     kicks: kickLog,
     final: finalScore,
