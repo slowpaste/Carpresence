@@ -121,7 +121,7 @@ Measured on the NX1 (Helio G85, Android 15, WebView 137):
 - *Without the other parts:* the firmware boots and advertises as `SCX30-XIAO-C6`; the ToF sensors and D500 are reported offline. It prints a status line once a second on serial.
 - *Pairing:* the phone app found and connected to it in ~18 s (RSSI −52).
 - *Control test,* laptop → Wi-Fi → app → BLE: pulse widths match the cockpit mapping exactly (steer +0.5 → 1675 µs, crawl throttle +0.3 → 1534 µs, steer −1 → 1150 µs clamp, crawl −0.5 → 1434 µs). The E-STOP flag gives FAILSAFE at neutral, and stopping the frames gives FAILSAFE within 1 s. Telemetry comes back through the phone.
-- *Command rate:* 30–46 of 50 frames/s arrived, because Wi-Fi bursts hit a write already in flight. `BleLink` now parks the newest frame and sends it from the write callback (built; install pending).
+- *Command rate:* 30–46 of 50 frames/s arrived, because Wi-Fi bursts hit a write already in flight. `BleLink` now parks the newest frame and sends it from the write callback: 46–48 of ~48 sent frames/s now arrive.
 
 Not yet verified on the truck: the camera/IMU axis conventions with the phone actually mounted, BLE with the real ESP32, and Wi-Fi latency. **Live mode still has no range data** (D500/ToF are not streamed), so on-phone autonomy is camera + IMU dead reckoning with an empty obstacle map: test it only in an open area, in crawl mode.
 
