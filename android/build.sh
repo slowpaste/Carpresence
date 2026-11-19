@@ -21,6 +21,15 @@ fi
 APK=app/build/outputs/apk/debug/app-debug.apk
 echo "built $APK"
 if [ "${1:-}" = "--install" ]; then
+  # Same phone on USB and Wi-Fi (adb tcpip) counts as two devices: prefer USB, else the Wi-Fi one.
+  # Override with ANDROID_SERIAL=<serial or ip:port>.
+  if [ -z "${ANDROID_SERIAL:-}" ]; then
+    DEVS=$("$ADB" devices | awk 'NR>1 && $2=="device" {print $1}')
+    if [ "$(echo "$DEVS" | grep -c .)" -gt 1 ]; then
+      export ANDROID_SERIAL=$(echo "$DEVS" | grep -v ':' | head -1)
+      [ -n "$ANDROID_SERIAL" ] || export ANDROID_SERIAL=$(echo "$DEVS" | head -1)
+    fi
+  fi
   "$ADB" install -r -g "$APK"
   "$ADB" shell am start -n com.carpresence.truck/.MainActivity
 fi
