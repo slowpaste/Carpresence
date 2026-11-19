@@ -12,17 +12,19 @@
  */
 
 import { CRAWL_MAX_DELTA_US } from './protocol.js';
+import { SPEC, DERIVED } from './vehicle-spec.js';
 
 export const DEFAULT_VEHICLE = {
-  wheelbase: 0.115,      // m (SCX30)
+  wheelbase: SPEC.wheelbaseM, // m (SCX30: 99 mm)
   maxSteerRad: 0.56,     // servo end-point at |cmd| = 1
   steerSign: -1,         // +cmd turns right (clockwise) on this truck
   steerTauS: 0.08,       // servo first-order lag
   latencyS: 0.04,        // BLE + firmware tick
   footprintRadius: 0.11, // m, collision circle about the rear-axle reference point
-  // Speed at a given ESC pulse: v = (pwm − 1500) / 500 · vMax[mode]
-  vMaxCrawl: 0.52,
-  vMaxFull: 1.05,
+  // Speed at a given ESC pulse: v = (pwm − 1500) / 500 · vMax (one ESC/motor; crawl mode only
+  // narrows the pulse range). Flat-floor speed at full duty = no-load speed (MuJoCo: 0.998×).
+  vMaxCrawl: DERIVED.noLoadSpeedMs,
+  vMaxFull: DERIVED.noLoadSpeedMs,
 };
 
 /* ------------------------------------------------------------------------------------------ */

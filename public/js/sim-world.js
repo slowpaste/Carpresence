@@ -15,6 +15,7 @@
  *     (Polycam, Scaniverse, Sketchfab CC0, Three.js examples)
  */
 
+import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
@@ -22,13 +23,13 @@ export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y =
 export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y = +2.0m)
 export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
-export const WHEELBASE = 0.115;
-export const CAM_HEIGHT = 0.125;
+export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
+export const CAM_HEIGHT = LAYOUT.camera[2]; // NX1 sideways at the windshield (vehicle-spec.js)
 export const CAM_PITCH_DOWN = 0.21;
 export const CAM_FOV_H_DEG = 68;
 export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
-export const TOF8X8_MOUNT_Z = 0.110;  // 110mm height (15mm below Bluefox NX1 lens)
-export const D500_MOUNT_Z = 0.142;    // 142mm top turret height for D500 360° LiDAR
+export const TOF8X8_MOUNT_Z = LAYOUT.tof8x8Z; // 15 mm below the NX1 lens
+export const D500_MOUNT_Z = LAYOUT.d500ScanZ; // D500 scan plane, lidar on the cab roof
 
 /**
  * Sprung chassis of a ~1/24 crawler carrying a phone (high centre of mass). Four independent
@@ -36,7 +37,7 @@ export const D500_MOUNT_Z = 0.142;    // 142mm top turret height for D500 360° 
  * ±12 mm bump travel with stiff bump stops, and wheels that lift off when unloaded.
  */
 export const CHASSIS = {
-  massKg: 0.45,
+  massKg: DERIVED.totalKg,
   cgHeightM: 0.06,        // CG above the suspension roll/pitch centres
   imuAboveCgM: 0.05,      // phone IMU sits above the CG
   pitchInertia: 0.0014,   // kg·m²
@@ -46,7 +47,7 @@ export const CHASSIS = {
   bumpTravelM: 0.012,
   bumpStopNPerM: 3000,
   halfWheelbaseM: WHEELBASE / 2,
-  halfTrackM: 0.044,
+  halfTrackM: DERIVED.halfTrackM,
   substepS: 0.001,
 };
 
@@ -1018,19 +1019,34 @@ export class SyntheticSCX30World {
 
     // 5. Axial SCX30 Chassis + Mounted Bluefox NX1 + Tires Batches (for Chase View)
     const carBodyB = new MeshBuilder();
-    // Chassis rails
-    carBodyB.addBox(-0.085, 0.085, -0.032, 0.032, 0.028, 0.055, [0.18, 0.22, 0.28]);
-    // GOUPRC Aluminum Transmission + 5000KV Motor
-    carBodyB.addBox(-0.025, 0.025, -0.022, 0.022, 0.055, 0.076, [0.75, 0.78, 0.82]);
-    // XIAO ESP32-C6 PCB (rear deck)
-    carBodyB.addBox(-0.068, -0.036, -0.016, 0.016, 0.056, 0.068, [0.08, 0.58, 0.52]);
-    // Chassis-mounted Bluefox NX1 Smartphone
-    carBodyB.addBox(-0.022, 0.054, -0.026, 0.026, 0.080, 0.114, [0.12, 0.16, 0.24]);
-    // Glowing cyan camera bezel on front of NX1
-    carBodyB.addBox(0.052, 0.057, -0.012, 0.012, 0.090, 0.108, [0.22, 0.74, 0.98]);
-    // D500 360° LiDAR Turret Puck mounted behind NX1
-    carBodyB.addBox(-0.028, 0.012, -0.020, 0.020, 0.114, 0.142, [0.09, 0.11, 0.15]);
-    carBodyB.addBox(-0.024, 0.008, -0.016, 0.016, 0.142, 0.148, [0.16, 0.65, 0.92]);
+    // Drawn from the same parts list as the physics model (vehicle-spec.js)
+    const carColors = {
+      'frame, links, skid, gearbox': [0.18, 0.22, 0.28],
+      'body shell': [0.62, 0.18, 0.12],
+      'GOUPRC 1621 motor + alu trans': [0.75, 0.78, 0.82],
+      'GP-M32 30A ESC': [0.10, 0.10, 0.12],
+      '2S LiPo': [0.85, 0.65, 0.15],
+      'XIAO ESP32-C6 + wiring': [0.08, 0.58, 0.52],
+      'VL53L5CX 8x8 breakout': [0.55, 0.15, 0.55],
+      'phone cradle (printed)': [0.25, 0.25, 0.28],
+      'lidar standoff (printed)': [0.25, 0.25, 0.28],
+      'Bluefox NX1': [0.12, 0.16, 0.24],
+      'LDROBOT D500': [0.09, 0.11, 0.15],
+    };
+    for (const p of COMPONENTS) {
+      const col = carColors[p.name];
+      if (!col) continue;
+      let [cx, cy, cz] = p.c;
+      let [sx, sy, sz] = p.s;
+      if (p.name === 'body shell') { sz = SPEC.bodyHeightM - 0.040; cz = 0.040 + sz / 2; sx -= 0.05; cx -= 0.02; } // cab + bed behind the phone // sits above the wheels' centres
+      carBodyB.addBox(cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2, col);
+    }
+    // Phone camera lens (top of the phone's back, facing forward) and D500 rotating head
+    const ph = COMPONENTS.find((p) => p.name === 'Bluefox NX1');
+    const px = ph.c[0] + ph.s[0] / 2;
+    carBodyB.addBox(px, px + 0.003, -0.008, 0.008, CAM_HEIGHT - 0.008, CAM_HEIGHT + 0.008, [0.22, 0.74, 0.98]);
+    const dl = COMPONENTS.find((p) => p.name === 'LDROBOT D500');
+    carBodyB.addBox(dl.c[0] - 0.019, dl.c[0] + 0.019, -0.019, 0.019, D500_MOUNT_Z - 0.006, D500_MOUNT_Z + 0.006, [0.16, 0.65, 0.92]);
     this.batchCarBody = this._uploadMeshBatch(gl, carBodyB, {
       texture: null,
       roughness: 0.35,
@@ -1038,8 +1054,8 @@ export class SyntheticSCX30World {
     });
 
     const wheelB = new MeshBuilder();
-    wheelB.addCylinderY(0.0275, 0.011, 24, [0.10, 0.12, 0.15], [0.17, 0.19, 0.22]); // tyre, lugs
-    wheelB.addCylinderY(0.016, 0.0125, 12, [0.65, 0.68, 0.72], [0.45, 0.48, 0.52]);  // rim hub
+    wheelB.addCylinderY(DERIVED.wheelRadiusM, SPEC.tyreWidthM / 2, 24, [0.10, 0.12, 0.15], [0.17, 0.19, 0.22]); // tyre, lugs
+    wheelB.addCylinderY(DERIVED.wheelRadiusM * 0.6, SPEC.tyreWidthM / 2 + 0.0008, 12, [0.65, 0.68, 0.72], [0.45, 0.48, 0.52]);  // rim hub
     this.batchWheel = this._uploadMeshBatch(gl, wheelB, {
       texture: null,
       roughness: 0.85,
@@ -1231,8 +1247,9 @@ export class SyntheticSCX30World {
     const throtNorm = clamp((escPwmUs - PWM_NEUTRAL_US) / 500, -1, 1);
     const steerNorm = clamp((servoPwmUs - PWM_NEUTRAL_US) / 350, -1, 1);
 
-    const maxSpeed = crawlMode ? 0.52 : 1.05;
-    const targetSpeed = Math.abs(throtNorm) < 0.03 ? 0 : throtNorm * maxSpeed;
+    // One ESC, one motor: speed ∝ duty (5000KV on 2S through 131.58:1 → ~0.52 m/s no-load).
+    // Crawl mode only limits the pulse range (protocol CRAWL_MAX_DELTA_US).
+    const targetSpeed = Math.abs(throtNorm) < 0.03 ? 0 : throtNorm * DERIVED.noLoadSpeedMs;
 
     const accelTau = Math.abs(targetSpeed) < 0.01 ? 0.10 : 0.18;
     const alphaV = 1 - Math.exp(-dtClamped / accelTau);
@@ -1498,8 +1515,7 @@ export class SyntheticSCX30World {
     this.batchCarBody.model = rigid ? mat4FromRT(v.R, v.x, v.y, v.z) : mat4FromTRS(v.x, v.y, v.z, v.theta, -v.pitch, v.roll);
     if (rigid) {
       // Rigid-body wheels: MuJoCo's full tyre pose (spin, steer, suspension travel, body tilt)
-      const order = [[0.058, 0.044], [0.058, -0.044], [-0.058, 0.044], [-0.058, -0.044]];
-      return [this.batchCarBody, ...order.map((_, i) => {
+      return [this.batchCarBody, ...[0, 1, 2, 3].map((i) => {
         const w = v.wheels[i];
         return { ...this.batchWheel, model: mat4FromRT(w.R, w.x, w.y, w.z) };
       })];
@@ -1508,16 +1524,16 @@ export class SyntheticSCX30World {
     const cosT = Math.cos(v.theta);
     const sinT = Math.sin(v.theta);
     const wheelSpecs = [
-      { lx: 0.058, ly: 0.044, yaw: v.theta - v.steerAngle },
-      { lx: 0.058, ly: -0.044, yaw: v.theta - v.steerAngle },
-      { lx: -0.058, ly: 0.044, yaw: v.theta },
-      { lx: -0.058, ly: -0.044, yaw: v.theta },
+      { lx: DERIVED.halfWheelbaseM, ly: DERIVED.halfTrackM, yaw: v.theta - v.steerAngle },
+      { lx: DERIVED.halfWheelbaseM, ly: -DERIVED.halfTrackM, yaw: v.theta - v.steerAngle },
+      { lx: -DERIVED.halfWheelbaseM, ly: DERIVED.halfTrackM, yaw: v.theta },
+      { lx: -DERIVED.halfWheelbaseM, ly: -DERIVED.halfTrackM, yaw: v.theta },
     ];
 
     const wheelInstances = wheelSpecs.map((w) => {
       let wx = v.x + w.lx * cosT - w.ly * sinT;
       let wy = v.y + w.lx * sinT + w.ly * cosT;
-      let wz = v.z + 0.027;
+      let wz = v.z + DERIVED.wheelRadiusM;
       if (v.wheels && this.physics && !this.simpleChassis) {
         // Rigid-body wheels: drawn where MuJoCo has them (suspension articulation over rocks)
         const pw = v.wheels[(w.lx > 0 ? 0 : 2) + (w.ly > 0 ? 0 : 1)];
@@ -1643,7 +1659,7 @@ export class SyntheticSCX30World {
     // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
     // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
     const Rb = this._bodyFrame();
-    const [camX, camY, camZ] = this._toWorldPt(Rb, 0.03, 0, CAM_HEIGHT);
+    const [camX, camY, camZ] = this._toWorldPt(Rb, LAYOUT.camera[0], 0, CAM_HEIGHT);
     const [fwdX, fwdY, fwdZ] = this._toWorldDir(Rb, Math.cos(CAM_PITCH_DOWN), 0, -Math.sin(CAM_PITCH_DOWN));
     const [upX, upY, upZ] = this._toWorldDir(Rb, Math.sin(CAM_PITCH_DOWN), 0, Math.cos(CAM_PITCH_DOWN));
 
@@ -1662,16 +1678,30 @@ export class SyntheticSCX30World {
   /**
    * Renders the 3rd-person Chase Camera showing the SCX30, Bluefox NX1, and room.
    */
+  /** Orbit the chase camera around the truck (gamepad right stick / L1-R1 when it is the main view). */
+  orbitChaseCamera(dYaw, dElev, zoomFactor = 1) {
+    const o = this.chaseOrbit;
+    o.yaw = Math.atan2(Math.sin(o.yaw + dYaw), Math.cos(o.yaw + dYaw));
+    o.elev = clamp(o.elev + dElev, 0.08, 1.45);
+    o.dist = clamp(o.dist * zoomFactor, 0.25, 2.5);
+  }
+
+  resetChaseCamera() {
+    this.chaseOrbit = { yaw: 0, elev: 0.51, dist: 0.78 }; // behind and above, as before
+  }
+
   renderChaseCamera(ctx, w, h, vslamOverlay = null) {
     const v = this.vehicle;
-    const chaseDist = 0.68;
-    const chaseHeight = 0.38 + v.z;
-    const camX = v.x - Math.cos(v.theta) * chaseDist;
-    const camY = v.y - Math.sin(v.theta) * chaseDist;
-    const pitchDown = 0.42;
+    if (!this.chaseOrbit) this.resetChaseCamera();
+    const o = this.chaseOrbit;
+    const yaw = v.theta + o.yaw;
+    const camX = v.x - Math.cos(yaw) * Math.cos(o.elev) * o.dist;
+    const camY = v.y - Math.sin(yaw) * Math.cos(o.elev) * o.dist;
+    const chaseHeight = v.z + Math.sin(o.elev) * o.dist;
+    const pitchDown = o.elev - 0.09; // aim a little above the truck
 
-    const fwdX = Math.cos(v.theta) * Math.cos(pitchDown);
-    const fwdY = Math.sin(v.theta) * Math.cos(pitchDown);
+    const fwdX = Math.cos(yaw) * Math.cos(pitchDown);
+    const fwdY = Math.sin(yaw) * Math.cos(pitchDown);
     const fwdZ = -Math.sin(pitchDown);
 
     this._renderWebGLScene(
@@ -1687,7 +1717,7 @@ export class SyntheticSCX30World {
 
     // Project A* path & Goal indicator onto 3D Chase View
     if (vslamOverlay && (vslamOverlay.plannedPath?.length > 1 || vslamOverlay.goal)) {
-      const cam = this._buildProjectionHelper(camX, camY, chaseHeight, v.theta, pitchDown, 0, w, h, 72);
+      const cam = this._buildProjectionHelper(camX, camY, chaseHeight, yaw, pitchDown, 0, w, h, 72);
       ctx.save();
       if (vslamOverlay.plannedPath && vslamOverlay.plannedPath.length > 1) {
         ctx.strokeStyle = '#38bdf8';
@@ -1751,7 +1781,7 @@ export class SyntheticSCX30World {
   sampleToFGrid8x8() {
     const v = this.vehicle;
     const Rb = this._bodyFrame();
-    const [tofX, tofY, tofZ] = this._toWorldPt(Rb, 0.03, 0, CAM_HEIGHT - 0.015); // 15 mm below the lens
+    const [tofX, tofY, tofZ] = this._toWorldPt(Rb, LAYOUT.camera[0], 0, TOF8X8_MOUNT_Z); // 15 mm below the lens
     const pitchDown = CAM_PITCH_DOWN; // mount angle; body pitch and roll come from Rb
 
     const cosT = Math.cos(v.theta);
@@ -1980,14 +2010,14 @@ export class SyntheticSCX30World {
 
   /**
    * Simulates the LDROBOT D500 360° DTOF Laser Scanner (0.03m - 12.0m range, 10 Hz rotation)
-   * mounted at top turret height z = 142mm (D500_MOUNT_Z).
+   * mounted on the cab roof, scan plane at D500_MOUNT_Z (~10 cm).
    * Accounts for 3D beam elevation tilt when the SCX30 pitches/rolls over terrain bumps,
    * and skips low rocks whose summit height is below the D500 laser plane!
    */
   sampleD500Lidar360(numRays = 90) {
     const v = this.vehicle;
     const Rb = this._bodyFrame();
-    const [sx, sy, sz] = this._toWorldPt(Rb, 0, 0, D500_MOUNT_Z);
+    const [sx, sy, sz] = this._toWorldPt(Rb, LAYOUT.d500Centre[0], 0, D500_MOUNT_Z);
     const maxRange = 12.0;
     const S = ARENA_HALF_SIZE;
     const NY = ANNEX_NORTH_Y;

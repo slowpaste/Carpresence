@@ -804,7 +804,11 @@ function frameLoop(nowMs) {
     if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
     if (act === 'swapPip') setPrimaryView(state.primaryView === 'camera' ? 'map' : 'camera');
     if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
-    if (act === 'toggleMapOrient') toggleMapOrientation();
+    if (act === 'toggleMapOrient') {
+      // Right-stick click: re-centres the chase camera when it is the main view, else map/car lock
+      if (state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase') simWorld.resetChaseCamera();
+      else toggleMapOrientation();
+    }
     if (act === 'trimLeft') adjustTrim(-5);
     if (act === 'trimRight') adjustTrim(5);
   }
@@ -814,11 +818,17 @@ function frameLoop(nowMs) {
   else if (input.keyboardActivity) applyInputProfile('desk');
   else if (state.inputProfile === 'gamepad' && !input.connectedGamepadName) applyInputProfile('desk');
 
-  // Gamepad map camera: right stick orbits (3D), hold R1 / L1 to zoom in / out
-  if (vslam.mapView.is3D && (input.look.x || input.look.y)) {
+  // Gamepad view camera: right stick orbits, hold R1 / L1 to zoom in / out. With the sim chase
+  // camera as the main view it moves that camera around the truck; otherwise the (3D) map.
+  const chaseCam = state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase';
+  if (chaseCam) {
+    if (input.look.x || input.look.y || input.zoomDir) {
+      simWorld.orbitChaseCamera(-input.look.x * 2.2 * dt, input.look.y * 1.3 * dt, Math.exp(-input.zoomDir * 1.4 * dt));
+    }
+  } else if (vslam.mapView.is3D && (input.look.x || input.look.y)) {
     vslam.orbitMapBy(-input.look.x * 2.2 * dt, input.look.y * 1.3 * dt);
   }
-  if (input.zoomDir) {
+  if (input.zoomDir && !chaseCam) {
     if (vslam.mapView.mode === 'auto_fit') {
       vslam.setMapViewMode('follow');
       syncMapCamButtons();

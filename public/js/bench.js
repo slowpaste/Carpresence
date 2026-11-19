@@ -19,6 +19,8 @@ import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith, reseed } fr
 const perturbScans = (d500, perim, tof) => perturbScansWith(d500, perim, tof, USE_NOISE);
 
 const params = new URLSearchParams(location.search);
+// Debug knobs for the MuJoCo model: pd_<name>=<number>
+globalThis.__physDbg = Object.fromEntries([...params].filter(([k]) => k.startsWith('pd_')).map(([k, v]) => [k.slice(3), +v]));
 const MAX_SECONDS = parseFloat(params.get('seconds') || '260');
 const USE_CAMERA = params.get('camera') === '1';
 const USE_NOISE = params.get('noise') !== '0';
@@ -202,6 +204,7 @@ async function run() {
   vslam.sensorConfig.d500Lidar360 = sensorList.includes('d500');
   vslam.sensorConfig.tof400c3x = sensorList.includes('tof4');
   vslam.sensorConfig.frontTof8x8 = sensorList.includes('tof8');
+  if (params.get('planeTol')) vslam.mapConfig.matchPlaneTolM = parseFloat(params.get('planeTol'));
   if (params.get('attK')) vslam.mapConfig.attitudeGain = parseFloat(params.get('attK'));
   if (params.get('keep')) vslam.mapConfig.keepPerPlace = parseInt(params.get('keep'), 10);
   if (params.get('rebuildEvery')) vslam.mapConfig.rebuildEveryKf = parseInt(params.get('rebuildEvery'), 10);
@@ -330,7 +333,16 @@ async function run() {
         (C.tiltLog = C.tiltLog || []).push([+t.toFixed(1), +(sim.vehicle.pitch * 57.3).toFixed(1), +(sim.vehicle.roll * 57.3).toFixed(1), near, +nd.toFixed(3), +sim.vehicle.x.toFixed(2), +sim.vehicle.y.toFixed(2)]);
       }
       if (Math.abs(he) > C.hdMax) { C.hdMax = Math.abs(he); C.hdT = +t.toFixed(1); }
-      if (frameNo % 250 === 0) C.hdLog.push([+t.toFixed(0), +(he * 57.3).toFixed(2), +(e * 100).toFixed(1)]);
+      if (C._t != null && sim.lastImu) {
+        // Integrated (bias-free) gyro yaw against ground truth: separates sensor from estimator error
+        C.gz = (C.gz || 0) + (sim.lastImu.gyro.z - sim.gyroBiasZ) * (sim.time - C._t);
+        let d = sim.vehicle.theta - C._th;
+        while (d > Math.PI) d -= 2 * Math.PI;
+        while (d < -Math.PI) d += 2 * Math.PI;
+        C.th = (C.th || 0) + d;
+      }
+      C._t = sim.time; C._th = sim.vehicle.theta;
+      if (frameNo % 250 === 0) C.hdLog.push([+t.toFixed(0), +(he * 57.3).toFixed(2), +(e * 100).toFixed(1), +(((C.gz || 0) - (C.th || 0)) * 57.3).toFixed(2)]);
     }
     errN++;
     errMax = Math.max(errMax, e);
@@ -348,7 +360,7 @@ async function run() {
         vslam.scanMatch ? +vslam.scanMatch.score.toFixed(2) : null,
         vslam.scanMatch ? +vslam.scanMatch.inlierFrac.toFixed(2) : null,
         vslam.odomScale ? +vslam.odomScale.toFixed(3) : null, vslam.rangeRateStats ? `w${vslam.rangeRateStats.windows}/r${vslam.rangeRateStats.rejected}/t${vslam.rangeRateStats.turn || 0}/j${vslam.rangeRateStats.jump || 0}/n${vslam.rangeRateStats.noBeam || 0}` : (vslam.scanMatch?.weakAxis ?? null),
-        vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2), 'v', +sim.vehicle.v.toFixed(3), +(vslam.pose.v || 0).toFixed(3)]);
+        vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2), 'v', +sim.vehicle.v.toFixed(3), +(vslam.pose.v || 0).toFixed(3), 'p', +(sim.vehicle.pitch * 57.3).toFixed(2), +(sim.vehicle.roll * 57.3).toFixed(2), 'ax', +(sim.lastImu?.accel.x ?? 0).toFixed(2), 'om', +(sim.vehicle.omega || 0).toFixed(2)]);
     }
     t += DT;
     if (++frameNo % 120 === 0) await yieldToEventLoop();

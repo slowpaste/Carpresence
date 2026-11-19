@@ -13,6 +13,7 @@
  */
 
 import { clamp } from './protocol.js';
+import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import {
   ClearanceField,
   planHybridAStar,
@@ -65,6 +66,12 @@ const RAY_EVIDENCE_CAP = 3;       // identical rays stop adding evidence after t
 const CARVE_STOP_M = 0.06;        // free space stops this short of a hit (keeps thin walls)
 const D500_MAX_HIT_M = 6.0;
 const D500_MAX_FREE_M = 5.0;
+// A D500 hit whose height above the mapped floor is within the attitude uncertainty times its
+// range cannot be told apart from the tilted scan plane striking the floor (the narrow, top-heavy
+// truck rolls ~2° in turns, enough to reach the floor across the room). Such hits are inserted as
+// free space ending short of the floor instead of as obstacles.
+const D500_FLOOR_TOL_PER_M = 0.014; // tan(0.8°)
+const D500_FLOOR_BACKOFF_M = 0.3;
 const KF_SPACING_M = 0.30;
 const KF_SPACING_RAD = 0.35;
 const MAX_KEYFRAMES = 3000;        // pose-graph nodes; rays are bounded separately by pruning
@@ -74,7 +81,7 @@ const MAX_KEYFRAMES = 3000;        // pose-graph nodes; rays are bounded separat
 const KF_KEEP_PER_PLACE = 2;
 const KF_PRUNE_PROTECT = 15;        // the newest keyframes are never pruned
 const KF_REBUILD_EVERY = 40;        // background prune + rebuild every N keyframes
-const IMU_AHEAD_OF_REAR_AXLE_M = 0.0575; // phone IMU sits mid-wheelbase
+const IMU_AHEAD_OF_REAR_AXLE_M = SPEC.wheelbaseM / 2 + IMU_POS[0]; // phone IMU, ahead of the rear axle
 const ATT_GATE_MS2 = 0.6;           // accel innovation at which gravity weight halves
 const TRAIL_SHOW_M = 30;            // only the most recent 30 m of path is drawn
 const MAX_LC_PTS = 4000;
@@ -1306,8 +1313,15 @@ export class MonocularIMUVSLAM {
     const k = this.mapConfig?.attitudeGain ?? 0.04;
     const kp = k / (1 + (innovX / ATT_GATE_MS2) ** 2);
     const kr = k / (1 + (innovY / ATT_GATE_MS2) ** 2);
-    att.pitch = (1 - kp) * (att.pitch - (imuSample.gyro?.y || 0) * dt) + kp * pitchAcc;
-    att.roll = (1 - kr) * (att.roll + (imuSample.gyro?.x || 0) * dt) + kr * rollAcc;
+    // Euler-angle rates from body rates (ZYX; pitch nose-up, roll left-up). The yaw-rate terms
+    // matter: rolled 2° while turning at 1.2 rad/s, r·sin(roll) alone tilts pitch by 2°/s.
+    const gx = imuSample.gyro?.x || 0;
+    const gy = imuSample.gyro?.y || 0;
+    const sR = Math.sin(att.roll), cR = Math.cos(att.roll);
+    const pitchRate = -gy * cR + omega * sR;
+    const rollRate = gx - (gy * sR + omega * cR) * Math.tan(att.pitch);
+    att.pitch = (1 - kp) * (att.pitch + pitchRate * dt) + kp * pitchAcc;
+    att.roll = (1 - kr) * (att.roll + rollRate * dt) + kr * rollAcc;
     // Integrate height along the pitched heading; leak toward 0 (indoor floors are level on average)
     // so a small accelerometer bias cannot walk the whole map up or down.
     this.pose.z += this.pose.v * Math.sin(att.pitch) * dt - (this.pose.z / Z_LEAK_TAU_S) * dt;
@@ -1355,7 +1369,8 @@ export class MonocularIMUVSLAM {
         const isHit = ray.hit && ray.distM <= D500_MAX_HIT_M && ray.distM > 0.05;
         const len = isHit ? ray.distM : Math.min(ray.distM, D500_MAX_FREE_M);
         if (len < 0.05) continue;
-        push(0, 0, D500_MOUNT_Z, c * len, s * len, D500_MOUNT_Z, isHit, SRC_D500);
+        const dx = LAYOUT.d500Centre[0]; // lidar sits behind the vehicle origin
+        push(dx, 0, D500_MOUNT_Z, dx + c * len, s * len, D500_MOUNT_Z, isHit, SRC_D500);
       }
     }
 
@@ -1401,7 +1416,7 @@ export class MonocularIMUVSLAM {
         const rz = ly * spt + rz1 * cpt;
         const fwd = rz * cc - ry * sc;
         const up = -rz * sc - ry * cc;
-        const ox = 0.03;
+        const ox = LAYOUT.camera[0];
         const oz = CAM_HEIGHT + offZ;
         push(ox, 0, oz, ox + fwd, -rx, oz + up, isHit, SRC_TOF8);
       }
@@ -1425,7 +1440,7 @@ export class MonocularIMUVSLAM {
       const isNeutralStone = r >= b && r < b * 1.28 && Math.abs(r - g) < 18;
       return lum > 26 && lum < 112 && isNeutralStone;
     };
-    const camX = 0.03;
+    const camX = LAYOUT.camera[0];
     for (let c = 0; c < numCols; c++) {
       const u = Math.round(12 + (c / (numCols - 1)) * (this.w - 24));
       let horizonHits = 0;
@@ -1493,10 +1508,26 @@ export class MonocularIMUVSLAM {
       const col = vm.worldToCol(wx, wy);
       const g = col >= 0 ? vm.groundAt(col) : this.pose.z;
       const zRel = wz - g;
+      if (buf[o + 7] === SRC_D500 && buf[o + 5] < buf[o + 2]) {
+        const len = Math.hypot(buf[o + 3] - buf[o], buf[o + 4] - buf[o + 1], buf[o + 5] - buf[o + 2]);
+        if (zRel < BAND_LO + D500_FLOOR_TOL_PER_M * len) {
+          const k = Math.max(0, len - D500_FLOOR_BACKOFF_M) / len;
+          buf[o + 3] = buf[o] + (buf[o + 3] - buf[o]) * k;
+          buf[o + 4] = buf[o + 1] + (buf[o + 4] - buf[o + 1]) * k;
+          buf[o + 5] = buf[o + 2] + (buf[o + 5] - buf[o + 2]) * k;
+          buf[o + 6] = 0;
+          this.mapStats.d500FloorRays = (this.mapStats.d500FloorRays || 0) + 1;
+          continue;
+        }
+      }
       if (zRel < BAND_LO) cls[i] = CLS_FLOOR;
       else if (zRel <= BAND_HI) cls[i] = CLS_BAND;
       else cls[i] = CLS_OVER;
-      if (cls[i] === CLS_BAND && buf[o + 7] !== SRC_CAM && nm < MAX_RAYS) {
+      // Scan matching only uses D500 points near the scan plane's nominal height: when bumps tilt
+      // the plane, far points land on other surfaces (sofa skirt, table legs vs. top) than the
+      // ones the map was built from at level, and pull the match.
+      const offPlane = buf[o + 7] === SRC_D500 && Math.abs(zRel - D500_MOUNT_Z) > (this.mapConfig.matchPlaneTolM ?? 0.04);
+      if (cls[i] === CLS_BAND && buf[o + 7] !== SRC_CAM && !offPlane && nm < MAX_RAYS) {
         mp[2 * nm] = buf[o + 3];
         mp[2 * nm + 1] = buf[o + 4];
         nm++;
@@ -3088,7 +3119,7 @@ export class MonocularIMUVSLAM {
     // 7. Speed profile
     const vTop = maxSpeed(crawl, veh) * 0.9;
     // Forward cruise is capped at what can stop within the short sensing range for low obstacles:
-    // rocks under the D500's 14 cm scan plane only appear in the map ~20 cm out (ToF), and at
+    // rocks under the D500's ~10 cm scan plane only appear in the map ~20 cm out (ToF), and at
     // Full-mode speeds the truck reached them before it could react. Manual driving is unaffected.
     const cruise = Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : 0.20, vTop * (dir > 0 ? 1 : 0.75));
     let kAhead = Math.abs(kappa);

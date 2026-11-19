@@ -3,7 +3,8 @@ import {
   ClearanceField, planHybridAStar, steeringForCurvature, curvatureForSteering,
   throttleForSpeed, maxSpeed, minTurnRadius, DEFAULT_VEHICLE,
 } from '../../public/js/navigation.js';
-import { mapThrottleToUs } from '../../public/js/protocol.js';
+import { mapThrottleToUs, CRAWL_MAX_DELTA_US } from '../../public/js/protocol.js';
+import { SPEC, DERIVED } from '../../public/js/vehicle-spec.js';
 
 let fails = 0;
 const check = (name, cond, extra = '') => {
@@ -13,7 +14,8 @@ const check = (name, cond, extra = '') => {
 
 // Vehicle helpers
 const R = minTurnRadius();
-check('min turn radius ≈ 0.183 m', Math.abs(R - 0.1834) < 0.002, R.toFixed(4));
+// SCX30: 99 mm wheelbase, ±0.56 rad → 0.158 m
+check('min turn radius = wheelbase / tan(max steer)', Math.abs(R - SPEC.wheelbaseM / Math.tan(SPEC.maxSteerRad)) < 1e-6 && Math.abs(R - 0.158) < 0.002, R.toFixed(4));
 for (const cmd of [-1, -0.4, 0, 0.3, 0.9]) {
   const k = curvatureForSteering(cmd);
   check(`steer↔curvature round-trip ${cmd}`, Math.abs(steeringForCurvature(k) - cmd) < 1e-9);
@@ -25,7 +27,8 @@ for (const v of [0.03, 0.08, 0.15, 0.22]) {
   const vOut = ((us - 1500) / 500) * DEFAULT_VEHICLE.vMaxCrawl;
   check(`crawl throttle inverse v=${v}`, Math.abs(vOut - v) < 0.004, `t=${t.toFixed(3)} → ${vOut.toFixed(3)}`);
 }
-check('crawl top speed ≈ 0.234', Math.abs(maxSpeed(true) - 0.234) < 0.001);
+// One motor: 5000KV × 7.4 V / 131.58 on 35 mm tyres = 0.515 m/s; crawl mode caps the pulse at 45 %
+check('crawl top speed = 45 % of no-load', Math.abs(maxSpeed(true) - (CRAWL_MAX_DELTA_US / 500) * DERIVED.noLoadSpeedMs) < 1e-6 && Math.abs(maxSpeed(true) - 0.232) < 0.002, maxSpeed(true).toFixed(3));
 
 // Synthetic 6 m × 6 m map at 5 cm
 const DIM = 120;

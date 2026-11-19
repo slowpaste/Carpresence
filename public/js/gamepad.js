@@ -136,7 +136,7 @@ export class GamepadController {
         }
       }
 
-      // Left stick steers; the right stick is reserved for the map camera
+      // Left stick steers; the right stick drives the view camera (map, or the sim chase camera)
       gpSteer = leftX;
       look.x = rightX;
       look.y = rightY;
@@ -156,6 +156,7 @@ export class GamepadController {
         [1, 'estop'],
         [2, 'resetVslam'],
         [3, 'toggleCamera'],
+        [8, 'swapPip'], // Select / Back / Share: main view camera ↔ map
         [14, 'trimLeft'],
         [15, 'trimRight'],
         // Right-stick click: toggle map/car view lock (raw Linux layout reports it as 12)

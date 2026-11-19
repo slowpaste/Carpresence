@@ -2,15 +2,19 @@
  * Rigid-body vehicle physics for the synthetic world, on the official MuJoCo WASM build
  * (public/vendor/mujoco, Apache-2.0).
  *
- * The truck is a tangible multibody sitting in the world, not a kinematic pose:
- *   chassis   free body (6 DOF), mass/inertia with the phone + D500 high up, box/cylinder
- *             collision shapes for the belly skid, bumpers, shell, phone and lidar turret
- *   corners   slide joint (suspension: spring + damper, ±12 mm travel, soft limit = bump stop)
- *   front     steering hinge (position servo, like the RC servo)
- *   wheels    cylinder geoms on spin hinges. Drivetrain as on the real truck: fixed 4WD with
- *             no differentials. All four spin joints are locked together by equality
- *             constraints and driven by one velocity-servo motor with a torque limit, so in a
- *             turn the tyres scrub. Steering knuckles have Ackermann geometry.
+ * The truck is a tangible multibody sitting in the world, built from the published SCX30 /
+ * component specs in vehicle-spec.js (estimates are tagged there):
+ *   chassis   free body (6 DOF); mass, CoM and inertia summed from the parts (stock chassis,
+ *             brushless motor, ESC, LiPo, XIAO, sensors, Bluefox NX1 sideways at the windshield,
+ *             D500 on the cab roof); box collision shapes for the skid, frame, bumpers, body
+ *             shell, phone and lidar
+ *   axles     two solid axles on 4-links, as on the real truck: heave + articulation joints with
+ *             the two shocks' spring/damper and travel limits; diff pumpkin + tubes collide
+ *   front     steering knuckles on the front axle, SX112 servo (position loop, torque-limited),
+ *             Ackermann geometry
+ *   wheels    cylinder tyres on spin hinges. Fixed 4WD with no differentials: the four spin
+ *             joints are locked together by equality constraints and driven by one motor
+ *             (5000KV on 2S through 131.58:1: no-load speed, current-limited torque), so the tyres scrub in turns and speed sags under load.
  * The world: walls and the partition (with the doorway) as boxes, each rock as the same
  * half-buried ellipsoid the simulated sensors ray-cast, and the floor bumps as a height field
  * sampled from SyntheticSCX30World.getGroundElevation(). So the wheels climb low rocks when they
@@ -20,6 +24,8 @@
  *   pitch > 0 nose up, roll > 0 left side up, theta = yaw (CCW from +x)
  *   imu.accel = specific force (what a real accelerometer reads), imu.gyro = right-hand body rates
  */
+
+import { SPEC, COMPONENTS, UNSPRUNG, DERIVED, IMU_POS } from './vehicle-spec.js';
 
 const VENDOR = new URL('../vendor/mujoco/', import.meta.url).href;
 let mujocoPromise = null;
@@ -33,28 +39,33 @@ export function loadMujoco() {
   return mujocoPromise;
 }
 
-export const TRUCK = {
-  chassisMassKg: 0.37,
-  cgHeightM: 0.07,
-  chassisInertia: [0.0008, 0.0014, 0.0018], // roll, pitch, yaw (kg·m²)
-  halfWheelbaseM: 0.0575,
-  halfTrackM: 0.044,
-  wheelRadiusM: 0.0275,
-  wheelHalfWidthM: 0.011,
-  wheelMassKg: 0.025,
-  tyreFriction: 1.1,
-  springNPerM: 110,
-  damperNsPerM: 2.6,
-  travelM: 0.012,
-  wheelTorqueNm: 0.06,   // per wheel, at the axle (geared crawler motor stall torque / 4)
-  driveKv: 0.004,        // velocity servo gain (N·m per rad/s of wheel-speed error)
-  steerKp: 0.6,
-  steerMaxRad: 0.6,
-  imuAboveGroundM: 0.12, // phone IMU
-  timestepS: 0.001,
-};
+export const TRUCK = (() => {
+  const S = SPEC, D = DERIVED;
+  return {
+    sprungMassKg: D.sprung.massKg,
+    com: D.sprung.com,
+    inertia: D.sprung.inertia,
+    halfWheelbaseM: D.halfWheelbaseM,
+    halfTrackM: D.halfTrackM,
+    wheelRadiusM: D.wheelRadiusM,
+    wheelHalfWidthM: S.tyreWidthM / 2,
+    wheelMassKg: UNSPRUNG.wheelKg,
+    axleMassKg: UNSPRUNG.axleKg,
+    tyreFriction: S.tyreFriction,
+    // Axle heave / articulation from two shocks per axle
+    heaveStiffness: 2 * S.shockRateNPerM,
+    rollStiffness: 2 * S.shockRateNPerM * (S.shockSpacingM / 2) ** 2,
+    heaveTravelM: S.shockTravelM,
+    articulationRad: S.shockTravelM / (S.shockSpacingM / 2),
+    steerKp: 0.6,
+    steerMaxRad: S.maxSteerRad,
+    noLoadSpeedMs: D.noLoadSpeedMs,
+    imuPos: IMU_POS,
+    timestepS: 0.001,
+  };
+})();
 
-const f = (x) => (+x).toFixed(5);
+const f = (x) => (+x).toFixed(6);
 
 function buildXml(world, hf) {
   const T = TRUCK;
@@ -77,30 +88,66 @@ function buildXml(world, hf) {
     `<geom name="${o.id}" class="static" type="ellipsoid" pos="${f(o.x)} ${f(o.y)} 0" size="${f(o.radius * 0.9)} ${f(o.radius * 0.9)} ${f(o.height * 0.95)}"/>`).join('\n    ');
 
   const R = T.wheelRadiusM;
-  const springref = -(T.chassisMassKg / 4) * 9.81 / T.springNPerM; // static sag sits at q = 0
-  const corner = (name, lx, ly, front) => {
-    const tyre = `<body name="tyre${name}">
-            <joint name="spin${name}" type="hinge" axis="0 1 0" damping="0.00002" armature="0.000005"/>
-            <geom name="wheel${name}" class="wheel" type="cylinder" size="${f(R)} ${f(T.wheelHalfWidthM)}" euler="1.5708 0 0" mass="${f(T.wheelMassKg)}"/>
-          </body>`;
-    const inner = front
-      ? `<body name="knuckle${name}">
-          <inertial pos="0 0 0" mass="0.004" diaginertia="2e-7 2e-7 2e-7"/>
-          <joint name="steer${name}" type="hinge" axis="0 0 1" range="${-T.steerMaxRad} ${T.steerMaxRad}" damping="0.003" armature="0.00001"/>
-          ${tyre}
-        </body>`
-      : tyre;
-    return `<body name="corner${name}" pos="${f(lx)} ${f(ly)} ${f(R)}">
-        <inertial pos="0 0 0" mass="0.006" diaginertia="2e-7 2e-7 2e-7"/>
-        <joint name="susp${name}" type="slide" axis="0 0 1" range="${-T.travelM} ${T.travelM}" stiffness="${T.springNPerM}" springref="${f(springref)}" damping="${T.damperNsPerM}" solreflimit="0.006 1"/>
-        ${inner}
-      </body>`;
-  };
   const L = T.halfWheelbaseM;
   const W = T.halfTrackM;
-  const [ix, iy, iz] = T.chassisInertia;
+  const g = 9.81;
+  // Sprung weight on each axle from the CoM position; springref puts the static sag at q = 0
+  const frontShare = 0.5 + T.com[0] / (2 * L);
+  const loadF = T.sprungMassKg * g * frontShare;
+  const loadR = T.sprungMassKg * g * (1 - frontShare);
+  const zeta = SPEC.shockDampingRatio;
+  const heaveDamp = (load) => 2 * zeta * Math.sqrt(T.heaveStiffness * load / g);
+  const rollDamp = (load) => heaveDamp(load) * (SPEC.shockSpacingM / 2) ** 2;
+  // Rotor inertia reflected through the gearbox, shared by the four (locked-together) wheels
+  const DBG = globalThis.__physDbg || {};
+  const armature = DBG.arm ?? 0.000005;
 
-  return `<mujoco model="scx-crawler">
+  const tyre = (n) => `<body name="tyre${n}">
+            <joint name="spin${n}" type="hinge" axis="0 1 0" damping="0.00002" armature="${f(armature)}"/>
+            <geom name="wheel${n}" class="wheel" type="cylinder" size="${f(R)} ${f(T.wheelHalfWidthM)}" euler="1.5708 0 0" mass="${f(DBG.wm ?? T.wheelMassKg)}"/>
+          </body>`;
+  const side = (n, y, front) => front
+    ? `<body name="knuckle${n}" pos="0 ${f(y)} 0">
+          <inertial pos="0 0 0" mass="0.002" diaginertia="1e-7 1e-7 1e-7"/>
+          <joint name="steer${n}" type="hinge" axis="0 0 1" range="${-T.steerMaxRad} ${T.steerMaxRad}" damping="0.002" armature="0.00001"/>
+          ${tyre(n)}
+        </body>`
+    : `<body name="hub${n}" pos="0 ${f(y)} 0">${tyre(n)}</body>`;
+  // Solid axle on a 4-link: heave + articulation (roll) relative to the chassis, with the two
+  // shocks as spring/damper on both, limited by shock travel. Diff pumpkin + tubes collide.
+  const axle = (a, x, load, front) => `<body name="axle${a}" pos="${f(x)} 0 ${f(R)}">
+        <inertial pos="0 0 0" mass="${f(T.axleMassKg)}" diaginertia="3e-6 3e-7 3e-6"/>
+        <joint name="heave${a}" type="slide" axis="0 0 1" range="${-T.heaveTravelM} ${T.heaveTravelM}" stiffness="${f(T.heaveStiffness * (DBG.ks ?? 1))}" springref="${f(-load / (T.heaveStiffness * (DBG.ks ?? 1)))}" damping="${f(heaveDamp(load))}" solreflimit="0.005 1"/>
+        <joint name="artic${a}" type="hinge" axis="1 0 0" range="${-T.articulationRad} ${T.articulationRad}" stiffness="${f(T.rollStiffness * (DBG.ks ?? 1))}" damping="${f(rollDamp(load))}" solreflimit="0.005 1"/>
+        <geom name="pumpkin${a}" class="shell" type="sphere" pos="0 0 0" size="${f(SPEC.pumpkinRadiusM)}"/>
+        <geom name="tube${a}" class="shell" type="capsule" fromto="0 ${f(-(W - 0.009))} 0 0 ${f(W - 0.009)} 0" size="0.0045"/>
+        ${side(a + 'L', W, front)}
+        ${side(a + 'R', -W, front)}
+      </body>`;
+
+  // Collision shell from the published body size and the mounted hardware
+  const Lh = SPEC.lengthM / 2;
+  const Wh = SPEC.widthM / 2;
+  const bodyTop = SPEC.bodyHeightM;
+  const bodyBot = 0.040;
+  const comp = (name) => COMPONENTS.find((c) => c.name === name);
+  const box = (n, c, s) => `<geom name="${n}" class="shell" type="box" pos="${f(c[0])} ${f(c[1])} ${f(c[2])}" size="${f(s[0] / 2)} ${f(s[1] / 2)} ${f(s[2] / 2)}"/>`;
+  const phone = comp('Bluefox NX1');
+  const d500 = comp('LDROBOT D500');
+  const sk = SPEC.skidClearanceM;
+  const [ix, iy, iz] = T.inertia;
+  const [cx, cy, cz] = T.com;
+  // Motor: velocity servo on the driveline tendon (velocity = sum of the four wheel rates).
+  // ctrl = 4 × target wheel rate = duty × no-load rate (5000KV × 7.4 V / 131.58). The slope
+  // kv is softer than the bare motor's back-EMF slope (η N² kt² / Rm ≈ 0.05 N·m per rad/s per
+  // wheel, which is too stiff to integrate at 1 ms against ~1e-6 kg·m² wheels); it still
+  // loses only ~3 % speed at the traction limit. Torque is capped at the current-limited stall
+  // torque. Rotor inertia is NOT put on the wheel joints as armature: MuJoCo would react the
+  // reflected N²·J on the chassis, ~N× more than the real stator reaction.
+  const driveKv = DBG.kv ?? 0.004;
+  const driveMax = DERIVED.stallWheelTorqueNm / 4;
+  const ctrlMax = 4 * DERIVED.noLoadSpeedMs / R;
+  return `<mujoco model="scx30-crawler">
   <compiler angle="radian" autolimits="true"/>
   <option timestep="${T.timestepS}" integrator="implicitfast" cone="elliptic" impratio="5">
     <flag energy="disable"/>
@@ -121,19 +168,17 @@ function buildXml(world, hf) {
     ${rockXml}
     <body name="chassis" pos="0 0 0.02">
       <freejoint name="root"/>
-      <inertial pos="0 0 ${f(T.cgHeightM)}" mass="${T.chassisMassKg}" diaginertia="${ix} ${iy} ${iz}"/>
-      <geom name="skid" class="shell" type="box" pos="0 0 0.048" size="0.05 0.022 0.016"/>
-      <geom name="frame" class="shell" type="box" pos="0 0 0.06" size="0.085 0.03 0.014"/>
-      <geom name="bumperF" class="shell" type="box" pos="0.094 0 0.052" size="0.008 0.045 0.012"/>
-      <geom name="bumperR" class="shell" type="box" pos="-0.094 0 0.052" size="0.008 0.045 0.012"/>
-      <geom name="shell" class="shell" type="box" pos="0 0 0.088" size="0.1 0.056 0.016"/>
-      <geom name="phone" class="shell" type="box" pos="0.0 0 0.118" size="0.075 0.038 0.014"/>
-      <geom name="turret" class="shell" type="cylinder" pos="0 0 0.142" size="0.026 0.01"/>
-      <site name="imu" pos="0 0 ${f(T.imuAboveGroundM)}"/>
-      ${corner('FL', L, W, true)}
-      ${corner('FR', L, -W, true)}
-      ${corner('RL', -L, W, false)}
-      ${corner('RR', -L, -W, false)}
+      <inertial pos="${f(cx)} ${f(cy)} ${f(cz)}" mass="${f(T.sprungMassKg)}" diaginertia="${f(ix)} ${f(iy)} ${f(iz)}"/>
+      ${box('skid', [0, 0, sk + 0.004], [0.06, 0.028, 0.008])}
+      ${box('frame', [0, 0, 0.032], [0.13, 0.036, 0.016])}
+      ${box('bumperF', [Lh - 0.004, 0, 0.026], [0.008, 0.06, 0.014])}
+      ${box('bumperR', [-Lh + 0.004, 0, 0.026], [0.008, 0.06, 0.014])}
+      ${box('shell', [0, 0, (bodyTop + bodyBot) / 2], [SPEC.lengthM - 0.004, SPEC.widthM - 0.002, bodyTop - bodyBot])}
+      ${box('phone', phone.c, phone.s)}
+      ${box('turret', d500.c, d500.s)}
+      <site name="imu" pos="${f(DBG.imux ?? T.imuPos[0])} 0 ${f(DBG.imuz ?? T.imuPos[2])}"/>
+      ${axle('F', L, loadF, true)}
+      ${axle('R', -L, loadR, false)}
     </body>
   </worldbody>
   <tendon>
@@ -146,11 +191,11 @@ function buildXml(world, hf) {
     <joint joint1="spinRR" joint2="spinFL" solref="0.003 1"/>
   </equality>
   <actuator>
-    <!-- One motor: velocity servo on the driveline (speed = sum of the 4 wheel rates); the same
-         torque reaches every wheel, limited to the per-wheel stall torque -->
-    <velocity name="drive" tendon="driveline" kv="${T.driveKv}" forcerange="${-T.wheelTorqueNm} ${T.wheelTorqueNm}" ctrlrange="-240 240"/>
-    <position name="steerFL" joint="steerFL" kp="${T.steerKp}" ctrlrange="${-T.steerMaxRad} ${T.steerMaxRad}"/>
-    <position name="steerFR" joint="steerFR" kp="${T.steerKp}" ctrlrange="${-T.steerMaxRad} ${T.steerMaxRad}"/>
+    <!-- ESC duty → wheel-rate target; current-limited torque -->
+    <velocity name="drive" tendon="driveline" kv="${f(driveKv)}" ctrlrange="${f(-ctrlMax)} ${f(ctrlMax)}" forcerange="${f(-driveMax)} ${f(driveMax)}"/>
+    <!-- SX112 servo: stiff position loop, torque-limited -->
+    <position name="steerFL" joint="steerFL" kp="${T.steerKp}" ctrlrange="${-T.steerMaxRad} ${T.steerMaxRad}" forcerange="${-SPEC.servoTorqueNm} ${SPEC.servoTorqueNm}"/>
+    <position name="steerFR" joint="steerFR" kp="${T.steerKp}" ctrlrange="${-T.steerMaxRad} ${T.steerMaxRad}" forcerange="${-SPEC.servoTorqueNm} ${SPEC.servoTorqueNm}"/>
   </actuator>
   <sensor>
     <accelerometer name="acc" site="imu"/>
@@ -207,7 +252,8 @@ export class VehiclePhysics {
     this.chassisId = id(OBJ_BODY, 'chassis');
     this.tyreIds = ['FL', 'FR', 'RL', 'RR'].map((n) => id(OBJ_BODY, `tyre${n}`));
     this.spinQ = ['FL', 'FR', 'RL', 'RR'].map((n) => m.jnt_qposadr[id(OBJ_JOINT, `spin${n}`)]);
-    this.suspQ = ['FL', 'FR', 'RL', 'RR'].map((n) => m.jnt_qposadr[id(OBJ_JOINT, `susp${n}`)]);
+    this.heaveQ = ['F', 'R'].map((a) => m.jnt_qposadr[id(OBJ_JOINT, `heave${a}`)]);
+    this.articQ = ['F', 'R'].map((a) => m.jnt_qposadr[id(OBJ_JOINT, `artic${a}`)]);
     this.driveAct = [id(OBJ_ACT, 'drive')];
     this.steerAct = ['FL', 'FR'].map((n) => id(OBJ_ACT, `steer${n}`));
     // Geom classes for contact classification
@@ -264,8 +310,10 @@ export class VehiclePhysics {
   step(cmdSpeed, steerAngle, dt) {
     const mj = this.mj;
     const ctrl = this.data.ctrl;
-    const w = cmdSpeed / TRUCK.wheelRadiusM;
-    for (const a of this.driveAct) ctrl[a] = 4 * w; // driveline tendon speed = sum of 4 wheel rates
+    // ESC duty: the commanded speed as a fraction of the no-load speed (the speed then sags
+    // under load, as on the real truck)
+    const duty = Math.max(-1, Math.min(1, cmdSpeed / TRUCK.noLoadSpeedMs));
+    for (const a of this.driveAct) ctrl[a] = (4 * duty * TRUCK.noLoadSpeedMs) / TRUCK.wheelRadiusM;
     // Ackermann: both front wheels aim at the same turn centre on the rear-axle line.
     // Hinge about +z: positive = left; sim steerAngle positive = right.
     const dl = -steerAngle;
@@ -355,7 +403,9 @@ export class VehiclePhysics {
     const sd = this._imuAvg || d.sensordata;
     const xp = d.xpos;
     const wheels = this.tyreIds.map((tb, i) => ({
-      x: xp[3 * tb], y: xp[3 * tb + 1], z: xp[3 * tb + 2], spin: q[this.spinQ[i]], susp: q[this.suspQ[i]],
+      x: xp[3 * tb], y: xp[3 * tb + 1], z: xp[3 * tb + 2], spin: q[this.spinQ[i]],
+      // wheel travel relative to the chassis (+ = bump): axle heave plus articulation
+      susp: q[this.heaveQ[i >> 1]] + (i & 1 ? -1 : 1) * TRUCK.halfTrackM * q[this.articQ[i >> 1]],
       R: colMajor(xm, 9 * tb), // full tyre orientation (axle = local y), includes spin, steer, tilt
     }));
     return {

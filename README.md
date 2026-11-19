@@ -86,7 +86,7 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
 2. Open `http://localhost:8080` in your browser.
 3. Wait 1.5 seconds (or click **Arm Now**) for the virtual GP-M32 ESC arming sequence (`ARMING` → `READY`).
 4. Drive using:
-   - **Xbox / PlayStation / USB Gamepad** (`Left Stick` steer (and throttle), `R2/L2` throttle, `Right Stick` orbit the 3D map, hold `R1`/`L1` zoom in/out, `R3` map/car lock, `A` Crawl Mode, `B` E-Stop, `Y` Camera View)
+   - **Xbox / PlayStation / USB Gamepad** (`Left Stick` steer (and throttle), `R2/L2` throttle, `Right Stick` orbit the 3D map, hold `R1`/`L1` zoom in/out, `R3` map/car lock, `A` Crawl Mode, `B` E-Stop, `Y` onboard/chase camera, `Select` main view camera/map; in the simulator with the chase camera as the main view, `Right Stick` / `R1`/`L1` orbit and zoom the chase camera instead and `R3` re-centres it)
    - **Keyboard** (`W/A/S/D` or Arrow keys, `Space` E-Stop, `C` switch camera, `M` toggle Crawl Mode, `V` swap camera/map, `T` map 2D/3D)
    - **Mouse / Touch Virtual Joystick**
    - **Click-to-Drive on the Top-Down VSLAM Map:** Choose **Map** as the main view (or click the small map), then click anywhere on it to plan a **kinematically feasible Hybrid A\*** path (real 18 cm turning radius, forward and planned reversing, footprint clearance) and let the speed-profiled **Pure Pursuit** tracker drive the SCX30 there (or click **Explore**). The path is drawn blue for forward and amber for reverse.

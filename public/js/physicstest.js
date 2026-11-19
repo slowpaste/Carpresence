@@ -1,6 +1,7 @@
 // Headless check of the MuJoCo truck: settling, launch/brake pitch, turning, rock climbing.
 // Run: python3 tests/mapping_bench.py --page physicstest.html
-import { SyntheticSCX30World } from './sim-world.js';
+import { SyntheticSCX30World, WHEELBASE } from './sim-world.js';
+import { DERIVED } from './vehicle-spec.js';
 
 const deg = (r) => +(r * 57.2958).toFixed(2);
 function send(result) {
@@ -10,6 +11,8 @@ function send(result) {
 }
 
 async function main() {
+  const qs = new URLSearchParams(location.search);
+  globalThis.__physDbg = { arm: qs.has('arm') ? +qs.get('arm') : undefined, kv: qs.has('kv') ? +qs.get('kv') : undefined };
   globalThis.__physFlatFloor = new URLSearchParams(location.search).get('flat') === '1';
   const sim = new SyntheticSCX30World();
   const t0 = performance.now();
@@ -37,6 +40,16 @@ async function main() {
   run(0, 0, 1.0, (v) => { pMin = Math.min(pMin, v.pitch); if (Math.abs(v.v) > 0.01) stopT += DT; });
   res.launchBrake = { vMax: +vMax.toFixed(2), squatDeg: deg(pMax), diveDeg: deg(pMin), stopS: +stopT.toFixed(2) };
 
+  // 2b. Full duty on flat floor: top speed against the motor's no-load speed
+  sim.reset();
+  sim.vehicle.x = -1.2; sim.vehicle.y = 2.4; sim.vehicle.theta = 0;
+  const vs2 = [];
+  run(1.0, 0, 2.0, (v) => vs2.push(v.v));
+  const top = vs2.slice(-25).reduce((a, b) => a + b, 0) / 25;
+  const t90 = vs2.findIndex((x) => x > 0.9 * top) * DT;
+  res.fullDuty = { topSpeed: +top.toFixed(3), noLoad: +DERIVED.noLoadSpeedMs.toFixed(3), fraction: +(top / DERIVED.noLoadSpeedMs).toFixed(3), t90S: +t90.toFixed(2) };
+  res.spec = { massKg: +DERIVED.totalKg.toFixed(3), cgZ: +DERIVED.cgZ.toFixed(4), tipOverDeg: +DERIVED.tipOverDeg.toFixed(1), track: DERIVED.trackM, wheelR: DERIVED.wheelRadiusM };
+
   // 3. Steady turn: radius, roll, compare with kinematic bicycle
   sim.reset();
   sim.vehicle.x = -1.2; sim.vehicle.y = 3.7; sim.vehicle.theta = 0; // open floor in the annex
@@ -54,7 +67,7 @@ async function main() {
   const omM = om.slice(-50).reduce((a, b) => a + b, 0) / 50;
   const vM = vs.slice(-50).reduce((a, b) => a + b, 0) / 50;
   res.turn = { v: +vM.toFixed(2), omega: +omM.toFixed(2), radiusM: +(vM / omM).toFixed(3), rollDeg: deg(rollMax),
-    kinematicRadiusM: +(0.115 / Math.tan(0.8 * 0.56)).toFixed(3) };
+    kinematicRadiusM: +(WHEELBASE / Math.tan(0.8 * 0.56)).toFixed(3) };
 
   // 3b. Full throttle + full lock (crawl mode): does a top-heavy crawler tip over?
   for (const [thr, lbl] of [[1.0, 'crawlFull'], [0.45, 'autonomyCap']]) {
