@@ -27,7 +27,11 @@ import java.util.UUID
  * without response. Reconnects on its own. If frames stop, the ESP32's 250 ms failsafe stops the truck.
  */
 @SuppressLint("MissingPermission") // permissions are requested by MainActivity before the service starts
-class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> Unit) {
+class BleLink(
+    private val ctx: Context,
+    private val onTelemetry: (ByteArray) -> Unit,
+    private val onLidar: (ByteArray) -> Unit = {},
+) {
 
     enum class State { OFF, SCANNING, CONNECTING, READY }
 
@@ -36,6 +40,13 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
     @Volatile var rssi = 0; private set
     @Volatile var writesPerSec = 0; private set
     @Volatile var lastError: String? = null; private set
+    @Volatile var mtu = 23; private set
+    @Volatile var lidarNotifiesPerSec = 0; private set
+    @Volatile var lidarBytesPerSec = 0; private set
+    private var lidarNotifies = 0
+    private var lidarBytes = 0
+    // GATT allows one descriptor write at a time: the CCCDs are written one after another
+    private val cccdQueue = java.util.ArrayDeque<BluetoothGattDescriptor>()
 
     private val main = Handler(Looper.getMainLooper())
     private val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
@@ -65,7 +76,12 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
         running = true
         main.post { startScan() }
         main.post(object : Runnable {
-            override fun run() { writesPerSec = writes; writes = 0; if (running) main.postDelayed(this, 1000) }
+            override fun run() {
+                writesPerSec = writes; writes = 0
+                lidarNotifiesPerSec = lidarNotifies; lidarNotifies = 0
+                lidarBytesPerSec = lidarBytes; lidarBytes = 0
+                if (running) main.postDelayed(this, 1000)
+            }
         })
     }
 
@@ -143,7 +159,9 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) // ~7.5 ms interval
-                g.discoverServices()
+                // Large packets first (the lidar stream needs 213-byte notifications), then services
+                mtu = 23
+                if (!g.requestMtu(247)) g.discoverServices()
             } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 Log.i(TAG, "disconnected ($status)")
                 g.close()
@@ -155,25 +173,33 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
             }
         }
 
+        override fun onMtuChanged(g: BluetoothGatt, newMtu: Int, status: Int) {
+            if (status == BluetoothGatt.GATT_SUCCESS) mtu = newMtu
+            Log.i(TAG, "MTU $newMtu (status $status)")
+            g.discoverServices()
+        }
+
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
             val svc = g.getService(SERVICE)
             val ctl = svc?.getCharacteristic(CONTROL)
             val tel = svc?.getCharacteristic(TELEMETRY)
             if (ctl == null || tel == null) { lastError = "service not found"; g.disconnect(); return }
             control = ctl
+            cccdQueue.clear()
             g.setCharacteristicNotification(tel, true)
-            val cccd = tel.getDescriptor(CCCD)
-            if (cccd != null) {
-                if (Build.VERSION.SDK_INT >= 33) {
-                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
-                } else {
-                    @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
-                    @Suppress("DEPRECATION") g.writeDescriptor(cccd)
-                }
+            tel.getDescriptor(CCCD)?.let { cccdQueue.add(it) }
+            // Lidar only with room for a whole batch per notification (older firmware has no lidar characteristic)
+            val lid = svc.getCharacteristic(LIDAR)
+            if (lid != null && mtu - 3 >= LIDAR_NOTIFY_BYTES) {
+                g.setCharacteristicNotification(lid, true)
+                lid.getDescriptor(CCCD)?.let { cccdQueue.add(it) }
+            } else if (lid != null) {
+                lastError = "MTU $mtu too small for the lidar stream"
             }
+            writeNextCccd(g)
             state = State.READY
-            lastError = null
-            Log.i(TAG, "ready: $deviceName")
+            if (lid == null || mtu - 3 >= LIDAR_NOTIFY_BYTES) lastError = null
+            Log.i(TAG, "ready: $deviceName, MTU $mtu, lidar ${lid != null}")
         }
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
@@ -183,26 +209,48 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
             writeBusySince = 0L
+            writeNextCccd(g)
         }
 
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
-            if (c.uuid == TELEMETRY) onTelemetry(value)
+            when (c.uuid) {
+                TELEMETRY -> onTelemetry(value)
+                LIDAR -> { lidarNotifies++; lidarBytes += value.size; onLidar(value) }
+            }
         }
 
         @Deprecated("Deprecated in Java")
         @Suppress("DEPRECATION")
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
-            if (Build.VERSION.SDK_INT < 33 && c.uuid == TELEMETRY) onTelemetry(c.value)
+            if (Build.VERSION.SDK_INT >= 33) return
+            val v = c.value ?: return
+            when (c.uuid) {
+                TELEMETRY -> onTelemetry(v)
+                LIDAR -> { lidarNotifies++; lidarBytes += v.size; onLidar(v) }
+            }
+        }
+    }
+
+    private fun writeNextCccd(g: BluetoothGatt) {
+        val d = cccdQueue.poll() ?: return
+        writeBusySince = SystemClock.elapsedRealtime() // control frames wait for the descriptor write
+        if (Build.VERSION.SDK_INT >= 33) {
+            g.writeDescriptor(d, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+        } else {
+            @Suppress("DEPRECATION") d.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+            @Suppress("DEPRECATION") g.writeDescriptor(d)
         }
     }
 
     companion object {
         const val TAG = "BleLink"
+        const val LIDAR_NOTIFY_BYTES = 3 + 5 * 42
         const val NAME = "SCX30-XIAO-C6"
         // Must match public/js/protocol.js and the firmware
         val SERVICE: UUID = UUID.fromString("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
         val CONTROL: UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8")
         val TELEMETRY: UUID = UUID.fromString("d8de624e-140f-4a22-8594-e2216b84a5f2")
+        val LIDAR: UUID = UUID.fromString("6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         private val STATE_NAMES = mapOf(0 to "ARMING", 1 to "DISARMED", 2 to "READY", 3 to "FAILSAFE")

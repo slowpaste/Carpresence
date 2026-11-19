@@ -10,7 +10,7 @@
 
 import { encodeControlPacket, decodeControlPacket } from './protocol.js';
 import { MonocularIMUVSLAM } from './vslam.js';
-import { brainStateSnapshot, encodeBrainMap, speedFromEscUs } from './brain-link.js';
+import { brainStateSnapshot, encodeBrainMap, speedFromEscUs, lidarToScan } from './brain-link.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
@@ -30,7 +30,7 @@ const log = (msg) => {
 
 const vslam = new MonocularIMUVSLAM();
 vslam.reset({ x: 0, y: 0, theta: 0 });
-// Live data available today: phone camera + IMU. Range sensors join when their data path exists.
+// Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
 
 const st = {
@@ -41,6 +41,7 @@ const st = {
   imuAcc: null,           // running sums since the last tick
   lastImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 }, compassHeadingRad: null, compassAccuracyDeg: 15 },
   telemetry: null, telemetryMs: 0,
+  lidarScan: null, lidarMs: 0, lidarFresh: false,
   opPacket: null, opPacketMs: 0,
   operators: 0,
   crawl: true, trimUs: 0,
@@ -73,6 +74,11 @@ function connect() {
     switch (msg.type) {
       case 'imu': onImu(msg.data); break;
       case 'ble_telemetry': st.telemetry = msg.data; st.telemetryMs = performance.now(); break;
+      case 'lidar': {
+        const scan = lidarToScan(msg);
+        if (scan) { st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1; }
+        break;
+      }
       case 'phone_status': st.operators = msg.data?.clients?.operators ?? 0; break;
       case 'control': onOperatorPacket(msg.packet); break;
       case 'brain_cmd': onCommand(msg); break;
@@ -168,8 +174,12 @@ function tick() {
 
   const imu = takeImu();
   vslam.sensorConfig.nx1Camera = Boolean(st.frame);
+  // Each revolution is mapped once, on the tick after it arrives; the lidar counts as fitted while scans keep coming
+  vslam.sensorConfig.d500Lidar360 = now - st.lidarMs < 1000;
+  const sensors = st.lidarFresh ? { d500Scan: st.lidarScan } : null;
+  st.lidarFresh = false;
   const t0 = performance.now();
-  vslam.processFrame(st.frame, imu, { v: speedFromEscUs(escUs), omega: imu.gyro.z }, dt, null);
+  vslam.processFrame(st.frame, imu, { v: speedFromEscUs(escUs), omega: imu.gyro.z }, dt, sensors);
   const ms = performance.now() - t0;
   const P = st.perf;
   P.n++; P.sum += ms; P.max = Math.max(P.max, ms); P.ticks++;
@@ -216,12 +226,12 @@ setInterval(() => {
     ...P.out,
     slamMeanMs: P.n ? +(P.sum / P.n).toFixed(1) : 0,
     slamMaxMs: +P.max.toFixed(1),
-    tickHz: P.ticks, frameHz: P.frames, imuHz: P.imu,
+    tickHz: P.ticks, frameHz: P.frames, imuHz: P.imu, lidarHz: P.scans || 0, lidarPoints: st.lidarScan?.length || 0,
   };
-  P.n = 0; P.sum = 0; P.max = 0; P.ticks = 0; P.frames = 0; P.imu = 0;
+  P.n = 0; P.sum = 0; P.max = 0; P.ticks = 0; P.frames = 0; P.imu = 0; P.scans = 0;
   const pose = vslam.pose;
   $('stats').textContent =
-    `SLAM ${P.out.slamMeanMs} ms (max ${P.out.slamMaxMs}) · ${P.out.tickHz} Hz · camera ${P.out.frameHz} fps · IMU ${P.out.imuHz} Hz\n` +
+    `SLAM ${P.out.slamMeanMs} ms (max ${P.out.slamMaxMs}) · ${P.out.tickHz} Hz · camera ${P.out.frameHz} fps · IMU ${P.out.imuHz} Hz · lidar ${P.out.lidarHz} scans/s (${P.out.lidarPoints} pts)\n` +
     `pose ${pose.x.toFixed(2)}, ${pose.y.toFixed(2)} m, ${((pose.theta * 180) / Math.PI).toFixed(0)}° · ` +
     `${vslam.keyframes.length} keyframes · operators ${st.operators} · ` +
     `${vslam.autonomyActive ? (vslam.autoExplore ? 'exploring' : 'driving to goal') : 'idle'}`;

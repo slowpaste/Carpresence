@@ -28,6 +28,9 @@
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CONTROL_CHAR_UUID   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define TELEMETRY_CHAR_UUID "d8de624e-140f-4a22-8594-e2216b84a5f2"
+// Full D500 scan stream: notifications of [0x4C, seq, n] + n x 42-byte lidar packets
+// (each = bytes 2..43 of a checksummed LD packet: speed u16, start angle u16, 12 x (mm u16, intensity u8), end angle u16)
+#define LIDAR_CHAR_UUID     "6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4"
 
 // XIAO ESP32-C6 PWM & I2C / XSHUT Pins
 constexpr int PIN_ESC_THROTTLE = D1;
@@ -87,6 +90,24 @@ bool     d500Online = false;
 uint8_t  d500Buf[47];
 uint8_t  d500Idx = 0;
 uint16_t d500SectorMinMm[8] = {12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000};
+uint32_t d500GoodPackets = 0, d500BadCrc = 0, lidarNotifies = 0;
+
+constexpr size_t LIDAR_PKT_BYTES = 42;      // speed .. end angle of one LD packet
+constexpr size_t LIDAR_PKTS_PER_NOTIFY = 5; // 3 + 5*42 = 213 bytes: needs the 247-byte MTU the phone requests
+uint8_t lidarBatch[3 + LIDAR_PKTS_PER_NOTIFY * LIDAR_PKT_BYTES];
+size_t  lidarBatchCount = 0;
+uint8_t lidarSeq = 0;
+void publishLidarBatch();
+
+// LD19 / D500 checksum: CRC-8, polynomial 0x4D, over bytes 0..45
+uint8_t d500CrcTable[256];
+void buildD500CrcTable() {
+  for (int i = 0; i < 256; ++i) {
+    uint8_t c = static_cast<uint8_t>(i);
+    for (int b = 0; b < 8; ++b) c = (c & 0x80) ? static_cast<uint8_t>((c << 1) ^ 0x4D) : static_cast<uint8_t>(c << 1);
+    d500CrcTable[i] = c;
+  }
+}
 
 void pollD500LidarUart() {
   while (Serial1.available()) {
@@ -96,7 +117,13 @@ void pollD500LidarUart() {
     d500Buf[d500Idx++] = b;
     if (d500Idx == 47) {
       d500Idx = 0;
+      uint8_t crc = 0;
+      for (int i = 0; i < 46; ++i) crc = d500CrcTable[crc ^ d500Buf[i]];
+      if (crc != d500Buf[46]) { d500BadCrc++; continue; }
       d500Online = true;
+      d500GoodPackets++;
+      memcpy(&lidarBatch[3 + lidarBatchCount * LIDAR_PKT_BYTES], &d500Buf[2], LIDAR_PKT_BYTES);
+      if (++lidarBatchCount == LIDAR_PKTS_PER_NOTIFY) publishLidarBatch();
       uint16_t startAngHundredths = static_cast<uint16_t>(d500Buf[4]) | (static_cast<uint16_t>(d500Buf[5]) << 8);
       uint8_t sector = static_cast<uint8_t>((startAngHundredths / 4500) & 0x07); // 8 x 45-deg sectors
       uint16_t minMm = 12000;
@@ -113,6 +140,22 @@ void pollD500LidarUart() {
 BLEServer*         pServer        = nullptr;
 BLECharacteristic* pControlChar   = nullptr;
 BLECharacteristic* pTelemetryChar = nullptr;
+BLECharacteristic* pLidarChar     = nullptr;
+BLE2902*           pLidarCccd     = nullptr;
+
+extern volatile bool bleConnected; // defined with the other state below
+void publishLidarBatch() {
+  const size_t n = lidarBatchCount;
+  lidarBatchCount = 0;
+  // Only while the phone has subscribed (it does so after negotiating the large MTU)
+  if (!bleConnected || pLidarChar == nullptr || pLidarCccd == nullptr || !pLidarCccd->getNotifications()) return;
+  lidarBatch[0] = 0x4C;
+  lidarBatch[1] = lidarSeq++;
+  lidarBatch[2] = static_cast<uint8_t>(n);
+  pLidarChar->setValue(lidarBatch, 3 + n * LIDAR_PKT_BYTES);
+  pLidarChar->notify();
+  lidarNotifies++;
+}
 
 enum class SystemState : uint8_t {
   BOOT_ARMING = 0,
@@ -374,9 +417,13 @@ void setup() {
   initPerimeterToFSensors();
 
   // Initialize D500 360° LiDAR UART RX on D9 (GPIO20) at 230,400 baud (8N1)
+  // ~17.6 KB/s arrives; a 4 KB buffer covers ~200 ms of loop stalls (I2C, BLE) without losing bytes
+  buildD500CrcTable();
+  Serial1.setRxBufferSize(4096);
   Serial1.begin(230400, SERIAL_8N1, PIN_D500_UART_RX, -1);
 
   BLEDevice::init("SCX30-XIAO-C6");
+  BLEDevice::setMTU(247); // lets one notification carry 5 lidar packets
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks());
 
@@ -393,6 +440,10 @@ void setup() {
       BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
   );
   pTelemetryChar->addDescriptor(new BLE2902());
+
+  pLidarChar = pService->createCharacteristic(LIDAR_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  pLidarCccd = new BLE2902();
+  pLidarChar->addDescriptor(pLidarCccd);
 
   pService->start();
 
@@ -434,6 +485,11 @@ void loop() {
   if (now - lastStatusMs >= 1000) {
     lastStatusMs = now;
     static const char* const kStateNames[] = {"ARMING", "DISARMED", "READY", "FAILSAFE"};
+    static uint32_t lastGood = 0, lastNotifies = 0;
+    Serial.printf("[SCX30] lidar %lu pkt/s (%lu bad crc total), %lu notifies/s\n",
+                  static_cast<unsigned long>(d500GoodPackets - lastGood), static_cast<unsigned long>(d500BadCrc),
+                  static_cast<unsigned long>(lidarNotifies - lastNotifies));
+    lastGood = d500GoodPackets; lastNotifies = lidarNotifies;
     Serial.printf("[SCX30] %s ble=%s rx=%uHz esc=%dus steer=%dus tof=%d%d%d%d d500=%s\n",
                   kStateNames[static_cast<uint8_t>(sysState)], bleConnected ? "connected" : "advertising",
                   measuredRxHz, currentEscUs, currentSteerUs,

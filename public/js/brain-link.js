@@ -246,3 +246,30 @@ export function dropReplica(vslam) {
   vslam._aliasMapLayers();
   vslam._mapImageKey = null;
 }
+
+/**
+ * Where the D500's own 0° points on the truck, as a vehicle-frame angle (CCW from straight ahead).
+ * Bench check: put a box 50 cm straight ahead of the truck; its points must land at the front of
+ * the map. If they land elsewhere, set this to minus the angle where they appear.
+ */
+export const D500_ZERO_YAW_RAD = 0;
+const D500_MIN_MM = 100; // closer returns are the truck itself (phone cradle, standoff)
+
+/**
+ * One revolution from the phone ({type:'lidar', a: 0.01°, d: mm, i: intensity}, angles clockwise
+ * as the D500 reports them) to the ray list vslam takes as `d500Scan` (the simulator's format).
+ * Points without a return (distance 0) are skipped rather than treated as free space, so a dark
+ * or shiny object can never erase an obstacle from the map.
+ */
+export function lidarToScan(msg) {
+  const { a, d } = msg || {};
+  if (!Array.isArray(a) || !Array.isArray(d)) return null;
+  const rays = [];
+  for (let k = 0; k < a.length && k < d.length; k++) {
+    if (!(d[k] >= D500_MIN_MM)) continue;
+    let rel = -(a[k] / 100) * (Math.PI / 180) + D500_ZERO_YAW_RAD;
+    rel = Math.atan2(Math.sin(rel), Math.cos(rel));
+    rays.push({ relAngle: rel, distM: d[k] / 1000, hit: true });
+  }
+  return rays.length ? rays : null;
+}

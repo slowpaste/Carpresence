@@ -111,6 +111,11 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
     /** Sensor data from the phone itself, to operators and the brain (status also to the screen). */
     fun broadcast(text: String, droppable: Boolean = false, faceToo: Boolean = false) =
         clients.forEach { if (faceToo || it.role != Role.FACE) it.text(text, droppable) }
+    /** Lidar revolutions: to the brain; to operators only while no brain maps (they then map for themselves). */
+    fun broadcastLidar(text: String) {
+        val brainUp = clients.any { it.role == Role.BRAIN && !it.closed }
+        clients.forEach { if (it.role == Role.BRAIN || (!brainUp && it.role == Role.OPERATOR)) it.text(text, droppable = true) }
+    }
     fun broadcastVideo(jpeg: ByteArray) = clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, jpeg) }
 
     /** Binary from the brain (its map) goes to operators. */

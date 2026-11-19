@@ -428,12 +428,20 @@ export class MonocularIMUVSLAM {
     this._updateAttitude(imuSample, dtClamped);
     this.tofAssistEnabled = Boolean(this.sensorConfig.frontTof8x8);
     this.lastPerimeterToF = this.sensorConfig.tof400c3x ? (groundTruth?.perimeterToF || null) : null;
-    this.lastD500Scan = this.sensorConfig.d500Lidar360 ? (groundTruth?.d500Scan || null) : null;
+    // A new scan is mapped once. The simulator samples one every frame; the real D500 gives one
+    // per revolution (10 Hz), so between them the last scan stays current (obstacle checks, loop
+    // closure) for up to half a second without being inserted again at a newer pose.
+    const freshScan = this.sensorConfig.d500Lidar360 ? (groundTruth?.d500Scan || null) : null;
+    if (freshScan) { this.lastD500Scan = freshScan; this._d500AgeS = 0; }
+    else {
+      this._d500AgeS = (this._d500AgeS ?? Infinity) + dtClamped;
+      if (!this.sensorConfig.d500Lidar360 || this._d500AgeS > 0.5) this.lastD500Scan = null;
+    }
     this._updateRangeMapping(
       dtClamped,
       this.tofAssistEnabled ? (groundTruth?.tofZones || null) : null,
       this.lastPerimeterToF,
-      this.lastD500Scan,
+      freshScan,
       this.attitude.pitch,
       this.attitude.roll
     );
@@ -456,7 +464,7 @@ export class MonocularIMUVSLAM {
     this._updateKeyframesAndLoopClosure(dtClamped);
 
     // 6. Compute Ground-Truth comparison metrics & Collision/Stall recognition
-    if (groundTruth) {
+    if (groundTruth && Number.isFinite(groundTruth.x)) { // live sensor data comes in the same slot, without a true pose
       const dx = this.pose.x - groundTruth.x;
       const dy = this.pose.y - groundTruth.y;
       const err2 = dx * dx + dy * dy;

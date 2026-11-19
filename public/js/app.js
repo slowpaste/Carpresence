@@ -18,7 +18,7 @@ import { SyntheticSCX30World } from './sim-world.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
 import { TruckCall } from './call.js';
-import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap } from './brain-link.js';
+import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, lidarToScan } from './brain-link.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -637,6 +637,10 @@ function connectLiveRelay() {
         state.liveImu = msg.data;
       } else if (msg.type === 'ble_telemetry' && msg.data) {
         state.liveTelemetry = msg.data;
+      } else if (msg.type === 'lidar') {
+        // Only sent while no brain maps: this cockpit then maps with it itself
+        const scan = lidarToScan(msg);
+        if (scan) { state.liveLidarScan = scan; state.liveLidarFresh = true; }
       } else if (msg.type === 'video_frame' && msg.dataUrl) {
         const img = new Image();
         img.onload = () => { state.liveImgFallback = img; };
@@ -1041,12 +1045,14 @@ function frameStep(nowMs) {
       };
     } else if (frameSource) {
       cameraCtx.drawImage(frameSource, 0, 0, W, H);
+      const liveSensors = state.liveLidarFresh ? { d500Scan: state.liveLidarScan } : null;
+      state.liveLidarFresh = false;
       vslamMetrics = vslam.processFrame(
         frameSource,
         state.liveImu,
         { v: vslam.pose.v, omega: state.liveImu.gyro.z },
         dt,
-        null
+        liveSensors
       );
       if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
     } else {

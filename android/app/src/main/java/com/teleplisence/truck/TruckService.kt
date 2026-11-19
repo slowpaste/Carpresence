@@ -38,6 +38,8 @@ class TruckService : LifecycleService() {
     private val main = Handler(Looper.getMainLooper())
 
     @Volatile private var lastTelemetry: String? = null
+
+    private val lidar = LidarAssembler { hub.broadcastLidar(it) }
     @Volatile private var lastControlFrom: String? = null
     @Volatile private var controlCount = 0
     @Volatile private var controlHz = 0
@@ -65,12 +67,12 @@ class TruckService : LifecycleService() {
         hub = Hub { frame, from ->
             if (BleLink.validControl(frame)) { ble.write(frame); controlCount++; lastControlFrom = from }
         }
-        ble = BleLink(this) { bytes ->
+        ble = BleLink(this, { bytes ->
             BleLink.decodeTelemetry(bytes)?.let {
                 lastTelemetry = it
                 hub.broadcast("""{"type":"ble_telemetry","data":$it}""")
             }
-        }
+        }, { bytes -> lidar.onNotify(bytes) })
         imu = ImuSource(this) { hub.broadcast(it, droppable = true) }.apply {
             cameraOnLeft = camLeft
             tiltRad = prefs.getFloat(KEY_TILT, 0.1396f).toDouble() // vehicle-spec.js LAYOUT.phoneTiltRad until calibrated
@@ -137,6 +139,9 @@ class TruckService : LifecycleService() {
         put("imu", JSONObject().put("hz", imu.rateHz).put("cameraOnLeft", imu.cameraOnLeft)
             .put("tiltDeg", Math.toDegrees(imu.tiltRad)).put("calibration", calibration))
         put("relay", uplink.statusJson())
+        put("lidar", JSONObject().put("mtu", ble.mtu).put("notifiesPerSec", ble.lidarNotifiesPerSec)
+            .put("bytesPerSec", ble.lidarBytesPerSec).put("scansPerSec", lidar.scansPerSec)
+            .put("pointsPerScan", lidar.lastPoints).put("lostBatches", lidar.lostBatches).put("rpm", lidar.rpm))
         // The truck screen's shape (landscape), so the operator's self-preview crops the same way
         val wm = getSystemService(WINDOW_SERVICE) as android.view.WindowManager
         val b = if (android.os.Build.VERSION.SDK_INT >= 30) wm.maximumWindowMetrics.bounds
