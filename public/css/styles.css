@@ -712,3 +712,4 @@ kbd {
   background: #000; z-index: 3;
 }
 .stage-view.secondary-pip .call-self-view { display: none; }
+.call-controls .btn.call-toggle.off { background: #7f1d1d; border-color: #b91c1c; color: #fecaca; }

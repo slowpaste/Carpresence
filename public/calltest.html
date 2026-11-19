@@ -13,10 +13,13 @@ const states = [];
 const call = new TruckCall(send, { onState: (c) => states.push(`${c.state}:${c.message}`) });
 ws.onmessage = (ev) => { try { const m = JSON.parse(ev.data); if (m.type?.startsWith('call_')) call.onMessage(m); } catch {} };
 ws.onopen = async () => {
+  const q = new URLSearchParams(location.search);
+  call.micOn = q.get('mic') !== '0';
+  call.camOn = q.get('cam') !== '0';
   await call.start();
   const secs = +(new URLSearchParams(location.search).get('secs') || 10);
   setTimeout(async () => {
-    const r = { states, connection: call.pc?.connectionState ?? 'none' };
+    const r = { states, connection: call.pc?.connectionState ?? 'none', micOn: call.micOn, camOn: call.camOn };
     if (call.pc) {
       (await call.pc.getStats()).forEach((s) => {
         if (s.type === 'outbound-rtp') r[`sent_${s.kind}_kB`] = Math.round(s.bytesSent / 1024);

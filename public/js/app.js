@@ -172,7 +172,8 @@ window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, applyInpu
 
 // --- Telepresence call (operator webcam + mic → truck screen/speaker, truck mic → here) ---
 const btnCall = $('btn-call');
-const btnCallMute = $('btn-call-mute');
+const btnCallMic = $('btn-call-mic');
+const btnCallCam = $('btn-call-cam');
 const callStatus = $('call-status');
 const truckCall = new TruckCall((msg) => {
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
@@ -182,10 +183,15 @@ const truckCall = new TruckCall((msg) => {
   onState: (c) => {
     btnCall.textContent = c.active ? 'Hang up' : 'Call truck';
     btnCall.classList.toggle('in-call', c.state === 'connected');
-    btnCallMute.hidden = !c.active;
-    btnCallMute.textContent = c.muted ? 'Unmute' : 'Mute';
+    // Mic / camera can be set before calling too, so you choose what the room gets from the start
+    btnCallMic.textContent = c.micOn ? 'Mic on' : 'Mic off';
+    btnCallCam.textContent = c.camOn ? 'Cam on' : 'Cam off';
+    btnCallMic.classList.toggle('off', !c.micOn);
+    btnCallCam.classList.toggle('off', !c.camOn);
+    btnCallMic.setAttribute('aria-pressed', String(c.micOn));
+    btnCallCam.setAttribute('aria-pressed', String(c.camOn));
     callStatus.textContent = c.message;
-    $('call-self-view').hidden = !c.active;
+    $('call-self-view').hidden = !c.active || !c.camOn;
   },
 });
 truckCall.selfView = $('call-self-view');
@@ -194,7 +200,8 @@ btnCall.addEventListener('click', () => {
   if (state.mode !== 'live') setMode('live');
   truckCall.start();
 });
-btnCallMute.addEventListener('click', () => truckCall.toggleMute());
+btnCallMic.addEventListener('click', () => truckCall.setMic(!truckCall.micOn));
+btnCallCam.addEventListener('click', () => truckCall.setCam(!truckCall.camOn));
 
 /** Live mode with a brain (SLAM + navigation) running elsewhere, e.g. on the phone: show its state. */
 function remoteBrain() {

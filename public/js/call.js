@@ -17,7 +17,9 @@ export class TruckCall {
     this.local = null;
     this.state = 'idle'; // idle | calling | connected | error
     this.message = '';
-    this.muted = false;
+    // What the operator sends. Chosen before or during a call; kept between calls.
+    this.micOn = true;
+    this.camOn = true;
     this.audio = new Audio();
     this.audio.autoplay = true;
     this.selfView = null; // optional <video> for the operator's own picture
@@ -43,6 +45,7 @@ export class TruckCall {
         video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
+      this._applyMedia();
       if (this.selfView) this.selfView.srcObject = this.local;
       const pc = new RTCPeerConnection({ iceServers: [] }); // same network as the truck
       this.pc = pc;
@@ -60,7 +63,7 @@ export class TruckCall {
       };
       const offer = await pc.createOffer(); // the audio transceiver is send+receive: truck mic comes back
       await pc.setLocalDescription(offer);
-      if (!this.send({ type: 'call_offer', sdp: pc.localDescription })) this.hangUp('not connected to the truck');
+      if (!this.send({ type: 'call_offer', sdp: pc.localDescription, audio: this.micOn, video: this.camOn })) this.hangUp('not connected to the truck');
       else {
         this._set('calling', 'ringing…');
         setTimeout(() => { if (this.pc === pc && this.state === 'calling') this.hangUp('no answer from the truck'); }, 15000);
@@ -83,9 +86,14 @@ export class TruckCall {
     }
   }
 
-  toggleMute() {
-    this.muted = !this.muted;
-    this.local?.getAudioTracks().forEach((t) => { t.enabled = !this.muted; });
+  setMic(on) { this.micOn = on; this._applyMedia(); }
+  setCam(on) { this.camOn = on; this._applyMedia(); }
+
+  /** Enables/disables the tracks (no renegotiation) and tells the truck screen what is off. */
+  _applyMedia() {
+    this.local?.getAudioTracks().forEach((t) => { t.enabled = this.micOn; });
+    this.local?.getVideoTracks().forEach((t) => { t.enabled = this.camOn; });
+    if (this.pc) this.send({ type: 'call_media', audio: this.micOn, video: this.camOn });
     this.onState(this);
   }
 
@@ -97,7 +105,6 @@ export class TruckCall {
     this.local = null;
     if (this.selfView) this.selfView.srcObject = null;
     this.audio.srcObject = null;
-    this.muted = false;
     this._set(reason && reason !== 'hung up' ? 'error' : 'idle', reason);
     if (this.state === 'error') setTimeout(() => { if (this.state === 'error') this._set('idle'); }, 6000);
   }

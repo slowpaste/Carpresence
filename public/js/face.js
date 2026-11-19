@@ -23,6 +23,12 @@ function setInCall(on) {
   window.Android?.setInCall?.(on); // hides the native control panel
 }
 
+/** What the operator is sending: camera off shows a placeholder, mic off shows in the badge. */
+function setRemoteMedia(m) {
+  document.body.classList.toggle('cam-off', m.video === false);
+  document.getElementById('badge').textContent = m.audio === false ? '● live · operator muted' : '● live';
+}
+
 function endCall(notify = true) {
   if (notify && peer !== null) send({ type: 'call_end', to: peer });
   pc?.close();
@@ -42,6 +48,7 @@ async function onOffer(msg) {
   }
   endCall(false);
   peer = msg.from;
+  setRemoteMedia(msg);
   pc = new RTCPeerConnection({ iceServers: [] });
   const myPc = pc;
   pc.ontrack = (ev) => {
@@ -85,6 +92,7 @@ function connect() {
     if (msg.type === 'call_offer') await onOffer(msg);
     else if (msg.type === 'call_ice' && pc && msg.from === peer && msg.candidate) await pc.addIceCandidate(msg.candidate).catch(() => {});
     else if (msg.type === 'call_end' && msg.from === peer) endCall(false);
+    else if (msg.type === 'call_media' && msg.from === peer) setRemoteMedia(msg);
     else if (msg.type === 'phone_status') showStatus(msg.data);
   };
   ws.onclose = () => { endCall(false); setTimeout(connect, 1000); };

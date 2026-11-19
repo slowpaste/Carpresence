@@ -54,7 +54,7 @@ The **Carpresence** Android app makes the NX1 the whole truck computer. No lapto
   - **SLAM: on phone / elsewhere** turns the on-phone brain off. To run the brain somewhere else, open `http://<phone-ip>:8080/brain.html` on a laptop or server. The `server.py` + `phone.html` setup also accepts a brain at `/brain.html`.
 - **Telepresence call:** open the cockpit as `https://<phone-ip>:8443/` and click **Call truck**. Accept the self-signed certificate warning once, because browsers only allow the webcam on HTTPS or localhost.
   - Your webcam and voice appear full screen on the NX1, which faces the room, and play on its loudspeaker. The NX1's microphone plays back to you.
-  - **Mute** silences your microphone; your own picture shows in the camera view's corner.
+  - **Mic on/off** and **Cam on/off** are separate toggles. Set them before calling or change them during a call; they carry over between calls. With your camera off, the truck screen shows an "Operator camera off" card; with your mic off, its badge reads "operator muted". Your own picture shows in the camera view's corner while your camera is on.
   - It is WebRTC peer-to-peer, with signalling over the cockpit's WebSocket (`call_*` messages that the app routes to `public/face.html`, the page on the phone's screen).
   - The truck's own camera stays on the JPEG feed, because CameraX holds the front camera for the video and SLAM.
   - It works on the same network; calls over 4G or the internet would need a TURN server.
