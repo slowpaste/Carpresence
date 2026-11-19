@@ -416,7 +416,7 @@ a { color: #7dd3fc; }
   const msg = document.getElementById('msg');
   const k = new URLSearchParams(location.hash.slice(1)).get('k');
   history.replaceState(null, '', '/pair');              // the code is single-use; keep it out of history
-  if (!k) { msg.innerHTML = 'Scan the QR code on the truck\'s screen, or <a href="/login">log in</a>.'; return; }
+  if (!k) { msg.innerHTML = "Scan the QR code on the truck’s screen, or <a href='/login'>log in</a>."; return; }
   try {
     const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ k }) });
     if (r.ok) { location.replace('/'); return; }
