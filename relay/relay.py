@@ -57,6 +57,18 @@ MAX_OPERATOR_BUFFER = 2 * 1024 * 1024   # drop video/map for an operator whose l
 MAX_UPLINK_BUFFER = 1 * 1024 * 1024
 PBKDF2_ITERS = 240_000
 
+def build_id() -> str:
+    """Fingerprint of the cockpit files: changes whenever any of them does."""
+    h = hashlib.sha256()
+    for f in sorted(PUBLIC_DIR.rglob("*")):
+        if f.is_file():
+            h.update(str(f.relative_to(PUBLIC_DIR)).encode())
+            h.update(f.read_bytes())
+    return h.hexdigest()[:12]
+
+
+BUILD_ID = build_id()
+
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("application/wasm", ".wasm")
 mimetypes.add_type("model/gltf-binary", ".glb")
@@ -587,6 +599,15 @@ class Server:
         if method not in ("GET", "HEAD"):
             return response("405 Method Not Allowed", "text/plain", b"method not allowed")
 
+        # Versioned assets: /v/<build>/js/app.js is /js/app.js. Pages load their scripts and styles
+        # through the current build's prefix (and module imports are relative, so they follow), so a
+        # browser never mixes a new page with a cached old script. Cloudflare gives .js/.css a 4-hour
+        # browser cache whatever the origin says; with a new prefix per build that is harmless.
+        versioned = False
+        if path.startswith("/v/"):
+            parts = path.split("/", 3)
+            path = "/" + (parts[3] if len(parts) > 3 else "")
+            versioned = True
         rel = "index.html" if path in ("/", "") else path.lstrip("/")
         f = (PUBLIC_DIR / rel).resolve()
         root = PUBLIC_DIR.resolve()
@@ -596,7 +617,13 @@ class Server:
         if ctype.startswith("text/") or ctype == "application/javascript":
             ctype += "; charset=utf-8"
         data = f.read_bytes()
-        return response("200 OK", ctype, b"" if method == "HEAD" else data, cache="no-cache")
+        if ctype.startswith("text/html"):
+            prefix = f'="/v/{BUILD_ID}/'.encode()
+            for d in (b'="/js/', b'="/css/', b'="/vendor/'):
+                data = data.replace(d, prefix + d[3:])
+            return response("200 OK", ctype, b"" if method == "HEAD" else data, cache="no-store")
+        cache = "public, max-age=31536000, immutable" if versioned else "no-cache"
+        return response("200 OK", ctype, b"" if method == "HEAD" else data, cache=cache)
 
     async def check_login(self, user: str, password: str, headers, writer):
         ip = self.client_ip(headers, writer)
@@ -698,7 +725,7 @@ async def serve(host: str, port: int):
         print(f"[relay] WARNING: no users yet. Add one: docker compose exec relay python relay.py user add NAME", flush=True)
     srv = await asyncio.start_server(server.handle, host, port, limit=1 << 20)
     asyncio.ensure_future(keepalive(relay))
-    print(f"[relay] serving {PUBLIC_DIR} on {host}:{port}", flush=True)
+    print(f"[relay] serving {PUBLIC_DIR} (build {BUILD_ID}) on {host}:{port}", flush=True)
     stop = asyncio.Event()
     import signal
     for sig in (signal.SIGTERM, signal.SIGINT):   # PID 1 in a container ignores SIGTERM by default
