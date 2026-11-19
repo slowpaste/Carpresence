@@ -169,6 +169,7 @@ window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, applyInpu
 const btnCall = $('btn-call');
 const btnCallMic = $('btn-call-mic');
 const btnCallCam = $('btn-call-cam');
+const btnCallPreview = $('btn-call-preview');
 const callStatus = $('call-status');
 const truckCall = new TruckCall((msg) => {
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
@@ -186,7 +187,10 @@ const truckCall = new TruckCall((msg) => {
     btnCallMic.setAttribute('aria-pressed', String(c.micOn));
     btnCallCam.setAttribute('aria-pressed', String(c.camOn));
     callStatus.textContent = c.message;
-    $('call-self-view').hidden = !c.active || !c.camOn;
+    $('call-self-wrap').hidden = !((c.active && c.camOn) || c.previewing);
+    btnCallPreview.textContent = c.previewing ? 'Close preview' : 'Preview';
+    btnCallPreview.disabled = c.active;
+    btnCallPreview.classList.toggle('in-call', c.previewing);
   },
 });
 truckCall.selfView = $('call-self-view');
@@ -197,6 +201,11 @@ btnCall.addEventListener('click', () => {
 });
 btnCallMic.addEventListener('click', () => truckCall.setMic(!truckCall.micOn));
 btnCallCam.addEventListener('click', () => truckCall.setCam(!truckCall.camOn));
+btnCallPreview.addEventListener('click', () => truckCall.togglePreview());
+/** The preview takes the shape of the truck's screen (reported by the phone), so the crop matches. */
+function setTruckAspect(screen) {
+  if (screen?.w > 0 && screen?.h > 0) $('call-self-wrap').style.setProperty('--truck-aspect', `${screen.w} / ${screen.h}`);
+}
 
 /** Live mode with a brain (SLAM + navigation) running elsewhere, e.g. on the phone: show its state. */
 function remoteBrain() {
@@ -613,7 +622,7 @@ function connectLiveRelay() {
         state.brainLastMs = performance.now();
         return;
       }
-      if (msg.type === 'phone_status') { state.phoneStatus = msg.data; if (msg.data?.relay) followTruck(msg.data); return; }
+      if (msg.type === 'phone_status') { state.phoneStatus = msg.data; setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
@@ -1164,6 +1173,7 @@ function followTruck(s) {
 }
 function pollStatus() {
   fetch('/api/status').then((r) => (r.ok ? r.json() : null)).then((s) => {
+    setTruckAspect(s?.screen);
     followTruck(s);
     if (s?.relay) setTimeout(pollStatus, 4000);
   }).catch(() => {});

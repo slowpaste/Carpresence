@@ -40,7 +40,12 @@
         <button id="btn-call" class="btn btn-ghost" type="button" title="Show your webcam on the truck's screen and talk through it">Call truck</button>
         <button id="btn-call-mic" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your microphone on the truck's speaker">Mic on</button>
         <button id="btn-call-cam" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your webcam on the truck's screen">Cam on</button>
+        <button id="btn-call-preview" class="btn btn-ghost" type="button" title="See how your webcam is framed on the truck's screen">Preview</button>
         <span id="call-status" class="call-status"></span>
+        <div id="call-self-wrap" class="call-self-wrap" hidden>
+          <video id="call-self-view" class="call-self-view" autoplay playsinline muted title="You, cropped exactly as the truck's screen shows you"></video>
+          <span class="call-self-label">As seen on the truck</span>
+        </div>
       </span>
       <button id="btn-estop" class="btn btn-danger" type="button" title="Space">E-STOP</button>
     </div>
@@ -80,7 +85,6 @@
         <div id="view-camera-box" class="stage-view primary-view">
           <canvas id="camera-canvas" width="800" height="500"></canvas>
           <video id="live-video" autoplay playsinline muted hidden></video>
-          <video id="call-self-view" class="call-self-view" autoplay playsinline muted hidden title="You, as shown on the truck"></video>
           <div class="hud-overlay-top">
             <span id="hud-drive-mode" class="hud-chip">Idle</span>
             <span id="hud-speed" class="hud-chip">0.00 m/s</span>

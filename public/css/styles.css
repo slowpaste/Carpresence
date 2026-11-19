@@ -703,13 +703,23 @@ kbd {
 .map-compass.car-locked .compass-label { color: var(--accent); }
 
 /* Telepresence call */
-.call-controls { display: inline-flex; align-items: center; gap: 6px; }
+.call-controls { display: inline-flex; align-items: center; gap: 6px; position: relative; }
 .call-controls .btn.in-call { background: #047857; border-color: #10b981; color: #fff; }
 .call-status { font-size: 0.75rem; color: var(--text-muted); max-width: 16rem; }
-.call-self-view {
-  position: absolute; right: 10px; bottom: 10px; width: 22%; max-width: 180px; aspect-ratio: 4 / 3;
-  object-fit: cover; transform: scaleX(-1); border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.25);
-  background: #000; z-index: 3;
+/* Your webcam as the truck shows it: same shape as the NX1's panel (--truck-aspect, from the phone)
+   and the same centred cover crop as face.html, mirrored like a mirror. */
+.call-self-wrap {
+  position: absolute; top: calc(100% + 8px); right: 0; z-index: 30;
+  width: min(260px, 60vw); aspect-ratio: var(--truck-aspect, 1168 / 540);
+  border-radius: 8px; overflow: hidden; border: 1px solid rgba(255, 255, 255, 0.3);
+  background: #000; box-shadow: 0 8px 24px rgba(0, 0, 0, 0.5);
 }
-.stage-view.secondary-pip .call-self-view { display: none; }
+.call-self-label {
+  position: absolute; left: 6px; bottom: 5px; font-size: 0.68rem; color: #e2e8f0;
+  background: rgba(2, 6, 23, 0.6); padding: 1px 6px; border-radius: 4px; pointer-events: none;
+}
+.call-self-view {
+  display: block; width: 100%; height: 100%;
+  object-fit: cover; transform: scaleX(-1);
+}
 .call-controls .btn.call-toggle.off { background: #7f1d1d; border-color: #b91c1c; color: #fecaca; }

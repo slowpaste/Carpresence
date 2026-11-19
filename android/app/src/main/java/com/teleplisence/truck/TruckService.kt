@@ -137,6 +137,11 @@ class TruckService : LifecycleService() {
         put("imu", JSONObject().put("hz", imu.rateHz).put("cameraOnLeft", imu.cameraOnLeft)
             .put("tiltDeg", Math.toDegrees(imu.tiltRad)).put("calibration", calibration))
         put("relay", uplink.statusJson())
+        // The truck screen's shape (landscape), so the operator's self-preview crops the same way
+        val wm = getSystemService(WINDOW_SERVICE) as android.view.WindowManager
+        val b = if (android.os.Build.VERSION.SDK_INT >= 30) wm.maximumWindowMetrics.bounds
+            else android.graphics.Rect(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
+        put("screen", JSONObject().put("w", maxOf(b.width(), b.height())).put("h", minOf(b.width(), b.height())))
         val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
         put("batteryPct", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
     }

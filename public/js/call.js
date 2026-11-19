@@ -8,6 +8,8 @@
  * (self-signed certificate) or through localhost.
  */
 
+const VIDEO = { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } };
+
 export class TruckCall {
   /** @param {(msg: object) => boolean} send  posts a JSON message on the cockpit WebSocket */
   constructor(send, { onState = () => {} } = {}) {
@@ -23,6 +25,35 @@ export class TruckCall {
     this.audio = new Audio();
     this.audio.autoplay = true;
     this.selfView = null; // optional <video> for the operator's own picture
+    this.previewing = false; // webcam on locally only, to check framing before calling
+    this.previewStream = null;
+  }
+
+  /** Webcam to the self view only (nothing is sent), to line yourself up before a call. */
+  async togglePreview() {
+    if (this.previewing) { this.stopPreview(); return; }
+    if (this.active) return; // the call already shows the self view
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this._set('error', window.isSecureContext ? 'no camera API in this browser' : 'needs https:// for the webcam');
+      return;
+    }
+    try {
+      this.previewStream = await navigator.mediaDevices.getUserMedia({ video: VIDEO });
+      this.previewing = true;
+      if (this.selfView) this.selfView.srcObject = this.previewStream;
+      this.onState(this);
+    } catch (err) {
+      this._set('error', err.name === 'NotFoundError' ? 'no webcam found' : err.name === 'NotAllowedError' ? 'webcam permission denied' : err.message);
+      setTimeout(() => { if (this.state === 'error') this._set('idle'); }, 6000);
+    }
+  }
+
+  stopPreview() {
+    this.previewStream?.getTracks().forEach((t) => t.stop());
+    this.previewStream = null;
+    if (this.previewing && this.selfView && !this.local) this.selfView.srcObject = null;
+    this.previewing = false;
+    this.onState(this);
   }
 
   get active() { return this.state === 'calling' || this.state === 'connected'; }
@@ -40,9 +71,10 @@ export class TruckCall {
       return;
     }
     try {
+      this.stopPreview(); // hand the webcam over to the call
       this._set('calling', 'starting webcam…');
       this.local = await navigator.mediaDevices.getUserMedia({
-        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
+        video: VIDEO,
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
       });
       this._applyMedia();
