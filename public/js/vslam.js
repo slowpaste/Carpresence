@@ -25,10 +25,6 @@ import {
   DEFAULT_VEHICLE,
 } from './navigation.js';
 import {
-  ARENA_HALF_SIZE,
-  ANNEX_NORTH_Y,
-  DOORWAY_X_MIN,
-  DOORWAY_X_MAX,
   CAM_FOV_H_DEG,
   CAM_HEIGHT,
   CAM_PITCH_DOWN,
@@ -3273,19 +3269,13 @@ export class MonocularIMUVSLAM {
    * Renders the map: 2D floor plan or 3D point cloud, depending on mapView.is3D.
    * layers: { trajectory, keyframes, scan, loops }
    */
-  renderTopDownMap(ctx, width, height, {
-    groundTruth = null,
-    gtObstacles = null,
-    gtTrail = null,
-    showGroundTruth = true,
-    layers = {},
-  } = {}) {
+  renderTopDownMap(ctx, width, height, { layers = {} } = {}) {
     this._updateMapCamera();
     this._updateHeightRange();
     const L = { trajectory: true, keyframes: false, scan: true, loops: true, ...layers };
 
     if (this.mapView.is3D) {
-      this._render3DOrbitMap(ctx, width, height, { groundTruth, gtObstacles, showGroundTruth, layers: L });
+      this._render3DOrbitMap(ctx, width, height, { layers: L });
       return;
     }
 
@@ -3347,45 +3337,6 @@ export class MonocularIMUVSLAM {
     ctx.imageSmoothingEnabled = false;
     ctx.drawImage(this._mapImageCanvas, tl.px, tl.py, GRID_DIM * GRID_RES_M * scale, GRID_DIM * GRID_RES_M * scale);
     ctx.imageSmoothingEnabled = true;
-
-    // Ground truth outline
-    if (showGroundTruth) {
-      const S = ARENA_HALF_SIZE;
-      const NY = ANNEX_NORTH_Y;
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.30)';
-      ctx.setLineDash([5, 4]);
-      ctx.lineWidth = 1.2;
-      const path = [[-S, -S], [S, -S], [S, NY], [-S, NY]];
-      ctx.beginPath();
-      path.forEach(([x, y], i) => {
-        const p = toPx(x, y);
-        if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
-      });
-      ctx.closePath();
-      const a0 = toPx(-S, S), a1 = toPx(DOORWAY_X_MIN, S), b0 = toPx(DOORWAY_X_MAX, S), b1 = toPx(S, S);
-      ctx.moveTo(a0.px, a0.py); ctx.lineTo(a1.px, a1.py);
-      ctx.moveTo(b0.px, b0.py); ctx.lineTo(b1.px, b1.py);
-      ctx.stroke();
-      if (gtObstacles) {
-        for (const o of gtObstacles) {
-          const c = toPx(o.x, o.y);
-          ctx.beginPath();
-          ctx.arc(c.px, c.py, o.radius * 0.92 * scale, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-      }
-      ctx.setLineDash([]);
-      if (gtTrail && gtTrail.length > 1) {
-        ctx.strokeStyle = 'rgba(226, 232, 240, 0.28)';
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        gtTrail.forEach((pt, i) => {
-          const p = toPx(pt.x, pt.y);
-          if (i === 0) ctx.moveTo(p.px, p.py); else ctx.lineTo(p.px, p.py);
-        });
-        ctx.stroke();
-      }
-    }
 
     // Trajectory
     if (L.trajectory && this.vioTrail.length > 1) {
@@ -3475,17 +3426,6 @@ export class MonocularIMUVSLAM {
       ctx.beginPath();
       ctx.arc(cp.px, cp.py, 9, 0, Math.PI * 2);
       ctx.stroke();
-    }
-
-    if (showGroundTruth && groundTruth) {
-      const gp = toPx(groundTruth.x, groundTruth.y);
-      ctx.save();
-      ctx.translate(gp.px, gp.py);
-      ctx.rotate(-groundTruth.theta);
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.55)';
-      ctx.lineWidth = 1.2;
-      ctx.strokeRect(-0.08 * scale, -0.05 * scale, 0.16 * scale, 0.10 * scale);
-      ctx.restore();
     }
 
     // Vehicle
@@ -3579,7 +3519,7 @@ export class MonocularIMUVSLAM {
    * True 3D point-cloud view: every occupied voxel is splatted with a z-buffer and coloured by
    * its refined height on a continuous ramp; free floor is drawn as a dim ground layer.
    */
-  _render3DOrbitMap(ctx, width, height, { groundTruth = null, gtObstacles = null, showGroundTruth = true, layers = {} } = {}) {
+  _render3DOrbitMap(ctx, width, height, { layers = {} } = {}) {
     const cam = this._get3DCameraParams(width, height);
     const sp = this._ensureSplatBuffers(width, height);
     const { pix, zbuf } = sp;
@@ -3707,17 +3647,6 @@ export class MonocularIMUVSLAM {
       ctx.stroke();
       if (dash) ctx.setLineDash([]);
     };
-
-    if (showGroundTruth) {
-      const S = ARENA_HALF_SIZE;
-      const NY = ANNEX_NORTH_Y;
-      ctx.strokeStyle = 'rgba(226, 232, 240, 0.18)';
-      ctx.lineWidth = 1;
-      ctx.setLineDash([4, 4]);
-      seg(-S, -S, 0, S, -S, 0); seg(S, -S, 0, S, NY, 0); seg(S, NY, 0, -S, NY, 0); seg(-S, NY, 0, -S, -S, 0);
-      seg(-S, S, 0, DOORWAY_X_MIN, S, 0); seg(DOORWAY_X_MAX, S, 0, S, S, 0);
-      ctx.setLineDash([]);
-    }
 
     if (layers.trajectory && this.vioTrail.length > 1) {
       line3(this._recentTrail().map((p) => [p.x, p.y, (p.z || 0) + 0.01]), 'rgba(56, 189, 248, 0.85)', 1.6);

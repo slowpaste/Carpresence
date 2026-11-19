@@ -39,9 +39,6 @@ const btnPrimaryCamera = $('btn-primary-camera');
 const btnPrimaryMap = $('btn-primary-map');
 const btnCamOnboard = $('btn-cam-onboard');
 const btnCamChase = $('btn-cam-chase');
-const selectScenePreset = $('select-scene-preset');
-const btnLoadGlb = $('btn-load-glb');
-const inputGlbFile = $('input-glb-file');
 const layersMenu = $('layers-menu');
 const chkKlt = $('chk-klt');
 const chkTofOverlay = $('chk-tof-overlay');
@@ -49,7 +46,6 @@ const chkScan = $('chk-scan');
 const chkTrajectory = $('chk-trajectory');
 const chkLoops = $('chk-loops');
 const chkKeyframes = $('chk-keyframes');
-const chkGt = $('chk-gt');
 
 // Stage
 const viewCameraBox = $('view-camera-box');
@@ -146,7 +142,6 @@ const state = {
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  showGroundTruth: true,
   mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false },
   crawlMode: true,
   estop: false,
@@ -301,7 +296,6 @@ btnPipBadgeMap.addEventListener('click', (e) => { e.stopPropagation(); setPrimar
 // Layers menu
 chkKlt.addEventListener('change', () => { state.showKltOverlay = chkKlt.checked; });
 chkTofOverlay.addEventListener('change', () => { state.showTofOverlay = chkTofOverlay.checked; });
-chkGt.addEventListener('change', () => { state.showGroundTruth = chkGt.checked; });
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
 }
@@ -368,34 +362,6 @@ btnResetCalib.addEventListener('click', (e) => {
   sliderTofOffset.value = '0';
   sliderTofFov.value = '45';
   syncTofCalibrationFromSliders();
-});
-
-// Scenes
-selectScenePreset.addEventListener('change', async (e) => {
-  const val = e.target.value;
-  if (val === 'scanned_glb') {
-    try {
-      const resp = await fetch('/assets/scanned_crawler_room.glb');
-      const info = await simWorld.loadCustomGlb(await resp.arrayBuffer(), 'scanned_crawler_room.glb');
-      btnLoadGlb.textContent = `.glb · ${info.triangles} tris`;
-    } catch (err) {
-      console.error('Failed to fetch preloaded .glb:', err);
-    }
-  } else {
-    simWorld.setEnvironmentPreset(val);
-  }
-});
-btnLoadGlb.addEventListener('click', () => inputGlbFile.click());
-inputGlbFile.addEventListener('change', async (e) => {
-  const file = e.target.files?.[0];
-  if (!file) return;
-  try {
-    const info = await simWorld.loadCustomGlb(await file.arrayBuffer(), file.name);
-    btnLoadGlb.textContent = `${info.fileName.slice(0, 14)} · ${info.triangles} tris`;
-  } catch (err) {
-    console.error('Failed to load .glb:', err);
-    btnLoadGlb.textContent = 'Load .glb… (failed)';
-  }
 });
 
 btnTrimLeft.addEventListener('click', () => adjustTrim(-5));
@@ -776,28 +742,28 @@ function drawToF8x8Overlay(ctx, vx, vy, vw, vh) {
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
 
+  // Each zone is a cone from the sensor, so its footprint in the camera image is round: one circle
+  // per zone, centred on the projected zone axis, sized to the zone's projected width.
   for (const z of zones) {
     const cx = vx + z.uNorm * vw;
     const cy = vy + z.vNorm * vh;
-    const cw = Math.max(18, z.wNorm * vw * 0.92);
-    const ch = Math.max(18, z.hNorm * vh * 0.92);
-    const x0 = cx - cw * 0.5;
-    const y0 = cy - ch * 0.5;
-
+    const r = Math.max(9, 0.46 * Math.min(z.wNorm * vw, z.hNorm * vh));
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
     if (z.isObstacle) {
       ctx.fillStyle = 'rgba(249, 115, 22, 0.28)';
       ctx.strokeStyle = 'rgba(251, 146, 60, 0.88)';
       ctx.lineWidth = 1.5;
-      ctx.fillRect(x0, y0, cw, ch);
-      ctx.strokeRect(x0, y0, cw, ch);
+      ctx.fill();
+      ctx.stroke();
       ctx.fillStyle = '#fed7aa';
       ctx.fillText(`${z.distM.toFixed(2)}m`, cx, cy);
     } else {
       ctx.fillStyle = 'rgba(13, 148, 136, 0.07)';
       ctx.strokeStyle = 'rgba(45, 212, 191, 0.32)';
       ctx.lineWidth = 1;
-      ctx.fillRect(x0, y0, cw, ch);
-      ctx.strokeRect(x0, y0, cw, ch);
+      ctx.fill();
+      ctx.stroke();
       ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
       ctx.fillText(`${z.distM.toFixed(2)}`, cx, cy);
     }
@@ -1117,14 +1083,7 @@ function frameStep(nowMs) {
     mapCanvas.width = dispW;
     mapCanvas.height = dispH;
   }
-  const showGt = state.mode === 'sim' && state.showGroundTruth;
-  vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, {
-    groundTruth: state.mode === 'sim' ? simWorld.vehicle : null,
-    gtObstacles: state.mode === 'sim' ? simWorld.obstacles : null,
-    gtTrail: state.mode === 'sim' ? simWorld.gtTrail : null,
-    showGroundTruth: showGt,
-    layers: state.mapLayers,
-  });
+  vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers });
 
   // Compass needle: north on screen is rotated clockwise by the current view yaw
   compassNeedle.style.transform = `rotate(${vslam.getMapViewYaw()}rad)`;

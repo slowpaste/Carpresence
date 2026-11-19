@@ -1,6 +1,5 @@
 /**
- * Photorealistic WebGL2 Indoor Room & Photogrammetry Rock-Crawler Simulator
- * + Binary glTF 2.0 (.glb) Room Scan Loader for Axial SCX30 Telepresence
+ * Photorealistic WebGL2 living-room rock-crawler simulator for the Axial SCX30 telepresence truck
  *
  * Features:
  *   - WebGL2 hardware rasterizer with 1024x1024 PCF soft shadow mapping
@@ -11,8 +10,6 @@
  *   - Detailed indoor room architecture: oak hardwood planks, woven area rug,
  *     plastered walls with baseboards, sunlit window, door, sofa, coffee table,
  *     and stacked crawler books
- *   - Native binary glTF 2.0 (.glb) parser for loading external room scans
- *     (Polycam, Scaniverse, Sketchfab CC0, Three.js examples)
  */
 
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
@@ -439,30 +436,6 @@ function generateHardwoodAndRugTexture(size = 512) {
   return { data, size };
 }
 
-function generateDesertSlickrockTexture(size = 512) {
-  const data = new Uint8Array(size * size * 4);
-  for (let y = 0; y < size; y++) {
-    for (let x = 0; x < size; x++) {
-      const u = x / size;
-      const v = y / size;
-      const n = fbm3(u * 12, v * 12, 1.5, 5);
-      const strata = Math.sin((u * 8 + v * 4 + n * 2.5) * Math.PI * 2) * 0.5 + 0.5;
-      const grit = hash3(x, y, 9) * 16 - 8;
-
-      const r = 166 + n * 42 - strata * 24 + grit;
-      const g = 102 + n * 28 - strata * 16 + grit * 0.8;
-      const b = 72 + n * 20 - strata * 10 + grit * 0.6;
-
-      const idx = (y * size + x) * 4;
-      data[idx] = clamp(Math.round(r), 0, 255);
-      data[idx + 1] = clamp(Math.round(g), 0, 255);
-      data[idx + 2] = clamp(Math.round(b), 0, 255);
-      data[idx + 3] = 255;
-    }
-  }
-  return { data, size };
-}
-
 function generatePhotogrammetryRockTexture(size = 512) {
   const data = new Uint8Array(size * size * 4);
   for (let y = 0; y < size; y++) {
@@ -699,8 +672,6 @@ export class SyntheticSCX30World {
   constructor() {
     this.rng = seededRandom(42069);
     this.time = 0;
-    this.preset = 'living_room'; // 'living_room' | 'red_rock' | 'custom_glb'
-    this.customGlbName = null;
 
     // Ground-truth obstacles (impassable photogrammetry rock boulders + low rocks)
     this.obstacles = [
@@ -791,10 +762,6 @@ export class SyntheticSCX30World {
     v.wheelsDown = st.contact?.wheelsDown ?? 4;
   }
 
-  setEnvironmentPreset(presetName) {
-    this.preset = presetName;
-  }
-
   _initWebGL2() {
     this.glCanvas = document.createElement('canvas');
     this.glCanvas.width = 640;
@@ -832,11 +799,9 @@ export class SyntheticSCX30World {
     this.texRug = this._uploadTexture(gl, generateWovenRugTexture(512));
     this.texRock = this._uploadTexture(gl, generatePhotogrammetryRockTexture(512));
     this.texWall = this._uploadTexture(gl, generateWallAndDecorTexture(256));
-    this.texDesert = this._uploadTexture(gl, generateDesertSlickrockTexture(512));
 
     // Build Static Scene Batches
     this._buildSceneBatches(gl);
-    this.customGlbBatches = [];
   }
 
   _createProgram(gl, vsSrc, fsSrc) {
@@ -1079,130 +1044,6 @@ export class SyntheticSCX30World {
     });
   }
 
-  /**
-   * Parses a binary glTF 2.0 (.glb) file ArrayBuffer and uploads its triangle meshes
-   * into the WebGL2 scene (scaling automatically to fit the 4m x 4m room).
-   */
-  async loadCustomGlb(arrayBuffer, fileName = 'custom-room.glb') {
-    const gl = this.gl;
-    if (!gl) throw new Error('WebGL2 not available');
-
-    const view = new DataView(arrayBuffer);
-    const magic = view.getUint32(0, true);
-    if (magic !== 0x46546C67) { // 'glTF'
-      throw new Error('Invalid .glb header magic');
-    }
-
-    const totalLen = view.getUint32(8, true);
-    let offset = 12;
-    let jsonChunk = null;
-    let binChunk = null;
-
-    while (offset < totalLen) {
-      const chunkLen = view.getUint32(offset, true);
-      const chunkType = view.getUint32(offset + 4, true);
-      offset += 8;
-      if (chunkType === 0x4E4F534A) { // JSON
-        const txt = new TextDecoder().decode(new Uint8Array(arrayBuffer, offset, chunkLen));
-        jsonChunk = JSON.parse(txt);
-      } else if (chunkType === 0x004E4942) { // BIN
-        binChunk = new Uint8Array(arrayBuffer, offset, chunkLen);
-      }
-      offset += chunkLen;
-    }
-
-    if (!jsonChunk || !binChunk) {
-      throw new Error('Incomplete .glb chunks');
-    }
-
-    const getAccessorFloats = (accIdx) => {
-      const acc = jsonChunk.accessors[accIdx];
-      const bv = jsonChunk.bufferViews[acc.bufferView];
-      const byteOffset = (bv.byteOffset || 0) + (acc.byteOffset || 0);
-      const numComponents = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[acc.type] || 3;
-      const count = acc.count * numComponents;
-      return new Float32Array(binChunk.buffer, binChunk.byteOffset + byteOffset, count);
-    };
-
-    const getIndices = (accIdx) => {
-      const acc = jsonChunk.accessors[accIdx];
-      const bv = jsonChunk.bufferViews[acc.bufferView];
-      const byteOffset = (bv.byteOffset || 0) + (acc.byteOffset || 0);
-      if (acc.componentType === 5123) { // UNSIGNED_SHORT
-        return new Uint16Array(binChunk.buffer, binChunk.byteOffset + byteOffset, acc.count);
-      }
-      if (acc.componentType === 5125) { // UNSIGNED_INT
-        return new Uint32Array(binChunk.buffer, binChunk.byteOffset + byteOffset, acc.count);
-      }
-      return new Uint8Array(binChunk.buffer, binChunk.byteOffset + byteOffset, acc.count);
-    };
-
-    const builder = new MeshBuilder();
-    let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, minZ = Infinity, maxZ = -Infinity;
-    const rawPrimitives = [];
-
-    for (const mesh of jsonChunk.meshes || []) {
-      for (const prim of mesh.primitives || []) {
-        if (prim.attributes?.POSITION === undefined) continue;
-        const pos = getAccessorFloats(prim.attributes.POSITION);
-        const norm = prim.attributes.NORMAL !== undefined ? getAccessorFloats(prim.attributes.NORMAL) : null;
-        const uv = prim.attributes.TEXCOORD_0 !== undefined ? getAccessorFloats(prim.attributes.TEXCOORD_0) : null;
-        const idx = prim.indices !== undefined ? getIndices(prim.indices) : null;
-
-        for (let i = 0; i < pos.length; i += 3) {
-          // glTF is Y-up (X, Y_up, Z); convert to Z-up (X, -Z, Y_up)
-          const gx = pos[i], gy = -pos[i + 2], gz = pos[i + 1];
-          if (gx < minX) minX = gx; if (gx > maxX) maxX = gx;
-          if (gy < minY) minY = gy; if (gy > maxY) maxY = gy;
-          if (gz < minZ) minZ = gz; if (gz > maxZ) maxZ = gz;
-        }
-        rawPrimitives.push({ pos, norm, uv, idx });
-      }
-    }
-
-    const span = Math.max(maxX - minX, maxY - minY, 0.001);
-    const scale = (ARENA_HALF_SIZE * 1.9) / span;
-    const cx = (minX + maxX) * 0.5;
-    const cy = (minY + maxY) * 0.5;
-
-    for (const p of rawPrimitives) {
-      const baseV = builder.verts.length / 11;
-      const vCount = p.pos.length / 3;
-      for (let i = 0; i < vCount; i++) {
-        const wx = (p.pos[i * 3] - cx) * scale;
-        const wy = (-p.pos[i * 3 + 2] - cy) * scale;
-        const wz = (p.pos[i * 3 + 1] - minZ) * scale;
-        const nx = p.norm ? p.norm[i * 3] : 0;
-        const ny = p.norm ? -p.norm[i * 3 + 2] : 0;
-        const nz = p.norm ? p.norm[i * 3 + 1] : 1;
-        const u = p.uv ? p.uv[i * 2] : (wx + 2) * 0.5;
-        const v = p.uv ? p.uv[i * 2 + 1] : (wy + 2) * 0.5;
-        builder.addVertex(wx, wy, wz, nx, ny, nz, u, v, 0.92, 0.90, 0.88);
-      }
-      if (p.idx) {
-        for (let i = 0; i < p.idx.length; i++) {
-          builder.indices.push(baseV + p.idx[i]);
-        }
-      } else {
-        for (let i = 0; i < vCount; i++) {
-          builder.indices.push(baseV + i);
-        }
-      }
-    }
-
-    this.customGlbBatches = [
-      this._uploadMeshBatch(gl, builder, {
-        texture: this.texRock,
-        roughness: 0.7,
-        castShadow: true,
-        cull: false,
-      }),
-    ];
-    this.customGlbName = fileName;
-    this.preset = 'custom_glb';
-    return { triangles: Math.round(builder.indices.length / 3), fileName };
-  }
-
   reset() {
     this.time = 0;
     this.vehicle = {
@@ -1226,7 +1067,6 @@ export class SyntheticSCX30World {
     this.vehicle.cmdV = 0;
     if (this.physics) this._physicsReset();
 
-    this.gtTrail = [{ x: this.vehicle.x, y: this.vehicle.y }];
     this._trailAccum = 0;
     this.gyroBiasZ = 0.0025;
     this.gyroBiasX = 0.002;
@@ -1361,8 +1201,6 @@ export class SyntheticSCX30World {
     this._trailAccum += Math.abs(this.vehicle.v) * dtClamped;
     if (this._trailAccum > 0.04) {
       this._trailAccum = 0;
-      this.gtTrail.push({ x: nextX, y: nextY });
-      if (this.gtTrail.length > 600) this.gtTrail.shift();
     }
 
     // IMU = specific force at the phone, in the body frame: chassis acceleration (driving,
@@ -1432,8 +1270,6 @@ export class SyntheticSCX30World {
     this._trailAccum += Math.abs(v.v) * dt;
     if (this._trailAccum > 0.04) {
       this._trailAccum = 0;
-      this.gtTrail.push({ x: v.x, y: v.y });
-      if (this.gtTrail.length > 600) this.gtTrail.shift();
     }
 
     this.gyroBiasZ = clamp(this.gyroBiasZ + gaussianNoise(this.rng) * 0.0002, -0.015, 0.015);
@@ -1583,17 +1419,7 @@ export class SyntheticSCX30World {
     const lightVP = mat4Multiply(lightProj, lightView);
 
     // Assemble active batches
-    this.batchFloor.texture = this.preset === 'red_rock' ? this.texDesert : this.texWood;
-    this.batchFloor.roughness = this.preset === 'red_rock' ? 0.85 : 0.30;
-
-    let batches = [];
-    if (this.preset === 'custom_glb' && this.customGlbBatches.length > 0) {
-      batches = [this.batchFloor, ...this.customGlbBatches, this.batchRocks];
-    } else if (this.preset === 'red_rock') {
-      batches = [this.batchFloor, this.batchRocks];
-    } else {
-      batches = [this.batchFloor, this.batchRug, this.batchRoom, this.batchRocks];
-    }
+    const batches = [this.batchFloor, this.batchRug, this.batchRoom, this.batchRocks];
 
     if (drawCar) {
       batches.push(...this._getCarBatches());
@@ -1617,11 +1443,7 @@ export class SyntheticSCX30World {
     // --- PASS 2: Main Camera Render ---
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
-    if (this.preset === 'red_rock') {
-      gl.clearColor(0.58, 0.72, 0.88, 1.0);
-    } else {
-      gl.clearColor(0.10, 0.13, 0.18, 1.0);
-    }
+    gl.clearColor(0.10, 0.13, 0.18, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
 
     gl.useProgram(this.mainProg);
@@ -1630,13 +1452,8 @@ export class SyntheticSCX30World {
     gl.uniform3fv(gl.getUniformLocation(this.mainProg, 'uCameraPos'), eye);
     gl.uniform3fv(gl.getUniformLocation(this.mainProg, 'uLightDir'), lightDir);
 
-    if (this.preset === 'red_rock') {
-      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uSkyColor'), 0.78, 0.85, 0.96);
-      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uGroundBounce'), 0.55, 0.34, 0.22);
-    } else {
-      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uSkyColor'), 0.75, 0.82, 0.92);
-      gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uGroundBounce'), 0.42, 0.32, 0.24);
-    }
+    gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uSkyColor'), 0.75, 0.82, 0.92);
+    gl.uniform3f(gl.getUniformLocation(this.mainProg, 'uGroundBounce'), 0.42, 0.32, 0.24);
 
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.shadowTex);
@@ -2083,7 +1900,7 @@ export class SyntheticSCX30World {
       }
 
       // 2. Living Room Sofa Overhang along East Wall (x in [1.58, 1.96], y in [-0.85, 0.65], z in [0.06, 0.34])
-      if (this.preset === 'living_room' && rdx > 0.05) {
+      if (rdx > 0.05) {
         const tSofa = (1.58 - sx) / rdx;
         if (tSofa > 0.04 && tSofa < bestT) {
           const hy = sy + tSofa * rdy;

@@ -60,15 +60,6 @@
 
         <div class="toolbar-spacer"></div>
 
-        <div class="sim-only toolbar-group">
-          <select id="select-scene-preset" class="select" title="Simulated environment">
-            <option value="living_room">Living room</option>
-            <option value="red_rock">Red rock outcrop</option>
-            <option value="scanned_glb">Scanned room (.glb)</option>
-          </select>
-          <button id="btn-load-glb" class="btn" type="button" title="Load any .glb room scan">Load .glb…</button>
-          <input id="input-glb-file" type="file" accept=".glb" hidden>
-        </div>
 
         <details id="layers-menu" class="menu">
           <summary class="btn">Layers</summary>
@@ -81,7 +72,6 @@
             <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
             <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
             <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
-            <label class="check sim-only"><input id="chk-gt" type="checkbox" checked> Ground truth</label>
           </div>
         </details>
       </div>
