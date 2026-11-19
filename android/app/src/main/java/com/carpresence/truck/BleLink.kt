@@ -42,6 +42,8 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
     private var gatt: BluetoothGatt? = null
     private var control: BluetoothGattCharacteristic? = null
     @Volatile private var writeBusySince = 0L
+    // Newest frame that arrived while a write was in flight; sent as soon as the link frees up
+    private val pending = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
     private var writes = 0
     private var running = false
 
@@ -75,14 +77,28 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
         state = State.OFF
     }
 
-    /** Called from any thread at up to ~50 Hz. Drops the frame if the previous write is in flight. */
+    /**
+     * Called from any thread at up to ~50 Hz. Frames arrive in Wi-Fi bursts: if a write is still in
+     * flight, the frame is parked (replacing any older parked one) and sent from the write callback,
+     * so the ESP32 always gets the newest command without a backlog.
+     */
     fun write(frame: ByteArray) {
-        val g = gatt ?: return
-        val c = control ?: return
         if (state != State.READY) return
         val now = SystemClock.elapsedRealtime()
-        if (writeBusySince != 0L && now - writeBusySince < 100) return
-        writeBusySince = now
+        if (writeBusySince != 0L && now - writeBusySince < 100) { pending.set(frame); return }
+        send(frame)
+    }
+
+    private fun sendPending() {
+        val f = pending.getAndSet(null) ?: return
+        send(f)
+    }
+
+    @Synchronized
+    private fun send(frame: ByteArray) {
+        val g = gatt ?: return
+        val c = control ?: return
+        writeBusySince = SystemClock.elapsedRealtime()
         val ok = if (Build.VERSION.SDK_INT >= 33) {
             g.writeCharacteristic(c, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothGatt.GATT_SUCCESS
         } else {
@@ -162,6 +178,7 @@ class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> 
 
         override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
             writeBusySince = 0L
+            sendPending()
         }
 
         override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
