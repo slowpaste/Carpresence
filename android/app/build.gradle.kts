@@ -38,4 +38,5 @@ dependencies {
     implementation("androidx.camera:camera-lifecycle:$camerax")
     implementation("org.nanohttpd:nanohttpd-websocket:2.3.1")
     implementation("com.squareup.okhttp3:okhttp:4.12.0") // uplink to the internet relay
+    implementation("com.google.zxing:core:3.5.3")        // the "scan to drive" QR code, drawn natively
 }

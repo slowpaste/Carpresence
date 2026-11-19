@@ -45,6 +45,12 @@ class MainActivity : Activity() {
     private lateinit var panel: LinearLayout
     private lateinit var gear: Button
     private var faceLoaded = false
+    private lateinit var idle: LinearLayout
+    private lateinit var qrImage: android.widget.ImageView
+    private lateinit var qrUrl: TextView
+    private lateinit var qrSub: TextView
+    private var shownQrUrl: String? = null
+    private var inCall = false
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(TruckService.PREFS, MODE_PRIVATE) }
 
@@ -59,7 +65,16 @@ class MainActivity : Activity() {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.mediaPlaybackRequiresUserGesture = false // the operator's voice plays without a tap
-            webViewClient = WebViewClient()
+            webViewClient = object : WebViewClient() {
+                // Renderer crashed or was killed: say so and let the next refresh() reload the page
+                override fun onRenderProcessGone(view: WebView, detail: android.webkit.RenderProcessGoneDetail): Boolean {
+                    android.util.Log.w("MainActivity", "face renderer gone (crash=${detail.didCrash()})")
+                    faceLoaded = false
+                    inCall = false
+                    idle.visibility = View.VISIBLE
+                    return true
+                }
+            }
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) {
                     // Only the microphone is asked for (the camera belongs to the truck feed)
@@ -70,12 +85,33 @@ class MainActivity : Activity() {
             }
             addJavascriptInterface(object {
                 @JavascriptInterface fun setInCall(on: Boolean) = runOnUiThread {
-                    panel.visibility = if (on) View.GONE else View.VISIBLE
+                    inCall = on
+                    idle.visibility = if (on) View.GONE else View.VISIBLE
+                    panel.visibility = View.GONE
                     routeToSpeaker(on)
                 }
             }, "Android")
         }
         frame.addView(face, FrameLayout.LayoutParams(-1, -1))
+        // "Scan to drive": drawn natively so it shows even if the WebView is not working
+        idle = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#0b1220"))
+            setPadding(48, 48, 48, 48)
+        }
+        qrImage = android.widget.ImageView(this).apply { setBackgroundColor(Color.WHITE) }
+        val qrCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(64, 0, 0, 0) }
+        qrCol.addView(TextView(this).apply {
+            text = "Scan to drive"; setTextColor(Color.parseColor("#e2e8f0")); textSize = 30f; typeface = Typeface.DEFAULT_BOLD
+        })
+        qrUrl = TextView(this).apply { setTextColor(Color.parseColor("#7dd3fc")); textSize = 20f; typeface = Typeface.MONOSPACE; setPadding(0, 16, 0, 16) }
+        qrSub = TextView(this).apply { setTextColor(Color.parseColor("#94a3b8")); textSize = 14f }
+        qrCol.addView(qrUrl); qrCol.addView(qrSub)
+        val qrSize = (resources.displayMetrics.heightPixels * 0.72).toInt()
+        idle.addView(qrImage, LinearLayout.LayoutParams(qrSize, qrSize))
+        idle.addView(qrCol, LinearLayout.LayoutParams(0, -2, 1f))
+        frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#e60b1220"))
@@ -184,6 +220,37 @@ class MainActivity : Activity() {
         dlg.show()
     }
 
+    /** The driving page: the internet address when the phone is logged into the relay, else this phone's own. */
+    private fun driveUrl(st: JSONObject?): String? {
+        st ?: return null
+        st.optJSONObject("relay")?.let { r -> if (r.optString("state") == "ONLINE" && !r.isNull("url")) return r.getString("url") + "/" }
+        val srv = st.optJSONObject("server") ?: return null
+        val addrs = srv.optJSONArray("addresses") ?: return null
+        if (addrs.length() == 0) return null
+        val ip = addrs.getString(0)
+        return if (srv.isNull("httpsPort")) "http://$ip:${srv.getInt("port")}/" else "https://$ip:${srv.getInt("httpsPort")}/"
+    }
+
+    private fun showQr(url: String?) {
+        if (url == shownQrUrl) return
+        shownQrUrl = url
+        if (url == null) {
+            qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
+            qrUrl.text = "No network"; qrSub.text = "Connect the phone to Wi-Fi or mobile data"
+            return
+        }
+        val m = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0,
+            mapOf(com.google.zxing.EncodeHintType.MARGIN to 2))
+        val bmp = android.graphics.Bitmap.createBitmap(m.width, m.height, android.graphics.Bitmap.Config.ARGB_8888)
+        for (y in 0 until m.height) for (x in 0 until m.width) bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
+        qrImage.setImageDrawable(android.graphics.drawable.BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) })
+        qrImage.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
+        qrImage.visibility = View.VISIBLE
+        qrUrl.text = url
+        qrSub.text = if (url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172."))
+            "Same Wi-Fi only · accept the certificate warning once" else "Log in to drive"
+    }
+
     private fun cameraLeft() = prefs.getBoolean(TruckService.KEY_CAMERA_LEFT, true)
 
     private fun applyOrientation() {
@@ -246,6 +313,7 @@ class MainActivity : Activity() {
         brainBtn.text = if (brainOn()) "SLAM: on phone" else "SLAM: elsewhere"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
+        if (!inCall) showQr(driveUrl(st))
         runBtn.text = if (st != null) "Stop link" else "Start link"
         sideBtn.text = "Front camera: truck's ${if (cameraLeft()) "left" else "right"}"
         if (st == null) {

@@ -47,7 +47,7 @@ The **Carpresence** Android app makes the NX1 the whole truck computer. No lapto
 ```
 
 - **Build and install** (the phone is on USB with debugging allowed): `android/build.sh --install`. The JDK 21, Android SDK and Gradle live in `~/.local/share`.
-- **Use:** scan the QR code on the phone's screen, or open the address shown under it, `http://<phone-ip>:8080/`, from any browser on the same network. Over USB instead: `adb forward tcp:18888 tcp:8080`, then `http://localhost:18888/`.
+- **Use:** scan the "Scan to drive" QR code on the phone's screen (glub.plub.club when the phone is logged in, otherwise its own address), `http://<phone-ip>:8080/`, from any browser on the same network. Over USB instead: `adb forward tcp:18888 tcp:8080`, then `http://localhost:18888/`.
 - **On the phone's screen:**
   - **Front camera: truck's left/right** sets which end of the sideways phone the lens is on. It controls the image rotation, the IMU axes and the screen orientation.
   - **Calibrate level:** with the truck still on flat floor, it measures the phone's lean-back angle (8° by spec) and saves it.
