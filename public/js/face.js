@@ -49,7 +49,8 @@ async function onOffer(msg) {
   endCall(false);
   peer = msg.from;
   setRemoteMedia(msg);
-  pc = new RTCPeerConnection({ iceServers: [] });
+  // The operator sends its ICE servers (STUN/TURN from the relay) when calling over the internet
+  pc = new RTCPeerConnection({ iceServers: Array.isArray(msg.iceServers) ? msg.iceServers : [] });
   const myPc = pc;
   pc.ontrack = (ev) => {
     remote.srcObject = ev.streams[0] || new MediaStream([ev.track]);
@@ -118,6 +119,8 @@ function showStatus(s) {
   const port = s.server?.httpsPort || s.server?.port || 8443;
   const scheme = s.server?.httpsPort ? 'https' : 'http';
   const urls = ips.map((ip) => `${scheme}://${ip}:${port}/`);
+  // Logged into the internet relay: that address works from anywhere, so the QR code points there
+  if (s.relay?.state === 'ONLINE' && s.relay.url) urls.unshift(`${s.relay.url}/`);
   addr.textContent = urls.length ? urls.join('\n') : 'No Wi-Fi — connect the phone to a network';
   showQr(urls[0] || null);
   const ble = s.ble?.state === 'READY' ? 'truck connected' : `truck: ${String(s.ble?.state || 'off').toLowerCase()}`;

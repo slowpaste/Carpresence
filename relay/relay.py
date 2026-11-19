@@ -1,0 +1,627 @@
+#!/usr/bin/env python3
+"""
+Carpresence internet relay (runs on the rack behind the Cloudflare Tunnel, e.g. glub.plub.club).
+
+The truck's phone sits behind home NAT or 4G, so nothing can connect *to* it. Instead the phone app
+logs in here and keeps one outbound WebSocket (/uplink). Operators log in with a browser, get the
+cockpit (the same public/ files), and their /ws?role=operator socket is relayed over that uplink.
+
+  operator browser ──wss /ws──▶ relay ◀──wss /uplink── phone app (Hub: BLE, camera, IMU, brain)
+
+Uplink protocol (one socket carries every operator):
+  relay → phone  text  {"t":"join","id":N} | {"t":"leave","id":N} | {"t":"msg","id":N,"m":"<operator JSON>"}
+  phone → relay  text  {"to":0|N,"m":"<JSON for operators>"}          (0 = every operator,
+                                                                       -1 = status heartbeat for /api/status only)
+                 binary 4-byte big-endian `to` + payload (JPEG frame / brain map)
+
+Auth: users and PBKDF2 password hashes in /data/users.json (manage with `relay.py user add NAME`).
+Browsers get an HttpOnly signed session cookie from /login; the phone app gets a bearer token from
+POST /api/login. Every page, API and socket requires one of them.
+
+Zero dependencies (Python 3.10+ standard library), like server.py.
+"""
+
+import argparse
+import asyncio
+import base64
+import getpass
+import hashlib
+import hmac
+import html
+import json
+import mimetypes
+import os
+import secrets
+import struct
+import sys
+import time
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+PUBLIC_DIR = Path(os.environ.get("RELAY_PUBLIC", Path(__file__).resolve().parent.parent / "public"))
+DATA_DIR = Path(os.environ.get("RELAY_DATA", "/data"))
+USERS_FILE = DATA_DIR / "users.json"
+SECRET_FILE = DATA_DIR / "secret.key"
+BROWSER_SESSION_S = 7 * 24 * 3600
+DEVICE_SESSION_S = 365 * 24 * 3600
+MAX_OPERATOR_BUFFER = 2 * 1024 * 1024   # drop video/map for an operator whose link is this far behind
+MAX_UPLINK_BUFFER = 1 * 1024 * 1024
+PBKDF2_ITERS = 240_000
+
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/wasm", ".wasm")
+mimetypes.add_type("model/gltf-binary", ".glb")
+
+
+# ----------------------------------------------------------------------------------------------
+# Users, passwords, sessions
+# ----------------------------------------------------------------------------------------------
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERS)
+    return f"pbkdf2_sha256${PBKDF2_ITERS}${base64.b64encode(salt).decode()}${base64.b64encode(dk).decode()}"
+
+
+def check_password(password: str, stored: str) -> bool:
+    try:
+        algo, iters, salt, want = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        dk = hashlib.pbkdf2_hmac("sha256", password.encode(), base64.b64decode(salt), int(iters))
+        return hmac.compare_digest(dk, base64.b64decode(want))
+    except Exception:
+        return False
+
+
+def load_users() -> dict:
+    try:
+        return json.loads(USERS_FILE.read_text())
+    except FileNotFoundError:
+        return {}
+
+
+def save_users(users: dict):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    tmp = USERS_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(users, indent=1))
+    os.chmod(tmp, 0o600)
+    tmp.replace(USERS_FILE)
+
+
+def load_secret() -> bytes:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    if not SECRET_FILE.exists():
+        SECRET_FILE.write_bytes(secrets.token_bytes(32))
+        os.chmod(SECRET_FILE, 0o600)
+    return SECRET_FILE.read_bytes()
+
+
+class Sessions:
+    """Stateless signed tokens: base64(user|kind|expiry|pwgen).hmac. Changing a user's password
+    (or removing the user) invalidates their tokens, because `pwgen` is part of the signed data."""
+
+    def __init__(self, secret: bytes):
+        self.secret = secret
+
+    @staticmethod
+    def _pwgen(users: dict, user: str) -> str:
+        return hashlib.sha256(users.get(user, "").encode()).hexdigest()[:12]
+
+    def issue(self, user: str, kind: str, ttl: int) -> str:
+        users = load_users()
+        body = f"{user}|{kind}|{int(time.time()) + ttl}|{self._pwgen(users, user)}"
+        b = base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
+        sig = hmac.new(self.secret, b.encode(), hashlib.sha256).hexdigest()[:40]
+        return f"{b}.{sig}"
+
+    def verify(self, token: str):
+        try:
+            b, sig = token.split(".", 1)
+            want = hmac.new(self.secret, b.encode(), hashlib.sha256).hexdigest()[:40]
+            if not hmac.compare_digest(sig, want):
+                return None
+            user, kind, exp, pwgen = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode().split("|")
+            users = load_users()
+            if int(exp) < time.time() or user not in users or pwgen != self._pwgen(users, user):
+                return None
+            return {"user": user, "kind": kind}
+        except Exception:
+            return None
+
+
+class LoginLimiter:
+    """At most 10 failed logins per client address per 10 minutes."""
+
+    def __init__(self):
+        self.fails: dict[str, list[float]] = {}
+
+    def blocked(self, ip: str) -> bool:
+        now = time.time()
+        recent = [t for t in self.fails.get(ip, []) if now - t < 600]
+        self.fails[ip] = recent
+        return len(recent) >= 10
+
+    def fail(self, ip: str):
+        self.fails.setdefault(ip, []).append(time.time())
+
+
+# ----------------------------------------------------------------------------------------------
+# WebSocket plumbing
+# ----------------------------------------------------------------------------------------------
+
+def ws_frame(opcode: int, payload: bytes) -> bytes:
+    header = bytearray([0x80 | (opcode & 0x0F)])
+    n = len(payload)
+    if n < 126:
+        header.append(n)
+    elif n < 65536:
+        header.append(126)
+        header.extend(struct.pack("!H", n))
+    else:
+        header.append(127)
+        header.extend(struct.pack("!Q", n))
+    return bytes(header) + payload
+
+
+async def ws_read(reader: asyncio.StreamReader):
+    """Returns (opcode, payload); reassembles fragmented messages."""
+    chunks, first_op = [], None
+    while True:
+        b0, b1 = await reader.readexactly(2)
+        op, fin, masked, n = b0 & 0x0F, b0 & 0x80, b1 & 0x80, b1 & 0x7F
+        if n == 126:
+            n = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif n == 127:
+            n = struct.unpack("!Q", await reader.readexactly(8))[0]
+        if n > 8 * 1024 * 1024:
+            raise ValueError("frame too large")
+        mask = await reader.readexactly(4) if masked else b""
+        data = bytearray(await reader.readexactly(n))
+        if masked:
+            for i in range(n):
+                data[i] ^= mask[i % 4]
+        if op >= 0x8:            # control frames are never fragmented
+            return op, bytes(data)
+        if op != 0:
+            first_op = op
+        chunks.append(bytes(data))
+        if fin:
+            return first_op, b"".join(chunks)
+
+
+def ws_accept(key: str) -> str:
+    return base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest()).decode()
+
+
+class Peer:
+    """One WebSocket connection with a write lock and a backlog check."""
+
+    def __init__(self, writer: asyncio.StreamWriter, limit: int):
+        self.writer = writer
+        self.limit = limit
+        self.closed = False
+
+    def backlog(self) -> int:
+        t = self.writer.transport
+        return t.get_write_buffer_size() if t else 0
+
+    def send(self, opcode: int, payload: bytes, droppable: bool = False):
+        if self.closed:
+            return
+        if droppable and self.backlog() > self.limit:
+            return  # slow link: skip this video frame / map; the next one replaces it
+        try:
+            self.writer.write(ws_frame(opcode, payload))
+        except Exception:
+            self.closed = True
+
+
+# ----------------------------------------------------------------------------------------------
+# Relay hub
+# ----------------------------------------------------------------------------------------------
+
+class Relay:
+    def __init__(self):
+        self.operators: dict[int, Peer] = {}
+        self.op_users: dict[int, str] = {}
+        self.phone: Peer | None = None
+        self.phone_user: str | None = None
+        self.phone_since = 0.0
+        self.next_id = 1
+        self.last_status: dict | None = None
+
+    def status(self) -> dict:
+        """The phone's own status while it is online. While it is offline there is no `ble` key, so
+        the cockpit opens in (or falls back to) simulator mode on the same link."""
+        s = dict(self.last_status or {}) if self.phone else {}
+        s["relay"] = {
+            "phoneOnline": self.phone is not None,
+            "phoneUser": self.phone_user,
+            "operators": len(self.operators),
+        }
+        return s
+
+    def to_phone(self, obj: dict):
+        if self.phone:
+            self.phone.send(0x1, json.dumps(obj, separators=(",", ":")).encode())
+
+    def add_operator(self, peer: Peer, user: str) -> int:
+        oid = self.next_id
+        self.next_id += 1
+        self.operators[oid] = peer
+        self.op_users[oid] = user
+        self.to_phone({"t": "join", "id": oid})
+        return oid
+
+    def remove_operator(self, oid: int):
+        self.operators.pop(oid, None)
+        self.op_users.pop(oid, None)
+        self.to_phone({"t": "leave", "id": oid})
+
+    def set_phone(self, peer: Peer, user: str):
+        if self.phone:
+            self.phone.closed = True
+            try:
+                self.phone.writer.close()   # a newer phone session replaces the old one
+            except Exception:
+                pass
+        self.phone, self.phone_user, self.phone_since = peer, user, time.time()
+        for oid in self.operators:
+            self.to_phone({"t": "join", "id": oid})
+
+    def drop_phone(self, peer: Peer):
+        if self.phone is peer:
+            self.phone = None
+            self.phone_user = None
+            self.last_status = None
+            note = json.dumps({"type": "phone_status", "data": self.status()}).encode()
+            for p in self.operators.values():
+                p.send(0x1, note)
+
+    def from_phone_text(self, payload: bytes):
+        try:
+            env = json.loads(payload)
+            to, m = int(env.get("to", 0)), env["m"]
+        except Exception:
+            return
+        if '"phone_status"' in m[:40]:
+            try:
+                self.last_status = json.loads(m).get("data")
+            except Exception:
+                pass
+        if to < 0:
+            return
+        data = m.encode()
+        targets = self.operators.values() if to == 0 else [self.operators[to]] if to in self.operators else []
+        droppable = '"imu"' in m[:20]
+        for p in targets:
+            p.send(0x1, data, droppable=droppable)
+
+    def from_phone_binary(self, payload: bytes):
+        if len(payload) < 4:
+            return
+        to = struct.unpack("!I", payload[:4])[0]
+        data = payload[4:]
+        targets = self.operators.values() if to == 0 else [self.operators[to]] if to in self.operators else []
+        for p in targets:
+            p.send(0x2, data, droppable=True)
+
+
+# ----------------------------------------------------------------------------------------------
+# HTTP
+# ----------------------------------------------------------------------------------------------
+
+SECURITY_HEADERS = (
+    "X-Content-Type-Options: nosniff\r\n"
+    "Referrer-Policy: same-origin\r\n"
+    "X-Frame-Options: SAMEORIGIN\r\n"
+)
+
+
+def response(status: str, ctype: str, body: bytes, extra: str = "", cache: str = "no-store") -> bytes:
+    return (
+        f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {len(body)}\r\n"
+        f"Cache-Control: {cache}\r\n{SECURITY_HEADERS}{extra}Connection: close\r\n\r\n"
+    ).encode("latin1") + body
+
+
+def redirect(location: str, extra: str = "") -> bytes:
+    return response("303 See Other", "text/plain", b"", f"Location: {location}\r\n{extra}")
+
+
+LOGIN_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carpresence Login</title>
+<style>
+:root {{ color-scheme: dark; }}
+body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1220; color: #cbd5e1;
+       font: 15px/1.5 system-ui, sans-serif; padding: 16px; box-sizing: border-box; }}
+form {{ width: min(340px, 100%); display: grid; gap: 12px; background: #111a2e; padding: 24px; border-radius: 12px;
+       border: 1px solid #1e293b; }}
+h1 {{ margin: 0 0 4px; font-size: 20px; color: #e2e8f0; }}
+label {{ display: grid; gap: 4px; font-size: 13px; color: #94a3b8; }}
+input {{ font: inherit; padding: 9px 10px; border-radius: 8px; border: 1px solid #334155; background: #0b1220; color: #e2e8f0; }}
+button {{ font: 600 15px system-ui, sans-serif; padding: 10px; border-radius: 8px; border: 0; background: #0284c7; color: #fff; cursor: pointer; }}
+.err {{ color: #fda4af; font-size: 13px; min-height: 1em; }}
+</style></head><body>
+<form method="post" action="/login">
+  <h1>Carpresence</h1>
+  <label>User <input name="user" autocomplete="username" autofocus required></label>
+  <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
+  <input type="hidden" name="next" value="{next}">
+  <button type="submit">Log in</button>
+  <div class="err">{error}</div>
+</form></body></html>"""
+
+
+def parse_cookies(h: str) -> dict:
+    out = {}
+    for part in (h or "").split(";"):
+        if "=" in part:
+            k, v = part.strip().split("=", 1)
+            out[k] = v
+    return out
+
+
+class Server:
+    def __init__(self, relay: Relay, sessions: Sessions, ice: list):
+        self.relay = relay
+        self.sessions = sessions
+        self.ice = ice
+        self.limiter = LoginLimiter()
+
+    def auth(self, headers: dict):
+        authz = headers.get("authorization", "")
+        if authz.lower().startswith("bearer "):
+            return self.sessions.verify(authz[7:].strip())
+        tok = parse_cookies(headers.get("cookie", "")).get("cp_session")
+        return self.sessions.verify(tok) if tok else None
+
+    @staticmethod
+    def client_ip(headers: dict, writer) -> str:
+        return headers.get("cf-connecting-ip") or (writer.get_extra_info("peername") or ("?",))[0]
+
+    async def handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
+        try:
+            head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=15)
+        except Exception:
+            writer.close()
+            return
+        lines = head.decode("latin1").split("\r\n")
+        try:
+            method, target, _ = lines[0].split(" ", 2)
+        except ValueError:
+            writer.close()
+            return
+        headers = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+        url = urlparse(target)
+        path, query = url.path, parse_qs(url.query)
+        body = b""
+        if method == "POST":
+            n = min(int(headers.get("content-length", "0") or 0), 16384)
+            body = await reader.readexactly(n) if n else b""
+        try:
+            if path in ("/ws", "/uplink") and headers.get("upgrade", "").lower() == "websocket":
+                await self.websocket(reader, writer, headers, path, query)
+            else:
+                writer.write(await self.http(method, path, query, headers, body, writer))
+                await writer.drain()
+        except (asyncio.IncompleteReadError, ConnectionError):
+            pass
+        finally:
+            try:
+                writer.close()
+            except Exception:
+                pass
+
+    async def http(self, method, path, query, headers, body, writer) -> bytes:
+        secure = "Secure; " if headers.get("x-forwarded-proto", "https") == "https" else ""
+        if path == "/healthz":
+            return response("200 OK", "text/plain", b"ok")
+
+        if path == "/login":
+            nxt = (query.get("next") or ["/"])[0]
+            if method == "POST":
+                form = {k: v[0] for k, v in parse_qs(body.decode("utf-8", "replace")).items()}
+                nxt = form.get("next") or "/"
+                ok, err = await self.check_login(form.get("user", ""), form.get("password", ""), headers, writer)
+                if ok:
+                    tok = self.sessions.issue(form["user"], "browser", BROWSER_SESSION_S)
+                    if not nxt.startswith("/") or nxt.startswith("//"):
+                        nxt = "/"
+                    return redirect(nxt, f"Set-Cookie: cp_session={tok}; Path=/; Max-Age={BROWSER_SESSION_S}; {secure}HttpOnly; SameSite=Lax\r\n")
+                return response("401 Unauthorized", "text/html; charset=utf-8",
+                                LOGIN_PAGE.format(next=html.escape(nxt), error=html.escape(err)).encode())
+            return response("200 OK", "text/html; charset=utf-8", LOGIN_PAGE.format(next=html.escape(nxt), error="").encode())
+
+        if path == "/logout":
+            return redirect("/login", f"Set-Cookie: cp_session=; Path=/; Max-Age=0; {secure}HttpOnly; SameSite=Lax\r\n")
+
+        if path == "/api/login" and method == "POST":
+            # Phone app: JSON {user, password} → {token}
+            try:
+                req = json.loads(body or b"{}")
+            except Exception:
+                req = {}
+            ok, err = await self.check_login(str(req.get("user", "")), str(req.get("password", "")), headers, writer)
+            if not ok:
+                return response("401 Unauthorized", "application/json", json.dumps({"error": err}).encode())
+            tok = self.sessions.issue(req["user"], "device", DEVICE_SESSION_S)
+            return response("200 OK", "application/json", json.dumps({"token": tok, "user": req["user"]}).encode())
+
+        who = self.auth(headers)
+        if not who:
+            if path.startswith("/api/") or method != "GET":
+                return response("401 Unauthorized", "application/json", b'{"error":"login required"}')
+            return redirect(f"/login?next={path if path.startswith('/') else '/'}")
+
+        if path == "/api/status":
+            return response("200 OK", "application/json", json.dumps(self.relay.status()).encode())
+        if path == "/api/ice":
+            return response("200 OK", "application/json", json.dumps({"iceServers": self.ice}).encode())
+        if path == "/api/whoami":
+            return response("200 OK", "application/json", json.dumps(who).encode())
+        if method not in ("GET", "HEAD"):
+            return response("405 Method Not Allowed", "text/plain", b"method not allowed")
+
+        rel = "index.html" if path in ("/", "") else path.lstrip("/")
+        f = (PUBLIC_DIR / rel).resolve()
+        root = PUBLIC_DIR.resolve()
+        if root not in f.parents or not f.is_file():
+            return response("404 Not Found", "text/plain", b"not found")
+        ctype = mimetypes.guess_type(str(f))[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype == "application/javascript":
+            ctype += "; charset=utf-8"
+        data = f.read_bytes()
+        return response("200 OK", ctype, b"" if method == "HEAD" else data, cache="no-cache")
+
+    async def check_login(self, user: str, password: str, headers, writer):
+        ip = self.client_ip(headers, writer)
+        if self.limiter.blocked(ip):
+            return False, "Too many attempts. Try again in a few minutes."
+        stored = load_users().get(user)
+        # Same work whether or not the user exists (no user enumeration by timing)
+        ok = check_password(password, stored or hash_password("x"))
+        if stored and ok:
+            return True, ""
+        self.limiter.fail(ip)
+        await asyncio.sleep(1.0)
+        return False, "Wrong user or password."
+
+    async def websocket(self, reader, writer, headers, path, query):
+        who = self.auth(headers)
+        origin = headers.get("origin")
+        # Browsers send Origin: refuse cross-site pages riding on the session cookie
+        if origin and urlparse(origin).netloc != headers.get("host"):
+            who = None
+        if not who or (path == "/uplink" and who["kind"] != "device"):
+            writer.write(response("401 Unauthorized", "text/plain", b"login required"))
+            await writer.drain()
+            return
+        key = headers.get("sec-websocket-key", "")
+        writer.write((
+            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+            f"Sec-WebSocket-Accept: {ws_accept(key)}\r\n\r\n").encode())
+        await writer.drain()
+
+        relay = self.relay
+        if path == "/uplink":
+            peer = Peer(writer, MAX_UPLINK_BUFFER)
+            relay.set_phone(peer, who["user"])
+            print(f"[relay] phone connected ({who['user']})", flush=True)
+            try:
+                await self.pump(reader, peer, on_text=relay.from_phone_text, on_binary=relay.from_phone_binary)
+            finally:
+                relay.drop_phone(peer)
+                print("[relay] phone disconnected", flush=True)
+            return
+
+        if (query.get("role") or ["operator"])[0] != "operator":
+            return
+        peer = Peer(writer, MAX_OPERATOR_BUFFER)
+        oid = relay.add_operator(peer, who["user"])
+        # The cockpit decides "live" from phone_status: send the last one straight away
+        peer.send(0x1, json.dumps({"type": "phone_status", "data": relay.status()}).encode())
+        print(f"[relay] operator {oid} ({who['user']}) joined", flush=True)
+        try:
+            await self.pump(reader, peer, on_text=lambda p: relay.to_phone({"t": "msg", "id": oid, "m": p.decode("utf-8", "replace")}))
+        finally:
+            relay.remove_operator(oid)
+            print(f"[relay] operator {oid} left", flush=True)
+
+    @staticmethod
+    async def pump(reader, peer: Peer, on_text, on_binary=None):
+        async def flusher():
+            while not peer.closed:
+                try:
+                    await peer.writer.drain()
+                except Exception:
+                    peer.closed = True
+                    return
+                await asyncio.sleep(0.02)
+        fl = asyncio.ensure_future(flusher())
+        try:
+            while not peer.closed:
+                op, payload = await asyncio.wait_for(ws_read(reader), timeout=60)
+                if op == 0x8:
+                    peer.send(0x8, b"")
+                    break
+                if op == 0x9:
+                    peer.send(0xA, payload)
+                elif op == 0x1:
+                    on_text(payload)
+                elif op == 0x2 and on_binary:
+                    on_binary(payload)
+        except (asyncio.IncompleteReadError, asyncio.TimeoutError, ConnectionError, ValueError):
+            pass
+        finally:
+            peer.closed = True
+            fl.cancel()
+
+
+async def keepalive(relay: Relay):
+    """Pings every 20 s so idle sockets survive Cloudflare's 100 s idle timeout."""
+    while True:
+        await asyncio.sleep(20)
+        for p in list(relay.operators.values()) + ([relay.phone] if relay.phone else []):
+            p.send(0x9, b"")
+
+
+async def serve(host: str, port: int):
+    ice = json.loads(os.environ.get("RELAY_ICE_SERVERS", "[]")) or [{"urls": "stun:stun.cloudflare.com:3478"}]
+    relay = Relay()
+    server = Server(relay, Sessions(load_secret()), ice)
+    if not load_users():
+        print(f"[relay] WARNING: no users yet. Add one: docker compose exec relay python relay.py user add NAME", flush=True)
+    srv = await asyncio.start_server(server.handle, host, port, limit=1 << 20)
+    asyncio.ensure_future(keepalive(relay))
+    print(f"[relay] serving {PUBLIC_DIR} on {host}:{port}", flush=True)
+    stop = asyncio.Event()
+    import signal
+    for sig in (signal.SIGTERM, signal.SIGINT):   # PID 1 in a container ignores SIGTERM by default
+        asyncio.get_running_loop().add_signal_handler(sig, stop.set)
+    async with srv:
+        await stop.wait()
+    print("[relay] stopped", flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    sub = ap.add_subparsers(dest="cmd")
+    s = sub.add_parser("serve")
+    s.add_argument("--host", default="0.0.0.0")
+    s.add_argument("--port", type=int, default=int(os.environ.get("RELAY_PORT", "8080")))
+    u = sub.add_parser("user", help="manage users")
+    u.add_argument("action", choices=["add", "remove", "list"])
+    u.add_argument("name", nargs="?")
+    u.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    args = ap.parse_args()
+
+    if args.cmd == "user":
+        users = load_users()
+        if args.action == "list":
+            print("\n".join(sorted(users)) or "(no users)")
+        elif args.action == "remove":
+            users.pop(args.name, None)
+            save_users(users)
+            print(f"removed {args.name} (their sessions are now invalid)")
+        else:
+            if not args.name:
+                sys.exit("usage: relay.py user add NAME")
+            pw = sys.stdin.readline().rstrip("\n") if args.password_stdin else getpass.getpass(f"password for {args.name}: ")
+            if len(pw) < 10:
+                sys.exit("use at least 10 characters")
+            users[args.name] = hash_password(pw)
+            save_users(users)
+            print(f"saved {args.name} (existing sessions for this user are now invalid)")
+        return
+    asyncio.run(serve(getattr(args, "host", "0.0.0.0"), getattr(args, "port", 8080)))
+
+
+if __name__ == "__main__":
+    main()

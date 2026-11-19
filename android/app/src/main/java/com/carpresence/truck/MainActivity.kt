@@ -95,10 +95,13 @@ class MainActivity : Activity() {
         sideBtn = Button(this).apply { setOnClickListener { toggleSide() } }
         brainBtn = Button(this).apply { setOnClickListener { toggleBrain() } }
         levelBtn = Button(this).apply { text = "Calibrate level"; setOnClickListener { TruckService.instance?.calibrateLevel() } }
-        row.addView(runBtn); row.addView(sideBtn); row.addView(brainBtn); row.addView(levelBtn)
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.START }
+        row.addView(runBtn); row.addView(sideBtn); row.addView(brainBtn); row2.addView(levelBtn)
+        val serverBtn = Button(this).apply { text = "Internet server"; setOnClickListener { showServerDialog() } }
+        row2.addView(serverBtn)
         val hide = Button(this).apply { text = "Hide"; setOnClickListener { panel.visibility = View.GONE } }
-        row.addView(hide)
-        root.addView(url); root.addView(row); root.addView(status)
+        row2.addView(hide)
+        root.addView(url); root.addView(row); root.addView(row2); root.addView(status)
         frame.addView(root, FrameLayout.LayoutParams(-1, -2))
         gear = Button(this).apply {
             text = "⚙"; alpha = 0.5f
@@ -130,6 +133,55 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = on
         }
+    }
+
+    /** Log the phone into the internet relay (relay/relay.py) so operators can reach it from anywhere. */
+    private fun showServerDialog() {
+        val up = TruckService.instance?.uplink
+        if (up == null) { android.widget.Toast.makeText(this, "Start the link first", android.widget.Toast.LENGTH_SHORT).show(); return }
+        val pad = 48
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, 24, pad, 0) }
+        val info = TextView(this).apply {
+            textSize = 13f
+            text = when (up.state) {
+                Uplink.State.ONLINE -> "Online at ${up.url} as ${up.user}. Operators log in there to drive."
+                Uplink.State.OFF -> "Operators anywhere can reach the truck through your server once the phone is logged in."
+                else -> "${up.state.name.lowercase().replace('_', ' ')}${up.lastError?.let { ": $it" } ?: ""}"
+            }
+        }
+        val urlIn = android.widget.EditText(this).apply {
+            hint = "Server, e.g. glub.plub.club"; setSingleLine()
+            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            setText(up.url ?: "https://glub.plub.club")
+        }
+        val userIn = android.widget.EditText(this).apply { hint = "User"; setSingleLine(); setText(up.user ?: "") }
+        val passIn = android.widget.EditText(this).apply {
+            hint = "Password"; setSingleLine()
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
+        box.addView(info); box.addView(urlIn); box.addView(userIn); box.addView(passIn)
+        val dlg = android.app.AlertDialog.Builder(this)
+            .setTitle("Internet server")
+            .setView(android.widget.ScrollView(this).apply { addView(box) })
+            .setPositiveButton("Log in", null)
+            .setNegativeButton("Close", null)
+            .apply { if (up.user != null && up.state != Uplink.State.OFF) setNeutralButton("Log out") { _, _ -> up.logout() } }
+            .create()
+        dlg.setOnShowListener {
+            val ok = dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
+            ok.setOnClickListener {
+                ok.isEnabled = false
+                info.text = "Logging in…"
+                val (u, n, p) = Triple(urlIn.text.toString(), userIn.text.toString().trim(), passIn.text.toString())
+                Thread {
+                    val err = up.login(u, n, p)
+                    runOnUiThread {
+                        if (err == null) dlg.dismiss() else { info.text = err; ok.isEnabled = true }
+                    }
+                }.start()
+            }
+        }
+        dlg.show()
     }
 
     private fun cameraLeft() = prefs.getBoolean(TruckService.KEY_CAMERA_LEFT, true)
@@ -223,6 +275,11 @@ class MainActivity : Activity() {
             val imu = st.getJSONObject("imu")
             append(String.format(java.util.Locale.ROOT, "\nIMU     %d Hz (vehicle frame), mount tilt %.1f°\n", imu.getInt("hz"), imu.getDouble("tiltDeg")))
             if (!imu.isNull("calibration")) append("        ${imu.getString("calibration")}\n")
+            st.optJSONObject("relay")?.let { r ->
+                append("Internet ${r.getString("state")}  ${r.optString("url", "")}  ${if (r.isNull("user")) "" else "as " + r.getString("user")}")
+                if (!r.isNull("error")) append("  (${r.getString("error")})")
+                append("\n")
+            }
             append("Clients ${cl.getInt("operators")} operator(s), ${cl.getInt("brains")} brain")
             append(if (st.getJSONObject("brain").getBoolean("onPhone")) " (SLAM + navigation on this phone)\n" else "\n")
             if (!srv.isNull("error")) append("Server  ${srv.getString("error")}\n")

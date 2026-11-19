@@ -1,0 +1,19 @@
+# Runs on the rack. Point the Cloudflare Tunnel's public hostname (glub.plub.club) at
+# http://carpresence-relay:8080 (same Docker network as cloudflared) or http://localhost:8080.
+services:
+  relay:
+    build:
+      context: ..
+      dockerfile: relay/Dockerfile
+    container_name: carpresence-relay
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"     # only for a tunnel running on the host; drop if cloudflared is a container
+    volumes:
+      - relay-data:/data           # users.json + session signing key
+    environment:
+      # Optional TURN server for calls between networks that block peer-to-peer (JSON list):
+      # RELAY_ICE_SERVERS: '[{"urls":"stun:stun.cloudflare.com:3478"},{"urls":"turn:turn.example:3478","username":"u","credential":"p"}]'
+      RELAY_PORT: "8080"
+volumes:
+  relay-data:

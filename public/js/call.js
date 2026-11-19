@@ -47,7 +47,10 @@ export class TruckCall {
       });
       this._applyMedia();
       if (this.selfView) this.selfView.srcObject = this.local;
-      const pc = new RTCPeerConnection({ iceServers: [] }); // same network as the truck
+      // Through the internet relay, /api/ice gives STUN/TURN servers; on the truck's own Wi-Fi none are needed
+      const iceServers = await fetch('/api/ice').then((r) => (r.ok ? r.json() : {})).then((j) => j.iceServers || []).catch(() => []);
+      this.iceServers = iceServers;
+      const pc = new RTCPeerConnection({ iceServers });
       this.pc = pc;
       this.local.getTracks().forEach((t) => pc.addTrack(t, this.local));
       pc.ontrack = (ev) => {
@@ -63,7 +66,7 @@ export class TruckCall {
       };
       const offer = await pc.createOffer(); // the audio transceiver is send+receive: truck mic comes back
       await pc.setLocalDescription(offer);
-      if (!this.send({ type: 'call_offer', sdp: pc.localDescription, audio: this.micOn, video: this.camOn })) this.hangUp('not connected to the truck');
+      if (!this.send({ type: 'call_offer', sdp: pc.localDescription, audio: this.micOn, video: this.camOn, iceServers: this.iceServers })) this.hangUp('not connected to the truck');
       else {
         this._set('calling', 'ringing…');
         setTimeout(() => { if (this.pc === pc && this.state === 'calling') this.hangUp('no answer from the truck'); }, 15000);

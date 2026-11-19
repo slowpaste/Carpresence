@@ -647,7 +647,7 @@ function connectLiveRelay() {
         state.brainLastMs = performance.now();
         return;
       }
-      if (msg.type === 'phone_status') { state.phoneStatus = msg.data; return; }
+      if (msg.type === 'phone_status') { state.phoneStatus = msg.data; if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
@@ -1191,8 +1191,23 @@ syncCompass();
   if (q.get('orient') === 'car') { vslam.setMapOrientation('car'); syncCompass(); syncMapCamButtons(); }
 }
 syncTofCalibrationFromSliders();
-// Served by the truck's phone app (its /api/status reports the BLE link): start in live mode
-fetch('/api/status').then((r) => r.json()).then((s) => {
-  if (s && s.ble && state.mode !== 'live' && new URLSearchParams(location.search).get('mode') !== 'sim') setMode('live');
-}).catch(() => {});
+// Served by the truck's phone app (its /api/status reports the BLE link): start in live mode.
+// Through the internet relay, /api/status has `ble` only while the phone is online: follow it,
+// so the same link shows the simulator whenever the truck is offline. Picking a mode by hand stops this.
+let autoMode = new URLSearchParams(location.search).get('mode') !== 'sim';
+btnModeSim.addEventListener('click', () => { autoMode = false; });
+btnModeLive.addEventListener('click', () => { autoMode = false; });
+function followTruck(s) {
+  if (!autoMode || !s) return;
+  const online = !!s.ble && s.relay?.phoneOnline !== false;
+  if (online && state.mode !== 'live') setMode('live');
+  else if (!online && s.relay && state.mode === 'live' && !truckCall.active) setMode('sim');
+}
+function pollStatus() {
+  fetch('/api/status').then((r) => (r.ok ? r.json() : null)).then((s) => {
+    followTruck(s);
+    if (s?.relay) setTimeout(pollStatus, 4000);
+  }).catch(() => {});
+}
+pollStatus();
 requestAnimationFrame(frameLoop);

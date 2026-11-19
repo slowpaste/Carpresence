@@ -32,6 +32,7 @@ class TruckService : LifecycleService() {
     private var server: WebServer? = null
     private var tlsServer: WebServer? = null
     private var brain: BrainHost? = null
+    lateinit var uplink: Uplink; private set
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private val main = Handler(Looper.getMainLooper())
@@ -85,6 +86,7 @@ class TruckService : LifecycleService() {
         tlsServer = WebServer(HTTPS_PORT, assets, hub) { statusJson().toString() }.takeIf {
             try { it.useTls(this) && run { it.startServer(); true } } catch (t: Throwable) { Log.e(TAG, "https", t); false }
         }
+        uplink = Uplink(this, hub).also { it.start() }
         ble.start()
         imu.start()
         camera.start(camLeft)
@@ -97,7 +99,9 @@ class TruckService : LifecycleService() {
                 val st = statusJson()
                 instance = this@TruckService
                 latestStatus = st
-                hub.broadcast(JSONObject().put("type", "phone_status").put("data", st).toString(), faceToo = true)
+                val msg = JSONObject().put("type", "phone_status").put("data", st).toString()
+                hub.broadcast(msg, faceToo = true)
+                uplink.sendStatus(msg)
                 main.postDelayed(this, 1000)
             }
         })
@@ -113,6 +117,7 @@ class TruckService : LifecycleService() {
         server?.stop()
         tlsServer?.stop()
         brain?.stop()
+        uplink.stop()
         ble.stop(); imu.stop(); camera.stop()
         wakeLock?.release(); wifiLock?.release()
         instance = null
@@ -131,6 +136,7 @@ class TruckService : LifecycleService() {
         put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
         put("imu", JSONObject().put("hz", imu.rateHz).put("cameraOnLeft", imu.cameraOnLeft)
             .put("tiltDeg", Math.toDegrees(imu.tiltRad)).put("calibration", calibration))
+        put("relay", uplink.statusJson())
         val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
         put("batteryPct", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
     }
