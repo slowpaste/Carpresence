@@ -111,7 +111,8 @@ export class TruckCall {
   async onMessage(msg) {
     const pc = this.pc;
     try {
-      if (msg.type === 'call_answer' && pc) await pc.setRemoteDescription(msg.sdp);
+      // Only the first answer counts (a duplicate would throw "Cannot set remote answer in state stable")
+      if (msg.type === 'call_answer' && pc) { if (pc.signalingState === 'have-local-offer') await pc.setRemoteDescription(msg.sdp); }
       else if (msg.type === 'call_ice' && pc && msg.candidate) await pc.addIceCandidate(msg.candidate);
       else if (msg.type === 'call_busy') this.hangUp('the truck is in another call', false);
       else if (msg.type === 'call_unavailable') this.hangUp('the truck screen is not running', false);

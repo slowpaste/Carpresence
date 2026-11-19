@@ -93,10 +93,11 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
     private fun routeCall(from: Client, msg: JSONObject) {
         when (from.role) {
             Role.OPERATOR -> {
-                val faces = clients.filter { it.role == Role.FACE && !it.closed }
-                if (faces.isEmpty()) { from.text("{\"type\":\"call_unavailable\"}"); return }
-                val out = msg.put("from", from.id).toString()
-                faces.forEach { it.text(out) }
+                // One truck screen answers: the newest (if a stale extra page is still connected, it
+                // must not answer too, or the operator gets two answers to one offer)
+                val face = clients.filter { it.role == Role.FACE && !it.closed }.maxByOrNull { it.id }
+                if (face == null) { from.text("{\"type\":\"call_unavailable\"}"); return }
+                face.text(msg.put("from", from.id).toString())
             }
             Role.FACE -> {
                 val to = msg.optInt("to", -1)
