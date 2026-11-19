@@ -74,6 +74,8 @@ const MAX_KEYFRAMES = 3000;        // pose-graph nodes; rays are bounded separat
 const KF_KEEP_PER_PLACE = 2;
 const KF_PRUNE_PROTECT = 15;        // the newest keyframes are never pruned
 const KF_REBUILD_EVERY = 40;        // background prune + rebuild every N keyframes
+const IMU_AHEAD_OF_REAR_AXLE_M = 0.0575; // phone IMU sits mid-wheelbase
+const ATT_GATE_MS2 = 0.6;           // accel innovation at which gravity weight halves
 const TRAIL_SHOW_M = 30;            // only the most recent 30 m of path is drawn
 const MAX_LC_PTS = 4000;
 const Z_LEAK_TAU_S = 6.0;
@@ -1287,11 +1289,25 @@ export class MonocularIMUVSLAM {
     att.prevV = this.pose.v;
     att.aLin = 0.8 * att.aLin + 0.2 * aLin;
     const omega = (imuSample.gyro?.z || 0) - this.pose.bOmega;
-    const pitchAcc = Math.asin(clamp(((imuSample.accel.x || 0) - att.aLin) / g, -0.6, 0.6));
-    const rollAcc = Math.asin(clamp((this.pose.v * omega - (imuSample.accel.y || 0)) / g, -0.6, 0.6));
-    const k = 0.04;
-    att.pitch = (1 - k) * (att.pitch + (imuSample.gyro?.y || 0) * dt) + k * pitchAcc;
-    att.roll = (1 - k) * (att.roll + (imuSample.gyro?.x || 0) * dt) + k * rollAcc;
+    // Yaw acceleration (smoothed) for the lever-arm term below
+    const dOm = (omega - (att.prevOmega ?? omega)) / Math.max(1e-3, dt);
+    att.prevOmega = omega;
+    att.dOmega = 0.7 * (att.dOmega || 0) + 0.3 * dOm;
+    // IMU convention: vehicle body frame (x fwd, y left, z up), accel = specific force (a left-up
+    // roll reads +g·sin(roll) on y), gyro = right-hand body rates (nose-up pitch rate = −gyro.y).
+    // Expected motion part of the reading: forward accel on x; on y the centripetal v·ω plus the
+    // IMU's lever arm ahead of the rear axle (the turn pivot) times yaw acceleration.
+    const innovX = (imuSample.accel.x || 0) - att.aLin;
+    const innovY = (imuSample.accel.y || 0) - this.pose.v * omega - IMU_AHEAD_OF_REAR_AXLE_M * att.dOmega;
+    const pitchAcc = Math.asin(clamp(innovX / g, -0.6, 0.6));
+    const rollAcc = Math.asin(clamp(innovY / g, -0.6, 0.6));
+    // Trust gravity less while the reading disagrees strongly with level (bumps, contact jolts,
+    // unmodelled slip): a real tilt also shows on the gyro, which carries it meanwhile.
+    const k = this.mapConfig?.attitudeGain ?? 0.04;
+    const kp = k / (1 + (innovX / ATT_GATE_MS2) ** 2);
+    const kr = k / (1 + (innovY / ATT_GATE_MS2) ** 2);
+    att.pitch = (1 - kp) * (att.pitch - (imuSample.gyro?.y || 0) * dt) + kp * pitchAcc;
+    att.roll = (1 - kr) * (att.roll + (imuSample.gyro?.x || 0) * dt) + kr * rollAcc;
     // Integrate height along the pitched heading; leak toward 0 (indoor floors are level on average)
     // so a small accelerometer bias cannot walk the whole map up or down.
     this.pose.z += this.pose.v * Math.sin(att.pitch) * dt - (this.pose.z / Z_LEAK_TAU_S) * dt;

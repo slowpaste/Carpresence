@@ -194,12 +194,15 @@ async function run() {
     reseed(987654321 + sd * 7919);
     sim.rng = sim.constructor.seededRandomFor ? sim.constructor.seededRandomFor(42069 + sd) : sim.rng;
   }
+  // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
+  if ((new URLSearchParams(location.search)).get('physics') !== '0') await sim.initPhysics();
   sim.reset();
   vslam.sensorConfig.nx1Camera = USE_CAMERA;
   const sensorList = (params.get('sensors') || 'd500,tof4,tof8').split(',');
   vslam.sensorConfig.d500Lidar360 = sensorList.includes('d500');
   vslam.sensorConfig.tof400c3x = sensorList.includes('tof4');
   vslam.sensorConfig.frontTof8x8 = sensorList.includes('tof8');
+  if (params.get('attK')) vslam.mapConfig.attitudeGain = parseFloat(params.get('attK'));
   if (params.get('keep')) vslam.mapConfig.keepPerPlace = parseInt(params.get('keep'), 10);
   if (params.get('rebuildEvery')) vslam.mapConfig.rebuildEveryKf = parseInt(params.get('rebuildEvery'), 10);
   if (params.get('chassis') === 'simple') sim.simpleChassis = true;
@@ -314,6 +317,21 @@ async function run() {
     while (he < -Math.PI) he += 2 * Math.PI;
     errSum += e * e;
     headSum += he * he;
+    {
+      const C = (run._phys = run._phys || { coll: 0, belly: 0, lift: 0, collT: [], hdMax: 0, hdT: 0, hdLog: [] });
+      if (sim.vehicle.collision) { C.coll++; if (C.collT.length < 12 && (!C.collT.length || t - C.collT[C.collT.length - 1] > 1)) C.collT.push(+t.toFixed(1)); }
+      if (sim.vehicle.bellyContact) C.belly++;
+      if ((sim.vehicle.wheelsDown ?? 4) < 3) C.lift++;
+      const tilt = Math.max(Math.abs(sim.vehicle.pitch), Math.abs(sim.vehicle.roll));
+      if (tilt > 0.035 && (!C.tiltLog || C.tiltLog.length < 30) && (!C._lastTiltT || t - C._lastTiltT > 0.5)) {
+        C._lastTiltT = t;
+        let near = null, nd = 9;
+        for (const ob of sim.obstacles) { const d = Math.hypot(sim.vehicle.x - ob.x, sim.vehicle.y - ob.y) - ob.radius; if (d < nd) { nd = d; near = ob.id; } }
+        (C.tiltLog = C.tiltLog || []).push([+t.toFixed(1), +(sim.vehicle.pitch * 57.3).toFixed(1), +(sim.vehicle.roll * 57.3).toFixed(1), near, +nd.toFixed(3), +sim.vehicle.x.toFixed(2), +sim.vehicle.y.toFixed(2)]);
+      }
+      if (Math.abs(he) > C.hdMax) { C.hdMax = Math.abs(he); C.hdT = +t.toFixed(1); }
+      if (frameNo % 250 === 0) C.hdLog.push([+t.toFixed(0), +(he * 57.3).toFixed(2), +(e * 100).toFixed(1)]);
+    }
     errN++;
     errMax = Math.max(errMax, e);
     if (vslam.loopClosures.length > (run._lc || 0)) {
@@ -346,6 +364,8 @@ async function run() {
   const finalErr = Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y);
   const result = {
     simSeconds: +t.toFixed(1),
+    physics: sim.physics ? 'mujoco' : 'kinematic',
+    contacts: run._phys ? { collisionFrames: run._phys.coll, collisionAt: run._phys.collT, bellyFrames: run._phys.belly, liftFrames: run._phys.lift, headingMaxDeg: +(run._phys.hdMax * 57.3).toFixed(2), headingMaxAt: run._phys.hdT, headingLog: run._phys.hdLog, tiltLog: run._phys.tiltLog } : null,
     routeCompleted: wp >= ROUTE.length,
     waypointsReached: wp,
     camera: USE_CAMERA,

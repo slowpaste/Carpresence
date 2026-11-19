@@ -132,6 +132,8 @@ const onboardCtx = onboardCanvas.getContext('2d');
 
 // Core subsystems
 const simWorld = new SyntheticSCX30World();
+// The rigid-body MuJoCo truck takes over once its WASM has loaded (kinematic model until then)
+simWorld.initPhysics().then((ok) => console.info(ok ? 'Sim physics: MuJoCo rigid-body truck' : 'Sim physics: kinematic fallback'));
 const vslam = new MonocularIMUVSLAM();
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();

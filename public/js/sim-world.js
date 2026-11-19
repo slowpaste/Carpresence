@@ -219,6 +219,16 @@ function mat4FromTRS(tx, ty, tz, yaw, pitch, roll, sx = 1, sy = 1, sz = 1) {
   return out;
 }
 
+/** Model matrix from world-frame column vectors [x(3), y(3), z(3)] and a translation. */
+function mat4FromRT(R, tx, ty, tz) {
+  const out = new Float32Array(16);
+  out[0] = R[0]; out[1] = R[1]; out[2] = R[2];
+  out[4] = R[3]; out[5] = R[4]; out[6] = R[5];
+  out[8] = R[6]; out[9] = R[7]; out[10] = R[8];
+  out[12] = tx; out[13] = ty; out[14] = tz; out[15] = 1;
+  return out;
+}
+
 // --- Geometry Builders (Interleaved: pos(3), normal(3), uv(2), color(3) = 11 floats/vertex) ---
 class MeshBuilder {
   constructor() {
@@ -247,6 +257,19 @@ class MeshBuilder {
     const i2 = this.addVertex(p2[0], p2[1], p2[2], nx, ny, nz, uvScaleU, uvScaleV, r, g, b);
     const i3 = this.addVertex(p3[0], p3[1], p3[2], nx, ny, nz, 0, uvScaleV, r, g, b);
     this.indices.push(i0, i1, i2, i0, i2, i3);
+  }
+
+  /** Cylinder along local Y (a wheel: axle = Y), faceted tread with alternating lugs so spin shows. */
+  addCylinderY(radius, halfWidth, segs, color, lugColor = null) {
+    const P = (a, y) => [radius * Math.cos(a), y, radius * Math.sin(a)];
+    for (let i = 0; i < segs; i++) {
+      const a1 = (i / segs) * 2 * Math.PI;
+      const a2 = ((i + 1) / segs) * 2 * Math.PI;
+      const col = lugColor && i % 2 ? lugColor : color;
+      this.addQuad(P(a2, -halfWidth), P(a1, -halfWidth), P(a1, halfWidth), P(a2, halfWidth), 1, 1, col); // tread (outward)
+      this.addQuad([0, halfWidth, 0], P(a2, halfWidth), P(a1, halfWidth), P(a1, halfWidth), 1, 1, color);   // +Y face
+      this.addQuad([0, -halfWidth, 0], P(a1, -halfWidth), P(a2, -halfWidth), P(a2, -halfWidth), 1, 1, color); // −Y face
+    }
   }
 
   addBox(x0, x1, y0, y1, z0, z1, color = [1, 1, 1], uvTile = 1) {
@@ -685,8 +708,71 @@ export class SyntheticSCX30World {
       { x: -0.55, y: 1.18, radius: 0.30, height: 0.026 },
     ];
 
+    this.dims = { arenaHalf: ARENA_HALF_SIZE, annexNorthY: ANNEX_NORTH_Y, doorXMin: DOORWAY_X_MIN, doorXMax: DOORWAY_X_MAX };
+    this.physics = null;
     this._initWebGL2();
     this.reset();
+  }
+
+  /**
+   * Loads MuJoCo and puts a rigid-body truck into the world (see sim-physics.js). Until this
+   * resolves, or if it fails, the built-in kinematic + sprung-body model drives the truck.
+   */
+  async initPhysics() {
+    try {
+      const { VehiclePhysics } = await import('./sim-physics.js');
+      this.physics = await VehiclePhysics.create(this);
+      this._physicsReset();
+      return true;
+    } catch (e) {
+      this.physicsError = String(e?.stack || e);
+      console.warn('MuJoCo physics unavailable, using the kinematic chassis:', e);
+      this.physics = null;
+      return false;
+    }
+  }
+
+  /**
+   * Body orientation as world-frame column vectors [fwd(3), left(3), up(3)]: MuJoCo's own
+   * rotation when the rigid-body truck runs, else built from yaw/pitch/roll. Every sensor, the
+   * onboard camera and the drawn body use this, so they tilt together at any angle.
+   */
+  _bodyFrame() {
+    const v = this.vehicle;
+    if (this.physics && !this.simpleChassis && v.R) return v.R;
+    const m = mat4FromTRS(0, 0, 0, v.theta, -v.pitch, v.roll);
+    return [m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]];
+  }
+
+  _toWorldDir(R, f, l, u) {
+    return [R[0] * f + R[3] * l + R[6] * u, R[1] * f + R[4] * l + R[7] * u, R[2] * f + R[5] * l + R[8] * u];
+  }
+
+  _toWorldPt(R, f, l, u) {
+    const d = this._toWorldDir(R, f, l, u);
+    const v = this.vehicle;
+    return [v.x + d[0], v.y + d[1], v.z + d[2]];
+  }
+
+  _physicsReset() {
+    const v = this.vehicle;
+    this.physics.reset(v.x, v.y, v.theta, this.getGroundElevation(v.x, v.y));
+    const st = this.physics.state();
+    this._applyPhysicsState(st);
+    this._physLast = { x: v.x, y: v.y, theta: v.theta };
+  }
+
+  _applyPhysicsState(st) {
+    const v = this.vehicle;
+    v.x = st.x; v.y = st.y; v.z = st.z; v.theta = st.theta;
+    v.pitch = st.pitch; v.roll = st.roll; v.v = st.v; v.omega = st.omega;
+    v.pitchRate = st.pitchRate; v.rollRate = st.rollRate;
+    v.wheels = st.wheels;
+    v.R = st.R;
+    v.wheelSpin = st.wheels[2].spin;
+    v.collision = Boolean(st.contact?.wall || st.contact?.rock);
+    v.bellyContact = Boolean(st.contact?.belly);
+    v.wheelsDown = st.contact?.wheelsDown ?? 4;
   }
 
   setEnvironmentPreset(presetName) {
@@ -952,8 +1038,8 @@ export class SyntheticSCX30World {
     });
 
     const wheelB = new MeshBuilder();
-    wheelB.addBox(-0.027, 0.027, -0.012, 0.012, -0.027, 0.027, [0.10, 0.12, 0.15]);
-    wheelB.addBox(-0.015, 0.015, -0.014, 0.014, -0.015, 0.015, [0.65, 0.68, 0.72]); // Rim hub
+    wheelB.addCylinderY(0.0275, 0.011, 24, [0.10, 0.12, 0.15], [0.17, 0.19, 0.22]); // tyre, lugs
+    wheelB.addCylinderY(0.016, 0.0125, 12, [0.65, 0.68, 0.72], [0.45, 0.48, 0.52]);  // rim hub
     this.batchWheel = this._uploadMeshBatch(gl, wheelB, {
       texture: null,
       roughness: 0.85,
@@ -1105,6 +1191,9 @@ export class SyntheticSCX30World {
     // roll r (left side up +), and their rates
     this.chassis = { z: 0, vz: 0, az: 0, p: 0, wp: 0, ap: 0, r: 0, wr: 0, ar: 0, ground: null, wheelsDown: 4 };
 
+    this.vehicle.cmdV = 0;
+    if (this.physics) this._physicsReset();
+
     this.gtTrail = [{ x: this.vehicle.x, y: this.vehicle.y }];
     this._trailAccum = 0;
     this.gyroBiasZ = 0.0025;
@@ -1147,11 +1236,13 @@ export class SyntheticSCX30World {
 
     const accelTau = Math.abs(targetSpeed) < 0.01 ? 0.10 : 0.18;
     const alphaV = 1 - Math.exp(-dtClamped / accelTau);
-    this.vehicle.v += (targetSpeed - this.vehicle.v) * alphaV;
+    if (!this.physics || this.simpleChassis) this.vehicle.v += (targetSpeed - this.vehicle.v) * alphaV;
 
     const targetSteerRad = steerNorm * 0.56;
     const alphaS = 1 - Math.exp(-dtClamped / 0.08);
     this.vehicle.steerAngle += (targetSteerRad - this.vehicle.steerAngle) * alphaS;
+
+    if (this.physics && !this.simpleChassis) return this._stepPhysics(dtClamped, targetSpeed, accelTau, throtNorm);
 
     const omega = -(this.vehicle.v / WHEELBASE) * Math.tan(this.vehicle.steerAngle);
     this.vehicle.omega = omega;
@@ -1249,7 +1340,7 @@ export class SyntheticSCX30World {
     const gUp = 9.81 + (this._heaveAccel || 0);
     const hImu = CHASSIS.imuAboveCgM;
     const axTrue = accelLong * Math.cos(pitch) + gUp * Math.sin(pitch) - hImu * (this._pitchAccel || 0);
-    const ayTrue = accelLat * Math.cos(roll) - gUp * Math.sin(roll) - hImu * (this._rollAccel || 0);
+    const ayTrue = accelLat * Math.cos(roll) + gUp * Math.sin(roll) - hImu * (this._rollAccel || 0);
     const azTrue = gUp * Math.cos(pitch) * Math.cos(roll);
 
     this.gyroBiasZ = clamp(this.gyroBiasZ + gaussianNoise(this.rng) * 0.0002, -0.015, 0.015);
@@ -1259,7 +1350,7 @@ export class SyntheticSCX30World {
     this.accelBiasX = clamp(this.accelBiasX + gaussianNoise(this.rng) * 0.001, -0.08, 0.08);
 
     const gyroX = this.vehicle.rollRate + this.gyroBiasX + gaussianNoise(this.rng) * 0.012;
-    const gyroY = this.vehicle.pitchRate + this.gyroBiasY + gaussianNoise(this.rng) * 0.012;
+    const gyroY = -this.vehicle.pitchRate + this.gyroBiasY + gaussianNoise(this.rng) * 0.012; // right-hand about +y (left)
     const gyroZ = omega + this.gyroBiasZ + gaussianNoise(this.rng) * 0.015;
 
     // Simulate Bluefox NX1 3-axis Magnetometer / Geomagnetic Compass heading
@@ -1292,6 +1383,53 @@ export class SyntheticSCX30World {
    * interpolated across the frame, so mounds are driven over smoothly at any frame rate.
    * Inertial loads: accelerating squats (nose up), braking dives, cornering rolls outward.
    */
+  /** One frame of the MuJoCo truck: ESC ramp → wheel-speed servos, servo → steering hinges. */
+  _stepPhysics(dt, targetSpeed, accelTau, throtNorm) {
+    const v = this.vehicle;
+    // Something outside moved the truck (bench placement, UI reset): teleport the rigid body
+    const L = this._physLast;
+    if (!L || Math.abs(v.x - L.x) > 1e-9 || Math.abs(v.y - L.y) > 1e-9 || Math.abs(v.theta - L.theta) > 1e-9) {
+      this._physicsReset();
+    }
+    v.cmdV += (targetSpeed - v.cmdV) * (1 - Math.exp(-dt / accelTau));
+    const st = this.physics.step(v.cmdV, v.steerAngle, dt);
+    this._applyPhysicsState(st);
+    this._physLast = { x: v.x, y: v.y, theta: v.theta };
+
+    this._trailAccum += Math.abs(v.v) * dt;
+    if (this._trailAccum > 0.04) {
+      this._trailAccum = 0;
+      this.gtTrail.push({ x: v.x, y: v.y });
+      if (this.gtTrail.length > 600) this.gtTrail.shift();
+    }
+
+    this.gyroBiasZ = clamp(this.gyroBiasZ + gaussianNoise(this.rng) * 0.0002, -0.015, 0.015);
+    if (this.noTiltGyroBias) { this.gyroBiasX = 0; this.gyroBiasY = 0; }
+    this.gyroBiasX = clamp(this.gyroBiasX + (this.noTiltGyroBias ? 0 : gaussianNoise(this.rng) * 0.0001), -0.01, 0.01);
+    this.gyroBiasY = clamp(this.gyroBiasY + (this.noTiltGyroBias ? 0 : gaussianNoise(this.rng) * 0.0001), -0.01, 0.01);
+    this.accelBiasX = clamp(this.accelBiasX + gaussianNoise(this.rng) * 0.001, -0.08, 0.08);
+    const motorMagDisturbance = Math.abs(throtNorm) * 0.018 * Math.sin(this.time * 14.0);
+    let compassHeadingRad = v.theta + motorMagDisturbance + gaussianNoise(this.rng) * 0.022;
+    while (compassHeadingRad > Math.PI) compassHeadingRad -= Math.PI * 2;
+    while (compassHeadingRad < -Math.PI) compassHeadingRad += Math.PI * 2;
+    this.lastImu = {
+      t: this.time,
+      gyro: {
+        x: st.gyro.x + this.gyroBiasX + gaussianNoise(this.rng) * 0.012,
+        y: st.gyro.y + this.gyroBiasY + gaussianNoise(this.rng) * 0.012,
+        z: st.gyro.z + this.gyroBiasZ + gaussianNoise(this.rng) * 0.015,
+      },
+      accel: {
+        x: st.accel.x + this.accelBiasX + gaussianNoise(this.rng) * 0.06,
+        y: st.accel.y + gaussianNoise(this.rng) * 0.06,
+        z: st.accel.z + gaussianNoise(this.rng) * 0.08,
+      },
+      compassHeadingRad,
+      compassAccuracyDeg: 4.5 + Math.abs(throtNorm) * 3.5,
+    };
+    return { vehicle: { ...v }, imu: this.lastImu };
+  }
+
   _stepChassis(dt, x, y, theta, accelLong, accelLat) {
     const C = CHASSIS;
     const ch = this.chassis;
@@ -1356,7 +1494,16 @@ export class SyntheticSCX30World {
 
   _getCarBatches() {
     const v = this.vehicle;
-    this.batchCarBody.model = mat4FromTRS(v.x, v.y, v.z, v.theta, -v.pitch, v.roll);
+    const rigid = Boolean(v.wheels?.[0]?.R && this.physics && !this.simpleChassis);
+    this.batchCarBody.model = rigid ? mat4FromRT(v.R, v.x, v.y, v.z) : mat4FromTRS(v.x, v.y, v.z, v.theta, -v.pitch, v.roll);
+    if (rigid) {
+      // Rigid-body wheels: MuJoCo's full tyre pose (spin, steer, suspension travel, body tilt)
+      const order = [[0.058, 0.044], [0.058, -0.044], [-0.058, 0.044], [-0.058, -0.044]];
+      return [this.batchCarBody, ...order.map((_, i) => {
+        const w = v.wheels[i];
+        return { ...this.batchWheel, model: mat4FromRT(w.R, w.x, w.y, w.z) };
+      })];
+    }
 
     const cosT = Math.cos(v.theta);
     const sinT = Math.sin(v.theta);
@@ -1368,9 +1515,14 @@ export class SyntheticSCX30World {
     ];
 
     const wheelInstances = wheelSpecs.map((w) => {
-      const wx = v.x + w.lx * cosT - w.ly * sinT;
-      const wy = v.y + w.lx * sinT + w.ly * cosT;
-      const wz = v.z + 0.027;
+      let wx = v.x + w.lx * cosT - w.ly * sinT;
+      let wy = v.y + w.lx * sinT + w.ly * cosT;
+      let wz = v.z + 0.027;
+      if (v.wheels && this.physics && !this.simpleChassis) {
+        // Rigid-body wheels: drawn where MuJoCo has them (suspension articulation over rocks)
+        const pw = v.wheels[(w.lx > 0 ? 0 : 2) + (w.ly > 0 ? 0 : 1)];
+        wx = pw.x; wy = pw.y; wz = pw.z;
+      }
       return {
         ...this.batchWheel,
         model: mat4FromTRS(wx, wy, wz, w.yaw, v.wheelSpin, 0),
@@ -1488,21 +1640,12 @@ export class SyntheticSCX30World {
    * Renders the first-person Bluefox NX1 camera view via WebGL2 PBR + Shadows.
    */
   renderOnboardCamera(ctx, w, h) {
-    const v = this.vehicle;
-    const camZ = CAM_HEIGHT + v.z;
-    const camX = v.x + Math.cos(v.theta) * 0.03;
-    const camY = v.y + Math.sin(v.theta) * 0.03;
-    const pitchDown = CAM_PITCH_DOWN - v.pitch;
-
-    const fwdX = Math.cos(v.theta) * Math.cos(pitchDown);
-    const fwdY = Math.sin(v.theta) * Math.cos(pitchDown);
-    const fwdZ = -Math.sin(pitchDown);
-
-    const rightX = Math.sin(v.theta);
-    const rightY = -Math.cos(v.theta);
-    const upX = -rightX * Math.sin(v.roll);
-    const upY = -rightY * Math.sin(v.roll);
-    const upZ = Math.cos(v.roll);
+    // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
+    // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
+    const Rb = this._bodyFrame();
+    const [camX, camY, camZ] = this._toWorldPt(Rb, 0.03, 0, CAM_HEIGHT);
+    const [fwdX, fwdY, fwdZ] = this._toWorldDir(Rb, Math.cos(CAM_PITCH_DOWN), 0, -Math.sin(CAM_PITCH_DOWN));
+    const [upX, upY, upZ] = this._toWorldDir(Rb, Math.sin(CAM_PITCH_DOWN), 0, Math.cos(CAM_PITCH_DOWN));
 
     this._renderWebGLScene(
       [camX, camY, camZ],
@@ -1607,10 +1750,9 @@ export class SyntheticSCX30World {
    */
   sampleToFGrid8x8() {
     const v = this.vehicle;
-    const tofZ = (CAM_HEIGHT - 0.015) + v.z; // 15mm below camera lens
-    const tofX = v.x + Math.cos(v.theta) * 0.03;
-    const tofY = v.y + Math.sin(v.theta) * 0.03;
-    const pitchDown = CAM_PITCH_DOWN - v.pitch;
+    const Rb = this._bodyFrame();
+    const [tofX, tofY, tofZ] = this._toWorldPt(Rb, 0.03, 0, CAM_HEIGHT - 0.015); // 15 mm below the lens
+    const pitchDown = CAM_PITCH_DOWN; // mount angle; body pitch and roll come from Rb
 
     const cosT = Math.cos(v.theta);
     const sinT = Math.sin(v.theta);
@@ -1639,9 +1781,7 @@ export class SyntheticSCX30World {
         const up = -zc * sinP - yc * cosP;
         const left = -xc;
 
-        const rdx = fwd * cosT - left * sinT;
-        const rdy = fwd * sinT + left * cosT;
-        const rdz = up;
+        const [rdx, rdy, rdz] = this._toWorldDir(Rb, fwd, left, up);
 
         let bestT = maxRange;
         let hitType = 'max';
@@ -1757,16 +1897,11 @@ export class SyntheticSCX30World {
     const NY = ANNEX_NORTH_Y;
     const result = {};
 
+    const Rb = this._bodyFrame();
     for (const sp of sensorSpecs) {
-      const sx = v.x + sp.lx * cosT - sp.ly * sinT;
-      const sy = v.y + sp.lx * sinT + sp.ly * cosT;
-      const sz = v.z + TOF400C_MOUNT_Z;
-      const worldAng = v.theta + sp.relAngle;
-      const rdx = Math.cos(worldAng);
-      const rdy = Math.sin(worldAng);
-      // Tilt ray vertically by vehicle pitch and roll along beam direction
-      const rayTilt = v.pitch * Math.cos(sp.relAngle) + v.roll * Math.sin(sp.relAngle);
-      const rdz = Math.sin(rayTilt);
+      // Mount point and beam both move with the body
+      const [sx, sy, sz] = this._toWorldPt(Rb, sp.lx, sp.ly, TOF400C_MOUNT_Z);
+      const [rdx, rdy, rdz] = this._toWorldDir(Rb, Math.cos(sp.relAngle), Math.sin(sp.relAngle), 0);
 
       let bestT = maxRange;
       let hitType = 'max';
@@ -1851,9 +1986,8 @@ export class SyntheticSCX30World {
    */
   sampleD500Lidar360(numRays = 90) {
     const v = this.vehicle;
-    const sx = v.x;
-    const sy = v.y;
-    const sz = v.z + D500_MOUNT_Z;
+    const Rb = this._bodyFrame();
+    const [sx, sy, sz] = this._toWorldPt(Rb, 0, 0, D500_MOUNT_Z);
     const maxRange = 12.0;
     const S = ARENA_HALF_SIZE;
     const NY = ANNEX_NORTH_Y;
@@ -1861,13 +1995,10 @@ export class SyntheticSCX30World {
 
     for (let i = 0; i < numRays; i++) {
       const relAngle = (i / numRays) * Math.PI * 2 - Math.PI;
-      const worldAng = v.theta + relAngle;
-      const rdx = Math.cos(worldAng);
-      const rdy = Math.sin(worldAng);
-      // 3D pitch/roll tilt of the 360° laser plane along ray azimuth (+ uncalibrated mount tilt)
+      // Beam in the scan plane of the body-mounted turret (+ optional uncalibrated mount tilt)
       const mountPitch = this.realism ? this.realism.d500MountPitchRad : 0;
-      const rayTilt = (v.pitch + mountPitch) * Math.cos(relAngle) + v.roll * Math.sin(relAngle);
-      const rdz = Math.sin(rayTilt);
+      const ca = Math.cos(relAngle);
+      const [rdx, rdy, rdz] = this._toWorldDir(Rb, ca * Math.cos(mountPitch), Math.sin(relAngle), ca * Math.sin(mountPitch));
 
       let bestT = maxRange;
       let hitType = 'max';

@@ -152,6 +152,8 @@ async function run() {
   progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
   const sim = new SyntheticSCX30World();
   const vslam = new MonocularIMUVSLAM();
+  // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
+  if ((new URLSearchParams(location.search)).get('physics') !== '0') await sim.initPhysics();
   sim.reset();
   vslam.sensorConfig.nx1Camera = false;
   vslam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
