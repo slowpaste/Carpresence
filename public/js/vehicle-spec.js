@@ -49,11 +49,6 @@ export const SPEC = {
   d500: { massKg: 0.045, sizeM: [0.054, 0.046, 0.035] },   // [pub] LDROBOT D500 / STL-19P: 54 × 46.3 × 35 mm, 45 g
 };
 
-/**
- * Mass breakdown (sprung). Boxes: centre [x, y, z] and full size [x, y, z] in metres.
- * The stock 141 g is split into what stays (frame, links, shell) and what was replaced
- * (stock brushed motor + 2-in-1 ESC, ~17 g) or is unsprung (axles + wheels, below).
- */
 // Body moulding (SUV-style, Bronco/JLU-like) within the published 162 × 72 × 71 mm. [est] split:
 // a low hood over the front axle, the cabin behind the windshield line, both hollow shells whose
 // lower edge clears the 35 mm tyres.
@@ -87,14 +82,14 @@ export const LAYOUT = {
  * Mass breakdown (sprung). Boxes: centre [x, y, z] and full size [x, y, z] in metres.
  * The stock 141 g is split into what stays (frame, links, shell) and what was replaced
  * (stock brushed motor + 2-in-1 ESC, ~17 g) or is unsprung (axles + wheels, below).
- * The stock truck is bottom-heavy: the upper shell is a thin hollow moulding, the mass is in
- * the frame, skid, gearbox and battery.
+ * The stock truck is bottom-heavy: the body is a thin hollow moulding (~4.5 g modelled), and
+ * almost all of the truck's own mass is in the frame, skid, gearbox, battery, axles and wheels.
  */
 export const COMPONENTS = [
   // name                                  kg     centre                 size                   tag
-  { name: 'frame, links, skid, gearbox',  kg: 0.044, c: [0.000, 0, 0.024], s: [0.120, 0.035, 0.018] }, // [est] share of 141 g
-  { name: 'body hood',                    kg: 0.007, ...BODY.hood, hollow: true },  // [est] thin moulding
-  { name: 'body cabin',                   kg: 0.015, ...BODY.cabin, hollow: true }, // [est] thin moulding
+  { name: 'frame, links, skid, gearbox',  kg: 0.054, c: [0.000, 0, 0.024], s: [0.120, 0.035, 0.018] }, // [est] share of 141 g
+  { name: 'body hood',                    kg: 0.0015, ...BODY.hood, hollow: true },  // [est] thin moulding
+  { name: 'body cabin',                   kg: 0.003, ...BODY.cabin, hollow: true }, // [est] thin moulding
   { name: 'GOUPRC 1621 motor + alu trans', kg: 0.030, c: [0.008, 0, 0.032], s: [0.040, 0.026, 0.024] }, // [est]
   { name: 'GP-M32 30A ESC',               kg: 0.006, c: [-0.030, 0, 0.040], s: [0.025, 0.018, 0.008] }, // [est]
   { name: '2S LiPo',                      kg: 0.012, c: [0.000, 0, 0.036], s: [0.040, 0.020, 0.012] }, // [est] 160–300 mAh
@@ -109,7 +104,7 @@ export const COMPONENTS = [
 ];
 
 export const UNSPRUNG = {
-  axleKg: 0.010,   // [est] each: housing, diff, shafts, (front) knuckles
+  axleKg: 0.01375, // [est] each: housing, diff, shafts, links share, (front) knuckles
   wheelKg: 0.005,  // [est] each: plastic 0.7" wheel + tyre + foam (brass wheels: ~12 g)
 };
 
