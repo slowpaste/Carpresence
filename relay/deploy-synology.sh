@@ -4,20 +4,30 @@
 # Tape-room's image, folder and account database are kept; to bring it back:
 #   sudo docker stop carpresence-relay && cd /volume1/docker/tape-room && sudo docker compose -f docker-compose.synology.yml up -d
 set -e
+exec 2>&1
 D=/usr/local/bin/docker
 cd /volume1/docker/carpresence
 
-if $D ps -a --format '{{.Names}}' | grep -qx tape-room; then
-  echo "== stopping and removing the tape-room container (image glub-plub-club:62 and its data stay)"
-  $D stop tape-room && $D rm tape-room
-fi
+echo "== containers now:"
+$D ps -a --format '   {{.Names}}  {{.Image}}  {{.Status}}  {{.Ports}}'
+
+# Whatever holds port 8137 (tape-room / glub-plub-club, whichever compose file started it)
+for c in tape-room glub-plub-club $($D ps --filter publish=8137 --format '{{.Names}}'); do
+  [ "$c" = carpresence-relay ] && continue
+  if $D ps -a --format '{{.Names}}' | grep -qx "$c"; then
+    echo "== stopping and removing container $c (its image and data folder stay)"
+    $D stop "$c" >/dev/null && $D rm "$c" >/dev/null
+  fi
+done
 
 echo "== building and starting carpresence-relay"
 $D compose up -d --build
 
 echo "== waiting for it to answer"
-i=0; until wget -qO- http://127.0.0.1:8137/healthz >/dev/null 2>&1; do i=$((i+1)); [ $i -gt 30 ] && { $D logs carpresence-relay; exit 1; }; sleep 1; done
+# The relay answers /api/status with "login required" (the old app answers /healthz too, so not that)
+i=0; until wget -qO- http://127.0.0.1:8137/api/status 2>&1 | grep -q "login required"; do i=$((i+1)); [ $i -gt 30 ] && { $D logs carpresence-relay; exit 1; }; sleep 1; done
 echo "   ok"
+$D ps --filter name=carpresence-relay --format '   {{.Names}}  {{.Status}}  {{.Ports}}' 
 
 if ! $D exec carpresence-relay python /app/relay.py user list | grep -qx driver; then
   echo "== create the login 'driver' (at least 10 characters)"
