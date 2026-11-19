@@ -12,7 +12,7 @@ function send(result) {
 
 async function main() {
   const qs = new URLSearchParams(location.search);
-  globalThis.__physDbg = { arm: qs.has('arm') ? +qs.get('arm') : undefined, kv: qs.has('kv') ? +qs.get('kv') : undefined };
+  globalThis.__physDbg = { arm: qs.has('arm') ? +qs.get('arm') : undefined, kv: qs.has('kv') ? +qs.get('kv') : undefined, tilt: qs.has('tilt') ? +qs.get('tilt') : undefined };
   globalThis.__physFlatFloor = new URLSearchParams(location.search).get('flat') === '1';
   const sim = new SyntheticSCX30World();
   const t0 = performance.now();
@@ -127,6 +127,8 @@ async function main() {
       res.shots.push({ id, chase: cv.toDataURL('image/png') });
     }
     sim.resetChaseCamera();
+    sim.renderOnboardCamera(ctx, cv.width, cv.height);
+    res.shots.push({ id: 'rest', onboard: cv.toDataURL('image/png') });
   }
   send(res);
 }

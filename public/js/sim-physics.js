@@ -173,7 +173,7 @@ function buildXml(world, hf) {
       ${box('bumperR', [-Lh + 0.004, 0, 0.026], [0.008, 0.06, 0.014])}
       ${box('hood', BODY.hood.c, BODY.hood.s)}
       ${box('shell', BODY.cabin.c, BODY.cabin.s)}
-      ${box('phone', phone.c, phone.s)}
+      <geom name="phone" class="shell" type="box" pos="${f(phone.c[0])} 0 ${f(phone.c[2])}" size="${f(phone.s[0] / 2)} ${f(phone.s[1] / 2)} ${f(phone.s[2] / 2)}" euler="0 ${f(-phone.tiltRad * (DBG.tilt ?? 1))} 0"/>
       ${box('turret', d500.c, d500.s)}
       <site name="imu" pos="${f(DBG.imux ?? T.imuPos[0])} 0 ${f(DBG.imuz ?? T.imuPos[2])}"/>
       ${axle('F', L, loadF, true)}

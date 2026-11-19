@@ -32,6 +32,9 @@ import {
   CAM_FOV_H_DEG,
   CAM_HEIGHT,
   CAM_PITCH_DOWN,
+  CAM_OFFSET_Y,
+  TOF8X8_PITCH_DOWN,
+  TOF8X8_MOUNT_Z,
   TOF400C_MOUNT_Z,
   D500_MOUNT_Z,
   WHEELBASE,
@@ -325,7 +328,7 @@ export class MonocularIMUVSLAM {
       this.tofCalibration = {
         yawDeg: 0.0,
         pitchDeg: 0.0,
-        offsetMm: -15.0,
+        offsetMm: 0.0, // height trim of the 8x8 mount (mm)
         fovDeg: 45.0,
       };
     }
@@ -747,7 +750,7 @@ export class MonocularIMUVSLAM {
   }
 
   /**
-   * Projects image pixel (u, v) to ground-plane camera-relative metric coords (fwd, left).
+   * Projects image pixel (u, v) to ground-plane metric coords (fwd, left) in the vehicle frame.
    * Returns null if ray points above horizon or too far (> 2.8m).
    */
   _projectPixelToGround(u, v) {
@@ -765,13 +768,16 @@ export class MonocularIMUVSLAM {
     const fwd = t * rayFwd;
     const left = t * rayLeft;
     if (fwd < 0.08 || fwd > 2.6) return null;
-    return { fwd, left };
+    // Vehicle frame: the lens sits ahead of the origin and off to one side of the sideways phone
+    return { fwd: LAYOUT.camera[0] + fwd, left: CAM_OFFSET_Y + left };
   }
 
   /**
-   * Predicts pixel (u, v) from camera-relative 3D point (fwd, left, upRelativeGround).
+   * Predicts pixel (u, v) from a vehicle-frame 3D point (fwd, left, upRelativeGround).
    */
-  _projectLocal3DToPixel(fwd, left, worldZ) {
+  _projectLocal3DToPixel(fwdV, leftV, worldZ) {
+    const fwd = fwdV - LAYOUT.camera[0];
+    const left = leftV - CAM_OFFSET_Y;
     const dz = worldZ - CAM_HEIGHT;
     const cosP = Math.cos(CAM_PITCH_DOWN);
     const sinP = Math.sin(CAM_PITCH_DOWN);
@@ -923,7 +929,10 @@ export class MonocularIMUVSLAM {
       // Lateral residual should be near 0 for true ground points
       const latErr = Math.abs(g0RotLeft - g1.left);
 
-      if (latErr < 0.045 && Math.abs(vSample) < 1.8) {
+      // Near floor only: with the phone tilted up, most floor features are far away, where a few
+      // degrees of body pitch (bumps) move the projected point by many centimetres
+      const near = g1.fwd - LAYOUT.camera[0] < (this.mapConfig.voMaxRangeM ?? 1.0);
+      if (near && latErr < 0.045 && Math.abs(vSample) < 1.8) {
         vEstimates.push(vSample);
       }
 
@@ -1197,17 +1206,15 @@ export class MonocularIMUVSLAM {
     const fovRad = (cal.fovDeg * Math.PI) / 180;
     const yawRad = (cal.yawDeg * Math.PI) / 180;
     const pitchTrimRad = (cal.pitchDeg * Math.PI) / 180;
-    // Camera optical frame has +Y pointing down; sensor at -15mm (below lens) is at +0.015m in camera +Y
-    const offsetCamY = -(cal.offsetMm / 1000.0);
-
     const cosYaw = Math.cos(yawRad);
     const sinYaw = Math.sin(yawRad);
     const cosPitchTrim = Math.cos(pitchTrimRad);
     const sinPitchTrim = Math.sin(pitchTrimRad);
-
-    const camPitchDown = CAM_PITCH_DOWN - vehiclePitch;
-    const cosCP = Math.cos(camPitchDown);
-    const sinCP = Math.sin(camPitchDown);
+    // 8x8 mount (hood, angled down) and camera (front lens at one end of the sideways phone)
+    const c8 = Math.cos(TOF8X8_PITCH_DOWN), s8 = Math.sin(TOF8X8_PITCH_DOWN);
+    const o8 = [LAYOUT.tof8x8[0], 0, TOF8X8_MOUNT_Z + cal.offsetMm / 1000];
+    const cC = Math.cos(CAM_PITCH_DOWN), sC = Math.sin(CAM_PITCH_DOWN);
+    const sinVP = Math.sin(vehiclePitch);
     const cosT = Math.cos(this.pose.theta);
     const sinT = Math.sin(this.pose.theta);
 
@@ -1221,21 +1228,27 @@ export class MonocularIMUVSLAM {
       const ty = Math.tan(angY);
       const invLen = 1.0 / Math.hypot(tx, ty, 1.0);
 
-      // 3D point in ToF sensor frame (X right, Y down, Z forward)
+      // 3D point in ToF sensor frame (X right, Y down, Z forward), with yaw / pitch trims
       const lx = z.distM * tx * invLen;
       const ly = z.distM * ty * invLen;
       const lz = z.distM * invLen;
-
-      // Rotate by calibration Yaw (around Y) and Pitch Trim (around X)
       const rx1 = lx * cosYaw + lz * sinYaw;
       const rz1 = -lx * sinYaw + lz * cosYaw;
       const ry2 = ly * cosPitchTrim - rz1 * sinPitchTrim;
       const rz2 = ly * sinPitchTrim + rz1 * cosPitchTrim;
 
-      // Translate by baseline offset into NX1 Camera optical frame
-      const cxCam = rx1;
-      const cyCam = ry2 + offsetCamY;
-      const czCam = Math.max(0.05, rz2);
+      // Sensor frame → vehicle frame (fwd, left, up above the floor)
+      const fwd = o8[0] + rz2 * c8 - ry2 * s8;
+      const left = -rx1;
+      const up = o8[2] - rz2 * s8 - ry2 * c8;
+
+      // Vehicle frame → camera optical frame (x right, y down, z forward)
+      const df = fwd - LAYOUT.camera[0];
+      const dl = left - CAM_OFFSET_Y;
+      const du = up - CAM_HEIGHT;
+      const cxCam = -dl;
+      const cyCam = -df * sC - du * cC;
+      const czCam = Math.max(0.05, df * cC - du * sC);
 
       // Project onto normalized camera image [0..1]
       const uPx = this.cx + this.fx * (cxCam / czCam);
@@ -1243,11 +1256,7 @@ export class MonocularIMUVSLAM {
       const cellWPx = (this.fx * cellAngularRad) / this.w;
       const cellHPx = (this.fy * cellAngularRad) / this.h;
 
-      // Convert calibrated camera-frame 3D point to vehicle & world frame for VSLAM mapping
-      const fwd = czCam * cosCP - cyCam * sinCP;
-      const upFromLens = -czCam * sinCP - cyCam * cosCP;
-      const left = -cxCam;
-      const worldZ = CAM_HEIGHT + upFromLens;
+      const worldZ = up + fwd * sinVP;
       const wx = this.pose.x + fwd * cosT - left * sinT;
       const wy = this.pose.y + fwd * sinT + left * cosT;
 
@@ -1398,8 +1407,8 @@ export class MonocularIMUVSLAM {
       const ptRad = (cal.pitchDeg * Math.PI) / 180;
       const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
       const cpt = Math.cos(ptRad), spt = Math.sin(ptRad);
-      const cc = Math.cos(CAM_PITCH_DOWN), sc = Math.sin(CAM_PITCH_DOWN);
-      const offZ = cal.offsetMm / 1000;
+      const cc = Math.cos(TOF8X8_PITCH_DOWN), sc = Math.sin(TOF8X8_PITCH_DOWN);
+      const offZ = cal.offsetMm / 1000; // height trim of the 8x8 mount
       for (const zn of tofZones) {
         const tx = Math.tan(((zn.col + 0.5) / 8 - 0.5) * fovRad);
         const ty = Math.tan(((zn.row + 0.5) / 8 - 0.5) * fovRad);
@@ -1416,8 +1425,8 @@ export class MonocularIMUVSLAM {
         const rz = ly * spt + rz1 * cpt;
         const fwd = rz * cc - ry * sc;
         const up = -rz * sc - ry * cc;
-        const ox = LAYOUT.camera[0];
-        const oz = CAM_HEIGHT + offZ;
+        const ox = LAYOUT.tof8x8[0];
+        const oz = TOF8X8_MOUNT_Z + offZ;
         push(ox, 0, oz, ox + fwd, -rx, oz + up, isHit, SRC_TOF8);
       }
     }
@@ -1460,12 +1469,12 @@ export class MonocularIMUVSLAM {
         }
       }
       if (contact) {
-        push(camX, 0, CAM_HEIGHT, contact.fwd + 0.05, contact.left, 0.06, true, SRC_CAM);
+        push(camX, CAM_OFFSET_Y, CAM_HEIGHT, contact.fwd + 0.05, contact.left, 0.06, true, SRC_CAM);
       } else {
         const g = this._projectPixelToGround(u, 78);
         if (g) {
-          const s = 1.0 / Math.max(0.2, Math.hypot(g.fwd, g.left));
-          push(camX, 0, CAM_HEIGHT, g.fwd * s * 0.9, g.left * s * 0.9, 0.0, false, SRC_CAM);
+          const s = 1.0 / Math.max(0.2, Math.hypot(g.fwd - camX, g.left - CAM_OFFSET_Y));
+          push(camX, CAM_OFFSET_Y, CAM_HEIGHT, camX + (g.fwd - camX) * s * 0.9, CAM_OFFSET_Y + (g.left - CAM_OFFSET_Y) * s * 0.9, 0.0, false, SRC_CAM);
         }
       }
     }

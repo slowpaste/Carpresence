@@ -204,6 +204,7 @@ async function run() {
   vslam.sensorConfig.d500Lidar360 = sensorList.includes('d500');
   vslam.sensorConfig.tof400c3x = sensorList.includes('tof4');
   vslam.sensorConfig.frontTof8x8 = sensorList.includes('tof8');
+  if (params.get('voMax')) vslam.mapConfig.voMaxRangeM = parseFloat(params.get('voMax'));
   if (params.get('planeTol')) vslam.mapConfig.matchPlaneTolM = parseFloat(params.get('planeTol'));
   if (params.get('attK')) vslam.mapConfig.attitudeGain = parseFloat(params.get('attK'));
   if (params.get('keep')) vslam.mapConfig.keepPerPlace = parseInt(params.get('keep'), 10);

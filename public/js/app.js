@@ -314,7 +314,7 @@ btnResetCalib.addEventListener('click', (e) => {
   e.preventDefault(); // don't toggle the <details>
   sliderTofYaw.value = '0';
   sliderTofPitch.value = '0';
-  sliderTofOffset.value = '-15';
+  sliderTofOffset.value = '0';
   sliderTofFov.value = '45';
   syncTofCalibrationFromSliders();
 });

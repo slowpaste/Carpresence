@@ -25,10 +25,12 @@ export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
 export const CAM_HEIGHT = LAYOUT.camera[2]; // NX1 sideways at the windshield (vehicle-spec.js)
-export const CAM_PITCH_DOWN = 0.21;
-export const CAM_FOV_H_DEG = 68;
+export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // phone leans back ~8°: horizon 2/3 down the frame
+export const CAM_OFFSET_Y = LAYOUT.camera[1];           // front camera at the left end of the sideways phone
+export const TOF8X8_PITCH_DOWN = LAYOUT.tof8x8PitchDownRad;
+export const CAM_FOV_H_DEG = SPEC.cameraHfovDeg;
 export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
-export const TOF8X8_MOUNT_Z = LAYOUT.tof8x8Z; // 15 mm below the NX1 lens
+export const TOF8X8_MOUNT_Z = LAYOUT.tof8x8Z; // on the hood in front of the NX1
 export const D500_MOUNT_Z = LAYOUT.d500ScanZ; // D500 scan plane, lidar on the cab roof
 
 /**
@@ -271,6 +273,19 @@ class MeshBuilder {
       this.addQuad([0, halfWidth, 0], P(a2, halfWidth), P(a1, halfWidth), P(a1, halfWidth), 1, 1, color);   // +Y face
       this.addQuad([0, -halfWidth, 0], P(a1, -halfWidth), P(a2, -halfWidth), P(a2, -halfWidth), 1, 1, color); // −Y face
     }
+  }
+
+  /** Box centred at c with full size s, pitched by `tilt` about +y (positive: top leans toward −x). */
+  addBoxTiltY(c, s, tilt, color) {
+    const ct = Math.cos(tilt), st = Math.sin(tilt);
+    const P = (dx, dy, dz) => [c[0] + dx * ct - dz * st, c[1] + dy, c[2] + dx * st + dz * ct];
+    const [hx, hy, hz] = [s[0] / 2, s[1] / 2, s[2] / 2];
+    this.addQuad(P(-hx, -hy, hz), P(hx, -hy, hz), P(hx, hy, hz), P(-hx, hy, hz), 1, 1, color);
+    this.addQuad(P(-hx, hy, -hz), P(hx, hy, -hz), P(hx, -hy, -hz), P(-hx, -hy, -hz), 1, 1, color);
+    this.addQuad(P(hx, -hy, -hz), P(hx, hy, -hz), P(hx, hy, hz), P(hx, -hy, hz), 1, 1, color);
+    this.addQuad(P(-hx, hy, -hz), P(-hx, -hy, -hz), P(-hx, -hy, hz), P(-hx, hy, hz), 1, 1, color);
+    this.addQuad(P(-hx, -hy, -hz), P(hx, -hy, -hz), P(hx, -hy, hz), P(-hx, -hy, hz), 1, 1, color);
+    this.addQuad(P(hx, hy, -hz), P(-hx, hy, -hz), P(-hx, hy, hz), P(hx, hy, hz), 1, 1, color);
   }
 
   addBox(x0, x1, y0, y1, z0, z1, color = [1, 1, 1], uvTile = 1) {
@@ -1039,12 +1054,13 @@ export class SyntheticSCX30World {
       if (!col) continue;
       let [cx, cy, cz] = p.c;
       let [sx, sy, sz] = p.s;
-      carBodyB.addBox(cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2, col);
+      if (p.tiltRad) carBodyB.addBoxTiltY([cx, cy, cz], [sx, sy, sz], p.tiltRad, col);
+      else carBodyB.addBox(cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2, col);
     }
     // Phone camera lens (top of the phone's back, facing forward) and D500 rotating head
-    const ph = COMPONENTS.find((p) => p.name === 'Bluefox NX1');
-    const px = ph.c[0] + ph.s[0] / 2;
-    carBodyB.addBox(px, px + 0.003, -0.008, 0.008, CAM_HEIGHT - 0.008, CAM_HEIGHT + 0.008, [0.22, 0.74, 0.98]);
+    const [lx, ly, lz] = LAYOUT.camera;
+    carBodyB.addBoxTiltY([lx + 0.0015, ly, lz], [0.003, 0.006, 0.006], LAYOUT.phoneTiltRad, [0.22, 0.74, 0.98]); // front camera lens
+    carBodyB.addBoxTiltY([lx + 0.0008, 0, lz], [0.0016, 0.070, 0.038], LAYOUT.phoneTiltRad, [0.05, 0.07, 0.10]); // screen
     const dl = COMPONENTS.find((p) => p.name === 'LDROBOT D500');
     carBodyB.addBox(dl.c[0] - 0.019, dl.c[0] + 0.019, -0.019, 0.019, D500_MOUNT_Z - 0.006, D500_MOUNT_Z + 0.006, [0.16, 0.65, 0.92]);
     this.batchCarBody = this._uploadMeshBatch(gl, carBodyB, {
@@ -1659,7 +1675,7 @@ export class SyntheticSCX30World {
     // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
     // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
     const Rb = this._bodyFrame();
-    const [camX, camY, camZ] = this._toWorldPt(Rb, LAYOUT.camera[0], 0, CAM_HEIGHT);
+    const [camX, camY, camZ] = this._toWorldPt(Rb, LAYOUT.camera[0], CAM_OFFSET_Y, CAM_HEIGHT);
     const [fwdX, fwdY, fwdZ] = this._toWorldDir(Rb, Math.cos(CAM_PITCH_DOWN), 0, -Math.sin(CAM_PITCH_DOWN));
     const [upX, upY, upZ] = this._toWorldDir(Rb, Math.sin(CAM_PITCH_DOWN), 0, Math.cos(CAM_PITCH_DOWN));
 
@@ -1781,8 +1797,8 @@ export class SyntheticSCX30World {
   sampleToFGrid8x8() {
     const v = this.vehicle;
     const Rb = this._bodyFrame();
-    const [tofX, tofY, tofZ] = this._toWorldPt(Rb, LAYOUT.camera[0], 0, TOF8X8_MOUNT_Z); // 15 mm below the lens
-    const pitchDown = CAM_PITCH_DOWN; // mount angle; body pitch and roll come from Rb
+    const [tofX, tofY, tofZ] = this._toWorldPt(Rb, LAYOUT.tof8x8[0], 0, TOF8X8_MOUNT_Z); // on the hood
+    const pitchDown = TOF8X8_PITCH_DOWN; // mount angle; body pitch and roll come from Rb
 
     const cosT = Math.cos(v.theta);
     const sinT = Math.sin(v.theta);
