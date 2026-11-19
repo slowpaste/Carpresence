@@ -1,0 +1,40 @@
+# Carpresence relay on the Synology (Container Manager project at /volume1/docker/carpresence).
+# Serves glub.plub.club: the tape-room-tunnel cloudflared (host networking) already sends that
+# hostname to http://127.0.0.1:8137, so the relay takes over that port and the tunnel is unchanged.
+#
+# Add or change a login:
+#   sudo docker exec -it carpresence-relay python /app/relay.py user add driver
+
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: relay/Dockerfile
+    # Bump the tag when the code changes, or compose reuses the old image
+    image: carpresence-relay:1
+    container_name: carpresence-relay
+    restart: unless-stopped
+    environment:
+      RELAY_PORT: "8137"
+      PYTHONDONTWRITEBYTECODE: "1"
+    ports:
+      # Loopback only: cloudflared reaches it on host networking, and nobody on the LAN can
+      # forge the CF-Connecting-IP header the login rate limit trusts
+      - "127.0.0.1:8137:8137"
+    volumes:
+      - carpresence-data:/data      # users.json + session signing key
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  carpresence-data:
