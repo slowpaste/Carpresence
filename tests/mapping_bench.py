@@ -70,11 +70,15 @@ def main():
     ap.add_argument("--window", default="1500,960", help="headless window size W,H")
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--assert", dest="do_assert", action="store_true")
+    ap.add_argument("--adb", nargs="?", const="adb", default="",
+                    help="run the page in Chrome on a USB-connected Android phone (optional adb path)")
     args = ap.parse_args()
 
     ts.PORT = args.port
     firefox = shutil.which("firefox")
-    if not firefox:
+    if args.adb:
+        firefox = "adb"
+    elif not firefox:
         print("[SKIP] firefox not found; mapping benchmark needs a headless browser")
         return 0
 
@@ -96,6 +100,13 @@ def main():
             nonlocal browser
             fut = asyncio.ensure_future(wait_for_result(args.timeout))
             await asyncio.sleep(0.3)
+            if args.adb:
+                # Phone reaches the laptop's server through a reverse port forward
+                subprocess.run([args.adb, "reverse", f"tcp:{args.port}", f"tcp:{args.port}"], check=True)
+                subprocess.run([args.adb, "shell", "am", "start", "-a", "android.intent.action.VIEW",
+                                "-n", "com.android.chrome/com.google.android.apps.chrome.Main",
+                                "-d", url.replace(ts.HOST, "localhost")], check=True, stdout=subprocess.DEVNULL)
+                return await fut
             browser = subprocess.Popen(
                 [firefox, "--headless", "--no-remote", "--profile", profile, "--window-size", args.window, url],
                 stdout=subprocess.DEVNULL,

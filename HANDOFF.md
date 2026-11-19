@@ -87,6 +87,29 @@
 
 **Known limitation:** scan matching and loop closure only run with the D500 (`_hasSurroundScanner()`). With ToF-only loadouts the map is dead-reckoned and will drift (bench ~43 cm); the 4× single-point ToF + 8×8 do not constrain pose well enough to match safely.
 
+**Phone app (`android/`, Kotlin, `android/build.sh --install`):** a foreground service on the NX1 owns the truck link:
+- **Server:** NanoHTTPD HTTP/WebSocket on :8080 that serves `public/` from the APK assets (`sourceSets.main.assets.srcDirs("../../public")`).
+- **BLE:** client to the ESP32 (`BleLink.kt`).
+- **Camera:** CameraX front camera → binary JPEG WebSocket frames.
+- **IMU:** rotated into the vehicle frame (`ImuSource.kt`: phone sideways, screen forward, leaning back `tilt`, lens at the truck's left by default; *Calibrate level* measures the tilt from gravity).
+- **Brain:** `public/brain.html` in an off-screen WebView (`BrainHost.kt`).
+
+Wire protocol additions (`brain-link.js`):
+- `role=brain` WebSocket clients.
+- `brain_state` (10 Hz JSON) and a binary `MAP1` map (1 Hz): the explored window of the 2D log-odds and max-height grids, the occupied voxels, the trail, keyframes and loops.
+- `brain_cmd` (goto / explore / clearGoal / reset / stitch / config).
+- `phone_status` (1 Hz).
+
+In live mode the cockpit turns its `vslam` into a display replica (`makeReplica`) whenever a brain is publishing. Map clicks and buttons then go to the brain, and while the brain drives, the cockpit stops sending control frames. The brain cancels autonomy on any manual packet, on E-STOP, or when no operator is connected. Speed prior: the ESC pulse from ESP32 telemetry (else the commanded throttle) × no-load speed, replacing live mode's old self-feedback. `server.py` relays `role=brain` as well, so the brain can run on a laptop or server.
+
+Measured on the NX1 (Helio G85, Android 15, WebView 137):
+- Brain at 30 Hz, 3.5–5.5 ms per SLAM tick with the camera.
+- Map message 20 kB, encoded in 3–15 ms.
+- Camera 10–13 fps at ~8 kB/frame.
+- The phone's Chrome runs the mapping bench at 4.7 ms per frame and the nav bench at 11/11 (`mapping_bench.py --adb`).
+
+Not yet verified on the truck: the camera/IMU axis conventions with the phone actually mounted, BLE with the real ESP32, and Wi-Fi latency. **Live mode still has no range data** (D500/ToF are not streamed), so on-phone autonomy is camera + IMU dead reckoning with an empty obstacle map: test it only in an open area, in crawl mode.
+
 ---
 
 ## 4. Suggested Next Steps (Hardware Bring-Up & Software)

@@ -17,6 +17,7 @@ import {
 import { SyntheticSCX30World } from './sim-world.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
+import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap } from './brain-link.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -158,6 +159,8 @@ const state = {
   liveTelemetry: null,
   liveImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 } },
   liveImgFallback: null,
+  brainLastMs: -1e9,     // last brain_state from a SLAM brain on the link (e.g. the phone app)
+  phoneStatus: null,
   // Input profile drives map defaults: 'desk' (mouse / keyboard) or 'gamepad'.
   // Each profile remembers its own compass choice (defaults: desk = map-locked, gamepad = car-locked).
   inputProfile: null,
@@ -165,6 +168,14 @@ const state = {
 };
 
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, applyInputProfile: (...a) => applyInputProfile(...a) };
+
+/** Live mode with a brain (SLAM + navigation) running elsewhere, e.g. on the phone: show its state. */
+function remoteBrain() {
+  return state.mode === 'live' && performance.now() - state.brainLastMs < 2500;
+}
+function sendBrain(cmd) {
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ type: 'brain_cmd', ...cmd }));
+}
 
 // --- Small UI helpers ---
 function setSeg(activeBtn, ...others) {
@@ -186,6 +197,7 @@ function setMode(mode) {
   } else {
     setSeg(btnModeSim, btnModeLive);
     disconnectLiveRelay();
+    dropReplica(vslam);
     resetSimulation();
   }
 }
@@ -211,11 +223,15 @@ function setCrawlMode(on) {
   state.crawlMode = on;
   if (on) setSeg(btnSpeedCrawl, btnSpeedFull);
   else setSeg(btnSpeedFull, btnSpeedCrawl);
+  if (remoteBrain()) sendBrain({ cmd: 'config', crawl: on });
 }
 
 function toggleEstop(forceState = null) {
   state.estop = forceState !== null ? forceState : !state.estop;
-  if (state.estop) vslam.clearGoal();
+  if (state.estop) {
+    vslam.clearGoal();
+    if (remoteBrain()) sendBrain({ cmd: 'clearGoal' });
+  }
   btnEstop.textContent = state.estop ? 'Release E-STOP' : 'E-STOP';
   btnEstop.classList.toggle('btn-amber', state.estop);
   btnEstop.classList.toggle('btn-danger', !state.estop);
@@ -352,6 +368,11 @@ btnTrimRight.addEventListener('click', () => adjustTrim(5));
 
 // Action bar
 btnAutoExplore.addEventListener('click', () => {
+  if (remoteBrain()) {
+    if (state.estop && !vslam.autoExplore) toggleEstop(false);
+    sendBrain({ cmd: 'explore' });
+    return;
+  }
   if (vslam.autoExplore) {
     vslam.clearGoal();
     return;
@@ -359,8 +380,12 @@ btnAutoExplore.addEventListener('click', () => {
   if (state.estop) toggleEstop(false);
   vslam.startAutoExplore();
 });
-btnClearGoal.addEventListener('click', () => vslam.clearGoal());
+btnClearGoal.addEventListener('click', () => (remoteBrain() ? sendBrain({ cmd: 'clearGoal' }) : vslam.clearGoal()));
 btnStitchMap.addEventListener('click', () => {
+  if (remoteBrain()) {
+    sendBrain({ cmd: 'stitch' });
+    return;
+  }
   btnStitchMap.disabled = true;
   btnStitchMap.textContent = 'Optimizing…';
   // Let the label paint before the (≈0.5 s) optimisation runs
@@ -373,6 +398,10 @@ btnStitchMap.addEventListener('click', () => {
   }, 30);
 });
 btnResetVslam.addEventListener('click', () => {
+  if (remoteBrain()) {
+    sendBrain({ cmd: 'reset' });
+    return;
+  }
   const pose = state.mode === 'sim'
     ? { x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta }
     : { x: 0, y: 0, theta: 0 };
@@ -503,8 +532,12 @@ mapCanvas.addEventListener('pointerup', (e) => {
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
   const worldPt = vslam.canvasToWorld(cx, cy, mapCanvas.width, mapCanvas.height);
-  vslam.autoExplore = false;
   if (state.estop) toggleEstop(false);
+  if (remoteBrain()) {
+    sendBrain({ cmd: 'goto', x: worldPt.x, y: worldPt.y });
+    return;
+  }
+  vslam.autoExplore = false;
   vslam.planPathTo(worldPt.x, worldPt.y);
 });
 
@@ -549,6 +582,7 @@ function connectLiveRelay() {
   if (state.ws) return;
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
   const ws = new WebSocket(`${proto}//${window.location.host}/ws?role=operator`);
+  ws.binaryType = 'arraybuffer';
   state.ws = ws;
 
   ws.onopen = () => {
@@ -556,8 +590,34 @@ function connectLiveRelay() {
   };
 
   ws.onmessage = async (event) => {
+    if (event.data instanceof ArrayBuffer) {
+      // Binary: the brain's map, or one JPEG camera frame from the phone app
+      if (isBrainMap(event.data)) {
+        makeReplica(vslam);
+        applyBrainMap(vslam, event.data);
+      } else if (!state.decodingFrame) {
+        state.decodingFrame = true;
+        createImageBitmap(new Blob([event.data], { type: 'image/jpeg' }))
+          .then((bmp) => { state.liveImgFallback?.close?.(); state.liveImgFallback = bmp; })
+          .catch(() => {})
+          .finally(() => { state.decodingFrame = false; });
+      }
+      return;
+    }
     try {
       const msg = JSON.parse(event.data);
+      if (msg.type === 'brain_state' && msg.data) {
+        makeReplica(vslam);
+        applyBrainState(vslam, msg.data);
+        state.brainLastMs = performance.now();
+        return;
+      }
+      if (msg.type === 'phone_status') { state.phoneStatus = msg.data; return; }
+      if (msg.type === 'brain_event' && msg.event === 'stitched') {
+        mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
+        mapStats.dataset.flashUntil = String(performance.now() + 4000);
+        return;
+      }
       if (msg.type === 'rtc_offer') {
         await handleRtcOffer(msg.sdp);
       } else if (msg.type === 'rtc_ice' && state.rtcPeer && msg.candidate) {
@@ -786,7 +846,10 @@ function updateSidebar(vslamMetrics, imuSample) {
   } else if (vslamMetrics.loopClosureActive && vslamMetrics.lastLoopClosure) {
     mapStats.textContent = `loop closed · corrected ${vslamMetrics.lastLoopClosure.corrCm.toFixed(1)} cm`;
   } else {
-    mapStats.textContent = `${vslam.heightRange ? `height ${Math.round(vslam.heightRange.lo * 100)}–${Math.round(vslam.heightRange.hi * 100)} cm` : ''}`;
+    const perf = remoteBrain() ? vslam.remoteStats?.perf : null;
+    mapStats.textContent = perf?.slamMeanMs !== undefined
+      ? `SLAM on truck ${perf.slamMeanMs} ms · ${perf.tickHz} Hz · camera ${perf.frameHz} fps · map ${perf.mapKB} kB`
+      : `${vslam.heightRange ? `height ${Math.round(vslam.heightRange.lo * 100)}–${Math.round(vslam.heightRange.hi * 100)} cm` : ''}`;
   }
 }
 
@@ -837,14 +900,22 @@ function frameLoop(nowMs) {
   }
 
   // Human input cancels autonomy immediately
-  if (input.manualOverride && vslam.autonomyActive) vslam.clearGoal();
+  if (input.manualOverride && vslam.autonomyActive) {
+    if (remoteBrain()) sendBrain({ cmd: 'clearGoal' });
+    else vslam.clearGoal();
+  }
+  const brainDriving = remoteBrain() && vslam.autonomyActive && !input.manualOverride && !state.estop;
 
   let cmdSteering = input.steering;
   let cmdThrottle = input.throttle;
   let driveLabel = input.manualOverride ? `Manual · ${input.source}` : 'Idle';
 
   // 2. Autonomy
-  if (!input.manualOverride && !state.estop && vslam.autonomyActive) {
+  if (brainDriving) {
+    // The brain on the truck sends the control frames itself
+    const label = MANEUVER_LABELS[vslam.maneuverState];
+    driveLabel = `${label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal')} · on truck`;
+  } else if (!input.manualOverride && !state.estop && vslam.autonomyActive) {
     vslam.driveConfig.crawl = state.crawlMode;
     const autoCmd = vslam.computeAutonomyCommand(dt);
     if (autoCmd.active) {
@@ -877,7 +948,7 @@ function frameLoop(nowMs) {
     packetHex = formatPacketHex(pkt);
     if (state.mode === 'sim') {
       espEmulator.receivePacket(pkt, nowMs);
-    } else if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    } else if (state.ws && state.ws.readyState === WebSocket.OPEN && !brainDriving) {
       state.ws.send(JSON.stringify({ type: 'control', packet: Array.from(pkt) }));
     }
   }
@@ -931,7 +1002,21 @@ function frameLoop(nowMs) {
     if (liveVideo.readyState >= 2 && liveVideo.videoWidth > 0) frameSource = liveVideo;
     else if (state.liveImgFallback) frameSource = state.liveImgFallback;
 
-    if (frameSource) {
+    if (remoteBrain()) {
+      if (frameSource) cameraCtx.drawImage(frameSource, 0, 0, W, H);
+      if (frameSource && state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
+      const rs = vslam.remoteStats || {};
+      vslamMetrics = {
+        pose: vslam.pose,
+        trackedCount: vslam.features.length,
+        inlierFlowCount: 0,
+        keyframeCount: rs.keyframeCount || 0,
+        loopClosureCount: rs.loopClosureCount || 0,
+        posRmseM: 0,
+        headingErrDeg: 0,
+        compassHeadingDeg: null,
+      };
+    } else if (frameSource) {
       cameraCtx.drawImage(frameSource, 0, 0, W, H);
       vslamMetrics = vslam.processFrame(
         frameSource,
@@ -1059,4 +1144,8 @@ syncCompass();
   if (q.get('orient') === 'car') { vslam.setMapOrientation('car'); syncCompass(); syncMapCamButtons(); }
 }
 syncTofCalibrationFromSliders();
+// Served by the truck's phone app (its /api/status reports the BLE link): start in live mode
+fetch('/api/status').then((r) => r.json()).then((s) => {
+  if (s && s.ble && state.mode !== 'live' && new URLSearchParams(location.search).get('mode') !== 'sim') setMode('live');
+}).catch(() => {});
 requestAnimationFrame(frameLoop);

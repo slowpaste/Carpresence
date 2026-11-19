@@ -1,0 +1,222 @@
+/**
+ * Brain ↔ cockpit link. The SLAM + navigation "brain" (brain.html) can run on the phone itself
+ * (inside the Android app) or on any machine serving the cockpit; operators then show a replica
+ * of its state instead of running their own SLAM.
+ *
+ *   brain → operators   {type:'brain_state', data}    ~10 Hz: pose, attitude, plan, autonomy state
+ *                       binary 'MAP1' message           ~1 Hz: 2D grids, voxels, trail, keyframes, loops
+ *   operators → brain   {type:'brain_cmd', cmd, ...}    goto / explore / clearGoal / reset / stitch / config
+ *
+ * Both sides import this file, so the packing and unpacking stay in step.
+ */
+
+import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
+import { SPEC, DERIVED } from './vehicle-spec.js';
+
+export const MAP_MAGIC = 0x3150414d; // 'MAP1' little-endian
+
+const r3 = (v) => Math.round(v * 1000) / 1000;
+
+/** Small, frequent state (JSON). */
+export function brainStateSnapshot(vslam, extra = {}) {
+  return {
+    pose: { x: r3(vslam.pose.x), y: r3(vslam.pose.y), z: r3(vslam.pose.z || 0), theta: r3(vslam.pose.theta), v: r3(vslam.pose.v || 0) },
+    attitude: { pitch: r3(vslam.attitude.pitch), roll: r3(vslam.attitude.roll) },
+    goal: vslam.goal ? { x: r3(vslam.goal.x), y: r3(vslam.goal.y) } : null,
+    goalReached: Boolean(vslam.goalReached),
+    autonomyActive: Boolean(vslam.autonomyActive),
+    autoExplore: Boolean(vslam.autoExplore),
+    maneuverState: vslam.maneuverState,
+    collisionDetected: Boolean(vslam.collisionDetected),
+    collisionCount: vslam.collisionCount || 0,
+    lastCollisionPoint: vslam.lastCollisionPoint ? { x: r3(vslam.lastCollisionPoint.x), y: r3(vslam.lastCollisionPoint.y) } : null,
+    plannedPath: (vslam.plannedPath || []).map((p) => ({ x: r3(p.x), y: r3(p.y), ...(p.dir !== undefined ? { dir: p.dir } : {}) })),
+    lastCmdSteering: r3(vslam.lastCmdSteering || 0),
+    lastCmdThrottle: r3(vslam.lastCmdThrottle || 0),
+    scanMatch: { attempted: Boolean(vslam.scanMatch?.attempted), inlierFrac: r3(vslam.scanMatch?.inlierFrac || 0) },
+    odomScale: r3(vslam.odomScale || 1),
+    keyframeCount: vslam.keyframes.length,
+    loopClosureCount: vslam.loopClosures.length,
+    voxel3DCount: vslam.voxel3DCount || 0,
+    heightRange: { lo: r3(vslam.heightRange.lo), hi: r3(vslam.heightRange.hi) },
+    lastScanWorld: Array.from(vslam.lastScanWorld || [], r3),
+    features: (vslam.features || []).slice(0, 80).map((f) => [Math.round(f.x), Math.round(f.y)]),
+    ...extra,
+  };
+}
+
+/** Big, slow state (binary): the explored window of the 2D layers plus the 3D voxels. */
+export function encodeBrainMap(vslam) {
+  const b = vslam.exploredBounds;
+  const toG = (w, o) => Math.floor((w - o + MAP_HALF_M) / GRID_RES_M);
+  const gx0 = Math.max(0, toG(b.minX - 1, vslam.gridOriginX));
+  const gy0 = Math.max(0, toG(b.minY - 1, vslam.gridOriginY));
+  const gx1 = Math.min(GRID_DIM - 1, toG(b.maxX + 1, vslam.gridOriginX));
+  const gy1 = Math.min(GRID_DIM - 1, toG(b.maxY + 1, vslam.gridOriginY));
+  const w = Math.max(0, gx1 - gx0 + 1);
+  const h = Math.max(0, gy1 - gy0 + 1);
+
+  const vox = [];
+  vslam.voxelMap.forEachOccupied(b.minX - 0.5, b.minY - 0.5, b.maxX + 0.5, b.maxY + 0.5, (x, y, z, l, ground) => {
+    vox.push(x, y, z, l, ground ? 1 : 0);
+  });
+  const nVox = vox.length / 5;
+  const trail = vslam._recentTrail();
+  const kfs = vslam.keyframes.filter((k) => !k.pruned);
+  const loops = vslam.loopClosures.filter((lc) => lc.a && lc.b);
+
+  const bytes = 64 + w * h * 3 + nVox * 8 + trail.length * 12 + kfs.length * 8 + loops.length * 24;
+  const buf = new ArrayBuffer(bytes + 8);
+  const dv = new DataView(buf);
+  let o = 0;
+  const u32 = (v) => { dv.setUint32(o, v, true); o += 4; };
+  const f32 = (v) => { dv.setFloat32(o, v, true); o += 4; };
+  u32(MAP_MAGIC);
+  u32(vslam.voxelMap.version >>> 0);
+  f32(vslam.gridOriginX); f32(vslam.gridOriginY);
+  u32(gx0); u32(gy0); u32(w); u32(h);
+  f32(b.minX); f32(b.maxX); f32(b.minY); f32(b.maxY);
+  u32(nVox); u32(trail.length); u32(kfs.length); u32(loops.length);
+  for (let gy = gy0; gy < gy0 + h; gy++) {
+    for (let gx = gx0; gx < gx0 + w; gx++) {
+      dv.setInt8(o++, Math.max(-127, Math.min(127, Math.round(vslam.logOdds[gy * GRID_DIM + gx] * 20))));
+    }
+  }
+  for (let gy = gy0; gy < gy0 + h; gy++) {
+    for (let gx = gx0; gx < gx0 + w; gx++) {
+      dv.setInt16(o, Math.max(-32767, Math.min(32767, Math.round((vslam.maxHeightGrid[gy * GRID_DIM + gx] || 0) * 1000))), true);
+      o += 2;
+    }
+  }
+  for (let i = 0; i < vox.length; i += 5) {
+    dv.setInt16(o, Math.round(vox[i] * 1000), true);
+    dv.setInt16(o + 2, Math.round(vox[i + 1] * 1000), true);
+    dv.setInt16(o + 4, Math.round(vox[i + 2] * 1000), true);
+    dv.setUint8(o + 6, Math.max(0, Math.min(255, Math.round(vox[i + 3] * 20))));
+    dv.setUint8(o + 7, vox[i + 4]);
+    o += 8;
+  }
+  for (const p of trail) { f32(p.x); f32(p.y); f32(p.z || 0); }
+  for (const k of kfs) { f32(k.pose.x); f32(k.pose.y); }
+  for (const lc of loops) {
+    f32(lc.a.pose.x); f32(lc.a.pose.y); f32(lc.a.z || 0);
+    f32(lc.b.pose.x); f32(lc.b.pose.y); f32(lc.b.z || 0);
+  }
+  return buf.slice(0, o);
+}
+
+export function isBrainMap(buf) {
+  return buf.byteLength >= 4 && new DataView(buf).getUint32(0, true) === MAP_MAGIC;
+}
+
+/** Stand-in for VoxelMap on the cockpit: just the occupied voxels the renderers iterate. */
+class VoxelReplica {
+  constructor() { this.version = 0; this.vox = new Int16Array(0); this.q = new Uint8Array(0); this.g = new Uint8Array(0); this.n = 0; }
+  forEachOccupied(minX, minY, maxX, maxY, cb, stride = 1) {
+    const { vox, q, g } = this;
+    for (let i = 0; i < this.n; i += stride) {
+      const x = vox[i * 3] / 1000;
+      const y = vox[i * 3 + 1] / 1000;
+      if (x < minX || x > maxX || y < minY || y > maxY) continue;
+      cb(x, y, vox[i * 3 + 2] / 1000, q[i] / 20, g[i] === 1);
+    }
+  }
+}
+
+/** Turns a cockpit MonocularIMUVSLAM instance into a display replica of a remote brain. */
+export function makeReplica(vslam) {
+  if (vslam.remote) return;
+  vslam.remote = true;
+  vslam._localVoxelMap = vslam.voxelMap;
+  vslam.voxelMap = new VoxelReplica();
+  vslam.logOdds = new Float32Array(GRID_DIM * GRID_DIM);
+  vslam.maxHeightGrid = new Float32Array(GRID_DIM * GRID_DIM);
+  vslam.keyframes = [];
+  vslam.loopClosures = [];
+  vslam.vioTrail = [];
+  vslam.features = [];
+  vslam._mapImageKey = null;
+}
+
+export function applyBrainState(vslam, s) {
+  Object.assign(vslam.pose, s.pose);
+  vslam.attitude.pitch = s.attitude.pitch;
+  vslam.attitude.roll = s.attitude.roll;
+  vslam.goal = s.goal;
+  vslam.goalReached = s.goalReached;
+  vslam.autonomyActive = s.autonomyActive;
+  vslam.autoExplore = s.autoExplore;
+  vslam.maneuverState = s.maneuverState;
+  vslam.collisionDetected = s.collisionDetected;
+  vslam.collisionCount = s.collisionCount;
+  vslam.lastCollisionPoint = s.lastCollisionPoint;
+  vslam.plannedPath = s.plannedPath;
+  vslam.lastCmdSteering = s.lastCmdSteering;
+  vslam.lastCmdThrottle = s.lastCmdThrottle;
+  vslam.scanMatch = { ...vslam.scanMatch, ...s.scanMatch };
+  vslam.odomScale = s.odomScale;
+  vslam.voxel3DCount = s.voxel3DCount;
+  vslam.lastScanWorld = s.lastScanWorld;
+  vslam.features = s.features.map(([x, y]) => ({ x, y }));
+  vslam.remoteStats = { keyframeCount: s.keyframeCount, loopClosureCount: s.loopClosureCount, perf: s.perf, imuHz: s.imuHz };
+}
+
+export function applyBrainMap(vslam, buf) {
+  const dv = new DataView(buf);
+  let o = 4;
+  const u32 = () => { const v = dv.getUint32(o, true); o += 4; return v; };
+  const f32 = () => { const v = dv.getFloat32(o, true); o += 4; return v; };
+  const version = u32();
+  vslam.gridOriginX = f32(); vslam.gridOriginY = f32();
+  const gx0 = u32(), gy0 = u32(), w = u32(), h = u32();
+  vslam.exploredBounds = { minX: f32(), maxX: f32(), minY: f32(), maxY: f32() };
+  const nVox = u32(), nTrail = u32(), nKf = u32(), nLoop = u32();
+  vslam.logOdds.fill(0);
+  vslam.maxHeightGrid.fill(0);
+  for (let gy = gy0; gy < gy0 + h; gy++) {
+    for (let gx = gx0; gx < gx0 + w; gx++) vslam.logOdds[gy * GRID_DIM + gx] = dv.getInt8(o++) / 20;
+  }
+  for (let gy = gy0; gy < gy0 + h; gy++) {
+    for (let gx = gx0; gx < gx0 + w; gx++) { vslam.maxHeightGrid[gy * GRID_DIM + gx] = dv.getInt16(o, true) / 1000; o += 2; }
+  }
+  const vm = vslam.voxelMap;
+  vm.vox = new Int16Array(nVox * 3); vm.q = new Uint8Array(nVox); vm.g = new Uint8Array(nVox); vm.n = nVox;
+  for (let i = 0; i < nVox; i++) {
+    vm.vox[i * 3] = dv.getInt16(o, true);
+    vm.vox[i * 3 + 1] = dv.getInt16(o + 2, true);
+    vm.vox[i * 3 + 2] = dv.getInt16(o + 4, true);
+    vm.q[i] = dv.getUint8(o + 6);
+    vm.g[i] = dv.getUint8(o + 7);
+    o += 8;
+  }
+  vm.version = version;
+  vslam.vioTrail = Array.from({ length: nTrail }, () => ({ x: f32(), y: f32(), z: f32() }));
+  vslam.keyframes = Array.from({ length: nKf }, () => ({ pose: { x: f32(), y: f32() } }));
+  vslam.loopClosures = Array.from({ length: nLoop }, () => {
+    const a = { pose: { x: f32(), y: f32() } }; a.z = f32();
+    const b = { pose: { x: f32(), y: f32() } }; b.z = f32();
+    return { a, b };
+  });
+  vslam._mapImageKey = null; // grids changed in place
+}
+
+/**
+ * Speed prior from the ESC pulse (telemetry when fresh, else the commanded throttle), through the
+ * same calibration the sim uses: speed ∝ duty, no-load speed at full pulse. Crawl mode limits the
+ * pulse in the firmware, so the telemetry pulse already includes it.
+ */
+export function speedFromEscUs(escUs) {
+  const duty = Math.max(-1, Math.min(1, (escUs - 1500) / 500));
+  return Math.abs(duty) < 0.03 ? 0 : duty * DERIVED.noLoadSpeedMs;
+}
+
+export const WHEELBASE_M = SPEC.wheelbaseM;
+
+/** Undo makeReplica (leaving live mode): the caller resets the SLAM afterwards. */
+export function dropReplica(vslam) {
+  if (!vslam.remote) return;
+  vslam.remote = false;
+  vslam.voxelMap = vslam._localVoxelMap;
+  vslam._aliasMapLayers();
+  vslam._mapImageKey = null;
+}

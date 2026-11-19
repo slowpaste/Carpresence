@@ -29,6 +29,33 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
    └── D2 -> Axial SX112 Steering Servo PWM (50 Hz, 1150..1850 µs endpoint clamp)
 ```
 
+### Phone app (recommended): `android/`
+
+The **Carpresence** Android app makes the NX1 the whole truck computer. No laptop or browser is needed on the truck.
+
+```
+[Operator browser]  http://<phone-ip>:8080/   (same cockpit; switches to Live hardware on its own)
+        ▲  WebSocket: control / brain_cmd ↑   video (JPEG) · IMU · telemetry · SLAM state + map ↓
+        ▼
+[NX1: Carpresence app, foreground service]
+   ├── HTTP + WebSocket server on :8080 (serves public/, relays like server.py)
+   ├── BLE GATT client → XIAO ESP32-C6 (auto scan/reconnect, WriteNR control, telemetry notify)
+   ├── Front camera (CameraX) → 640×480 JPEG, ~12 fps
+   ├── IMU (accel + gyro + rotation vector) → vehicle frame, 50 Hz, mount tilt calibrated from gravity
+   └── Brain: public/brain.html in an off-screen WebView = the same vslam.js + navigation.js
+       (30 Hz, ~4–6 ms per tick on the Helio G85); drives autonomously only while an operator is connected
+```
+
+- **Build and install** (the phone is on USB with debugging allowed): `android/build.sh --install`. The JDK 21, Android SDK and Gradle live in `~/.local/share`.
+- **Use:** open the address shown on the phone's screen, `http://<phone-ip>:8080/`, from any browser on the same network. Over USB instead: `adb forward tcp:18888 tcp:8080`, then `http://localhost:18888/`.
+- **On the phone's screen:**
+  - **Front camera: truck's left/right** sets which end of the sideways phone the lens is on. It controls the image rotation, the IMU axes and the screen orientation.
+  - **Calibrate level:** with the truck still on flat floor, it measures the phone's lean-back angle (8° by spec) and saves it.
+  - **SLAM: on phone / elsewhere** turns the on-phone brain off. To run the brain somewhere else, open `http://<phone-ip>:8080/brain.html` on a laptop or server. The `server.py` + `phone.html` setup also accepts a brain at `/brain.html`.
+- **Phone benchmarks** (Chrome on the NX1, `python3 tests/mapping_bench.py --adb <path-to-adb>`):
+  - Mapping: 4.7 ms mean / 82 ms max SLAM per frame; the phone simulates the 130 s run in 104 s.
+  - Navigation bench: 11/11 tasks, 0 collisions, 2.2 cm mean final error, worst plan 64 ms.
+
 ---
 
 ## Hardware Wiring (SCX30 + GP-M32 + XIAO ESP32-C6 + 3× TOF400C VL53L1X)

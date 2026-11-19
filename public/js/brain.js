@@ -1,0 +1,238 @@
+/**
+ * Truck brain: SLAM + navigation on live data, headless.
+ *
+ * Runs inside the Android app (a WebView owned by the truck service), or in any browser that
+ * opens /brain.html on the phone's server. It connects as /ws?role=brain and receives the
+ * phone's camera (binary JPEG), IMU (vehicle frame), ESP32 telemetry and the operators'
+ * messages; it sends `control` frames while driving autonomously and publishes its state and
+ * map to the operators (see brain-link.js).
+ */
+
+import { encodeControlPacket, decodeControlPacket } from './protocol.js';
+import { MonocularIMUVSLAM } from './vslam.js';
+import { brainStateSnapshot, encodeBrainMap, speedFromEscUs } from './brain-link.js';
+
+const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
+const STATE_MS = 100;         // brain_state to operators
+const MAP_MS = 1000;          // binary map to operators
+const TELEMETRY_FRESH_MS = 300;
+const OPERATOR_PACKET_FRESH_MS = 300;
+
+const $ = (id) => document.getElementById(id);
+const log = (msg) => {
+  const el = $('log');
+  if (!el) return;
+  const line = document.createElement('div');
+  line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  el.prepend(line);
+  while (el.children.length > 30) el.lastChild.remove();
+};
+
+const vslam = new MonocularIMUVSLAM();
+vslam.reset({ x: 0, y: 0, theta: 0 });
+// Live data available today: phone camera + IMU. Range sensors join when their data path exists.
+Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
+
+const st = {
+  ws: null,
+  frame: null,            // latest decoded camera frame (ImageBitmap)
+  frameSeq: 0,
+  usedFrameSeq: -1,
+  imuAcc: null,           // running sums since the last tick
+  lastImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 }, compassHeadingRad: null, compassAccuracyDeg: 15 },
+  telemetry: null, telemetryMs: 0,
+  opPacket: null, opPacketMs: 0,
+  operators: 0,
+  crawl: true, trimUs: 0,
+  seq: 0,
+  lastTick: performance.now(),
+  lastStateMs: 0, lastMapMs: 0,
+  perf: { n: 0, sum: 0, max: 0, ticks: 0, frames: 0, imu: 0, out: {} },
+  decoding: false,
+};
+
+function send(obj) {
+  if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(typeof obj === 'string' || obj instanceof ArrayBuffer ? obj : JSON.stringify(obj));
+}
+
+function connect() {
+  const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = new WebSocket(`${proto}//${location.host}/ws?role=brain`);
+  ws.binaryType = 'blob';
+  st.ws = ws;
+  ws.onopen = () => { log('connected to the truck link'); $('link').textContent = 'link: connected'; };
+  ws.onclose = () => {
+    $('link').textContent = 'link: reconnecting…';
+    st.ws = null;
+    setTimeout(connect, 1000);
+  };
+  ws.onmessage = (ev) => {
+    if (ev.data instanceof Blob) { onJpeg(ev.data); return; }
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch { return; }
+    switch (msg.type) {
+      case 'imu': onImu(msg.data); break;
+      case 'ble_telemetry': st.telemetry = msg.data; st.telemetryMs = performance.now(); break;
+      case 'phone_status': st.operators = msg.data?.clients?.operators ?? 0; break;
+      case 'control': onOperatorPacket(msg.packet); break;
+      case 'brain_cmd': onCommand(msg); break;
+      case 'video_frame': // phone.html bridge (via server.py) sends JPEG data URLs
+        if (msg.dataUrl) fetch(msg.dataUrl).then((r) => r.blob()).then(onJpeg).catch(() => {});
+        break;
+      default: break;
+    }
+  };
+}
+
+function onJpeg(blob) {
+  if (st.decoding) return; // still decoding the previous one: skip (latest wins)
+  st.decoding = true;
+  createImageBitmap(blob)
+    .then((bmp) => { st.frame?.close?.(); st.frame = bmp; st.frameSeq++; st.perf.frames++; })
+    .catch(() => {})
+    .finally(() => { st.decoding = false; });
+}
+
+function onImu(s) {
+  if (!s?.gyro || !s?.accel) return;
+  st.perf.imu++;
+  const a = st.imuAcc || (st.imuAcc = { n: 0, gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: 0 });
+  a.n++; a.gx += s.gyro.x; a.gy += s.gyro.y; a.gz += s.gyro.z; a.ax += s.accel.x; a.ay += s.accel.y; a.az += s.accel.z;
+  st.lastImu = s;
+}
+
+function takeImu() {
+  const a = st.imuAcc;
+  const L = st.lastImu;
+  st.imuAcc = null;
+  if (!a || a.n === 0) return L;
+  return {
+    t: L.t,
+    gyro: { x: a.gx / a.n, y: a.gy / a.n, z: a.gz / a.n },
+    accel: { x: a.ax / a.n, y: a.ay / a.n, z: a.az / a.n },
+    compassHeadingRad: L.compassHeadingRad,
+    compassAccuracyDeg: L.compassAccuracyDeg,
+  };
+}
+
+function onOperatorPacket(arr) {
+  if (!Array.isArray(arr) || arr.length !== 8) return;
+  const p = decodeControlPacket(new Uint8Array(arr));
+  if (!p) return;
+  st.opPacket = p; st.opPacketMs = performance.now();
+  st.crawl = p.crawlMode;
+  // Human input or E-STOP cancels autonomy immediately
+  const manual = Math.abs(p.steeringRaw) > 80 || Math.abs(p.throttleRaw) > 80;
+  if (vslam.autonomyActive && (p.estop || manual)) {
+    vslam.clearGoal();
+    log(p.estop ? 'E-STOP: autonomy cancelled' : 'manual input: autonomy cancelled');
+  }
+}
+
+function onCommand(msg) {
+  switch (msg.cmd) {
+    case 'goto':
+      vslam.autoExplore = false;
+      vslam.planPathTo(msg.x, msg.y);
+      log(`goal ${msg.x.toFixed(2)}, ${msg.y.toFixed(2)}`);
+      break;
+    case 'explore':
+      if (vslam.autoExplore) vslam.clearGoal(); else vslam.startAutoExplore();
+      log(vslam.autoExplore ? 'exploring' : 'explore stopped');
+      break;
+    case 'clearGoal': vslam.clearGoal(); break;
+    case 'reset': vslam.reset({ x: 0, y: 0, theta: 0 }); st.lastMapMs = 0; log('map cleared'); break;
+    case 'stitch': {
+      const r = vslam.stitchMapNow();
+      send({ type: 'brain_event', event: 'stitched', stitched: r.stitched, elapsedMs: Math.round(r.elapsedMs) });
+      break;
+    }
+    case 'config':
+      if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
+      if (Number.isFinite(msg.trimUs)) st.trimUs = msg.trimUs;
+      break;
+    default: break;
+  }
+}
+
+function tick() {
+  const now = performance.now();
+  const dt = Math.min(0.08, Math.max(0.005, (now - st.lastTick) / 1000));
+  st.lastTick = now;
+
+  // Speed prior: actual ESC pulse from the ESP32 when fresh, else what is being commanded
+  let escUs = 1500;
+  if (st.telemetry && now - st.telemetryMs < TELEMETRY_FRESH_MS) escUs = st.telemetry.escPwmUs;
+  else if (vslam.autonomyActive) escUs = 1500 + (vslam.lastCmdThrottle || 0) * (st.crawl ? 225 : 500);
+  else if (st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS) escUs = 1500 + st.opPacket.throttle * (st.crawl ? 225 : 500);
+
+  const imu = takeImu();
+  vslam.sensorConfig.nx1Camera = Boolean(st.frame);
+  const t0 = performance.now();
+  vslam.processFrame(st.frame, imu, { v: speedFromEscUs(escUs), omega: imu.gyro.z }, dt, null);
+  const ms = performance.now() - t0;
+  const P = st.perf;
+  P.n++; P.sum += ms; P.max = Math.max(P.max, ms); P.ticks++;
+
+  // Autonomy: only while someone is watching (an operator connected) and not E-stopped
+  if (vslam.autonomyActive) {
+    const estopped = st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS && st.opPacket.estop;
+    if (st.operators < 1 || estopped) {
+      vslam.clearGoal();
+      sendControl(0, 0);
+      log(st.operators < 1 ? 'no operator connected: autonomy stopped' : 'E-STOP');
+    } else {
+      vslam.driveConfig.crawl = st.crawl;
+      const cmd = vslam.computeAutonomyCommand(dt);
+      if (cmd.active) sendControl(cmd.steering, cmd.throttle);
+      else sendControl(0, 0);
+    }
+  }
+
+  if (now - st.lastStateMs >= STATE_MS) {
+    st.lastStateMs = now;
+    send({ type: 'brain_state', data: brainStateSnapshot(vslam, { perf: P.out, imuHz: P.out.imuHz }) });
+  }
+  if (now - st.lastMapMs >= MAP_MS) {
+    st.lastMapMs = now;
+    const t1 = performance.now();
+    const buf = encodeBrainMap(vslam);
+    P.out.mapEncodeMs = +(performance.now() - t1).toFixed(1);
+    P.out.mapKB = Math.round(buf.byteLength / 1024);
+    send(buf);
+  }
+}
+
+function sendControl(steering, throttle) {
+  st.seq = (st.seq + 1) & 0xff;
+  const pkt = encodeControlPacket({ seq: st.seq, steering, throttle, armed: true, crawlMode: st.crawl, estop: false, trim: st.trimUs });
+  send({ type: 'control', packet: Array.from(pkt) });
+}
+
+// Once a second: performance summary (also shown to operators)
+setInterval(() => {
+  const P = st.perf;
+  P.out = {
+    ...P.out,
+    slamMeanMs: P.n ? +(P.sum / P.n).toFixed(1) : 0,
+    slamMaxMs: +P.max.toFixed(1),
+    tickHz: P.ticks, frameHz: P.frames, imuHz: P.imu,
+  };
+  P.n = 0; P.sum = 0; P.max = 0; P.ticks = 0; P.frames = 0; P.imu = 0;
+  const pose = vslam.pose;
+  $('stats').textContent =
+    `SLAM ${P.out.slamMeanMs} ms (max ${P.out.slamMaxMs}) · ${P.out.tickHz} Hz · camera ${P.out.frameHz} fps · IMU ${P.out.imuHz} Hz\n` +
+    `pose ${pose.x.toFixed(2)}, ${pose.y.toFixed(2)} m, ${((pose.theta * 180) / Math.PI).toFixed(0)}° · ` +
+    `${vslam.keyframes.length} keyframes · operators ${st.operators} · ` +
+    `${vslam.autonomyActive ? (vslam.autoExplore ? 'exploring' : 'driving to goal') : 'idle'}`;
+}, 1000);
+
+// setTimeout loop rather than requestAnimationFrame: the brain runs in a WebView that is never on screen
+(function loop() {
+  try { tick(); } catch (err) { log(`tick error: ${err.message}`); console.error(err); }
+  const spent = performance.now() - st.lastTick;
+  setTimeout(loop, Math.max(1, TICK_MS - spent));
+})();
+
+connect();
+window.__BRAIN__ = { vslam, st };

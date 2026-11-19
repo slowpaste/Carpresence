@@ -1,0 +1,175 @@
+package com.carpresence.truck
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
+import android.os.BatteryManager
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.util.Log
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.lifecycle.LifecycleService
+import org.json.JSONObject
+import java.net.NetworkInterface
+
+/**
+ * Foreground service that owns the truck link: BLE to the ESP32, front camera, IMU, and the
+ * HTTP/WebSocket server operators (and the on-phone brain page) connect to.
+ */
+class TruckService : LifecycleService() {
+
+    private lateinit var hub: Hub
+    private lateinit var ble: BleLink
+    private lateinit var imu: ImuSource
+    private lateinit var camera: CameraSource
+    private var server: WebServer? = null
+    private var brain: BrainHost? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
+    private val main = Handler(Looper.getMainLooper())
+
+    @Volatile private var lastTelemetry: String? = null
+    @Volatile private var lastControlFrom: String? = null
+    @Volatile private var controlCount = 0
+    @Volatile private var controlHz = 0
+    @Volatile private var serverError: String? = null
+    @Volatile private var calibration: String? = null
+
+    /** Truck on flat floor: measure the phone's lean-back angle from gravity over 2 s and keep it. */
+    fun calibrateLevel() {
+        calibration = "measuring… keep the truck still on flat floor"
+        imu.beginLevelCalibration()
+        main.postDelayed({
+            val r = imu.finishLevelCalibration()
+            calibration = if (r == null) "failed: is the phone in the windshield mount?" else {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_TILT, r.first.toFloat()).apply()
+                String.format(java.util.Locale.ROOT, "tilt %.1f° (spec 8.0°), roll %.1f° — saved", Math.toDegrees(r.first), Math.toDegrees(r.second))
+            }
+        }, 2000)
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
+        val camLeft = prefs.getBoolean(KEY_CAMERA_LEFT, true)
+
+        hub = Hub { frame, from ->
+            if (BleLink.validControl(frame)) { ble.write(frame); controlCount++; lastControlFrom = from }
+        }
+        ble = BleLink(this) { bytes ->
+            BleLink.decodeTelemetry(bytes)?.let {
+                lastTelemetry = it
+                hub.broadcast("""{"type":"ble_telemetry","data":$it}""")
+            }
+        }
+        imu = ImuSource(this) { hub.broadcast(it, droppable = true) }.apply {
+            cameraOnLeft = camLeft
+            tiltRad = prefs.getFloat(KEY_TILT, 0.1396f).toDouble() // vehicle-spec.js LAYOUT.phoneTiltRad until calibrated
+        }
+        camera = CameraSource(this, this, { hub.hasSubscribers() }) { jpeg, _, _ -> hub.broadcastVideo(jpeg) }
+
+        startForegroundNotification()
+        acquireLocks()
+
+        server = WebServer(PORT, assets, hub) { statusJson().toString() }.also {
+            try { it.startServer() } catch (t: Throwable) { serverError = t.message; Log.e(TAG, "server", t) }
+        }
+        ble.start()
+        imu.start()
+        camera.start(camLeft)
+        if (prefs.getBoolean(KEY_BRAIN, true)) brain = BrainHost(this, PORT).also { it.start() }
+
+        main.post(object : Runnable {
+            override fun run() {
+                controlHz = controlCount; controlCount = 0
+                hub.prune()
+                val st = statusJson()
+                instance = this@TruckService
+                latestStatus = st
+                hub.broadcast(JSONObject().put("type", "phone_status").put("data", st).toString())
+                main.postDelayed(this, 1000)
+            }
+        })
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        super.onStartCommand(intent, flags, startId)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacksAndMessages(null)
+        server?.stop()
+        brain?.stop()
+        ble.stop(); imu.stop(); camera.stop()
+        wakeLock?.release(); wifiLock?.release()
+        instance = null
+        latestStatus = null
+        super.onDestroy()
+    }
+
+    fun statusJson(): JSONObject = JSONObject().apply {
+        put("server", JSONObject().put("port", PORT).put("addresses", org.json.JSONArray(localAddresses())).put("error", serverError))
+        put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
+            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("controlFrom", lastControlFrom)
+            .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
+        put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)))
+        put("brain", JSONObject().put("onPhone", brain != null).put("lastLog", brain?.lastLog))
+        put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
+        put("imu", JSONObject().put("hz", imu.rateHz).put("cameraOnLeft", imu.cameraOnLeft)
+            .put("tiltDeg", Math.toDegrees(imu.tiltRad)).put("calibration", calibration))
+        val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+        put("batteryPct", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+    }
+
+    private fun startForegroundNotification() {
+        val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
+        nm.createNotificationChannel(NotificationChannel(CHANNEL, "Truck link", NotificationManager.IMPORTANCE_LOW))
+        val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val n: Notification = NotificationCompat.Builder(this, CHANNEL)
+            .setContentTitle("Carpresence truck link")
+            .setContentText("Serving the cockpit on port $PORT")
+            .setSmallIcon(android.R.drawable.ic_menu_compass)
+            .setOngoing(true)
+            .setContentIntent(pi)
+            .build()
+        ServiceCompat.startForeground(
+            this, 1, n,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE,
+        )
+    }
+
+    @Suppress("DEPRECATION")
+    private fun acquireLocks() {
+        wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "carpresence:link").apply { acquire() }
+        wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "carpresence:wifi").apply { acquire() }
+    }
+
+    companion object {
+        const val TAG = "TruckService"
+        const val PORT = 8080
+        const val CHANNEL = "truck"
+        const val PREFS = "truck"
+        const val KEY_CAMERA_LEFT = "cameraOnLeft"
+        const val KEY_BRAIN = "brainOnPhone"
+        const val KEY_TILT = "mountTiltRad"
+        @Volatile var instance: TruckService? = null
+        @Volatile var latestStatus: JSONObject? = null
+
+        fun localAddresses(): List<String> = runCatching {
+            NetworkInterface.getNetworkInterfaces().toList().filter { it.isUp && !it.isLoopback }
+                .flatMap { it.inetAddresses.toList() }
+                .filter { it is java.net.Inet4Address }
+                .map { it.hostAddress ?: "" }
+        }.getOrDefault(emptyList())
+    }
+}

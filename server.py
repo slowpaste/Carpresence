@@ -31,26 +31,51 @@ class RelayHub:
     def __init__(self):
         self.operators: set[asyncio.StreamWriter] = set()
         self.phones: set[asyncio.StreamWriter] = set()
+        # SLAM + navigation brain (public/brain.html) running on this machine instead of the phone
+        self.brains: set[asyncio.StreamWriter] = set()
 
     def register(self, role: str, writer: asyncio.StreamWriter):
         if role == "phone":
             self.phones.add(writer)
+        elif role == "brain":
+            self.brains.add(writer)
         else:
             self.operators.add(writer)
+        asyncio.ensure_future(self.notify_brains())
 
     def unregister(self, role: str, writer: asyncio.StreamWriter):
         self.phones.discard(writer)
         self.operators.discard(writer)
+        self.brains.discard(writer)
+        asyncio.ensure_future(self.notify_brains())
+
+    async def notify_brains(self):
+        # The brain only drives autonomously while an operator is connected
+        if not self.brains:
+            return
+        msg = json.dumps({"type": "phone_status", "data": {"clients": {"operators": len(self.operators), "brains": len(self.brains)}}})
+        frame = build_ws_frame(0x1, msg.encode())
+        for w in list(self.brains):
+            try:
+                w.write(frame)
+            except Exception:
+                self.brains.discard(w)
 
     def status_dict(self) -> dict:
         return {
             "status": "ok",
             "operators_connected": len(self.operators),
             "phones_connected": len(self.phones),
+            "brains_connected": len(self.brains),
         }
 
     async def relay(self, sender_role: str, opcode: int, payload: bytes):
-        targets = self.phones if sender_role == "operator" else self.operators
+        if sender_role == "operator":
+            targets = self.phones | self.brains
+        elif sender_role == "phone":
+            targets = self.operators | self.brains
+        else:  # brain: state/map to operators, control frames to the phone bridge
+            targets = self.operators | self.phones
         frame = build_ws_frame(opcode, payload)
         dead = []
         for writer in list(targets):
@@ -130,7 +155,7 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
     await writer.drain()
 
     role = (query.get("role") or ["operator"])[0]
-    if role not in ("operator", "phone"):
+    if role not in ("operator", "phone", "brain"):
         role = "operator"
 
     hub.register(role, writer)

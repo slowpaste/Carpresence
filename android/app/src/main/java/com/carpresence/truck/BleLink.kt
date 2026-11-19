@@ -1,0 +1,216 @@
+package com.carpresence.truck
+
+import android.annotation.SuppressLint
+import android.bluetooth.BluetoothDevice
+import android.bluetooth.BluetoothGatt
+import android.bluetooth.BluetoothGattCallback
+import android.bluetooth.BluetoothGattCharacteristic
+import android.bluetooth.BluetoothGattDescriptor
+import android.bluetooth.BluetoothManager
+import android.bluetooth.BluetoothProfile
+import android.bluetooth.le.ScanCallback
+import android.bluetooth.le.ScanFilter
+import android.bluetooth.le.ScanResult
+import android.bluetooth.le.ScanSettings
+import android.content.Context
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.ParcelUuid
+import android.os.SystemClock
+import android.util.Log
+import java.util.UUID
+
+/**
+ * BLE GATT client for the XIAO ESP32-C6 RC receiver (firmware/xiao_esp32c6_ble_rc).
+ * Scans for the service UUID, connects, subscribes to telemetry and writes 8-byte control frames
+ * without response. Reconnects on its own. If frames stop, the ESP32's 250 ms failsafe stops the truck.
+ */
+@SuppressLint("MissingPermission") // permissions are requested by MainActivity before the service starts
+class BleLink(private val ctx: Context, private val onTelemetry: (ByteArray) -> Unit) {
+
+    enum class State { OFF, SCANNING, CONNECTING, READY }
+
+    @Volatile var state = State.OFF; private set
+    @Volatile var deviceName: String? = null; private set
+    @Volatile var rssi = 0; private set
+    @Volatile var writesPerSec = 0; private set
+    @Volatile var lastError: String? = null; private set
+
+    private val main = Handler(Looper.getMainLooper())
+    private val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
+    private var gatt: BluetoothGatt? = null
+    private var control: BluetoothGattCharacteristic? = null
+    @Volatile private var writeBusySince = 0L
+    private var writes = 0
+    private var running = false
+
+    private val scanCb = object : ScanCallback() {
+        override fun onScanResult(callbackType: Int, result: ScanResult) {
+            if (state != State.SCANNING) return
+            rssi = result.rssi
+            stopScan()
+            connect(result.device)
+        }
+        override fun onScanFailed(errorCode: Int) {
+            lastError = "scan failed ($errorCode)"
+            state = State.OFF
+            retryLater()
+        }
+    }
+
+    fun start() {
+        running = true
+        main.post { startScan() }
+        main.post(object : Runnable {
+            override fun run() { writesPerSec = writes; writes = 0; if (running) main.postDelayed(this, 1000) }
+        })
+    }
+
+    fun stop() {
+        running = false
+        main.removeCallbacksAndMessages(null)
+        stopScan()
+        gatt?.close(); gatt = null; control = null
+        state = State.OFF
+    }
+
+    /** Called from any thread at up to ~50 Hz. Drops the frame if the previous write is in flight. */
+    fun write(frame: ByteArray) {
+        val g = gatt ?: return
+        val c = control ?: return
+        if (state != State.READY) return
+        val now = SystemClock.elapsedRealtime()
+        if (writeBusySince != 0L && now - writeBusySince < 100) return
+        writeBusySince = now
+        val ok = if (Build.VERSION.SDK_INT >= 33) {
+            g.writeCharacteristic(c, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothGatt.GATT_SUCCESS
+        } else {
+            @Suppress("DEPRECATION")
+            c.writeType = BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE
+            @Suppress("DEPRECATION")
+            c.value = frame
+            @Suppress("DEPRECATION")
+            g.writeCharacteristic(c)
+        }
+        if (ok) writes++ else writeBusySince = 0L
+    }
+
+    private fun startScan() {
+        if (!running) return
+        if (adapter == null || !adapter.isEnabled) {
+            lastError = "Bluetooth is off"; state = State.OFF; retryLater(); return
+        }
+        state = State.SCANNING
+        val filters = listOf(
+            ScanFilter.Builder().setServiceUuid(ParcelUuid(SERVICE)).build(),
+            ScanFilter.Builder().setDeviceName(NAME).build(),
+        )
+        val settings = ScanSettings.Builder().setScanMode(ScanSettings.SCAN_MODE_LOW_LATENCY).build()
+        runCatching { adapter.bluetoothLeScanner.startScan(filters, settings, scanCb) }
+            .onFailure { lastError = it.message; state = State.OFF; retryLater() }
+    }
+
+    private fun stopScan() {
+        runCatching { adapter?.bluetoothLeScanner?.stopScan(scanCb) }
+    }
+
+    private fun retryLater() { if (running) main.postDelayed({ if (state == State.OFF) startScan() }, 2000) }
+
+    private fun connect(dev: BluetoothDevice) {
+        state = State.CONNECTING
+        deviceName = dev.name ?: dev.address
+        gatt = dev.connectGatt(ctx, false, gattCb, BluetoothDevice.TRANSPORT_LE)
+    }
+
+    private val gattCb = object : BluetoothGattCallback() {
+        override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            if (newState == BluetoothProfile.STATE_CONNECTED) {
+                g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) // ~7.5 ms interval
+                g.discoverServices()
+            } else if (newState == BluetoothProfile.STATE_DISCONNECTED) {
+                Log.i(TAG, "disconnected ($status)")
+                g.close()
+                main.post {
+                    if (gatt === g) { gatt = null; control = null }
+                    state = State.OFF
+                    retryLater()
+                }
+            }
+        }
+
+        override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            val svc = g.getService(SERVICE)
+            val ctl = svc?.getCharacteristic(CONTROL)
+            val tel = svc?.getCharacteristic(TELEMETRY)
+            if (ctl == null || tel == null) { lastError = "service not found"; g.disconnect(); return }
+            control = ctl
+            g.setCharacteristicNotification(tel, true)
+            val cccd = tel.getDescriptor(CCCD)
+            if (cccd != null) {
+                if (Build.VERSION.SDK_INT >= 33) {
+                    g.writeDescriptor(cccd, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE)
+                } else {
+                    @Suppress("DEPRECATION") cccd.value = BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE
+                    @Suppress("DEPRECATION") g.writeDescriptor(cccd)
+                }
+            }
+            state = State.READY
+            lastError = null
+            Log.i(TAG, "ready: $deviceName")
+        }
+
+        override fun onCharacteristicWrite(g: BluetoothGatt, c: BluetoothGattCharacteristic, status: Int) {
+            writeBusySince = 0L
+        }
+
+        override fun onDescriptorWrite(g: BluetoothGatt, d: BluetoothGattDescriptor, status: Int) {
+            writeBusySince = 0L
+        }
+
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
+            if (c.uuid == TELEMETRY) onTelemetry(value)
+        }
+
+        @Deprecated("Deprecated in Java")
+        @Suppress("DEPRECATION")
+        override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic) {
+            if (Build.VERSION.SDK_INT < 33 && c.uuid == TELEMETRY) onTelemetry(c.value)
+        }
+    }
+
+    companion object {
+        const val TAG = "BleLink"
+        const val NAME = "SCX30-XIAO-C6"
+        // Must match public/js/protocol.js and the firmware
+        val SERVICE: UUID = UUID.fromString("4fafc201-1fb5-459e-8fcc-c5c9c331914b")
+        val CONTROL: UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8")
+        val TELEMETRY: UUID = UUID.fromString("d8de624e-140f-4a22-8594-e2216b84a5f2")
+        val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
+
+        private val STATE_NAMES = mapOf(0 to "ARMING", 1 to "DISARMED", 2 to "READY", 3 to "FAILSAFE")
+
+        /** Same fields as decodeTelemetryPacket() in protocol.js, as JSON. Null if the frame is bad. */
+        fun decodeTelemetry(b: ByteArray): String? {
+            if (b.size != 8 && b.size != 11) return null
+            if (b[0] != 0x5A.toByte()) return null
+            var crc = 0
+            for (i in 0 until 7) crc = crc xor (b[i].toInt() and 0xFF)
+            if (crc != (b[7].toInt() and 0xFF)) return null
+            fun u8(i: Int) = b[i].toInt() and 0xFF
+            val st = u8(1)
+            val ext = b.size >= 11
+            return """{"stateCode":$st,"state":"${STATE_NAMES[st] ?: "UNKNOWN"}","escPwmUs":${u8(2) or (u8(3) shl 8)},""" +
+                """"servoPwmUs":${u8(4) or (u8(5) shl 8)},"rxHz":${u8(6)},"leftCm":${if (ext) u8(8) else 255},""" +
+                """"rightCm":${if (ext) u8(9) else 255},"rearCm":${if (ext) u8(10) else 255}}"""
+        }
+
+        /** Same check as decodeControlPacket(): magic 0xA5 and XOR CRC. */
+        fun validControl(b: ByteArray): Boolean {
+            if (b.size != 8 || b[0] != 0xA5.toByte()) return false
+            var crc = 0
+            for (i in 0 until 7) crc = crc xor (b[i].toInt() and 0xFF)
+            return crc == (b[7].toInt() and 0xFF)
+        }
+    }
+}

@@ -1,0 +1,40 @@
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+android {
+    namespace = "com.carpresence.truck"
+    compileSdk = 35
+
+    defaultConfig {
+        applicationId = "com.carpresence.truck"
+        minSdk = 29
+        targetSdk = 35
+        versionCode = 1
+        versionName = "0.1"
+    }
+
+    // The cockpit, SLAM and planner are the same files the laptop server serves
+    sourceSets["main"].assets.srcDirs("../../public")
+    androidResources { ignoreAssetsPattern = "!.git:!*.glb.bak" }
+
+    buildTypes {
+        release { isMinifyEnabled = false; signingConfig = signingConfigs.getByName("debug") }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    kotlinOptions { jvmTarget = "17" }
+}
+
+dependencies {
+    val camerax = "1.4.1"
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.lifecycle:lifecycle-service:2.8.7")
+    implementation("androidx.camera:camera-core:$camerax")
+    implementation("androidx.camera:camera-camera2:$camerax")
+    implementation("androidx.camera:camera-lifecycle:$camerax")
+    implementation("org.nanohttpd:nanohttpd-websocket:2.3.1")
+}
