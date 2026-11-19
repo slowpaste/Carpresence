@@ -196,6 +196,16 @@ class MainActivity : Activity() {
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
         box.addView(info); box.addView(urlIn); box.addView(userIn); box.addView(passIn)
+        if (up.state == Uplink.State.ONLINE) {
+            box.addView(Button(this).apply {
+                text = "Sign out all guests"
+                setOnClickListener {
+                    isEnabled = false
+                    info.text = if (up.signOutGuests()) "Guests signed out. Anyone who scanned the QR code has to scan it again."
+                    else "Not connected to the server"
+                }
+            })
+        }
         val dlg = android.app.AlertDialog.Builder(this)
             .setTitle("Internet server")
             .setView(android.widget.ScrollView(this).apply { addView(box) })
@@ -223,6 +233,8 @@ class MainActivity : Activity() {
     /** The driving page: the internet address when the phone is logged into the relay, else this phone's own. */
     private fun driveUrl(st: JSONObject?): String? {
         st ?: return null
+        // Logged into the relay: a one-time pairing link (no user needed), else the plain address
+        TruckService.instance?.uplink?.pairUrl?.let { return it }
         st.optJSONObject("relay")?.let { r -> if (r.optString("state") == "ONLINE" && !r.isNull("url")) return r.getString("url") + "/" }
         val srv = st.optJSONObject("server") ?: return null
         val addrs = srv.optJSONArray("addresses") ?: return null
@@ -246,9 +258,14 @@ class MainActivity : Activity() {
         qrImage.setImageDrawable(android.graphics.drawable.BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) })
         qrImage.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
         qrImage.visibility = View.VISIBLE
-        qrUrl.text = url
-        qrSub.text = if (url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172."))
-            "Same Wi-Fi only · accept the certificate warning once" else "Log in to drive"
+        val pairing = url.contains("/pair#k=")
+        qrUrl.text = if (pairing) url.substringBefore("/pair#") else url   // the key itself is only in the QR
+        qrSub.text = when {
+            pairing -> "No login needed · 2-hour guest session\nThe code changes every minute and works once"
+            url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172.") ->
+                "Same Wi-Fi only · accept the certificate warning once"
+            else -> "Log in to drive"
+        }
     }
 
     private fun cameraLeft() = prefs.getBoolean(TruckService.KEY_CAMERA_LEFT, true)

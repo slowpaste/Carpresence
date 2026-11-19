@@ -47,6 +47,31 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
 
     val url: String? get() = prefs.getString(KEY_URL, null)
     val user: String? get() = prefs.getString(KEY_USER, null)
+
+    /** Current scan-to-drive link (one-time pairing code), or null if the relay has not given one. */
+    @Volatile var pairUrl: String? = null; private set
+    @Volatile var guestsSignedOutAt = 0L; private set
+
+    private val pairTick = object : Runnable {
+        override fun run() {
+            requestPairCode()
+            main.postDelayed(this, PAIR_REFRESH_MS)
+        }
+    }
+
+    private fun requestPairCode() {
+        if (state == State.ONLINE) ws?.send("""{"t":"pair_new"}""")
+    }
+
+    /** Ends every guest session that came from the QR code (users who logged in are unaffected). */
+    fun signOutGuests(): Boolean {
+        if (state != State.ONLINE) return false
+        ws?.send("""{"t":"guests_signout"}""")
+        guestsSignedOutAt = System.currentTimeMillis()
+        pairUrl = null
+        main.postDelayed({ requestPairCode() }, 300)
+        return true
+    }
     private val token: String? get() = prefs.getString(KEY_TOKEN, null)
 
     fun start() {
@@ -116,6 +141,8 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
     }
 
     private fun dropAll() {
+        pairUrl = null
+        main.removeCallbacks(pairTick)
         remote.values.forEach { hub.remove(it) }
         remote.clear()
     }
@@ -141,6 +168,7 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
             main.post {
                 if (ws !== webSocket) return@post
                 state = State.ONLINE; lastError = null; backoffMs = 1000
+                main.removeCallbacks(pairTick); main.post(pairTick)
                 Log.i(TAG, "online: $url")
             }
         }
@@ -150,6 +178,9 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
             val env = runCatching { JSONObject(text) }.getOrNull() ?: return
             val id = env.optInt("id", -1)
             when (env.optString("t")) {
+                // Scan-to-drive: a fresh one-time code to show as the QR; replace it as soon as one is used
+                "pair" -> env.optString("code").takeIf { it.isNotEmpty() }?.let { pairUrl = "$url/pair#k=$it" }
+                "pair_used" -> { pairUrl = null; main.post { requestPairCode() } }
                 "join" -> if (!remote.containsKey(id)) {
                     val c = clientFor(webSocket, id)
                     remote[id] = c
@@ -198,6 +229,7 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
         const val KEY_USER = "relayUser"
         const val KEY_TOKEN = "relayToken"
         const val MAX_QUEUE = 256 * 1024L
+        const val PAIR_REFRESH_MS = 60_000L   // relay keeps each code valid 90 s
 
         fun normalize(raw: String): String? {
             var s = raw.trim().trimEnd('/')

@@ -18,6 +18,12 @@ Auth: users and PBKDF2 password hashes in /data/users.json (manage with `relay.p
 Browsers get an HttpOnly signed session cookie from /login; the phone app gets a bearer token from
 POST /api/login. Every page, API and socket requires one of them.
 
+Scan to drive (no user): the phone asks for a one-time pairing code over its uplink and shows it as a
+QR code to https://host/pair#k=CODE. Scanning trades the code (single use, 90 s) for a 2-hour guest
+session. "Sign out guests" on the phone bumps the guest epoch, which ends every guest session.
+  phone → relay  {"t":"pair_new"} | {"t":"guests_signout"}
+  relay → phone  {"t":"pair","code":C,"ttl":S} | {"t":"pair_used"}
+
 Zero dependencies (Python 3.10+ standard library), like server.py.
 """
 
@@ -43,6 +49,9 @@ DATA_DIR = Path(os.environ.get("RELAY_DATA", "/data"))
 USERS_FILE = DATA_DIR / "users.json"
 SECRET_FILE = DATA_DIR / "secret.key"
 BROWSER_SESSION_S = 7 * 24 * 3600
+GUEST_SESSION_S = 2 * 3600              # "scan to drive" sessions from the truck's QR code
+PAIR_CODE_S = 90                        # the phone shows a new code every 60 s; a little grace
+GUEST_EPOCH_FILE = DATA_DIR / "guest_epoch"
 DEVICE_SESSION_S = 365 * 24 * 3600
 MAX_OPERATOR_BUFFER = 2 * 1024 * 1024   # drop video/map for an operator whose link is this far behind
 MAX_UPLINK_BUFFER = 1 * 1024 * 1024
@@ -103,6 +112,20 @@ class Sessions:
 
     def __init__(self, secret: bytes):
         self.secret = secret
+        try:
+            self.guest_epoch = GUEST_EPOCH_FILE.read_text().strip() or "0"
+        except FileNotFoundError:
+            self.guest_epoch = "0"
+
+    def signout_guests(self):
+        self.guest_epoch = secrets.token_hex(4)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        GUEST_EPOCH_FILE.write_text(self.guest_epoch)
+
+    def issue_guest(self) -> str:
+        body = f"guest-{secrets.token_hex(3)}|guest|{int(time.time()) + GUEST_SESSION_S}|{self.guest_epoch}"
+        b = base64.urlsafe_b64encode(body.encode()).decode().rstrip("=")
+        return f"{b}.{hmac.new(self.secret, b.encode(), hashlib.sha256).hexdigest()[:40]}"
 
     @staticmethod
     def _pwgen(users: dict, user: str) -> str:
@@ -122,6 +145,10 @@ class Sessions:
             if not hmac.compare_digest(sig, want):
                 return None
             user, kind, exp, pwgen = base64.urlsafe_b64decode(b + "=" * (-len(b) % 4)).decode().split("|")
+            if kind == "guest":
+                if int(exp) < time.time() or pwgen != self.guest_epoch:
+                    return None
+                return {"user": user, "kind": kind}
             users = load_users()
             if int(exp) < time.time() or user not in users or pwgen != self._pwgen(users, user):
                 return None
@@ -230,6 +257,40 @@ class Relay:
         self.phone_since = 0.0
         self.next_id = 1
         self.last_status: dict | None = None
+        self.op_kinds: dict[int, str] = {}
+        self.pair_codes: dict[str, float] = {}   # code → expiry
+        self.sessions = None                     # set by Server (guest sign-out)
+
+    # --- scan-to-drive pairing ---
+    def new_pair_code(self):
+        now = time.time()
+        self.pair_codes = {c: e for c, e in self.pair_codes.items() if e > now}
+        while len(self.pair_codes) >= 3:          # current + the one still on screen + spare
+            self.pair_codes.pop(min(self.pair_codes, key=self.pair_codes.get))
+        code = secrets.token_urlsafe(16)
+        self.pair_codes[code] = now + PAIR_CODE_S
+        self.to_phone({"t": "pair", "code": code, "ttl": PAIR_CODE_S})
+
+    def redeem_pair_code(self, code: str) -> bool:
+        exp = self.pair_codes.pop(code, None) if isinstance(code, str) else None
+        if exp is None or exp < time.time() or self.phone is None:
+            return False
+        self.to_phone({"t": "pair_used"})         # phone shows a fresh code straight away
+        return True
+
+    def signout_guests(self):
+        if self.sessions:
+            self.sessions.signout_guests()
+        self.pair_codes.clear()
+        for oid, kind in list(self.op_kinds.items()):
+            if kind == "guest" and oid in self.operators:
+                p = self.operators[oid]
+                p.closed = True
+                try:
+                    p.writer.close()
+                except Exception:
+                    pass
+        print("[relay] all guest sessions signed out", flush=True)
 
     def status(self) -> dict:
         """The phone's own status while it is online. While it is offline there is no `ble` key, so
@@ -239,6 +300,7 @@ class Relay:
             "phoneOnline": self.phone is not None,
             "phoneUser": self.phone_user,
             "operators": len(self.operators),
+            "guests": sum(1 for k in self.op_kinds.values() if k == "guest"),
         }
         return s
 
@@ -246,17 +308,19 @@ class Relay:
         if self.phone:
             self.phone.send(0x1, json.dumps(obj, separators=(",", ":")).encode())
 
-    def add_operator(self, peer: Peer, user: str) -> int:
+    def add_operator(self, peer: Peer, user: str, kind: str = "browser") -> int:
         oid = self.next_id
         self.next_id += 1
         self.operators[oid] = peer
         self.op_users[oid] = user
+        self.op_kinds[oid] = kind
         self.to_phone({"t": "join", "id": oid})
         return oid
 
     def remove_operator(self, oid: int):
         self.operators.pop(oid, None)
         self.op_users.pop(oid, None)
+        self.op_kinds.pop(oid, None)
         self.to_phone({"t": "leave", "id": oid})
 
     def set_phone(self, peer: Peer, user: str):
@@ -275,6 +339,7 @@ class Relay:
             self.phone = None
             self.phone_user = None
             self.last_status = None
+            self.pair_codes.clear()                # codes on a screen that is gone stop working
             note = json.dumps({"type": "phone_status", "data": self.status()}).encode()
             for p in self.operators.values():
                 p.send(0x1, note)
@@ -282,6 +347,12 @@ class Relay:
     def from_phone_text(self, payload: bytes):
         try:
             env = json.loads(payload)
+            if env.get("t") == "pair_new":
+                self.new_pair_code()
+                return
+            if env.get("t") == "guests_signout":
+                self.signout_guests()
+                return
             to, m = int(env.get("to", 0)), env["m"]
         except Exception:
             return
@@ -330,6 +401,32 @@ def redirect(location: str, extra: str = "") -> bytes:
     return response("303 See Other", "text/plain", b"", f"Location: {location}\r\n{extra}")
 
 
+PAIR_PAGE = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Carpresence Pairing</title>
+<style>
+:root { color-scheme: dark; }
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1220; color: #cbd5e1;
+       font: 16px/1.5 system-ui, sans-serif; padding: 16px; box-sizing: border-box; text-align: center; }
+a { color: #7dd3fc; }
+</style></head><body>
+<div><h1 style="font-size:22px;color:#e2e8f0">Carpresence</h1><p id="msg">Connecting to the truck…</p></div>
+<script>
+(async () => {
+  const msg = document.getElementById('msg');
+  const k = new URLSearchParams(location.hash.slice(1)).get('k');
+  history.replaceState(null, '', '/pair');              // the code is single-use; keep it out of history
+  if (!k) { msg.innerHTML = 'Scan the QR code on the truck\'s screen, or <a href="/login">log in</a>.'; return; }
+  try {
+    const r = await fetch('/api/pair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ k }) });
+    if (r.ok) { location.replace('/'); return; }
+    const j = await r.json().catch(() => ({}));
+    msg.innerHTML = (j.error || 'Pairing failed.') + '<br><br><a href="/login">Log in with a user instead</a>';
+  } catch (e) { msg.textContent = 'Could not reach the server: ' + e.message; }
+})();
+</script></body></html>"""
+
+
 LOGIN_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Carpresence Login</title>
@@ -368,6 +465,7 @@ class Server:
     def __init__(self, relay: Relay, sessions: Sessions, ice: list):
         self.relay = relay
         self.sessions = sessions
+        relay.sessions = sessions
         self.ice = ice
         self.limiter = LoginLimiter()
 
@@ -454,6 +552,26 @@ class Server:
             tok = self.sessions.issue(req["user"], "device", DEVICE_SESSION_S)
             return response("200 OK", "application/json", json.dumps({"token": tok, "user": req["user"]}).encode())
 
+        if path == "/pair":
+            return response("200 OK", "text/html; charset=utf-8", PAIR_PAGE.encode())
+
+        if path == "/api/pair" and method == "POST":
+            ip = self.client_ip(headers, writer)
+            if self.limiter.blocked(ip):
+                return response("429 Too Many Requests", "application/json", b'{"error":"too many attempts, try again in a few minutes"}')
+            try:
+                code = json.loads(body or b"{}").get("k")
+            except Exception:
+                code = None
+            if not self.relay.redeem_pair_code(code):
+                self.limiter.fail(ip)
+                return response("401 Unauthorized", "application/json",
+                                b'{"error":"This code has expired or was already used. Scan the truck\'s screen again."}')
+            tok = self.sessions.issue_guest()
+            print("[relay] guest paired by QR code", flush=True)
+            return response("200 OK", "application/json", b'{"ok":true}',
+                            f"Set-Cookie: cp_session={tok}; Path=/; Max-Age={GUEST_SESSION_S}; {secure}HttpOnly; SameSite=Lax\r\n")
+
         who = self.auth(headers)
         if not who:
             if path.startswith("/api/") or method != "GET":
@@ -524,7 +642,7 @@ class Server:
         if (query.get("role") or ["operator"])[0] != "operator":
             return
         peer = Peer(writer, MAX_OPERATOR_BUFFER)
-        oid = relay.add_operator(peer, who["user"])
+        oid = relay.add_operator(peer, who["user"], who["kind"])
         # The cockpit decides "live" from phone_status: send the last one straight away
         peer.send(0x1, json.dumps({"type": "phone_status", "data": relay.status()}).encode())
         print(f"[relay] operator {oid} ({who['user']}) joined", flush=True)

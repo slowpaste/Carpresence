@@ -9,6 +9,14 @@ Puts the cockpit on a public hostname (glub.plub.club, via Cloudflare Tunnel) wi
 - **Phone login:** in the app, tap ⚙ → **Internet server** and enter the URL, user and password. The phone stores a one-year device token, not the password, and reconnects on its own.
 - **Operators:** log in at the same URL; the browser session lasts 7 days.
 
+## Scan to drive (no user)
+
+The truck's screen shows a QR code with a one-time pairing link (`/pair#k=…`). Scanning it gives a
+2-hour guest session with no username or password.
+- **Codes:** the phone gets a new one every minute; each works once and expires after 90 s. When one is used, the screen shows a fresh code straight away.
+- **Sign out:** ⚙ → **Internet server** → **Sign out all guests** ends every guest session at once. User logins are unaffected.
+- **Trade-off:** anyone who can see the screen, in person or on camera, can drive until signed out or for 2 hours.
+
 ## Deploy (rack)
 
     docker compose -f relay/compose.yaml up -d --build
