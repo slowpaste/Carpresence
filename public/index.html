@@ -42,10 +42,6 @@
         <button id="btn-call-cam" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your webcam on the truck's screen">Cam on</button>
         <button id="btn-call-preview" class="btn btn-ghost" type="button" title="See how your webcam is framed on the truck's screen">Preview</button>
         <span id="call-status" class="call-status"></span>
-        <div id="call-self-wrap" class="call-self-wrap" hidden>
-          <video id="call-self-view" class="call-self-view" autoplay playsinline muted title="You, cropped exactly as the truck's screen shows you"></video>
-          <span class="call-self-label">As seen on the truck</span>
-        </div>
       </span>
       <button id="btn-estop" class="btn btn-danger" type="button" title="Space">E-STOP</button>
     </div>
@@ -144,6 +140,11 @@
     </section>
 
     <aside class="side-col">
+      <!-- In the layout (not floating), so it never covers controls at any window size -->
+      <div id="call-self-wrap" class="call-self-wrap" hidden>
+        <video id="call-self-view" class="call-self-view" autoplay playsinline muted title="You, cropped exactly as the truck's screen shows you"></video>
+        <span class="call-self-label">You, as seen on the truck</span>
+      </div>
       <div class="stats-grid">
         <div class="stat">
           <div class="stat-label">Pose</div>
