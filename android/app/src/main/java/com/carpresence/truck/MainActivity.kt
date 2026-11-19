@@ -82,6 +82,8 @@ class MainActivity : Activity() {
             setPadding(48, 96, 48, 24) // clear of the status bar in landscape
         }
         panel = root
+        // The screen page shows the address + QR code; the native panel opens from the ⚙ corner
+        panel.visibility = View.GONE
         url = TextView(this).apply {
             setTextColor(Color.parseColor("#7dd3fc")); textSize = 22f; typeface = Typeface.DEFAULT_BOLD
         }
@@ -196,6 +198,7 @@ class MainActivity : Activity() {
         sideBtn.text = "Front camera: truck's ${if (cameraLeft()) "left" else "right"}"
         if (st == null) {
             url.text = "Link stopped"
+            if (missing().isNotEmpty()) panel.visibility = View.VISIBLE
             status.text = if (missing().isNotEmpty()) "Waiting for permissions: ${missing().joinToString { it.substringAfterLast('.') }}" else ""
             return
         }

@@ -98,14 +98,31 @@ function connect() {
   ws.onclose = () => { endCall(false); setTimeout(connect, 1000); };
 }
 
+const qrImg = document.getElementById('qr');
+let qrUrl = null;
+
+/** Scannable cockpit address (the HTTPS one, so calls work). Redrawn only when it changes. */
+function showQr(url) {
+  if (url === qrUrl) return;
+  qrUrl = url;
+  if (!url || typeof window.qrcode !== 'function') { qrImg.classList.remove('ready'); return; }
+  const qr = window.qrcode(0, 'M');
+  qr.addData(url);
+  qr.make();
+  qrImg.src = qr.createDataURL(8, 4); // 4-module quiet zone on white
+  qrImg.classList.add('ready');
+}
+
 function showStatus(s) {
   const ips = s.server?.addresses || [];
-  addr.textContent = ips.length
-    ? ips.map((ip) => `https://${ip}:${s.server.httpsPort || 8443}/`).join('\n')
-    : 'No Wi-Fi — connect the phone to a network';
+  const port = s.server?.httpsPort || s.server?.port || 8443;
+  const scheme = s.server?.httpsPort ? 'https' : 'http';
+  const urls = ips.map((ip) => `${scheme}://${ip}:${port}/`);
+  addr.textContent = urls.length ? urls.join('\n') : 'No Wi-Fi — connect the phone to a network';
+  showQr(urls[0] || null);
   const ble = s.ble?.state === 'READY' ? 'truck connected' : `truck: ${String(s.ble?.state || 'off').toLowerCase()}`;
   const ops = s.clients?.operators || 0;
-  sub.textContent = `Open the address above to drive and call · ${ble} · ${ops} operator${ops === 1 ? '' : 's'} watching`;
+  sub.textContent = `Scan or open the address to drive and call (accept the certificate warning once)\n${ble} · ${ops} operator${ops === 1 ? '' : 's'} watching`;
 }
 
 connect();

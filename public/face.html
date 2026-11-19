@@ -8,8 +8,12 @@
     :root { color-scheme: dark; }
     html, body { margin: 0; height: 100%; background: #000; overflow: hidden; font-family: system-ui, sans-serif; }
     #remote { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; }
-    #idle { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
-            gap: 10px; background: #0b1220; color: #cbd5e1; text-align: center; padding: 16px; }
+    #idle { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+            gap: 5vw; background: #0b1220; color: #cbd5e1; padding: 16px; }
+    #idle .text { display: flex; flex-direction: column; gap: 10px; max-width: 52vw; }
+    #qr { width: min(70vh, 38vw); height: min(70vh, 38vw); background: #fff; border-radius: 12px; padding: 0;
+          image-rendering: pixelated; display: none; }
+    #qr.ready { display: block; }
     #idle h1 { margin: 0; font-size: 28px; color: #e2e8f0; }
     #addr { font: 600 20px ui-monospace, monospace; color: #7dd3fc; white-space: pre-line; }
     #sub { font-size: 14px; color: #94a3b8; white-space: pre-line; }
@@ -27,12 +31,16 @@
 <body>
   <video id="remote" autoplay playsinline></video>
   <div id="idle">
-    <h1>Carpresence</h1>
-    <div id="addr">starting…</div>
-    <div id="sub"></div>
+    <img id="qr" alt="QR code: cockpit address">
+    <div class="text">
+      <h1>Carpresence</h1>
+      <div id="addr">starting…</div>
+      <div id="sub"></div>
+    </div>
   </div>
   <div id="camoff"><div class="big">👤</div><div>Operator camera off</div></div>
   <div id="badge">● live</div>
+  <script src="/vendor/qrcode/qrcode.min.js"></script>
   <script type="module" src="/js/face.js"></script>
 </body>
 </html>
