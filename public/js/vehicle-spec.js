@@ -54,20 +54,32 @@ export const SPEC = {
  * The stock 141 g is split into what stays (frame, links, shell) and what was replaced
  * (stock brushed motor + 2-in-1 ESC, ~17 g) or is unsprung (axles + wheels, below).
  */
-// Mount layout (body frame, metres). The phone lies sideways (landscape) where the windshield
-// was, resting on the cowl; the D500 sits on the cab roof just behind it on a 5 mm standoff,
-// its scan plane 8 mm above the phone's top edge so the phone does not shadow the forward sector.
-const PHONE_X = 0.020;
-const PHONE_BOTTOM_Z = 0.044;                       // [est] SCX30 hood / cowl height
+// Body moulding (SUV-style, Bronco/JLU-like) within the published 162 × 72 × 71 mm. [est] split:
+// a low hood over the front axle, the cabin behind the windshield line, both hollow shells whose
+// lower edge clears the 35 mm tyres.
+const BODY_BOTTOM_Z = 0.040;                       // [est] fender line, clears the tyres at full bump
+const HOOD_TOP_Z = 0.054;                           // [est] hood / cowl
+const WINDSHIELD_X = 0.030;                         // [est] cabin front
+const BOX = (x0, x1, z0, z1, w = SPEC.widthM - 0.002) => ({ c: [(x0 + x1) / 2, 0, (z0 + z1) / 2], s: [x1 - x0, w, z1 - z0] });
+export const BODY = {
+  hood: BOX(WINDSHIELD_X, SPEC.lengthM / 2, BODY_BOTTOM_Z, HOOD_TOP_Z),
+  cabin: BOX(-SPEC.lengthM / 2, WINDSHIELD_X, BODY_BOTTOM_Z, SPEC.bodyHeightM),
+};
+
+// Mount layout (body frame, metres). The phone stands sideways (landscape) on the cowl, leaning
+// on the windshield line; the D500 sits on the cabin roof on a printed standoff that puts its
+// scan plane ~7 mm above the phone's top edge, so the phone does not shadow the forward sector.
+const PHONE_X = WINDSHIELD_X + SPEC.phone.sizeM[0] / 2 + 0.001;
+const PHONE_BOTTOM_Z = HOOD_TOP_Z;
 const PHONE_TOP_Z = PHONE_BOTTOM_Z + SPEC.phone.sizeM[1]; // landscape: 49 mm tall
-const D500_BASE_Z = 0.076;                          // [est] roof (≈ 71 mm) + 5 mm standoff
+const D500_BASE_Z = PHONE_TOP_Z + 0.007 - 0.025;    // [est] roof (71 mm) + ~14 mm standoff
 export const LAYOUT = {
   phoneCentre: [PHONE_X, 0, (PHONE_BOTTOM_Z + PHONE_TOP_Z) / 2],
   // Rear camera near the top edge of the phone's back. [est] On the NX1 it sits in a corner, so in
   // landscape it is ~40 mm off-centre laterally; the sim keeps it on the centreline (not modelled).
   camera: [PHONE_X + SPEC.phone.sizeM[0] / 2, 0, PHONE_TOP_Z - 0.011],
   tof8x8Z: PHONE_TOP_Z - 0.011 - 0.015,             // 8x8 breakout 15 mm below the lens, on the hood
-  d500Centre: [-0.016, 0, D500_BASE_Z + SPEC.d500.sizeM[2] / 2],
+  d500Centre: [-0.012, 0, D500_BASE_Z + SPEC.d500.sizeM[2] / 2],
   d500ScanZ: D500_BASE_Z + 0.025,                   // [est] optical window in the rotating head
 };
 
@@ -81,15 +93,16 @@ export const LAYOUT = {
 export const COMPONENTS = [
   // name                                  kg     centre                 size                   tag
   { name: 'frame, links, skid, gearbox',  kg: 0.044, c: [0.000, 0, 0.024], s: [0.120, 0.035, 0.018] }, // [est] share of 141 g
-  { name: 'body shell',                   kg: 0.022, c: [0.000, 0, 0.050], s: [0.162, 0.072, 0.028], hollow: true }, // [est] thin moulding
+  { name: 'body hood',                    kg: 0.007, ...BODY.hood, hollow: true },  // [est] thin moulding
+  { name: 'body cabin',                   kg: 0.015, ...BODY.cabin, hollow: true }, // [est] thin moulding
   { name: 'GOUPRC 1621 motor + alu trans', kg: 0.030, c: [0.008, 0, 0.032], s: [0.040, 0.026, 0.024] }, // [est]
   { name: 'GP-M32 30A ESC',               kg: 0.006, c: [-0.030, 0, 0.040], s: [0.025, 0.018, 0.008] }, // [est]
   { name: '2S LiPo',                      kg: 0.012, c: [0.000, 0, 0.036], s: [0.040, 0.020, 0.012] }, // [est] 160–300 mAh
   { name: 'XIAO ESP32-C6 + wiring',       kg: 0.006, c: [-0.050, 0, 0.050], s: [0.021, 0.018, 0.008] }, // [est]
   { name: '4× TOF400C (VL53L1X)',         kg: 0.006, c: [0.000, 0, 0.040], s: [0.150, 0.060, 0.010] }, // [est] one per side
   { name: 'VL53L5CX 8x8 breakout',        kg: 0.003, c: [LAYOUT.camera[0], 0, LAYOUT.tof8x8Z], s: [0.004, 0.020, 0.015] }, // [est]
-  { name: 'phone cradle (printed)',       kg: 0.006, c: [PHONE_X, 0, PHONE_BOTTOM_Z], s: [0.020, 0.060, 0.004] }, // [est]
-  { name: 'lidar standoff (printed)',     kg: 0.004, c: [-0.016, 0, D500_BASE_Z - 0.003], s: [0.040, 0.040, 0.005] }, // [est]
+  { name: 'phone cradle (printed)',       kg: 0.006, c: [PHONE_X, 0, PHONE_BOTTOM_Z - 0.002], s: [0.020, 0.060, 0.004] }, // [est]
+  { name: 'lidar standoff (printed)',     kg: 0.005, c: [-0.012, 0, (SPEC.bodyHeightM + D500_BASE_Z) / 2], s: [0.040, 0.040, D500_BASE_Z - SPEC.bodyHeightM] }, // [est]
   // Phone sideways (landscape) at the windshield: 12.5 mm thick (x), 100 mm wide (y), 49 mm tall (z)
   { name: 'Bluefox NX1', kg: SPEC.phone.massKg, c: LAYOUT.phoneCentre, s: [SPEC.phone.sizeM[0], SPEC.phone.sizeM[2], SPEC.phone.sizeM[1]] },
   { name: 'LDROBOT D500', kg: SPEC.d500.massKg, c: LAYOUT.d500Centre, s: SPEC.d500.sizeM },

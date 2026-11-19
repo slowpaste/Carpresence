@@ -1022,7 +1022,8 @@ export class SyntheticSCX30World {
     // Drawn from the same parts list as the physics model (vehicle-spec.js)
     const carColors = {
       'frame, links, skid, gearbox': [0.18, 0.22, 0.28],
-      'body shell': [0.62, 0.18, 0.12],
+      'body hood': [0.62, 0.18, 0.12],
+      'body cabin': [0.62, 0.18, 0.12],
       'GOUPRC 1621 motor + alu trans': [0.75, 0.78, 0.82],
       'GP-M32 30A ESC': [0.10, 0.10, 0.12],
       '2S LiPo': [0.85, 0.65, 0.15],
@@ -1038,7 +1039,6 @@ export class SyntheticSCX30World {
       if (!col) continue;
       let [cx, cy, cz] = p.c;
       let [sx, sy, sz] = p.s;
-      if (p.name === 'body shell') { sz = SPEC.bodyHeightM - 0.040; cz = 0.040 + sz / 2; sx -= 0.05; cx -= 0.02; } // cab + bed behind the phone // sits above the wheels' centres
       carBodyB.addBox(cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2, col);
     }
     // Phone camera lens (top of the phone's back, facing forward) and D500 rotating head

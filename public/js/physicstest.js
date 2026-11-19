@@ -117,6 +117,16 @@ async function main() {
       res.shots.push({ id, t: +tBest.toFixed(2), pitch: deg(v.pitch), roll: deg(v.roll), chase, onboard: cv.toDataURL('image/png'),
         wheelUpZ: v.wheels.map((w) => +w.R[5].toFixed(2)) });
     }
+    // Close-ups of the truck at rest on open floor: scale check of body, tyres, phone and lidar
+    sim.reset();
+    sim.vehicle.x = -1.2; sim.vehicle.y = 3.7; sim.vehicle.theta = 0;
+    run(0, 0, 0.5);
+    for (const [id, yaw, elev] of [['rest-side', Math.PI / 2, 0.12], ['rest-front', Math.PI, 0.12], ['rest-34', 0.75, 0.45]]) {
+      sim.chaseOrbit = { yaw, elev, dist: 0.32 };
+      sim.renderChaseCamera(ctx, cv.width, cv.height);
+      res.shots.push({ id, chase: cv.toDataURL('image/png') });
+    }
+    sim.resetChaseCamera();
   }
   send(res);
 }

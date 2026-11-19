@@ -25,7 +25,7 @@
  *   imu.accel = specific force (what a real accelerometer reads), imu.gyro = right-hand body rates
  */
 
-import { SPEC, COMPONENTS, UNSPRUNG, DERIVED, IMU_POS } from './vehicle-spec.js';
+import { SPEC, COMPONENTS, UNSPRUNG, DERIVED, IMU_POS, BODY } from './vehicle-spec.js';
 
 const VENDOR = new URL('../vendor/mujoco/', import.meta.url).href;
 let mujocoPromise = null;
@@ -128,8 +128,6 @@ function buildXml(world, hf) {
   // Collision shell from the published body size and the mounted hardware
   const Lh = SPEC.lengthM / 2;
   const Wh = SPEC.widthM / 2;
-  const bodyTop = SPEC.bodyHeightM;
-  const bodyBot = 0.040;
   const comp = (name) => COMPONENTS.find((c) => c.name === name);
   const box = (n, c, s) => `<geom name="${n}" class="shell" type="box" pos="${f(c[0])} ${f(c[1])} ${f(c[2])}" size="${f(s[0] / 2)} ${f(s[1] / 2)} ${f(s[2] / 2)}"/>`;
   const phone = comp('Bluefox NX1');
@@ -173,7 +171,8 @@ function buildXml(world, hf) {
       ${box('frame', [0, 0, 0.032], [0.13, 0.036, 0.016])}
       ${box('bumperF', [Lh - 0.004, 0, 0.026], [0.008, 0.06, 0.014])}
       ${box('bumperR', [-Lh + 0.004, 0, 0.026], [0.008, 0.06, 0.014])}
-      ${box('shell', [0, 0, (bodyTop + bodyBot) / 2], [SPEC.lengthM - 0.004, SPEC.widthM - 0.002, bodyTop - bodyBot])}
+      ${box('hood', BODY.hood.c, BODY.hood.s)}
+      ${box('shell', BODY.cabin.c, BODY.cabin.s)}
       ${box('phone', phone.c, phone.s)}
       ${box('turret', d500.c, d500.s)}
       <site name="imu" pos="${f(DBG.imux ?? T.imuPos[0])} 0 ${f(DBG.imuz ?? T.imuPos[2])}"/>
