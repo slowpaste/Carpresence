@@ -1,6 +1,6 @@
 /*
  * Axial SCX30 + GOUPRC GP-M32 30A ESC + Seeed Studio XIAO ESP32-C6
- * + 3x TOF400C (VL53L1X 4m Laser Ranging) BLE RC Receiver Firmware
+ * + 4x TOF400C (VL53L1X 4m Laser Ranging) BLE RC Receiver Firmware
  *
  * Pinout on Seeed Studio XIAO ESP32-C6:
  *   D1  (GPIO1)  -> GP-M32 30A Brushless ESC Throttle Signal (50 Hz PWM)
@@ -139,6 +139,7 @@ uint32_t lastTelemetryMs   = 0;
 uint32_t lastHzCalcMs      = 0;
 uint32_t lastHzPacketCount = 0;
 uint16_t measuredRxHz      = 0;
+uint32_t lastStatusMs      = 0;
 
 int currentEscUs   = PWM_NEUTRAL_US;
 int currentSteerUs = PWM_NEUTRAL_US;
@@ -216,10 +217,12 @@ class ServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer* s) override {
     bleConnected = true;
     lastPacketMs = millis();
+    Serial.println("[SCX30] BLE central connected");
   }
 
   void onDisconnect(BLEServer* s) override {
     bleConnected = false;
+    Serial.println("[SCX30] BLE central disconnected, advertising again");
     flagEstop = true;
     targetThrottle = 0;
     BLEDevice::startAdvertising();
@@ -399,7 +402,7 @@ void setup() {
   pAdvertising->setMinPreferred(0x06);
   BLEDevice::startAdvertising();
 
-  Serial.println("[SCX30] XIAO ESP32-C6 BLE RC + 3x TOF400C Receiver Ready");
+  Serial.println("[SCX30] XIAO ESP32-C6 BLE RC + 4x TOF400C Receiver Ready, advertising as SCX30-XIAO-C6");
 }
 
 void loop() {
@@ -425,5 +428,15 @@ void loop() {
   if (now - lastTelemetryMs >= TELEMETRY_INTERVAL_MS) {
     lastTelemetryMs = now;
     publishTelemetry(now);
+  }
+
+  // Once a second on USB serial (115200): bench testing without a phone or truck parts
+  if (now - lastStatusMs >= 1000) {
+    lastStatusMs = now;
+    static const char* const kStateNames[] = {"ARMING", "DISARMED", "READY", "FAILSAFE"};
+    Serial.printf("[SCX30] %s ble=%s rx=%uHz esc=%dus steer=%dus tof=%d%d%d%d d500=%s\n",
+                  kStateNames[static_cast<uint8_t>(sysState)], bleConnected ? "connected" : "advertising",
+                  measuredRxHz, currentEscUs, currentSteerUs,
+                  tofLeftOnline, tofRightOnline, tofRearOnline, tofFrontOnline, d500Online ? "online" : "none");
   }
 }

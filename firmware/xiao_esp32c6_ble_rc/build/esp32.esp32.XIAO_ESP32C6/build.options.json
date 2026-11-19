@@ -1,0 +1,9 @@
+{
+  "additionalFiles": "",
+  "compiler.optimization_flags": "-Os",
+  "customBuildProperties": "",
+  "fqbn": "esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc",
+  "hardwareFolders": "/home/ecca/.arduino15/packages/esp32/hardware/esp32/3.3.13,/home/ecca/.arduino15/packages/esp32/hardware/esp32/3.3.13",
+  "otherLibrariesFolders": "/home/ecca/Arduino/libraries",
+  "sketchLocation": "/home/ecca/Documents/Carpresence/firmware/xiao_esp32c6_ble_rc"
+}
