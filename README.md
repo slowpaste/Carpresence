@@ -59,6 +59,7 @@ The **Carpresence** Android app makes the NX1 the whole truck computer. No lapto
   - The truck's own camera stays on the JPEG feed, because CameraX holds the front camera for the video and SLAM.
   - It works on the same network; calls over 4G or the internet would need a TURN server.
   - Automated check: `public/calltest.html` places a call with Firefox's fake devices and reports WebRTC stats.
+- **Live cockpit check:** `public/livetest.html` runs the real cockpit against the phone in an iframe. It reports JS errors, whether the frame loop is still advancing, and the camera frame rate actually drawn. The results go to `role=brain` WebSocket listeners.
   - The phone screen's control panel hides during a call; the ⚙ corner button brings it back.
 - **Phone benchmarks** (Chrome on the NX1, `python3 tests/mapping_bench.py --adb <path-to-adb>`):
   - Mapping: 4.7 ms mean / 82 ms max SLAM per frame; the phone simulates the 130 s run in 104 s.

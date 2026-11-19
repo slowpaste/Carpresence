@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Live Cockpit Test</title></head>
+<body style="margin:0">
+<iframe id="f" src="/index.html" style="width:1400px;height:900px;border:0"></iframe>
+<script>
+// Runs the real cockpit against the live link (phone app or server.py), collects JS errors and
+// whether the frame loop keeps drawing, then reports {type:'livetest_result'} to role=brain listeners.
+const errors = [];
+const f = document.getElementById('f');
+f.addEventListener('load', () => {
+  const w = f.contentWindow;
+  w.addEventListener('error', (e) => errors.push(`${e.message} @ ${(e.filename || '').split('/').pop()}:${e.lineno}`));
+  w.addEventListener('unhandledrejection', (e) => errors.push(`rejection: ${e.reason?.message || e.reason}`));
+});
+const secs = +(new URLSearchParams(location.search).get('secs') || 15);
+// Count how often the frame the cockpit draws actually changes (last 5 s)
+let lastBmp = null, changes = 0, sampleStart = 0;
+setInterval(() => {
+  const b = f.contentWindow?.__SCX30_APP__?.state.liveImgFallback;
+  if (b && b !== lastBmp) { lastBmp = b; changes++; }
+}, 20);
+setTimeout(() => { changes = 0; sampleStart = performance.now(); }, (secs - 5) * 1000);
+setTimeout(() => {
+  const w = f.contentWindow;
+  const app = w.__SCX30_APP__;
+  const t0 = app?.state.lastFrameMs;
+  setTimeout(() => {
+    const st = app?.state;
+    const r = {
+      errors,
+      mode: st?.mode,
+      loopAdvancing: st ? st.lastFrameMs > t0 : false,
+      remoteBrain: st ? performance.now() - st.brainLastMs < 2500 : null,
+      hasFrame: Boolean(st?.liveImgFallback),
+      voxels: app?.vslam?.voxelMap?.n,
+      frameChangesPerSec: +(changes / ((performance.now() - sampleStart) / 1000)).toFixed(1),
+    };
+    const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws?role=operator`);
+    ws.onopen = () => ws.send(JSON.stringify({ type: 'livetest_result', result: r }));
+  }, 1500);
+}, secs * 1000);
+</script>
+</body>
+</html>

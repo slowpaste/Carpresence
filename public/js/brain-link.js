@@ -65,7 +65,7 @@ export function encodeBrainMap(vslam) {
   const kfs = vslam.keyframes.filter((k) => !k.pruned);
   const loops = vslam.loopClosures.filter((lc) => lc.a && lc.b);
 
-  const bytes = 64 + w * h * 3 + nVox * 8 + trail.length * 12 + kfs.length * 8 + loops.length * 24;
+  const bytes = 68 + w * h * 5 + nVox * 8 + trail.length * 12 + kfs.length * 8 + loops.length * 24;
   const buf = new ArrayBuffer(bytes + 8);
   const dv = new DataView(buf);
   let o = 0;
@@ -77,6 +77,7 @@ export function encodeBrainMap(vslam) {
   u32(gx0); u32(gy0); u32(w); u32(h);
   f32(b.minX); f32(b.maxX); f32(b.minY); f32(b.maxY);
   u32(nVox); u32(trail.length); u32(kfs.length); u32(loops.length);
+  f32(vslam.voxelMap.defaultGround || 0);
   for (let gy = gy0; gy < gy0 + h; gy++) {
     for (let gx = gx0; gx < gx0 + w; gx++) {
       dv.setInt8(o++, Math.max(-127, Math.min(127, Math.round(vslam.logOdds[gy * GRID_DIM + gx] * 20))));
@@ -85,6 +86,15 @@ export function encodeBrainMap(vslam) {
   for (let gy = gy0; gy < gy0 + h; gy++) {
     for (let gx = gx0; gx < gx0 + w; gx++) {
       dv.setInt16(o, Math.max(-32767, Math.min(32767, Math.round((vslam.maxHeightGrid[gy * GRID_DIM + gx] || 0) * 1000))), true);
+      o += 2;
+    }
+  }
+  // Per-column ground height (the 3D view lays the free floor on it); unknown = -32768
+  const gz = vslam.voxelMap.groundZ;
+  for (let gy = gy0; gy < gy0 + h; gy++) {
+    for (let gx = gx0; gx < gx0 + w; gx++) {
+      const g = gz[gy * GRID_DIM + gx];
+      dv.setInt16(o, Number.isNaN(g) ? -32768 : Math.max(-32767, Math.min(32767, Math.round(g * 1000))), true);
       o += 2;
     }
   }
@@ -109,9 +119,17 @@ export function isBrainMap(buf) {
   return buf.byteLength >= 4 && new DataView(buf).getUint32(0, true) === MAP_MAGIC;
 }
 
-/** Stand-in for VoxelMap on the cockpit: just the occupied voxels the renderers iterate. */
+/** Stand-in for VoxelMap on the cockpit: what the 2D/3D renderers read (voxels, ground heights). */
 class VoxelReplica {
-  constructor() { this.version = 0; this.vox = new Int16Array(0); this.q = new Uint8Array(0); this.g = new Uint8Array(0); this.n = 0; }
+  constructor() {
+    this.version = 0; this.vox = new Int16Array(0); this.q = new Uint8Array(0); this.g = new Uint8Array(0); this.n = 0;
+    this.groundZ = new Float32Array(GRID_DIM * GRID_DIM).fill(NaN);
+    this.defaultGround = 0;
+  }
+  groundAt(col) {
+    const g = this.groundZ[col];
+    return Number.isNaN(g) ? this.defaultGround : g;
+  }
   forEachOccupied(minX, minY, maxX, maxY, cb, stride = 1) {
     const { vox, q, g } = this;
     for (let i = 0; i < this.n; i += stride) {
@@ -171,6 +189,8 @@ export function applyBrainMap(vslam, buf) {
   const gx0 = u32(), gy0 = u32(), w = u32(), h = u32();
   vslam.exploredBounds = { minX: f32(), maxX: f32(), minY: f32(), maxY: f32() };
   const nVox = u32(), nTrail = u32(), nKf = u32(), nLoop = u32();
+  const vm = vslam.voxelMap;
+  vm.defaultGround = f32();
   vslam.logOdds.fill(0);
   vslam.maxHeightGrid.fill(0);
   for (let gy = gy0; gy < gy0 + h; gy++) {
@@ -179,7 +199,13 @@ export function applyBrainMap(vslam, buf) {
   for (let gy = gy0; gy < gy0 + h; gy++) {
     for (let gx = gx0; gx < gx0 + w; gx++) { vslam.maxHeightGrid[gy * GRID_DIM + gx] = dv.getInt16(o, true) / 1000; o += 2; }
   }
-  const vm = vslam.voxelMap;
+  vm.groundZ.fill(NaN);
+  for (let gy = gy0; gy < gy0 + h; gy++) {
+    for (let gx = gx0; gx < gx0 + w; gx++) {
+      const q = dv.getInt16(o, true); o += 2;
+      if (q !== -32768) vm.groundZ[gy * GRID_DIM + gx] = q / 1000;
+    }
+  }
   vm.vox = new Int16Array(nVox * 3); vm.q = new Uint8Array(nVox); vm.g = new Uint8Array(nVox); vm.n = nVox;
   for (let i = 0; i < nVox; i++) {
     vm.vox[i * 3] = dv.getInt16(o, true);

@@ -890,7 +890,19 @@ function updateSidebar(vslamMetrics, imuSample) {
 }
 
 // --- Main loop ---
+// One bad frame (e.g. a renderer meeting data it does not expect) must not freeze the cockpit:
+// log it and keep looping, so the camera, controls and E-STOP stay live.
+let frameErrorsLogged = 0;
 function frameLoop(nowMs) {
+  try {
+    frameStep(nowMs);
+  } catch (err) {
+    if (frameErrorsLogged++ < 5) console.error('frame error', err);
+  }
+  requestAnimationFrame(frameLoop);
+}
+
+function frameStep(nowMs) {
   const dt = clamp((nowMs - state.lastFrameMs) / 1000, 0.005, 0.05);
   state.lastFrameMs = nowMs;
 
@@ -1153,7 +1165,6 @@ function frameLoop(nowMs) {
   bleDroppedText.textContent = `Dropped ${espSnap.droppedPackets || 0} · CRC errors ${espSnap.crcErrors || 0}`;
 
   updateSidebar(vslamMetrics, imuSample);
-  requestAnimationFrame(frameLoop);
 }
 
 // Initialise
