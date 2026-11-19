@@ -7,7 +7,7 @@ import org.junit.Test
 
 /** Feeds the assembler notifications shaped exactly like the firmware's (5 LD packets each). */
 class LidarAssemblerTest {
-    // 4500 points/s at 10 rev/s: 450 points per turn, 0.8° apart; a packet spans 11 steps
+    // 4500 points/s at 10 rev/s: 450 points per turn (the real D500 gives ~500), 0.8° apart
     private val stepCdeg = 80
     private fun distAt(cdeg: Int) = 500 + cdeg / 20 // mm, unique per angle so we can check placement
 

@@ -417,7 +417,7 @@ void setup() {
   initPerimeterToFSensors();
 
   // Initialize D500 360° LiDAR UART RX on D9 (GPIO20) at 230,400 baud (8N1)
-  // ~17.6 KB/s arrives; a 4 KB buffer covers ~200 ms of loop stalls (I2C, BLE) without losing bytes
+  // ~19.5 KB/s arrives (measured: 416 packets/s, ~500 points per turn); 4 KB covers ~200 ms of loop stalls
   buildD500CrcTable();
   Serial1.setRxBufferSize(4096);
   Serial1.begin(230400, SERIAL_8N1, PIN_D500_UART_RX, -1);

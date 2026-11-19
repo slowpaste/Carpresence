@@ -40,7 +40,7 @@ The **Teleplisence** Android app makes the NX1 the whole truck computer. No lapt
 [NX1: Teleplisence app, foreground service]
    ├── HTTP + WebSocket server on :8080 (serves public/, relays like server.py)
    ├── BLE GATT client → XIAO ESP32-C6 (auto scan/reconnect, WriteNR control, telemetry notify,
-   │     247-byte MTU + full D500 scan stream: 5 checksummed LD packets per notify, ~16 KB/s,
+   │     247-byte MTU + full D500 scan stream: 5 checksummed LD packets per notify, ~18 KB/s,
    │     assembled into revolutions → `{"type":"lidar"}` to the brain, or to operators when no brain runs)
    ├── Front camera (CameraX) → 640×480 JPEG, ~12 fps
    ├── IMU (accel + gyro + rotation vector) → vehicle frame, 50 Hz, mount tilt calibrated from gravity
