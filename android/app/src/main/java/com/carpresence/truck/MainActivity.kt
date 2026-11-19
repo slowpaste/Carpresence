@@ -12,14 +12,24 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
+import android.media.AudioManager
+import android.view.View
 import android.view.WindowManager
+import android.webkit.JavascriptInterface
+import android.webkit.PermissionRequest
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
 import org.json.JSONObject
 
 /**
- * Faces the room: shows the link status and the address operators open. The phone is mounted
+ * Faces the room. Full screen: the truck screen page (public/face.html), which shows the operator's
+ * webcam during a call and the address to open otherwise; the native controls sit on top and
+ * hide during a call (tap the ⚙ corner to bring them back). The phone is mounted
  * sideways with the screen forward, so the activity is landscape (reversed when the front camera
  * is at the truck's left end, which puts the phone's top on the viewer's right).
  */
@@ -31,6 +41,10 @@ class MainActivity : Activity() {
     private lateinit var runBtn: Button
     private lateinit var brainBtn: Button
     private lateinit var levelBtn: Button
+    private lateinit var face: WebView
+    private lateinit var panel: LinearLayout
+    private lateinit var gear: Button
+    private var faceLoaded = false
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(TruckService.PREFS, MODE_PRIVATE) }
 
@@ -39,12 +53,35 @@ class MainActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         applyOrientation()
 
+        volumeControlStream = AudioManager.STREAM_MUSIC // volume keys set the call loudness
+        val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        face = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.mediaPlaybackRequiresUserGesture = false // the operator's voice plays without a tap
+            webViewClient = WebViewClient()
+            webChromeClient = object : WebChromeClient() {
+                override fun onPermissionRequest(request: PermissionRequest) {
+                    // Only the microphone is asked for (the camera belongs to the truck feed)
+                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                        runOnUiThread { request.grant(request.resources) }
+                    } else runOnUiThread { request.deny() }
+                }
+            }
+            addJavascriptInterface(object {
+                @JavascriptInterface fun setInCall(on: Boolean) = runOnUiThread {
+                    panel.visibility = if (on) View.GONE else View.VISIBLE
+                    routeToSpeaker(on)
+                }
+            }, "Android")
+        }
+        frame.addView(face, FrameLayout.LayoutParams(-1, -1))
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0b1220"))
+            setBackgroundColor(Color.parseColor("#e60b1220"))
             setPadding(48, 96, 48, 24) // clear of the status bar in landscape
-            fitsSystemWindows = true
         }
+        panel = root
         url = TextView(this).apply {
             setTextColor(Color.parseColor("#7dd3fc")); textSize = 22f; typeface = Typeface.DEFAULT_BOLD
         }
@@ -57,8 +94,16 @@ class MainActivity : Activity() {
         brainBtn = Button(this).apply { setOnClickListener { toggleBrain() } }
         levelBtn = Button(this).apply { text = "Calibrate level"; setOnClickListener { TruckService.instance?.calibrateLevel() } }
         row.addView(runBtn); row.addView(sideBtn); row.addView(brainBtn); row.addView(levelBtn)
+        val hide = Button(this).apply { text = "Hide"; setOnClickListener { panel.visibility = View.GONE } }
+        row.addView(hide)
         root.addView(url); root.addView(row); root.addView(status)
-        setContentView(root)
+        frame.addView(root, FrameLayout.LayoutParams(-1, -2))
+        gear = Button(this).apply {
+            text = "⚙"; alpha = 0.5f
+            setOnClickListener { panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
+        }
+        frame.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.BOTTOM))
+        setContentView(frame)
 
         requestNeeded()
         main.post(object : Runnable {
@@ -66,7 +111,24 @@ class MainActivity : Activity() {
         })
     }
 
-    override fun onDestroy() { main.removeCallbacksAndMessages(null); super.onDestroy() }
+    override fun onDestroy() { main.removeCallbacksAndMessages(null); face.destroy(); super.onDestroy() }
+
+    /**
+     * WebRTC switches Android into call-audio mode, which can route the operator's voice to the
+     * earpiece. The truck has to be heard across the room: use the loudspeaker during a call.
+     */
+    private fun routeToSpeaker(on: Boolean) {
+        val am = getSystemService(AUDIO_SERVICE) as AudioManager
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (on) am.availableCommunicationDevices
+                .firstOrNull { it.type == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                ?.let { am.setCommunicationDevice(it) }
+            else am.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            am.isSpeakerphoneOn = on
+        }
+    }
 
     private fun cameraLeft() = prefs.getBoolean(TruckService.KEY_CAMERA_LEFT, true)
 
@@ -77,6 +139,7 @@ class MainActivity : Activity() {
 
     private fun needed(): Array<String> = buildList {
         add(Manifest.permission.CAMERA)
+        add(Manifest.permission.RECORD_AUDIO)
         if (Build.VERSION.SDK_INT >= 31) { add(Manifest.permission.BLUETOOTH_SCAN); add(Manifest.permission.BLUETOOTH_CONNECT) }
         else add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
@@ -121,6 +184,11 @@ class MainActivity : Activity() {
     }
 
     private fun refresh() {
+        // Load the screen page once the service's server is up (and again after a restart)
+        if (TruckService.latestStatus != null && !faceLoaded) {
+            faceLoaded = true
+            face.loadUrl("http://127.0.0.1:${TruckService.PORT}/face.html")
+        } else if (TruckService.latestStatus == null) faceLoaded = false
         brainBtn.text = if (brainOn()) "SLAM: on phone" else "SLAM: elsewhere"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
@@ -134,7 +202,10 @@ class MainActivity : Activity() {
         val srv = st.getJSONObject("server")
         val addrs = srv.getJSONArray("addresses")
         url.text = if (addrs.length() == 0) "No network — connect Wi-Fi (or adb forward tcp:${srv.getInt("port")})"
-        else (0 until addrs.length()).joinToString("\n") { "http://${addrs.getString(it)}:${srv.getInt("port")}/" }
+        else (0 until addrs.length()).joinToString("\n") { a ->
+            val ip = addrs.getString(a)
+            if (srv.isNull("httpsPort")) "http://$ip:${srv.getInt("port")}/" else "https://$ip:${srv.getInt("httpsPort")}/  (calls)  ·  http://$ip:${srv.getInt("port")}/"
+        }
         val ble = st.getJSONObject("ble")
         val tel = ble.optJSONObject("telemetry")
         val cam = st.getJSONObject("camera")

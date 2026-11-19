@@ -1,0 +1,104 @@
+/**
+ * Telepresence call, operator side: the operator's webcam + microphone go to the truck's screen
+ * and speaker (public/face.html in the phone app), and the truck's microphone comes back here.
+ * WebRTC peer-to-peer; signalling rides the cockpit's WebSocket as call_* messages, which the
+ * phone app routes between this operator and its face page.
+ *
+ * Browsers only allow the webcam on a secure origin: open the cockpit as https://<phone-ip>:8443/
+ * (self-signed certificate) or through localhost.
+ */
+
+export class TruckCall {
+  /** @param {(msg: object) => boolean} send  posts a JSON message on the cockpit WebSocket */
+  constructor(send, { onState = () => {} } = {}) {
+    this.send = send;
+    this.onState = onState;
+    this.pc = null;
+    this.local = null;
+    this.state = 'idle'; // idle | calling | connected | error
+    this.message = '';
+    this.muted = false;
+    this.audio = new Audio();
+    this.audio.autoplay = true;
+    this.selfView = null; // optional <video> for the operator's own picture
+  }
+
+  get active() { return this.state === 'calling' || this.state === 'connected'; }
+
+  _set(state, message = '') {
+    this.state = state;
+    this.message = message;
+    this.onState(this);
+  }
+
+  async start() {
+    if (this.active) return;
+    if (!navigator.mediaDevices?.getUserMedia) {
+      this._set('error', window.isSecureContext ? 'no camera/microphone API' : 'needs https:// (port 8443) for the webcam');
+      return;
+    }
+    try {
+      this._set('calling', 'starting webcam…');
+      this.local = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 24 } },
+        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+      });
+      if (this.selfView) this.selfView.srcObject = this.local;
+      const pc = new RTCPeerConnection({ iceServers: [] }); // same network as the truck
+      this.pc = pc;
+      this.local.getTracks().forEach((t) => pc.addTrack(t, this.local));
+      pc.ontrack = (ev) => {
+        if (ev.track.kind === 'audio') {
+          this.audio.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+          this.audio.play().catch(() => {});
+        }
+      };
+      pc.onicecandidate = (ev) => { if (ev.candidate) this.send({ type: 'call_ice', candidate: ev.candidate }); };
+      pc.onconnectionstatechange = () => {
+        if (pc.connectionState === 'connected') this._set('connected', 'on the truck screen');
+        else if (pc.connectionState === 'failed') this.hangUp('connection failed');
+      };
+      const offer = await pc.createOffer(); // the audio transceiver is send+receive: truck mic comes back
+      await pc.setLocalDescription(offer);
+      if (!this.send({ type: 'call_offer', sdp: pc.localDescription })) this.hangUp('not connected to the truck');
+      else {
+        this._set('calling', 'ringing…');
+        setTimeout(() => { if (this.pc === pc && this.state === 'calling') this.hangUp('no answer from the truck'); }, 15000);
+      }
+    } catch (err) {
+      this.hangUp(err.name === 'NotAllowedError' ? 'webcam/microphone permission denied' : err.message);
+    }
+  }
+
+  async onMessage(msg) {
+    const pc = this.pc;
+    try {
+      if (msg.type === 'call_answer' && pc) await pc.setRemoteDescription(msg.sdp);
+      else if (msg.type === 'call_ice' && pc && msg.candidate) await pc.addIceCandidate(msg.candidate);
+      else if (msg.type === 'call_busy') this.hangUp('the truck is in another call', false);
+      else if (msg.type === 'call_unavailable') this.hangUp('the truck screen is not running', false);
+      else if (msg.type === 'call_end') this.hangUp('call ended by the truck', false);
+    } catch (err) {
+      this.hangUp(err.message);
+    }
+  }
+
+  toggleMute() {
+    this.muted = !this.muted;
+    this.local?.getAudioTracks().forEach((t) => { t.enabled = !this.muted; });
+    this.onState(this);
+  }
+
+  hangUp(reason = '', notify = true) {
+    if (notify && this.pc) this.send({ type: 'call_end' });
+    this.pc?.close();
+    this.pc = null;
+    this.local?.getTracks().forEach((t) => t.stop());
+    this.local = null;
+    if (this.selfView) this.selfView.srcObject = null;
+    this.audio.srcObject = null;
+    this.muted = false;
+    this._set(reason && reason !== 'hung up' ? 'error' : 'idle', reason);
+    if (this.state === 'error') setTimeout(() => { if (this.state === 'error') this._set('idle'); }, 6000);
+  }
+}

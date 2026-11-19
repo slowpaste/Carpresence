@@ -19,7 +19,7 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class Hub(private val onControl: (ByteArray, String) -> Unit) {
 
-    enum class Role { OPERATOR, BRAIN }
+    enum class Role { OPERATOR, BRAIN, FACE }
 
     /** One connected client with its own sender thread so a slow link never blocks the camera. */
     class Client(val role: Role, private val sendText: (String) -> Unit, private val sendBinary: (ByteArray) -> Unit) {
@@ -27,6 +27,7 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
         private val pending = Array(2) { AtomicReference<ByteArray?>(null) } // [camera frame, brain map]
         private val queued = AtomicInteger(0)
         @Volatile var closed = false
+        val id = nextId.incrementAndGet()
 
         fun text(msg: String, droppable: Boolean = false) {
             if (closed) return
@@ -49,18 +50,28 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
         }
 
         fun shutdown() { closed = true; exec.shutdownNow() }
+
+        companion object { private val nextId = AtomicInteger(0) }
     }
 
     private val clients = ConcurrentHashMap.newKeySet<Client>()
 
     fun add(c: Client) { clients.add(c); Log.i(TAG, "+${c.role} (${count(c.role)})") }
-    fun remove(c: Client) { clients.remove(c); c.shutdown(); Log.i(TAG, "-${c.role} (${count(c.role)})") }
+    fun remove(c: Client) {
+        if (!clients.remove(c)) return
+        c.shutdown()
+        Log.i(TAG, "-${c.role} (${count(c.role)})")
+        // An operator leaving mid-call hangs up the truck screen
+        if (c.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text("{\"type\":\"call_end\",\"from\":${c.id}}") }
+    }
     fun count(role: Role) = clients.count { it.role == role && !it.closed }
     fun hasSubscribers() = clients.any { !it.closed }
 
     /** Text from a WebSocket client. */
     fun onClientText(from: Client, text: String) {
-        val type = runCatching { JSONObject(text).optString("type") }.getOrNull() ?: return
+        val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
+        val type = obj.optString("type")
+        if (type.startsWith("call_")) { routeCall(from, obj); return }
         if (type == "control") {
             val arr = JSONObject(text).optJSONArray("packet") ?: return
             if (arr.length() != 8) return
@@ -71,12 +82,35 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
             Role.OPERATOR -> clients.forEach { if (it.role == Role.BRAIN) it.text(text) }
             // The brain's map / pose / path updates go to every operator
             Role.BRAIN -> if (type != "control") clients.forEach { if (it.role == Role.OPERATOR) it.text(text) }
+            Role.FACE -> {}
         }
     }
 
-    /** Sensor data from the phone itself, to everyone. */
-    fun broadcast(text: String, droppable: Boolean = false) = clients.forEach { it.text(text, droppable) }
-    fun broadcastVideo(jpeg: ByteArray) = clients.forEach { it.binary(SLOT_VIDEO, jpeg) }
+    /**
+     * Telepresence call signalling (WebRTC offer/answer/ICE) between one operator and the truck
+     * screen (face.html): operator → face messages get a `from` id; face → operator go by `to`.
+     */
+    private fun routeCall(from: Client, msg: JSONObject) {
+        when (from.role) {
+            Role.OPERATOR -> {
+                val faces = clients.filter { it.role == Role.FACE && !it.closed }
+                if (faces.isEmpty()) { from.text("{\"type\":\"call_unavailable\"}"); return }
+                val out = msg.put("from", from.id).toString()
+                faces.forEach { it.text(out) }
+            }
+            Role.FACE -> {
+                val to = msg.optInt("to", -1)
+                val out = msg.toString()
+                clients.forEach { if (it.role == Role.OPERATOR && (to < 0 || it.id == to)) it.text(out) }
+            }
+            Role.BRAIN -> {}
+        }
+    }
+
+    /** Sensor data from the phone itself, to operators and the brain (status also to the screen). */
+    fun broadcast(text: String, droppable: Boolean = false, faceToo: Boolean = false) =
+        clients.forEach { if (faceToo || it.role != Role.FACE) it.text(text, droppable) }
+    fun broadcastVideo(jpeg: ByteArray) = clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, jpeg) }
 
     /** Binary from the brain (its map) goes to operators. */
     fun onClientBinary(from: Client, bytes: ByteArray) {

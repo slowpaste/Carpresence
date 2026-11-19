@@ -30,6 +30,7 @@ class TruckService : LifecycleService() {
     private lateinit var imu: ImuSource
     private lateinit var camera: CameraSource
     private var server: WebServer? = null
+    private var tlsServer: WebServer? = null
     private var brain: BrainHost? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -81,6 +82,9 @@ class TruckService : LifecycleService() {
         server = WebServer(PORT, assets, hub) { statusJson().toString() }.also {
             try { it.startServer() } catch (t: Throwable) { serverError = t.message; Log.e(TAG, "server", t) }
         }
+        tlsServer = WebServer(HTTPS_PORT, assets, hub) { statusJson().toString() }.takeIf {
+            try { it.useTls(this) && run { it.startServer(); true } } catch (t: Throwable) { Log.e(TAG, "https", t); false }
+        }
         ble.start()
         imu.start()
         camera.start(camLeft)
@@ -93,7 +97,7 @@ class TruckService : LifecycleService() {
                 val st = statusJson()
                 instance = this@TruckService
                 latestStatus = st
-                hub.broadcast(JSONObject().put("type", "phone_status").put("data", st).toString())
+                hub.broadcast(JSONObject().put("type", "phone_status").put("data", st).toString(), faceToo = true)
                 main.postDelayed(this, 1000)
             }
         })
@@ -107,6 +111,7 @@ class TruckService : LifecycleService() {
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
         server?.stop()
+        tlsServer?.stop()
         brain?.stop()
         ble.stop(); imu.stop(); camera.stop()
         wakeLock?.release(); wifiLock?.release()
@@ -116,11 +121,12 @@ class TruckService : LifecycleService() {
     }
 
     fun statusJson(): JSONObject = JSONObject().apply {
-        put("server", JSONObject().put("port", PORT).put("addresses", org.json.JSONArray(localAddresses())).put("error", serverError))
+        put("server", JSONObject().put("port", PORT).put("httpsPort", if (tlsServer != null) HTTPS_PORT else JSONObject.NULL).put("addresses", org.json.JSONArray(localAddresses())).put("error", serverError))
         put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
             .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("controlFrom", lastControlFrom)
             .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
-        put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)))
+        put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN))
+            .put("screens", hub.count(Hub.Role.FACE)))
         put("brain", JSONObject().put("onPhone", brain != null).put("lastLog", brain?.lastLog))
         put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
         put("imu", JSONObject().put("hz", imu.rateHz).put("cameraOnLeft", imu.cameraOnLeft)
@@ -157,6 +163,7 @@ class TruckService : LifecycleService() {
     companion object {
         const val TAG = "TruckService"
         const val PORT = 8080
+        const val HTTPS_PORT = 8443
         const val CHANNEL = "truck"
         const val PREFS = "truck"
         const val KEY_CAMERA_LEFT = "cameraOnLeft"

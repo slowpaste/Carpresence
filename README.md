@@ -52,6 +52,14 @@ The **Carpresence** Android app makes the NX1 the whole truck computer. No lapto
   - **Front camera: truck's left/right** sets which end of the sideways phone the lens is on. It controls the image rotation, the IMU axes and the screen orientation.
   - **Calibrate level:** with the truck still on flat floor, it measures the phone's lean-back angle (8° by spec) and saves it.
   - **SLAM: on phone / elsewhere** turns the on-phone brain off. To run the brain somewhere else, open `http://<phone-ip>:8080/brain.html` on a laptop or server. The `server.py` + `phone.html` setup also accepts a brain at `/brain.html`.
+- **Telepresence call:** open the cockpit as `https://<phone-ip>:8443/` and click **Call truck**. Accept the self-signed certificate warning once, because browsers only allow the webcam on HTTPS or localhost.
+  - Your webcam and voice appear full screen on the NX1, which faces the room, and play on its loudspeaker. The NX1's microphone plays back to you.
+  - **Mute** silences your microphone; your own picture shows in the camera view's corner.
+  - It is WebRTC peer-to-peer, with signalling over the cockpit's WebSocket (`call_*` messages that the app routes to `public/face.html`, the page on the phone's screen).
+  - The truck's own camera stays on the JPEG feed, because CameraX holds the front camera for the video and SLAM.
+  - It works on the same network; calls over 4G or the internet would need a TURN server.
+  - Automated check: `public/calltest.html` places a call with Firefox's fake devices and reports WebRTC stats.
+  - The phone screen's control panel hides during a call; the ⚙ corner button brings it back.
 - **Phone benchmarks** (Chrome on the NX1, `python3 tests/mapping_bench.py --adb <path-to-adb>`):
   - Mapping: 4.7 ms mean / 82 ms max SLAM per frame; the phone simulates the 130 s run in 104 s.
   - Navigation bench: 11/11 tasks, 0 collisions, 2.2 cm mean final error, worst plan 64 ms.

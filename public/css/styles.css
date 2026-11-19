@@ -701,3 +701,14 @@ kbd {
 .map-compass.car-locked { border-color: var(--accent-strong); box-shadow: 0 0 0 1px var(--accent-strong) inset; }
 .map-compass.car-locked .compass-ring { stroke: var(--accent); }
 .map-compass.car-locked .compass-label { color: var(--accent); }
+
+/* Telepresence call */
+.call-controls { display: inline-flex; align-items: center; gap: 6px; }
+.call-controls .btn.in-call { background: #047857; border-color: #10b981; color: #fff; }
+.call-status { font-size: 0.75rem; color: var(--text-muted); max-width: 16rem; }
+.call-self-view {
+  position: absolute; right: 10px; bottom: 10px; width: 22%; max-width: 180px; aspect-ratio: 4 / 3;
+  object-fit: cover; transform: scaleX(-1); border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.25);
+  background: #000; z-index: 3;
+}
+.stage-view.secondary-pip .call-self-view { display: none; }

@@ -17,6 +17,7 @@ import {
 import { SyntheticSCX30World } from './sim-world.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
+import { TruckCall } from './call.js';
 import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap } from './brain-link.js';
 
 const $ = (id) => document.getElementById(id);
@@ -169,6 +170,32 @@ const state = {
 
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, applyInputProfile: (...a) => applyInputProfile(...a) };
 
+// --- Telepresence call (operator webcam + mic → truck screen/speaker, truck mic → here) ---
+const btnCall = $('btn-call');
+const btnCallMute = $('btn-call-mute');
+const callStatus = $('call-status');
+const truckCall = new TruckCall((msg) => {
+  if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
+  state.ws.send(JSON.stringify(msg));
+  return true;
+}, {
+  onState: (c) => {
+    btnCall.textContent = c.active ? 'Hang up' : 'Call truck';
+    btnCall.classList.toggle('in-call', c.state === 'connected');
+    btnCallMute.hidden = !c.active;
+    btnCallMute.textContent = c.muted ? 'Unmute' : 'Mute';
+    callStatus.textContent = c.message;
+    $('call-self-view').hidden = !c.active;
+  },
+});
+truckCall.selfView = $('call-self-view');
+btnCall.addEventListener('click', () => {
+  if (truckCall.active) { truckCall.hangUp('hung up'); return; }
+  if (state.mode !== 'live') setMode('live');
+  truckCall.start();
+});
+btnCallMute.addEventListener('click', () => truckCall.toggleMute());
+
 /** Live mode with a brain (SLAM + navigation) running elsewhere, e.g. on the phone: show its state. */
 function remoteBrain() {
   return state.mode === 'live' && performance.now() - state.brainLastMs < 2500;
@@ -196,6 +223,7 @@ function setMode(mode) {
     vslam.reset({ x: 0, y: 0, theta: 0 });
   } else {
     setSeg(btnModeSim, btnModeLive);
+    truckCall.hangUp('', false);
     disconnectLiveRelay();
     dropReplica(vslam);
     resetSimulation();
@@ -613,6 +641,7 @@ function connectLiveRelay() {
         return;
       }
       if (msg.type === 'phone_status') { state.phoneStatus = msg.data; return; }
+      if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
         mapStats.dataset.flashUntil = String(performance.now() + 4000);

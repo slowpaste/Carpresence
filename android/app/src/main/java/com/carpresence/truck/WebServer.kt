@@ -21,6 +21,7 @@ class WebServer(
     override fun openWebSocket(handshake: IHTTPSession): WebSocket {
         val role = when (handshake.parameters["role"]?.firstOrNull()) {
             "brain" -> Hub.Role.BRAIN
+            "face" -> Hub.Role.FACE
             else -> Hub.Role.OPERATOR
         }
         return Socket(handshake, role)
@@ -76,6 +77,23 @@ class WebServer(
 
     /** No read timeout: idle WebSockets (a cockpit just watching) must not be dropped after 5 s. */
     fun startServer() = start(0, true)
+
+    /**
+     * HTTPS with the self-signed certificate android/build.sh puts in res/raw/tls.p12. Browsers
+     * only give a page the webcam on a secure origin, so operators open https://<phone>:8443/ for calls.
+     * Returns false (stays plain HTTP) if the build has no certificate.
+     */
+    fun useTls(ctx: android.content.Context): Boolean {
+        val res = ctx.resources.getIdentifier("tls", "raw", ctx.packageName)
+        if (res == 0) return false
+        val pass = "carpresence".toCharArray()
+        val ks = java.security.KeyStore.getInstance("PKCS12")
+        ctx.resources.openRawResource(res).use { ks.load(it, pass) }
+        val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm())
+        kmf.init(ks, pass)
+        makeSecure(makeSSLSocketFactory(ks, kmf), null)
+        return true
+    }
 
     companion object { const val TAG = "WebServer" }
 }

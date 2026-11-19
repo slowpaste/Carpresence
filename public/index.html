@@ -36,6 +36,11 @@
       </div>
 
       <a class="btn btn-ghost" href="/phone.html" target="_blank" rel="noopener">Phone bridge ↗</a>
+      <span id="call-controls" class="call-controls">
+        <button id="btn-call" class="btn btn-ghost" type="button" title="Show your webcam on the truck's screen and talk through it">Call truck</button>
+        <button id="btn-call-mute" class="btn btn-ghost" type="button" hidden>Mute</button>
+        <span id="call-status" class="call-status"></span>
+      </span>
       <button id="btn-estop" class="btn btn-danger" type="button" title="Space">E-STOP</button>
     </div>
   </header>
@@ -84,6 +89,7 @@
         <div id="view-camera-box" class="stage-view primary-view">
           <canvas id="camera-canvas" width="800" height="500"></canvas>
           <video id="live-video" autoplay playsinline muted hidden></video>
+          <video id="call-self-view" class="call-self-view" autoplay playsinline muted hidden title="You, as shown on the truck"></video>
           <div class="hud-overlay-top">
             <span id="hud-drive-mode" class="hud-chip">Idle</span>
             <span id="hud-speed" class="hud-chip">0.00 m/s</span>
