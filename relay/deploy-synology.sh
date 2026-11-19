@@ -24,8 +24,8 @@ echo "== building and starting carpresence-relay"
 $D compose up -d --build
 
 echo "== waiting for it to answer"
-# The relay answers /api/status with "login required" (the old app answers /healthz too, so not that)
-i=0; until wget --content-on-error -qO- http://127.0.0.1:8137/api/status 2>&1 | grep -q "login required"; do i=$((i+1)); [ $i -gt 30 ] && { $D logs carpresence-relay; exit 1; }; sleep 1; done
+# The relay answers /api/status with 401 (wget never prints a 401 body, so check the status line)
+i=0; until wget -S -O /dev/null http://127.0.0.1:8137/api/status 2>&1 | grep -q "HTTP/1.1 401"; do i=$((i+1)); [ $i -gt 30 ] && { $D logs carpresence-relay; exit 1; }; sleep 1; done
 echo "   ok"
 $D ps --filter name=carpresence-relay --format '   {{.Names}}  {{.Status}}  {{.Ports}}' 
 
