@@ -1,5 +1,5 @@
-# Carpresence internet relay. Build from the repo root so the cockpit (public/) is included:
-#   docker build -f relay/Dockerfile -t carpresence-relay .
+# Teleplisence internet relay. Build from the repo root so the cockpit (public/) is included:
+#   docker build -f relay/Dockerfile -t teleplisence-relay .
 FROM python:3.12-slim
 WORKDIR /app
 COPY relay/relay.py /app/relay.py

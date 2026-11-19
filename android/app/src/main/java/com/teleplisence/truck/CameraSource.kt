@@ -1,4 +1,4 @@
-package com.carpresence.truck
+package com.teleplisence.truck
 
 import android.content.Context
 import android.graphics.Bitmap

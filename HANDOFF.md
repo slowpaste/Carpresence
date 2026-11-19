@@ -1,8 +1,8 @@
 # Axial SCX30 Telepresence, BLE RC & 3D Multi-Sensor VSLAM — Project Handoff
 
-**Project Root:** `/home/ecca/Documents/Carpresence`  
-**Live Dev Server:** `python3 /home/ecca/Documents/Carpresence/server.py --port 8080` (`http://localhost:8080`)  
-**Automated Test Suite:** `python3 /home/ecca/Documents/Carpresence/tests/test_suite.py --spawn --port 18080`
+**Project Root:** `/home/ecca/Documents/Teleplisence`  
+**Live Dev Server:** `python3 /home/ecca/Documents/Teleplisence/server.py --port 8080` (`http://localhost:8080`)  
+**Automated Test Suite:** `python3 /home/ecca/Documents/Teleplisence/tests/test_suite.py --spawn --port 18080`
 
 ---
 
@@ -141,9 +141,9 @@ Not yet verified on the truck: the camera/IMU axis conventions with the phone ac
 
 ```text
 I am continuing development on the Axial SCX30 Telepresence, BLE RC, and 3D Multi-Sensor VSLAM project at:
-/home/ecca/Documents/Carpresence
+/home/ecca/Documents/Teleplisence
 
-Please read `/home/ecca/Documents/Carpresence/HANDOFF.md` and `/home/ecca/Documents/Carpresence/README.md` first to get full context on the hardware (Axial SCX30, GP-M32 ESC, XIAO ESP32-C6, Bluefox NX1 phone, 4x TOF400C, 8x8 VL53L5CX, D500 360° LiDAR), the browser VSLAM + 3D Orbit map codebase (`public/js/vslam.js`, `public/js/sim-world.js`, `public/js/app.js`), and the tests (`python3 tests/test_suite.py --spawn --port 18080`, `python3 tests/mapping_bench.py --assert`).
+Please read `/home/ecca/Documents/Teleplisence/HANDOFF.md` and `/home/ecca/Documents/Teleplisence/README.md` first to get full context on the hardware (Axial SCX30, GP-M32 ESC, XIAO ESP32-C6, Bluefox NX1 phone, 4x TOF400C, 8x8 VL53L5CX, D500 360° LiDAR), the browser VSLAM + 3D Orbit map codebase (`public/js/vslam.js`, `public/js/sim-world.js`, `public/js/app.js`), and the tests (`python3 tests/test_suite.py --spawn --port 18080`, `python3 tests/mapping_bench.py --assert`).
 
 After reading those files, confirm you're ready and let's work on: [DESCRIBE YOUR NEXT TASK HERE].
 ```

@@ -1,4 +1,4 @@
-package com.carpresence.truck
+package com.teleplisence.truck
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -146,7 +146,7 @@ class TruckService : LifecycleService() {
         nm.createNotificationChannel(NotificationChannel(CHANNEL, "Truck link", NotificationManager.IMPORTANCE_LOW))
         val pi = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val n: Notification = NotificationCompat.Builder(this, CHANNEL)
-            .setContentTitle("Carpresence truck link")
+            .setContentTitle("Teleplisence truck link")
             .setContentText("Serving the cockpit on port $PORT")
             .setSmallIcon(android.R.drawable.ic_menu_compass)
             .setOngoing(true)
@@ -161,9 +161,9 @@ class TruckService : LifecycleService() {
     @Suppress("DEPRECATION")
     private fun acquireLocks() {
         wakeLock = (getSystemService(POWER_SERVICE) as PowerManager)
-            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "carpresence:link").apply { acquire() }
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "teleplisence:link").apply { acquire() }
         wifiLock = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager)
-            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "carpresence:wifi").apply { acquire() }
+            .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "teleplisence:wifi").apply { acquire() }
     }
 
     companion object {

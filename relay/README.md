@@ -1,4 +1,4 @@
-# Carpresence internet relay
+# Teleplisence internet relay
 
 Puts the cockpit on a public hostname (glub.plub.club, via Cloudflare Tunnel) with a login.
 
@@ -22,7 +22,7 @@ The truck's screen shows a QR code with a one-time pairing link (`/pair#k=…`).
     docker compose -f relay/compose.yaml up -d --build
     docker compose -f relay/compose.yaml exec relay python relay.py user add <name>   # prompts for a password
 
-Cloudflare Tunnel: point the public hostname at `http://carpresence-relay:8080` (cloudflared on the same Docker network) or `http://localhost:8080` (cloudflared on the host). WebSockets need no extra setting.
+Cloudflare Tunnel: point the public hostname at `http://teleplisence-relay:8080` (cloudflared on the same Docker network) or `http://localhost:8080` (cloudflared on the host). WebSockets need no extra setting.
 
 Users: `relay.py user list | add NAME | remove NAME`. Changing or removing a user signs out all their sessions, including the phone.
 

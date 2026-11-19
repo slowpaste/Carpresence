@@ -31,13 +31,13 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
 
 ### Phone app (recommended): `android/`
 
-The **Carpresence** Android app makes the NX1 the whole truck computer. No laptop or browser is needed on the truck.
+The **Teleplisence** Android app makes the NX1 the whole truck computer. No laptop or browser is needed on the truck.
 
 ```
 [Operator browser]  http://<phone-ip>:8080/   (same cockpit; switches to Live hardware on its own)
         ▲  WebSocket: control / brain_cmd ↑   video (JPEG) · IMU · telemetry · SLAM state + map ↓
         ▼
-[NX1: Carpresence app, foreground service]
+[NX1: Teleplisence app, foreground service]
    ├── HTTP + WebSocket server on :8080 (serves public/, relays like server.py)
    ├── BLE GATT client → XIAO ESP32-C6 (auto scan/reconnect, WriteNR control, telemetry notify)
    ├── Front camera (CameraX) → 640×480 JPEG, ~12 fps

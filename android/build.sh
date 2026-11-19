@@ -12,9 +12,9 @@ ADB="$ANDROID_HOME/platform-tools/adb"
 CERT=app/src/main/res/raw/tls.p12
 if [ ! -f "$CERT" ]; then
   mkdir -p "$(dirname "$CERT")"
-  "$JAVA_HOME/bin/keytool" -genkeypair -alias carpresence -keyalg RSA -keysize 2048 -validity 3650 \
-    -dname "CN=carpresence-truck" -ext "SAN=dns:carpresence-truck,dns:localhost,ip:127.0.0.1" \
-    -storetype PKCS12 -keystore "$CERT" -storepass carpresence -keypass carpresence >/dev/null
+  "$JAVA_HOME/bin/keytool" -genkeypair -alias teleplisence -keyalg RSA -keysize 2048 -validity 3650 \
+    -dname "CN=teleplisence-truck" -ext "SAN=dns:teleplisence-truck,dns:localhost,ip:127.0.0.1" \
+    -storetype PKCS12 -keystore "$CERT" -storepass teleplisence -keypass teleplisence >/dev/null
   echo "generated $CERT"
 fi
 ./gradlew -q assembleDebug
@@ -31,5 +31,5 @@ if [ "${1:-}" = "--install" ]; then
     fi
   fi
   "$ADB" install -r -g "$APK"
-  "$ADB" shell am start -n com.carpresence.truck/.MainActivity
+  "$ADB" shell am start -n com.teleplisence.truck/.MainActivity
 fi

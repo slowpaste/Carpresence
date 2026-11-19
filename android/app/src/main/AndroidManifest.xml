@@ -22,7 +22,7 @@
     <uses-feature android:name="android.hardware.camera.front" android:required="true" />
 
     <application
-        android:label="Carpresence"
+        android:label="Teleplisence"
         android:icon="@android:drawable/ic_menu_compass"
         android:usesCleartextTraffic="true"
         android:theme="@android:style/Theme.Material.NoActionBar">

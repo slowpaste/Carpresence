@@ -1,4 +1,4 @@
-package com.carpresence.truck
+package com.teleplisence.truck
 
 import android.Manifest
 import android.app.Activity

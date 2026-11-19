@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Carpresence internet relay (runs on the rack behind the Cloudflare Tunnel, e.g. glub.plub.club).
+Teleplisence internet relay (runs on the rack behind the Cloudflare Tunnel, e.g. glub.plub.club).
 
 The truck's phone sits behind home NAT or 4G, so nothing can connect *to* it. Instead the phone app
 logs in here and keeps one outbound WebSocket (/uplink). Operators log in with a browser, get the
@@ -403,14 +403,14 @@ def redirect(location: str, extra: str = "") -> bytes:
 
 PAIR_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Carpresence Pairing</title>
+<title>Teleplisence Pairing</title>
 <style>
 :root { color-scheme: dark; }
 body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1220; color: #cbd5e1;
        font: 16px/1.5 system-ui, sans-serif; padding: 16px; box-sizing: border-box; text-align: center; }
 a { color: #7dd3fc; }
 </style></head><body>
-<div><h1 style="font-size:22px;color:#e2e8f0">Carpresence</h1><p id="msg">Connecting to the truck…</p></div>
+<div><h1 style="font-size:22px;color:#e2e8f0">Teleplisence</h1><p id="msg">Connecting to the truck…</p></div>
 <script>
 (async () => {
   const msg = document.getElementById('msg');
@@ -429,7 +429,7 @@ a { color: #7dd3fc; }
 
 LOGIN_PAGE = """<!DOCTYPE html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Carpresence Login</title>
+<title>Teleplisence Login</title>
 <style>
 :root {{ color-scheme: dark; }}
 body {{ margin: 0; min-height: 100vh; display: grid; place-items: center; background: #0b1220; color: #cbd5e1;
@@ -443,7 +443,7 @@ button {{ font: 600 15px system-ui, sans-serif; padding: 10px; border-radius: 8p
 .err {{ color: #fda4af; font-size: 13px; min-height: 1em; }}
 </style></head><body>
 <form method="post" action="/login">
-  <h1>Carpresence</h1>
+  <h1>Teleplisence</h1>
   <label>User <input name="user" autocomplete="username" autofocus required></label>
   <label>Password <input name="password" type="password" autocomplete="current-password" required></label>
   <input type="hidden" name="next" value="{next}">

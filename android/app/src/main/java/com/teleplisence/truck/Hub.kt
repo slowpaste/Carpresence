@@ -1,4 +1,4 @@
-package com.carpresence.truck
+package com.teleplisence.truck
 
 import android.util.Log
 import org.json.JSONObject

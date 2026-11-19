@@ -1,4 +1,4 @@
-package com.carpresence.truck
+package com.teleplisence.truck
 
 import android.content.res.AssetManager
 import android.util.Log
@@ -86,7 +86,7 @@ class WebServer(
     fun useTls(ctx: android.content.Context): Boolean {
         val res = ctx.resources.getIdentifier("tls", "raw", ctx.packageName)
         if (res == 0) return false
-        val pass = "carpresence".toCharArray()
+        val pass = "teleplisence".toCharArray()
         val ks = java.security.KeyStore.getInstance("PKCS12")
         ctx.resources.openRawResource(res).use { ks.load(it, pass) }
         val kmf = javax.net.ssl.KeyManagerFactory.getInstance(javax.net.ssl.KeyManagerFactory.getDefaultAlgorithm())

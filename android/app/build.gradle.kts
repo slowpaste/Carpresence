@@ -4,11 +4,11 @@ plugins {
 }
 
 android {
-    namespace = "com.carpresence.truck"
+    namespace = "com.teleplisence.truck"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.carpresence.truck"
+        applicationId = "com.teleplisence.truck"
         minSdk = 29
         targetSdk = 35
         versionCode = 1

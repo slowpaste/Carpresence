@@ -1,11 +1,11 @@
 # Runs on the rack. Point the Cloudflare Tunnel's public hostname (glub.plub.club) at
-# http://carpresence-relay:8080 (same Docker network as cloudflared) or http://localhost:8080.
+# http://teleplisence-relay:8080 (same Docker network as cloudflared) or http://localhost:8080.
 services:
   relay:
     build:
       context: ..
       dockerfile: relay/Dockerfile
-    container_name: carpresence-relay
+    container_name: teleplisence-relay
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"     # only for a tunnel running on the host; drop if cloudflared is a container
