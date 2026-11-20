@@ -201,7 +201,6 @@ const truckCall = new TruckCall((msg) => {
     if (c.upOn && c.state === 'connected') callStatus.textContent = 'top camera on · driving camera paused (lidar still mapping)';
     btnCallUp.classList.toggle('in-call', c.upOn);
     btnCallUp.setAttribute('aria-pressed', String(c.upOn));
-    $('call-up-wrap').hidden = !c.upOn;
   },
 });
 truckCall.selfView = $('call-self-view');
@@ -889,6 +888,28 @@ function updateSidebar(vslamMetrics, imuSample) {
 // One bad frame (e.g. a renderer meeting data it does not expect) must not freeze the cockpit:
 // log it and keep looping, so the camera, controls and E-STOP stay live.
 let frameErrorsLogged = 0;
+/** The truck's top (sky-facing) camera, whole picture fitted into the vehicle camera view, labelled. */
+function drawTopCamera(ctx, W, H, video) {
+  ctx.fillStyle = '#020617';
+  ctx.fillRect(0, 0, W, H);
+  const s = Math.min(W / video.videoWidth, H / video.videoHeight);
+  const w = video.videoWidth * s;
+  const h = video.videoHeight * s;
+  ctx.drawImage(video, (W - w) / 2, (H - h) / 2, w, h);
+  const label = 'Top camera · above the truck (driving camera paused)';
+  ctx.font = `600 ${Math.max(11, Math.round(H * 0.03))}px Inter, sans-serif`;
+  const tw = ctx.measureText(label).width;
+  const pad = Math.max(6, H * 0.012);
+  const bh = Math.max(20, H * 0.05);
+  ctx.fillStyle = 'rgba(2, 6, 23, 0.72)';
+  ctx.fillRect(pad, H - bh - pad, tw + pad * 2, bh);
+  ctx.fillStyle = '#e2e8f0';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(label, pad * 2, H - pad - bh / 2);
+  ctx.textBaseline = 'alphabetic';
+}
+
 /** Draws `fn` shifted sideways by `dx` px (turn reprojection), darkening the uncovered strip. */
 function drawShifted(ctx, W, H, dx, fn) {
   ctx.save();
@@ -1149,9 +1170,13 @@ function frameStep(nowMs) {
     const oneWay = aids.lagMs('live') ?? 0;
     const age = (remoteBrain() ? aids.clock.ageOf(aids.brain?.t) : null) ?? oneWay;
     aids.predict(vslam.pose, age, oneWay, opIntent, nowMs);
-    const shift = frameSource ? aids.pictureShift(W) : 0;
+    // The truck's top camera (switched on in a call) takes over the vehicle camera view; the
+    // driving camera is paused meanwhile, so its overlays (path, reprojection) don't apply
+    const upView = truckCall.upOn ? $('call-up-view') : null;
+    const topCam = Boolean(upView && upView.readyState >= 2 && upView.videoWidth > 0);
+    const shift = frameSource && !topCam ? aids.pictureShift(W) : 0;
     if (remoteBrain()) {
-      if (frameSource) drawShifted(cameraCtx, W, H, shift, () => {
+      if (frameSource && !topCam) drawShifted(cameraCtx, W, H, shift, () => {
         cameraCtx.drawImage(frameSource, 0, 0, W, H);
         if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
       });
@@ -1166,7 +1191,7 @@ function frameStep(nowMs) {
         headingErrDeg: 0,
         compassHeadingDeg: null,
       };
-    } else if (frameSource) {
+    } else if (frameSource && !topCam) {
       drawShifted(cameraCtx, W, H, shift, () => cameraCtx.drawImage(frameSource, 0, 0, W, H));
       const liveSensors = state.liveLidarFresh ? { d500Scan: state.liveLidarScan } : null;
       state.liveLidarFresh = false;
@@ -1178,7 +1203,7 @@ function frameStep(nowMs) {
         liveSensors
       );
       if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
-    } else {
+    } else if (!topCam) {
       cameraCtx.fillStyle = '#94a3b8';
       cameraCtx.font = '600 15px Inter, sans-serif';
       cameraCtx.textAlign = 'center';
@@ -1198,7 +1223,8 @@ function frameStep(nowMs) {
       };
     }
 
-    if (frameSource) aids.drawPath(cameraCtx, W, H, remoteAssist ? aids.brain?.assist?.free : assistOut?.free);
+    if (topCam) drawTopCamera(cameraCtx, W, H, upView);
+    else if (frameSource) aids.drawPath(cameraCtx, W, H, remoteAssist ? aids.brain?.assist?.free : assistOut?.free);
     imuSample = state.liveImu;
     speedMs = vslam.pose.v;
     pitchDeg = (vslam.attitude.pitch * 180) / Math.PI;

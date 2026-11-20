@@ -40,7 +40,7 @@
         <button id="btn-call" class="btn btn-ghost" type="button" title="Show your webcam on the truck's screen and talk through it">Call truck</button>
         <button id="btn-call-mic" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your microphone on the truck's speaker">Mic on</button>
         <button id="btn-call-cam" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your webcam on the truck's screen">Cam on</button>
-        <button id="btn-call-up" class="btn btn-ghost" type="button" title="The truck's top camera, for people standing over it (the main camera keeps driving)" hidden>Top cam off</button>
+        <button id="btn-call-up" class="btn btn-ghost" type="button" title="Show the truck's top camera (people standing over it) in the vehicle camera view; the driving camera pauses meanwhile" hidden>Top cam off</button>
         <button id="btn-call-preview" class="btn btn-ghost" type="button" title="See how your webcam is framed on the truck's screen">Preview</button>
         <span id="call-status" class="call-status"></span>
       </span>
@@ -168,10 +168,8 @@
         <video id="call-self-view" class="call-self-view" autoplay playsinline muted title="You, cropped exactly as the truck's screen shows you"></video>
         <span class="call-self-label">You, as seen on the truck</span>
       </div>
-      <div id="call-up-wrap" class="call-up-wrap" hidden>
-        <video id="call-up-view" class="call-up-view" autoplay playsinline muted></video>
-        <span class="call-self-label">Above the truck</span>
-      </div>
+      <!-- The truck's top camera (in a call): drawn into the vehicle camera view, not shown here -->
+      <video id="call-up-view" autoplay playsinline muted hidden></video>
       <div class="stats-grid">
         <div class="stat">
           <div class="stat-label">Pose</div>
