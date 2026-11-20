@@ -126,20 +126,22 @@ class MainActivity : Activity() {
         }
         frame.addView(face, FrameLayout.LayoutParams(-1, -1))
 
-        // "Scan to drive": drawn natively so it shows even if the WebView is not working
+        // The QR to drive: drawn natively so it shows even if the WebView is not working; upside
+        // down like the rest (read from the hood end) and nothing but the code and its address,
+        // the screen is tiny (link state is on the status ring)
         idle = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(Color.parseColor("#0b1220"))
-            setPadding(dp(10), dp(8), dp(10), dp(6))
+            setPadding(dp(6), dp(6), dp(6), dp(4))
+            rotation = 180f
         }
-        idle.addView(label(17f, "#e2e8f0", bold = true).apply { text = "Scan to drive" })
         qrImage = android.widget.ImageView(this).apply { setBackgroundColor(Color.WHITE); scaleType = android.widget.ImageView.ScaleType.FIT_CENTER }
-        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(6); bottomMargin = dp(6) })
+        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(4) })
         qrUrl = label(16f, "#7dd3fc", bold = true).apply { gravity = Gravity.CENTER }
         qrSub = label(11f, "#94a3b8").apply { gravity = Gravity.CENTER }
         line = label(11f, "#cbd5e1").apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) }
-        idle.addView(qrUrl); idle.addView(qrSub); idle.addView(line)
+        idle.addView(qrUrl) // qrSub / line are kept up to date but not shown
         frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
 
         // Settings: same top-half area, scrolls if it doesn't fit
