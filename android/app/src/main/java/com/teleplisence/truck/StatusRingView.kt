@@ -25,7 +25,7 @@ import kotlin.math.sin
  *  - link: teal breathing = online, truck connected; blue comet = looking for the truck (BLE);
  *    amber pulse = connecting to the server; dim red = no network; brighter while someone drives
  *  - 360° proximity: red toward anything within 25 cm of the body, flashing under 4 cm
- *  - tilt: amber on the downhill side past 20°, red pulse past 35°
+ *  - tilt: amber on the downhill side from 10°, flashing red from 20°
  *  - bump: a white flash when the IMU feels a jolt (collision / drop)
  */
 class StatusRingView(ctx: Context) : View(ctx) {
@@ -100,11 +100,11 @@ class StatusRingView(ctx: Context) : View(ctx) {
             }
             // Tilt toward the downhill side
             val tiltDeg = Math.toDegrees(tiltRad)
-            if (tiltDeg > 20) {
+            if (tiltDeg > TILT_WARN) {
                 var d = abs(phi - downhill); if (d > PI) d = 2 * PI - d
                 val spread = exp(-d * d * 1.5)
-                if (tiltDeg > 35) mix(239, 68, 68, spread * (0.6 + 0.4 * sin(t * 10)))
-                else mix(245, 158, 11, spread * min(1.0, (tiltDeg - 20) / 10))
+                if (tiltDeg > TILT_DANGER) mix(239, 68, 68, spread * (0.6 + 0.4 * sin(t * 10)))
+                else mix(245, 158, 11, spread * min(1.0, 0.3 + 0.7 * (tiltDeg - TILT_WARN) / (TILT_DANGER - TILT_WARN)))
             }
             // Bump
             if (bumpAge < 0.7) mix(255, 255, 255, 1 - bumpAge / 0.7)
@@ -120,6 +120,8 @@ class StatusRingView(ctx: Context) : View(ctx) {
         const val N = 96
         const val NEAR = 0.25   // m: starts glowing
         const val TOUCH = 0.04  // m: flashing
+        const val TILT_WARN = 10.0   // deg: amber starts
+        const val TILT_DANGER = 20.0 // deg: flashing red
         const val HOLE = 0.40f  // fraction of the short side kept black in the middle
     }
 }
