@@ -92,7 +92,7 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
  (D500 PWM, opt.) D0 ──┤ 1                          14 ├── 5V   <── 5 V bus: ESC red + servo middle + D500 P5V
   (ESC throttle)  D1 ──┤ 2                          13 ├── GND  <── Ground bus: ESC black, servo, D500, ToFs, 8x8
  (Servo signal)   D2 ──┤ 3                          12 ├── 3V3  ──> 3.3 V sensor bus: 3× TOF400C VIN + 8x8 VIN
-  (XSHUT Left)    D3 ──┤ 4                          11 ├── D10  ──> 8x8 VL53L5CX LPn (enable)
+  (XSHUT Left)    D3 ──┤ 4                          11 ├── D10  ──> 8x8 VL53L5CX XSHUT (enable)
   (I2C SDA)       D4 ──┤ 5                          10 ├── D9   <── D500 Tx (230400 baud)
   (I2C SCL)       D5 ──┤ 6                           9 ├── D8   (free: optional front ToF XSHUT)
   (XSHUT Right)   D6 ──┤ 7                           8 ├── D7   ──> Rear TOF400C XSHUT
@@ -105,7 +105,7 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
 | :--- | :--- | :--- |
 | **5 V bus** | ESC lead **red** (BEC out) · servo **middle black** (+5 V) · D500 pin 4 `P5V` (dotted-with-dots wire) | **`5V`** (pin 14) |
 | **Ground bus** | ESC lead **black** · servo **outer black** · D500 pin 3 `GND` (dotted-with-+ wire) · all ToF `GND` · 8x8 `GND` | **`GND`** (pin 13) |
-| **3.3 V sensor bus** | All 3 TOF400C `VIN` · 8x8 `VIN` (*never on 5 V*) | **`3V3`** (pin 12) |
+| **3.3 V sensor bus** | All 3 TOF400C `VIN` · 8x8 `VCC` (*never on 5 V*) | **`3V3`** (pin 12) |
 | **Throttle** | ESC lead **white with red line** | **`D1`** (`GPIO1`) |
 | **Steering** | Servo **gray** (outer) | **`D2`** (`GPIO2`) |
 | **I²C `SDA`** | All 3 TOF400C `SDA` + 8x8 `SDA` (daisy-chained) | **`D4`** (`GPIO22`) |
@@ -113,10 +113,10 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
 | **Left ToF `XSHUT`** | Left TOF400C (`+65°`) → I²C `0x30` | **`D3`** (`GPIO21`) |
 | **Right ToF `XSHUT`** | Right TOF400C (`−65°`) → I²C `0x31` | **`D6`** (`GPIO16`) |
 | **Rear ToF `XSHUT`** | Rear TOF400C (`180°`) → I²C `0x32` | **`D7`** (`GPIO17`) |
-| **8x8 `LPn`** | VL53L5CX enable (stays at I²C `0x29`, switched on after the ToFs are moved) | **`D10`** (`GPIO18`) |
+| **8x8 `XSHUT`** | VL53L5CX enable (stays at I²C `0x29`, switched on after the ToFs are moved) | **`D10`** (`GPIO18`) |
 | **D500 `Tx`** | D500 pin 1 (**long-dashed** wire; the circle on the LDROBOT board marks it) | **`D9`** (`GPIO20`, `Serial1` RX) |
 | **D500 `PWM`** | D500 pin 2 (**mostly white** wire). Optional: unconnected = its own 10 Hz | **`D0`** (`GPIO0`), or leave it loose and insulated |
-| *Unused* | ToF `GPIO1`/`INT`; 8x8 `INT`, `I2C_RST` (tie `PWREN` to 3V3 if the board doesn't) | — |
+| *Unused* | `GPIO1` on every ToF and on the 8x8 (interrupt outputs) | — |
 
 **Identifying wires.** Servo plugs put **+5 V in the middle** (signal · + · ground), whatever the
 colours: on the SX112 the gray outer wire is the signal and the *middle black* is +5 V. The D500
@@ -140,7 +140,7 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
    - **28–30 AWG silicone wire**, soldered straight into the boards' through-holes (no headers).
    - Daisy-chain **`3V3`, `GND`, `SDA`, `SCL`** from the XIAO (`3V3, GND, D4, D5`) to the Left →
      Right → Rear TOF400C → 8x8.
-   - Single wires for the enables: **`D3`** (Left), **`D6`** (Right), **`D7`** (Rear), **`D10`** (8x8 `LPn`).
+   - Single wires for the enables: **`D3`** (Left), **`D6`** (Right), **`D7`** (Rear), **`D10`** (8x8 `XSHUT`).
 3. **The 5 V bus is the ESC's BEC:** it carries the servo, the XIAO and the D500 (~290 mA). If the
    XIAO or the lidar resets when steering hard, the BEC can't keep up: add a separate 5 V
    regulator for the electronics.
