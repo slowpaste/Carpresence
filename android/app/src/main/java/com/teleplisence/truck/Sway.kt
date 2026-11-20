@@ -4,59 +4,60 @@ import kotlin.math.PI
 import kotlin.math.tanh
 
 /**
- * The truck screen's picture as a mass hung on springs inside the screen. The phone's IMU is in
- * the screen itself, so its accelerometer is exactly what the picture's frame feels: in the
- * screen's frame the picture obeys  r'' = −f − k·r − c·r'  (f = specific force, gravity
- * included, so on a slope it sags downhill), and a rotational spring lags yaw the same way.
- * Motion out of the screen becomes a small zoom (the picture moving toward or away from you).
+ * The truck screen's picture as a heavy mass on soft springs inside the screen. The phone's IMU
+ * is in the screen itself, so its (gravity-free) acceleration is exactly what the picture's
+ * frame does. The picture is pulled toward the screen's centre by a soft spring (~0.6 Hz) and
+ * slowed by damping against the *world* (like air), not against the phone:
+ *     w' = −k·r − c·w        (w = the picture's own velocity)
+ *     r' = w − v_phone       (r = where it is on the screen; v_phone = ∫a, slowly leaking)
+ * So a shove leaves the picture behind, where the phone was (opposite to the push), and it then
+ * eases back with only a small settle. (Damping against the phone instead drags the picture
+ * along with it, and a stiff bouncy spring gets flung forward by the stop at the end of a push:
+ * both looked like the picture followed the push.) Yaw works the same way with a rotational
+ * spring, straight from the gyro; motion out of the screen becomes a small zoom.
  *
- * Everything is in the vehicle frame (x forward = screen up, y left = screen left, z up = out of
- * the screen) and in metres / radians; [StrengthLevel] scales it to the screen.
+ * Vehicle frame throughout (x forward = screen up, y left = screen left, z up = out of the
+ * screen), metres / radians; [StrengthLevel] scales it to the screen (1.0 = true scale).
  */
 class Sway {
     enum class StrengthLevel(val label: String, val gain: Double) {
         OFF("off", 0.0), GENTLE("gentle", 0.3), NORMAL("normal", 0.6), LIVELY("lively", 1.0)
     }
 
-    // Linear spring: ~2.5 Hz, lightly damped (a bounce or two, like a seat)
-    private val k = (2 * PI * 2.5).let { it * it }
-    private val c = 2 * 0.25 * Math.sqrt(k)
-    // Rotational spring: ~2 Hz
-    private val kr = (2 * PI * 2.0).let { it * it }
-    private val cr = 2 * 0.25 * Math.sqrt(kr)
+    private val k = (2 * PI * 0.6).let { it * it }
+    private val c = 2 * 1.4 * Math.sqrt(k)
+    private val kr = (2 * PI * 0.6).let { it * it }
+    private val cr = 2 * 1.4 * Math.sqrt(kr)
 
-    /** Displacement (m) and velocity of the picture relative to the screen: x, y, z. */
+    /** The picture's offset on the screen (m), its own velocity, and the phone's (leaky) velocity: x, y, z. */
     private val r = DoubleArray(3)
-    private val v = DoubleArray(3)
-    /** Relative yaw (rad, CCW) and the picture's absolute yaw rate. */
+    private val w = DoubleArray(3)
+    private val vPhone = DoubleArray(3)
+    /** Yaw of the picture relative to the screen (rad, CCW) and the picture's own yaw rate. */
     private var th = 0.0
     private var u = 0.0
-    /** Slow average of the in-plane force, taken off so a long slope doesn't pin the picture. */
-    private val slow = DoubleArray(2)
+    /** Slow average of the yaw rate: a steady turn fades out, so the picture straightens up. */
+    private var yawSlow = 0.0
 
     /**
-     * Advance by dt with the latest vehicle-frame specific force (m/s², z includes +1 g) and yaw
-     * rate (rad/s). A null sample (IMU stale) lets the springs settle.
+     * Advance by dt with the latest vehicle-frame linear acceleration (m/s², gravity removed)
+     * and yaw rate (rad/s). A null sample (IMU stale) lets the springs settle.
      */
-    fun step(dt0: Double, f: DoubleArray?, yawRate: Double) {
+    fun step(dt0: Double, a: DoubleArray?, yawRate: Double) {
         var left = dt0.coerceIn(0.0, 0.1)
-        val fx: Double; val fy: Double; val fz: Double
-        if (f != null) {
-            // Only while the truck isn't accelerating (total ≈ 1 g) is the in-plane force the slope
-            val calm = kotlin.math.abs(Math.sqrt(f[0] * f[0] + f[1] * f[1] + f[2] * f[2]) - G) < 0.6
-            if (calm) {
-                val a = (dt0 / SLOPE_TAU_S).coerceAtMost(1.0)
-                slow[0] += a * (f[0] - slow[0]); slow[1] += a * (f[1] - slow[1])
-            }
-            fx = f[0] - slow[0]; fy = f[1] - slow[1]; fz = f[2] - G
-        } else { fx = 0.0; fy = 0.0; fz = 0.0 }
-        val w = if (f != null) yawRate else 0.0
-        val fin = doubleArrayOf(fx, fy, fz)
+        val fin = DoubleArray(3) { i -> a?.get(i)?.let { if (kotlin.math.abs(it) < NOISE) 0.0 else it } ?: 0.0 }
+        val yaw = if (a != null) yawRate else 0.0
         while (left > 1e-6) {
             val h = minOf(left, 0.004)
-            for (i in 0..2) { v[i] += h * (-fin[i] - k * r[i] - c * v[i]); r[i] += h * v[i] }
-            u += h * (-kr * th - cr * (u - w))
-            th += h * (u - w)
+            for (i in 0..2) {
+                vPhone[i] += h * (fin[i] - vPhone[i] / PHONE_V_TAU_S)
+                w[i] += h * (-k * r[i] - c * w[i])
+                r[i] += h * (w[i] - vPhone[i])
+            }
+            yawSlow += h * (yaw - yawSlow) / PHONE_V_TAU_S
+            // In the frame that turns with the steady part of the turn, only its changes move the picture
+            u += h * (-kr * th - cr * u)
+            th += h * (u - (yaw - yawSlow))
             left -= h
         }
     }
@@ -65,28 +66,27 @@ class Sway {
     data class Pose(val dxPx: Float, val dyPx: Float, val rotDeg: Float, val zoom: Float)
 
     /**
-     * [pxPerM]: the screen's real pixel density, so "normal" is a fraction of true scale.
+     * [pxPerM]: the screen's real pixel density, so "lively" is true scale.
      * [limitPx]: soft limit on the slide (well past the overscan: black edges may show on big hits).
      */
     fun pose(level: StrengthLevel, pxPerM: Double, limitPx: Double): Pose {
         if (level == StrengthLevel.OFF) return Pose(0f, 0f, 0f, 1f)
         val g = level.gain
         fun soft(x: Double, lim: Double) = lim * tanh(x / lim)
-        val lim = limitPx
-        val dx = soft(-r[1] * pxPerM * g, lim)        // vehicle left → screen left
-        val dy = soft(-r[0] * pxPerM * g, lim)        // vehicle forward → screen up
-        val rot = soft(-Math.toDegrees(th) * g / 0.3, 8.0) // CCW yaw → anticlockwise on screen
-        val zoom = 1 + soft(r[2] / VIEW_DIST_M * g / 0.3, 0.10)
+        val dx = soft(-r[1] * pxPerM * g, limitPx)          // vehicle left → screen left
+        val dy = soft(-r[0] * pxPerM * g, limitPx)          // vehicle forward → screen up
+        val rot = soft(-Math.toDegrees(th) * g, 12.0)       // CCW yaw → anticlockwise on screen
+        val zoom = 1 + soft(r[2] / VIEW_DIST_M * g, 0.10)
         return Pose(dx.toFloat(), dy.toFloat(), rot.toFloat(), zoom.toFloat())
     }
 
-    fun reset() { r.fill(0.0); v.fill(0.0); th = 0.0; u = 0.0 }
+    fun reset() { r.fill(0.0); w.fill(0.0); vPhone.fill(0.0); th = 0.0; u = 0.0; yawSlow = 0.0 }
 
     companion object {
-        const val G = 9.81
-        const val SLOPE_TAU_S = 1.5
-        const val VIEW_DIST_M = 0.4  // someone looking down at the truck
-        const val OVERSCAN = 1.08f   // picture enlarged so small sways never show an edge
+        const val PHONE_V_TAU_S = 1.5  // the integrated phone velocity leaks away (sensor bias would drift)
+        const val NOISE = 0.08         // m/s²: sensor noise floor, so a still phone doesn't drift
+        const val VIEW_DIST_M = 0.4    // someone looking down at the truck
+        const val OVERSCAN = 1.08f     // picture enlarged so small sways never show an edge
         const val LIMIT_FRACTION = 0.3 // biggest slide, as a fraction of the picture's short side
     }
 }

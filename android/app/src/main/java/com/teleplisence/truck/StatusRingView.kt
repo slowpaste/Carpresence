@@ -20,11 +20,11 @@ import kotlin.math.sin
  * centre (screen up = truck forward, screen right = truck right), black in the middle.
  *
  * Layers, lowest first:
- *  - link: teal breathing = online, truck connected; blue comet = looking for the truck (BLE);
+ *  - link: green breathing = online, truck connected; blue comet = looking for the truck (BLE);
  *    amber pulse = connecting to the server; dim red = no network; brighter while someone drives
  *  - 360° proximity: red toward anything within 25 cm of the body, flashing under 4 cm
  *  - tilt: amber on the downhill side from 10°, flashing red from 20°
- *  - pointers (narrow, on top): green = toward the goal; cyan = the planned path's next 30 cm;
+ *  - pointers (narrow, on top): white (pulsing) = toward the goal; cyan = the planned path's next 30 cm;
  *    amber = where the motors are taking the truck (wider = more throttle); violet core = what
  *    the operator asks for (apart from amber when assist or the brain overrides). Green fills
  *    the ring for a moment when a goal is reached.
@@ -90,7 +90,8 @@ class StatusRingView(ctx: Context) : View(ctx) {
             }
             // Link
             when (link) {
-                Link.READY -> mix(20, 184, 166, (if (driving) 0.35 else 0.16) + 0.08 * sin(t * 1.6))
+                // A real green that clearly breathes (a steady dim tint just looked like a grey LCD black)
+                Link.READY -> mix(0, 220, 70, (if (driving) 0.45 else 0.10) + (if (driving) 0.10 else 0.22) * (0.5 + 0.5 * sin(t * 1.6)))
                 Link.NO_TRUCK -> {
                     val head = (t * 1.4) % (2 * PI)
                     var d = abs(alpha - head); if (d > PI) d = 2 * PI - d
@@ -121,7 +122,7 @@ class StatusRingView(ctx: Context) : View(ctx) {
                 if (d < halfWidthRad) mix(cr, cg, cb, a * (1 - 0.5 * d / halfWidthRad))
             }
             pointer(pathP, Math.toRadians(6.0), 34, 211, 238, 0.9)
-            pointer(goalP, Math.toRadians(8.0), 34, 197, 94, 0.75 + 0.25 * sin(t * 3))
+            pointer(goalP, Math.toRadians(8.0), 248, 250, 252, 0.75 + 0.25 * sin(t * 3))
             outP?.let { pointer(it, Math.toRadians(5.0 + 12.0 * it.strength), 250, 204, 21, 0.95) }
             pointer(inP, Math.toRadians(3.5), 192, 132, 252, 1.0)
             if (reachedAge < 1.2) mix(34, 197, 94, 0.8 * (1 - reachedAge / 1.2))

@@ -345,6 +345,13 @@ class MainActivity : Activity() {
     private fun missing() = needed().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
 
     private fun requestNeeded() {
+        // Opening by itself when the phone is switched on needs "Display over other apps" (asked once)
+        if (!android.provider.Settings.canDrawOverlays(this) && !prefs.getBoolean("askedOverlay", false)) {
+            prefs.edit().putBoolean("askedOverlay", true).apply()
+            runCatching {
+                startActivity(Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
+            }
+        }
         val m = missing()
         if (m.isEmpty()) startLink() else requestPermissions(m.toTypedArray(), 1)
     }
