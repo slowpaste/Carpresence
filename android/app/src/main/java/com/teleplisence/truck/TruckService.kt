@@ -64,6 +64,18 @@ class TruckService : LifecycleService() {
 
     fun setCameraFlip(f: CameraSource.Flip) { camera.flip = f }
 
+    /**
+     * The NX1's camera HAL opens one camera at a time, so the call's top camera (people standing
+     * over the truck) borrows it: the main (driving + SLAM) camera stops until it is handed back.
+     */
+    @Volatile var mainCameraPaused = false; private set
+    fun setMainCamera(on: Boolean) {
+        if (on == !mainCameraPaused) return
+        mainCameraPaused = !on
+        if (on) camera.start() else camera.stop()
+        Log.i(TAG, if (on) "main camera resumed" else "main camera paused for the top camera")
+    }
+
     override fun onCreate() {
         super.onCreate()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
@@ -146,7 +158,7 @@ class TruckService : LifecycleService() {
         put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)).put("staleControl", hub.staleControl)
             .put("screens", hub.count(Hub.Role.FACE)))
         put("brain", JSONObject().put("onPhone", brain != null).put("lastLog", brain?.lastLog))
-        put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
+        put("camera", JSONObject().put("paused", mainCameraPaused).put("fps", if (mainCameraPaused) 0 else camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
         put("imu", JSONObject().put("hz", imu.rateHz).put("mount", "flat roof").put("calibration", calibration))
         put("relay", uplink.statusJson())
         val (src, why) = lidarSource()

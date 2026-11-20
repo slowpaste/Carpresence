@@ -115,7 +115,7 @@ function onJpeg(blob) {
   if (st.decoding) return; // still decoding the previous one: skip (latest wins)
   st.decoding = true;
   createImageBitmap(blob)
-    .then((bmp) => { st.frame?.close?.(); st.frame = bmp; st.frameSeq++; st.perf.frames++; })
+    .then((bmp) => { st.frame?.close?.(); st.frame = bmp; st.frameSeq++; st.frameMs = performance.now(); st.perf.frames++; })
     .catch(() => {})
     .finally(() => { st.decoding = false; });
 }
@@ -209,7 +209,9 @@ function tick() {
   else if (st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS) escUs = 1500 + st.opPacket.throttle * (st.crawl ? 225 : 500);
 
   const imu = takeImu();
-  vslam.sensorConfig.nx1Camera = Boolean(st.frame);
+  // Camera counts only while frames keep coming (it pauses while a call borrows it for the top
+  // camera); a frozen last frame would read as "not moving" to visual odometry
+  vslam.sensorConfig.nx1Camera = Boolean(st.frame) && now - (st.frameMs || 0) < 700;
   // Each revolution is mapped once, on the tick after it arrives; the lidar counts as fitted while scans keep coming
   vslam.sensorConfig.d500Lidar360 = now - st.lidarMs < 1000;
   const sensors = st.lidarFresh ? { d500Scan: st.lidarScan } : null;

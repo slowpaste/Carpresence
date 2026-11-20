@@ -173,6 +173,7 @@ const btnCall = $('btn-call');
 const btnCallMic = $('btn-call-mic');
 const btnCallCam = $('btn-call-cam');
 const btnCallPreview = $('btn-call-preview');
+const btnCallUp = $('btn-call-up');
 const callStatus = $('call-status');
 const truckCall = new TruckCall((msg) => {
   if (!state.ws || state.ws.readyState !== WebSocket.OPEN) return false;
@@ -194,9 +195,18 @@ const truckCall = new TruckCall((msg) => {
     btnCallPreview.textContent = c.previewing ? 'Close preview' : 'Preview';
     btnCallPreview.disabled = c.active;
     btnCallPreview.classList.toggle('in-call', c.previewing);
+    btnCallUp.hidden = !c.active;
+    btnCallUp.disabled = c.state !== 'connected' || c.upPending;
+    btnCallUp.textContent = c.upPending ? 'Top cam…' : c.upOn ? 'Top cam on' : 'Top cam off';
+    if (c.upOn && c.state === 'connected') callStatus.textContent = 'top camera on · driving camera paused (lidar still mapping)';
+    btnCallUp.classList.toggle('in-call', c.upOn);
+    btnCallUp.setAttribute('aria-pressed', String(c.upOn));
+    $('call-up-wrap').hidden = !c.upOn;
   },
 });
 truckCall.selfView = $('call-self-view');
+truckCall.upView = $('call-up-view');
+btnCallUp.addEventListener('click', () => truckCall.setUpCam(!truckCall.upOn));
 btnCall.addEventListener('click', () => {
   if (truckCall.active) { truckCall.hangUp('hung up'); return; }
   if (state.mode !== 'live') setMode('live');

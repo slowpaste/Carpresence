@@ -97,14 +97,23 @@ class MainActivity : Activity() {
             }
             webChromeClient = object : WebChromeClient() {
                 override fun onPermissionRequest(request: PermissionRequest) {
-                    // Only the microphone is asked for (the camera belongs to the truck feed)
-                    if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
-                        runOnUiThread { request.grant(request.resources) }
-                    } else runOnUiThread { request.deny() }
+                    // The microphone, and the top (front) camera when the operator turns it on; the
+                    // main camera stays with the truck service for driving and SLAM
+                    val ok = request.resources.filter {
+                        when (it) {
+                            PermissionRequest.RESOURCE_AUDIO_CAPTURE -> checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                            PermissionRequest.RESOURCE_VIDEO_CAPTURE -> checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+                            else -> false
+                        }
+                    }.toTypedArray()
+                    runOnUiThread { if (ok.isNotEmpty()) request.grant(ok) else request.deny() }
                 }
             }
             addJavascriptInterface(object {
+                /** The call's top camera borrows the phone's only open-able camera from the driving feed. */
+                @JavascriptInterface fun setMainCamera(on: Boolean) = runOnUiThread { TruckService.instance?.setMainCamera(on) }
                 @JavascriptInterface fun setInCall(on: Boolean) = runOnUiThread {
+                    if (!on) TruckService.instance?.setMainCamera(true) // never leave the driving camera off after a call
                     inCall = on
                     idle.visibility = if (on) View.GONE else View.VISIBLE
                     panel.visibility = View.GONE

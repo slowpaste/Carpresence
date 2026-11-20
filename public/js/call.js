@@ -27,6 +27,19 @@ export class TruckCall {
     this.selfView = null; // optional <video> for the operator's own picture
     this.previewing = false; // webcam on locally only, to check framing before calling
     this.previewStream = null;
+    // The truck's top camera (people above it): on demand during a call
+    this.upOn = false;
+    this.upPending = false;
+    this.upView = null; // optional <video>
+    this.upStream = null;
+  }
+
+  /** Ask the truck to send (or stop) its top camera. */
+  setUpCam(on) {
+    if (!this.pc) return;
+    this.upPending = true;
+    this.send({ type: 'call_upcam', on });
+    this.onState(this);
   }
 
   /** Webcam to the self view only (nothing is sent), to line yourself up before a call. */
@@ -89,6 +102,10 @@ export class TruckCall {
         if (ev.track.kind === 'audio') {
           this.audio.srcObject = ev.streams[0] || new MediaStream([ev.track]);
           this.audio.play().catch(() => {});
+        } else if (ev.track.kind === 'video') {
+          // Silent until the truck switches its top camera on
+          this.upStream = new MediaStream([ev.track]);
+          if (this.upView) this.upView.srcObject = this.upStream;
         }
       };
       pc.onicecandidate = (ev) => { if (ev.candidate) this.send({ type: 'call_ice', candidate: ev.candidate }); };
@@ -117,6 +134,13 @@ export class TruckCall {
       else if (msg.type === 'call_busy') this.hangUp('the truck is in another call', false);
       else if (msg.type === 'call_unavailable') this.hangUp('the truck screen is not running', false);
       else if (msg.type === 'call_end') this.hangUp('call ended by the truck', false);
+      else if (msg.type === 'call_upcam_state') {
+        this.upOn = Boolean(msg.on);
+        this.upPending = false;
+        if (msg.error) this.message = `top camera: ${msg.error}`;
+        if (this.upView && this.upOn) this.upView.play().catch(() => {});
+        this.onState(this);
+      }
     } catch (err) {
       this.hangUp(err.message);
     }
@@ -141,6 +165,10 @@ export class TruckCall {
     this.local = null;
     if (this.selfView) this.selfView.srcObject = null;
     this.audio.srcObject = null;
+    if (this.upView) this.upView.srcObject = null;
+    this.upStream = null;
+    this.upOn = false;
+    this.upPending = false;
     this._set(reason && reason !== 'hung up' ? 'error' : 'idle', reason);
     if (this.state === 'error') setTimeout(() => { if (this.state === 'error') this._set('idle'); }, 6000);
   }

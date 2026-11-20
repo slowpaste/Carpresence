@@ -13,6 +13,8 @@ let ws = null;
 let pc = null;
 let peer = null; // operator id in the call
 let mic = null;
+let upCam = null;   // the NX1's top (selfie) camera, sent to the operator while they switch it on
+let videoTr = null; // the call's video transceiver: operator's webcam in, top camera out
 
 function send(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -35,6 +37,8 @@ function endCall(notify = true) {
   pc = null;
   peer = null;
   remote.srcObject = null;
+  stopUpCam();
+  videoTr = null;
   // Release the microphone so Android leaves call-audio mode between calls
   mic?.getTracks().forEach((t) => t.stop());
   mic = null;
@@ -65,7 +69,7 @@ async function onOffer(msg) {
     if (!mic || mic.getAudioTracks().every((t) => t.readyState === 'ended')) {
       mic = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: false, // the front camera belongs to the truck's video feed and SLAM
+        video: false, // the top camera only opens when the operator asks (setUpCam)
       });
     }
     await pc.setRemoteDescription(msg.sdp);
@@ -76,12 +80,62 @@ async function onOffer(msg) {
     } else {
       pc.addTrack(mic.getAudioTracks()[0], mic);
     }
+    // Video goes both ways but sends nothing until the operator turns the top camera on
+    // (replaceTrack later needs no renegotiation)
+    videoTr = pc.getTransceivers().find((t) => t.receiver.track.kind === 'video') || null;
+    if (videoTr) videoTr.direction = 'sendrecv';
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
     send({ type: 'call_answer', to: peer, sdp: pc.localDescription });
   } catch (err) {
     console.error('call failed', err);
     endCall();
+  }
+}
+
+function stopUpCam() {
+  const had = Boolean(upCam);
+  upCam?.getTracks().forEach((t) => t.stop());
+  upCam = null;
+  if (had) setTimeout(() => window.Android?.setMainCamera?.(true), 300); // driving camera back
+}
+
+/**
+ * The NX1 opens one camera at a time: ask the app to release the main (driving) camera, then
+ * open the top one, retrying while the main one is still closing.
+ */
+async function openTopCamera() {
+  window.Android?.setMainCamera?.(false);
+  let last;
+  for (let i = 0; i < 8; i++) {
+    await new Promise((r) => setTimeout(r, i ? 350 : 250));
+    try {
+      return await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 }, frameRate: { ideal: 20 } },
+        audio: false,
+      });
+    } catch (err) { last = err; if (err.name !== 'NotReadableError' && err.name !== 'AbortError') break; }
+  }
+  window.Android?.setMainCamera?.(true);
+  throw last;
+}
+
+/** Operator toggles the top camera (people standing over the truck). The main camera stays on driving. */
+async function setUpCam(on) {
+  const reply = (extra = {}) => send({ type: 'call_upcam_state', to: peer, on: Boolean(upCam), ...extra });
+  if (!pc || !videoTr) { reply({ error: 'no video in this call' }); return; }
+  try {
+    if (on && !upCam) {
+      upCam = await openTopCamera();
+      await videoTr.sender.replaceTrack(upCam.getVideoTracks()[0]);
+    } else if (!on && upCam) {
+      await videoTr.sender.replaceTrack(null);
+      stopUpCam(); // releases the camera
+    }
+    reply();
+  } catch (err) {
+    stopUpCam();
+    reply({ error: err.name === 'NotReadableError' ? 'the phone could not open its top camera' : (err.message || err.name) });
   }
 }
 
@@ -94,6 +148,7 @@ function connect() {
     else if (msg.type === 'call_ice' && pc && msg.from === peer && msg.candidate) await pc.addIceCandidate(msg.candidate).catch(() => {});
     else if (msg.type === 'call_end' && msg.from === peer) endCall(false);
     else if (msg.type === 'call_media' && msg.from === peer) setRemoteMedia(msg);
+    else if (msg.type === 'call_upcam' && msg.from === peer) await setUpCam(Boolean(msg.on));
     else if (msg.type === 'phone_status') showStatus(msg.data);
   };
   ws.onclose = () => { endCall(false); setTimeout(connect, 1000); };
