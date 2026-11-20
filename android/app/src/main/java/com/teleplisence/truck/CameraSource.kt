@@ -20,9 +20,9 @@ import java.util.concurrent.Executors
  *
  * The phone lies flat on the roof, screen up, its top end over the hood, so the main camera looks
  * straight down at a small 45° mirror on the hood that shows it the view ahead. In portrait the
- * frame's top is the truck's forward and its right is the truck's right; the mirror turns that
- * into the view ahead upside down (ground at the top), left and right unchanged. [Flip.VERTICAL]
- * undoes it. The frame is portrait (the sensor's long side runs along the truck), so the middle
+ * frame's top is the truck's forward; seen through the mirror the view ahead comes out upside
+ * down and mirrored left↔right, which [Flip.BOTH] undoes (checked on the truck: flipping only
+ * top↕bottom left it mirrored). The frame is portrait (the sensor's long side runs along the truck), so the middle
  * 16:10 band is cut out: the horizontal field of view is the sensor's short side.
  * Output is the same 640 × 400 the simulator, SLAM and cockpit expect.
  */
@@ -37,11 +37,12 @@ class CameraSource(
     @Volatile var lastError: String? = null; private set
     @Volatile var targetFps = 15
     @Volatile var jpegQuality = 60
-    @Volatile var flip = Flip.VERTICAL
+    @Volatile var flip = Flip.BOTH
 
     /** How to turn the mirrored picture upright. If the mirror sits differently, cycle in settings. */
     enum class Flip(val label: String, val sx: Float, val sy: Float) {
-        VERTICAL("mirror fix", 1f, -1f), NONE("as is", 1f, 1f), HORIZONTAL("left↔right", -1f, 1f), BOTH("turned 180°", -1f, -1f)
+        // BOTH is right for the hood mirror (checked on the truck: VERTICAL alone left it mirrored)
+        BOTH("mirror fix", -1f, -1f), NONE("as is", 1f, 1f), HORIZONTAL("left↔right", -1f, 1f), VERTICAL("top↕bottom", 1f, -1f)
     }
 
     private val exec = Executors.newSingleThreadExecutor()

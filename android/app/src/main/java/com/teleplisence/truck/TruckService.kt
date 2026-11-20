@@ -234,7 +234,7 @@ class TruckService : LifecycleService() {
         const val CHANNEL = "truck"
         const val PREFS = "truck"
         const val KEY_CAM_FLIP = "cameraFlip"
-        val DEFAULT_FLIP = CameraSource.Flip.VERTICAL
+        val DEFAULT_FLIP = CameraSource.Flip.BOTH
         /** Share of the screen (from its top end) that is not under the lidar. */
         const val VISIBLE_FRACTION = 0.5f
         const val KEY_BRAIN = "brainOnPhone"
