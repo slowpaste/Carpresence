@@ -13,7 +13,7 @@
  *   D7  (GPIO17) -> Rear  TOF400C XSHUT (Reassigned to I2C 0x32)
  *   D8  (GPIO19) -> Front-Low TOF400C XSHUT (optional, Reassigned to I2C 0x33)
  *   D9  (GPIO20) -> D500 Tx (Serial1 RX, 230400 baud)
- *   D10 (GPIO18) -> 8x8 VL53L5CX LPn (wired; not read by this firmware yet)
+ *   D10 (GPIO18) -> 8x8 VL53L5CX LPn (held LOW = off until the firmware reads it)
  *   3V3 (Pin 12) -> TOF400C VIN pins + 8x8 VIN (Safe 3.3V logic domain)
  *   5V  (Pin 14) -> GP-M32 ESC 5V BEC (red) + servo middle wire + D500 P5V (common 5V bus)
  *   GND (Pin 13) -> Common Ground (ESC + servo + D500 + TOF400Cs + 8x8)
@@ -44,6 +44,7 @@ constexpr int PIN_I2C_SCL      = D5;
 constexpr int PIN_XSHUT_RIGHT  = D6;
 constexpr int PIN_XSHUT_REAR   = D7;
 constexpr int PIN_XSHUT_FRONT  = D8;
+constexpr int PIN_L5CX_LPN     = D10; // 8x8 VL53L5CX enable: held LOW (off) so it can't answer at 0x29 while the ToFs are readdressed
 constexpr int PIN_D500_UART_RX = D9; // D500 360° LiDAR TX (230400 baud, 3.3V UART) -> XIAO D9 (GPIO20)
 constexpr int PIN_STATUS_LED   = LED_BUILTIN;
 
@@ -239,6 +240,9 @@ void initPerimeterToFSensors() {
   digitalWrite(PIN_XSHUT_RIGHT, LOW);
   digitalWrite(PIN_XSHUT_REAR, LOW);
   digitalWrite(PIN_XSHUT_FRONT, LOW);
+  // The 8x8 shares the bus and also boots at 0x29: keep it off (most boards pull LPn high)
+  pinMode(PIN_L5CX_LPN, OUTPUT);
+  digitalWrite(PIN_L5CX_LPN, LOW);
   delay(15);
 
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);

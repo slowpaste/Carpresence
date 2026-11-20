@@ -151,8 +151,8 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
    8x8 centred on the hood, ~62 mm up, tilted ~12° down, clear of the bumper.
 
 > **Firmware status:** the 8x8 (VL53L5CX) and the D500 speed control on `D0` are wired for but
-> not yet read/driven by the XIAO firmware; with `D0` and `D10` left as inputs the lidar spins at
-> its own 10 Hz and the 8x8 stays off.
+> not yet read/driven by the XIAO firmware. `D0` stays an input (the lidar spins at its own
+> 10 Hz); `D10` is held low, so the 8x8 stays off and can't clash with the ToFs at I²C `0x29`.
 
 ---
 
