@@ -5,6 +5,8 @@
  * operator → face messages with `from` and delivering face → operator messages by `to`.
  */
 
+import { ICON } from './icons.js';
+
 const remote = document.getElementById('remote');
 const addr = document.getElementById('addr');
 const sub = document.getElementById('sub');
@@ -25,10 +27,13 @@ function setInCall(on) {
   window.Android?.setInCall?.(on); // hides the native control panel
 }
 
+document.getElementById('camoff').innerHTML = ICON.camOff;
+document.getElementById('badge-mute').innerHTML = ICON.micOff;
+
 /** What the operator is sending: camera off shows a placeholder, mic off shows in the badge. */
 function setRemoteMedia(m) {
   document.body.classList.toggle('cam-off', m.video === false);
-  document.getElementById('badge').textContent = m.audio === false ? '● live · operator muted' : '● live';
+  document.getElementById('badge-mute').hidden = m.audio !== false;
 }
 
 function endCall(notify = true) {

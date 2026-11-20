@@ -158,7 +158,8 @@ class MainActivity : Activity() {
         box.addView(row(runBtn, brainBtn, closeBtn)); box.addView(row(levelBtn, flipBtn, serverBtn)); box.addView(row(swayBtn))
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, dp(6), 0, 0) }
         box.addView(status)
-        panel = android.widget.ScrollView(this).apply { setBackgroundColor(Color.parseColor("#f00b1220")); addView(box); visibility = View.GONE }
+        // Upside down, like the face: it's used from the hood end (touch follows the rotation)
+        panel = android.widget.ScrollView(this).apply { setBackgroundColor(Color.parseColor("#f00b1220")); addView(box); visibility = View.GONE; rotation = 180f }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
 
         gear = Button(this).apply {
@@ -166,7 +167,8 @@ class MainActivity : Activity() {
             setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener { panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
         }
-        frame.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.TOP))
+        // Bottom-left of the visible half = top-right seen from the hood end
+        frame.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.BOTTOM))
         setContentView(screen)
         hideSystemBars() // needs the window's content in place
 
@@ -188,9 +190,10 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Dialogs open in the visible top half, not centred under the lidar. */
+    /** Dialogs open in the visible top half, not centred under the lidar, upside down like the menu. */
     private fun topHalf(d: android.app.Dialog) {
         d.window?.let { w ->
+            w.decorView.rotation = 180f
             w.setGravity(Gravity.TOP)
             w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * TruckService.VISIBLE_FRACTION).toInt())
         }

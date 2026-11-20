@@ -15,6 +15,7 @@ import {
   formatPacketHex,
 } from './protocol.js';
 import { SyntheticSCX30World } from './sim-world.js';
+import { ICON, setIconButton } from './icons.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
 import { TruckCall } from './call.js';
@@ -184,8 +185,8 @@ const truckCall = new TruckCall((msg) => {
     btnCall.textContent = c.active ? 'Hang up' : 'Call truck';
     btnCall.classList.toggle('in-call', c.state === 'connected');
     // Mic / camera can be set before calling too, so you choose what the room gets from the start
-    btnCallMic.textContent = c.micOn ? 'Mic on' : 'Mic off';
-    btnCallCam.textContent = c.camOn ? 'Cam on' : 'Cam off';
+    setIconButton(btnCallMic, c.micOn ? ICON.mic : ICON.micOff, c.micOn ? 'Microphone on (click to mute)' : 'Microphone muted (click to unmute)');
+    setIconButton(btnCallCam, c.camOn ? ICON.cam : ICON.camOff, c.camOn ? 'Webcam on the truck screen (click to turn off)' : 'Webcam off (click to turn on)');
     btnCallMic.classList.toggle('off', !c.micOn);
     btnCallCam.classList.toggle('off', !c.camOn);
     btnCallMic.setAttribute('aria-pressed', String(c.micOn));
@@ -197,8 +198,9 @@ const truckCall = new TruckCall((msg) => {
     btnCallPreview.classList.toggle('in-call', c.previewing);
     btnCallUp.hidden = !c.active;
     btnCallUp.disabled = c.state !== 'connected' || c.upPending;
-    btnCallUp.textContent = c.upPending ? 'Top cam…' : c.upOn ? 'Top cam on' : 'Top cam off';
-    if (c.upOn && c.state === 'connected') callStatus.textContent = 'top camera on · driving camera paused (lidar still mapping)';
+    setIconButton(btnCallUp, c.upOn ? ICON.topCam : ICON.topCamOff,
+      c.upPending ? 'Switching the truck\'s top camera…' : c.upOn ? 'Truck\'s top camera on, in the vehicle camera view (click to go back to driving)' : 'Truck\'s top camera off (click to see the people above the truck)');
+    btnCallUp.classList.toggle('pending', c.upPending);
     btnCallUp.classList.toggle('in-call', c.upOn);
     btnCallUp.setAttribute('aria-pressed', String(c.upOn));
   },

@@ -16,13 +16,17 @@
     #idle h1 { margin: 0; font-size: 28px; color: #e2e8f0; }
     #addr { font: 600 20px ui-monospace, monospace; color: #7dd3fc; white-space: pre-line; }
     #sub { font-size: 14px; color: #94a3b8; white-space: pre-line; }
-    #badge { position: fixed; right: 12px; top: 12px; transform: rotate(180deg); padding: 4px 10px; border-radius: 999px; font-size: 13px;
+    #badge { position: fixed; right: 9vw; top: 9vw; /* inside the 8% the sprung picture is enlarged by */ transform: rotate(180deg); padding: 4px 10px; border-radius: 999px; font-size: 13px;
              background: rgba(15, 23, 42, 0.7); color: #e2e8f0; }
     body.in-call #idle { display: none; }
     body:not(.in-call) #badge { display: none; }
     #camoff { position: fixed; inset: 0; transform: rotate(180deg); display: none; align-items: center; justify-content: center; flex-direction: column;
               gap: 8px; background: #0b1220; color: #94a3b8; font-size: 22px; }
-    #camoff .big { font-size: 64px; }
+    #camoff .icon { width: 96px; height: 96px; stroke-width: 1.6; }
+    #badge { display: flex; align-items: center; gap: 6px; }
+    #badge .dot { color: #22c55e; }
+    #badge-mute { display: inline-flex; color: #f87171; }
+    #badge-mute[hidden] { display: none; }
     body.in-call.cam-off #camoff { display: flex; }
     body.in-call.cam-off #remote { visibility: hidden; }
   </style>
@@ -36,8 +40,8 @@
       <div id="sub"></div>
     </div>
   </div>
-  <div id="camoff"><div class="big">👤</div><div>Operator camera off</div></div>
-  <div id="badge">● live</div>
+  <div id="camoff" role="img" aria-label="Operator camera off"></div>
+  <div id="badge"><span class="dot">●</span><span id="badge-mute" hidden></span></div>
   <script type="module" src="/js/face.js"></script>
 </body>
 </html>

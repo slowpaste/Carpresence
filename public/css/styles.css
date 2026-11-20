@@ -727,3 +727,11 @@ kbd {
   object-fit: cover; transform: scaleX(-1);
 }
 .call-controls .btn.call-toggle.off { background: #7f1d1d; border-color: #b91c1c; color: #fecaca; }
+
+/* Icon-only call buttons (mic, webcam, truck's top camera) */
+.call-controls .btn .icon { display: block; }
+.call-controls #btn-call-mic, .call-controls #btn-call-cam, .call-controls #btn-call-up {
+  padding-left: 0.6rem; padding-right: 0.6rem; display: inline-flex; align-items: center; justify-content: center;
+}
+.call-controls .btn.pending .icon { animation: icon-pending 0.9s ease-in-out infinite alternate; }
+@keyframes icon-pending { from { opacity: 1; } to { opacity: 0.3; } }
