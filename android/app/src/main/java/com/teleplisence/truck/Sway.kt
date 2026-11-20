@@ -10,6 +10,10 @@ import kotlin.math.tanh
  * included, so on a slope it sags downhill), and a rotational spring lags yaw the same way.
  * Motion out of the screen becomes a small zoom (the picture moving toward or away from you).
  *
+ * The driver also tries to sit upright: on a slope (the in-plane gravity, learned slowly and
+ * only while the truck isn't accelerating) the picture leans a little toward the high side and
+ * holds there, while bumps and jolts still knock it about as above.
+ *
  * Everything is in the vehicle frame (x forward = screen up, y left = screen left, z up = out of
  * the screen) and in metres / radians; [StrengthLevel] scales it to the screen.
  */
@@ -48,7 +52,9 @@ class Sway {
                 val a = (dt0 / SLOPE_TAU_S).coerceAtMost(1.0)
                 slow[0] += a * (f[0] - slow[0]); slow[1] += a * (f[1] - slow[1])
             }
-            fx = f[0] - slow[0]; fy = f[1] - slow[1]; fz = f[2] - G
+            // Jolts: the force minus the slope. Upright: a steady push toward the high side (the
+            // in-plane gravity reading points uphill), so the picture settles at UPRIGHT·slope/k
+            fx = f[0] - slow[0] * (1 + UPRIGHT); fy = f[1] - slow[1] * (1 + UPRIGHT); fz = f[2] - G
         } else { fx = 0.0; fy = 0.0; fz = 0.0 }
         val w = if (f != null) yawRate else 0.0
         val fin = doubleArrayOf(fx, fy, fz)
@@ -73,11 +79,9 @@ class Sway {
         val g = level.gain
         fun soft(x: Double, lim: Double) = lim * tanh(x / lim)
         val lim = limitPx
-        // Mirrored from the first version, which on the real phone moved *with* a push; this way a
-        // push leaves the picture behind, where the phone was (checked by hand on the truck)
-        val dx = soft(r[1] * pxPerM * g, lim)
-        val dy = soft(r[0] * pxPerM * g, lim)
-        val rot = soft(Math.toDegrees(th) * g / 0.3, 8.0)
+        val dx = soft(-r[1] * pxPerM * g, lim)        // vehicle left → screen left
+        val dy = soft(-r[0] * pxPerM * g, lim)        // vehicle forward → screen up
+        val rot = soft(-Math.toDegrees(th) * g / 0.3, 8.0) // CCW yaw → anticlockwise on screen
         val zoom = 1 + soft(r[2] / VIEW_DIST_M * g / 0.3, 0.10)
         return Pose(dx.toFloat(), dy.toFloat(), rot.toFloat(), zoom.toFloat())
     }
@@ -87,6 +91,7 @@ class Sway {
     companion object {
         const val G = 9.81
         const val SLOPE_TAU_S = 1.5
+        const val UPRIGHT = 0.35     // how hard the driver leans against a slope
         const val VIEW_DIST_M = 0.4  // someone looking down at the truck
         const val OVERSCAN = 1.08f   // picture enlarged so small sways never show an edge
         const val LIMIT_FRACTION = 0.3 // biggest slide, as a fraction of the picture's short side

@@ -10,17 +10,16 @@ class SwayTest {
     private fun run(s: Sway, secs: Double, f: DoubleArray?, yaw: Double = 0.0) { repeat((secs / 0.016).toInt()) { s.step(0.016, f, yaw) } }
     private fun pose(s: Sway) = s.pose(Sway.StrengthLevel.NORMAL, pxPerM, margin)
 
-    @Test fun pullingAwayMovesPictureUp() { // mirrored, as it looks right on the truck
+    @Test fun pullingAwayPushesPictureDown() {
         val s = Sway(); run(s, 0.15, doubleArrayOf(3.0, 0.0, 9.81))
-        assertTrue("dy ${pose(s).dyPx}", pose(s).dyPx < -3)
+        assertTrue("dy ${pose(s).dyPx}", pose(s).dyPx > 3)
         assertEquals(0f, pose(s).dxPx, 0.5f)
     }
 
-    @Test fun sidewaysIsMirrored() {
-        // +y specific force: the picture goes screen-left. The opposite of the first version, which
-        // moved with a push on the truck; this direction was checked by hand on the real phone
+    @Test fun leftTurnPushesPictureRight() {
+        // Turning left: the centripetal force points left (+y); the picture swings out to the right
         val s = Sway(); run(s, 0.15, doubleArrayOf(0.0, 3.0, 9.81))
-        assertTrue("dx ${pose(s).dxPx}", pose(s).dxPx < -3)
+        assertTrue("dx ${pose(s).dxPx}", pose(s).dxPx > 3)
     }
 
     @Test fun settlesBackAndStaysInMargin() {
@@ -34,9 +33,19 @@ class SwayTest {
 
     @Test fun yawOnsetLagsClockwise() {
         val s = Sway(); run(s, 0.08, doubleArrayOf(0.0, 0.0, 9.81), yaw = 2.0) // starting to turn left (CCW)
-        assertTrue("rot ${pose(s).rotDeg}", pose(s).rotDeg < -0.2)
+        assertTrue("rot ${pose(s).rotDeg}", pose(s).rotDeg > 0.2)
         run(s, 3.0, doubleArrayOf(0.0, 0.0, 9.81), yaw = 2.0) // steady turn: recentred
         assertEquals(0f, pose(s).rotDeg, 0.05f)
+    }
+
+    @Test fun leansUphillOnASlope() {
+        // Rolled 15° right side down: the in-plane gravity reading points left (uphill)
+        val roll = Math.toRadians(15.0)
+        val s = Sway(); run(s, 8.0, doubleArrayOf(0.0, 9.81 * Math.sin(roll), 9.81 * Math.cos(roll)))
+        val p = pose(s)
+        assertTrue("held toward the high (left) side: ${p.dxPx}", p.dxPx < -2)
+        assertTrue("only slightly: ${p.dxPx}", p.dxPx > -margin * 0.6)
+        assertEquals(0f, p.dyPx, 0.5f)
     }
 
     @Test fun offDoesNothing() {
