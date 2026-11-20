@@ -171,6 +171,14 @@ class MainActivity : Activity() {
         }
         // Bottom-left of the visible half = top-right seen from the hood end
         frame.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.START or Gravity.BOTTOM))
+        // Keep the scan screen and menu clear of the front camera's cutout at the screen's top
+        // edge (their bottom, since they're upside down)
+        frame.setOnApplyWindowInsetsListener { v, insets ->
+            val cut = insets.displayCutout?.safeInsetTop ?: 0
+            idle.setPadding(dp(6), dp(6), dp(6), dp(4) + cut)
+            box.setPadding(dp(8), dp(8), dp(8), dp(8) + cut)
+            insets
+        }
         setContentView(screen)
         hideSystemBars() // needs the window's content in place
 
