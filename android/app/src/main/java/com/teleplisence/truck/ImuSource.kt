@@ -25,8 +25,8 @@ import kotlin.math.cos
 class ImuSource(
     ctx: Context,
     private val onSample: (String) -> Unit,
-    /** Vehicle-frame acceleration of each 50 Hz sample (status ring: tilt, bumps). */
-    private val onAccel: ((Double, Double, Double) -> Unit)? = null,
+    /** Each 50 Hz sample in the vehicle frame: accelerometer (m/s²) and gyro (rad/s). */
+    private val onMotion: ((DoubleArray, DoubleArray) -> Unit)? = null,
 ) : SensorEventListener {
 
     /** Correction rotation from "Level" (identity until calibrated), applied after the nominal mount. */
@@ -132,7 +132,7 @@ class ImuSource(
         emitted++
         if (tNs - emitWindowNs >= 1_000_000_000L) { rateHz = emitted; emitted = 0; emitWindowNs = tNs }
         val h = headingRad
-        onAccel?.invoke(a[0], a[1], a[2])
+        onMotion?.invoke(a, g)
         onSample(
             """{"type":"imu","data":{"t":${tNs / 1e9},"frame":"vehicle",""" +
                 """"gyro":{"x":${f(g[0])},"y":${f(g[1])},"z":${f(g[2])}},""" +

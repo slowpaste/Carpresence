@@ -41,6 +41,9 @@ class MainActivity : Activity() {
     private lateinit var brainBtn: Button
     private lateinit var levelBtn: Button
     private lateinit var flipBtn: Button
+    private lateinit var swayBtn: Button
+    private val sway = Sway()
+    private var swayLastNs = 0L
     private lateinit var face: WebView
     private lateinit var panel: View
     private lateinit var gear: Button
@@ -148,10 +151,11 @@ class MainActivity : Activity() {
         brainBtn = smallButton("") { toggleBrain() }
         levelBtn = smallButton("Level") { TruckService.instance?.calibrateLevel() }
         flipBtn = smallButton("") { cycleFlip() }
+        swayBtn = smallButton("") { cycleSway() }
         val serverBtn = smallButton("Server") { showServerDialog() }
         val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
         fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
-        box.addView(row(runBtn, brainBtn, closeBtn)); box.addView(row(levelBtn, flipBtn, serverBtn))
+        box.addView(row(runBtn, brainBtn, closeBtn)); box.addView(row(levelBtn, flipBtn, serverBtn)); box.addView(row(swayBtn))
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, dp(6), 0, 0) }
         box.addView(status)
         panel = android.widget.ScrollView(this).apply { setBackgroundColor(Color.parseColor("#f00b1220")); addView(box); visibility = View.GONE }
@@ -345,6 +349,44 @@ class MainActivity : Activity() {
         TruckService.instance?.setCameraFlip(CameraSource.Flip.entries[next])
     }
 
+    private fun swayLevel() = runCatching { Sway.StrengthLevel.valueOf(prefs.getString(TruckService.KEY_SWAY, null) ?: "NORMAL") }
+        .getOrDefault(Sway.StrengthLevel.NORMAL)
+
+    private fun cycleSway() {
+        val next = Sway.StrengthLevel.entries[(swayLevel().ordinal + 1) % Sway.StrengthLevel.entries.size]
+        prefs.edit().putString(TruckService.KEY_SWAY, next.name).apply()
+        swayBtn.text = "Picture sway: ${next.label}"
+        if (next == Sway.StrengthLevel.OFF) sway.reset()
+    }
+
+    /**
+     * Each screen frame: step the sprung picture with the latest IMU sample and move the face
+     * view (translation / rotation / zoom are GPU transforms, the page isn't redrawn).
+     */
+    private val swayFrame = object : android.view.Choreographer.FrameCallback {
+        override fun doFrame(ns: Long) {
+            val dt = if (swayLastNs == 0L) 0.0 else (ns - swayLastNs) / 1e9
+            swayLastNs = ns
+            val svc = TruckService.instance
+            val m = svc?.motion?.takeIf { android.os.SystemClock.elapsedRealtime() - svc.motionMs < 200 }
+            val level = swayLevel()
+            if (level == Sway.StrengthLevel.OFF) {
+                if (face.scaleX != 1f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f }
+            } else {
+                sway.step(dt, m, m?.get(3) ?: 0.0)
+                val pxPerM = resources.displayMetrics.xdpi / 0.0254
+                val margin = (Sway.OVERSCAN - 1) / 2 * minOf(face.width, face.height)
+                val p = sway.pose(level, pxPerM, margin.toDouble())
+                face.translationX = p.dxPx; face.translationY = p.dyPx; face.rotation = p.rotDeg
+                face.scaleX = Sway.OVERSCAN * p.zoom; face.scaleY = Sway.OVERSCAN * p.zoom
+            }
+            android.view.Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
+
+    override fun onResume() { super.onResume(); swayLastNs = 0L; android.view.Choreographer.getInstance().postFrameCallback(swayFrame) }
+    override fun onPause() { android.view.Choreographer.getInstance().removeFrameCallback(swayFrame); super.onPause() }
+
     private fun currentFlip() = runCatching {
         CameraSource.Flip.valueOf(prefs.getString(TruckService.KEY_CAM_FLIP, null) ?: TruckService.DEFAULT_FLIP.name)
     }.getOrDefault(TruckService.DEFAULT_FLIP)
@@ -367,6 +409,7 @@ class MainActivity : Activity() {
         } else if (TruckService.latestStatus == null) faceLoaded = false
         brainBtn.text = if (brainOn()) "SLAM: phone" else "SLAM: elsewhere"
         flipBtn.text = "Camera: ${currentFlip().label}"
+        swayBtn.text = "Picture sway: ${swayLevel().label}"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
         if (!inCall) showQr(driveUrl(st))

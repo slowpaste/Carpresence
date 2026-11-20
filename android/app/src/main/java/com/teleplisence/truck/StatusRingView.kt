@@ -4,14 +4,12 @@ import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Paint
-import android.graphics.RectF
 import android.view.View
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
 import kotlin.math.exp
-import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
@@ -35,7 +33,8 @@ import kotlin.math.sin
 class StatusRingView(ctx: Context) : View(ctx) {
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val hole = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.BLACK }
-    private val oval = RectF()
+    private val colors = IntArray(N + 1)
+    private val stops = FloatArray(N + 1) { it.toFloat() / N }
     private val start = System.nanoTime()
     private var lastStatusMs = 0L
     private var link = Link.OFFLINE
@@ -69,8 +68,6 @@ class StatusRingView(ctx: Context) : View(ctx) {
         val h = height.toFloat()
         val cx = w / 2
         val cy = h / 2
-        val rOut = hypot(cx, cy) + 2
-        oval.set(cx - rOut, cy - rOut, cx + rOut, cy + rOut)
         val sur = TruckService.instance?.surroundings
         val (tiltRad, downhill) = sur?.tilt() ?: (0.0 to 0.0)
         val gd = TruckService.instance?.guidance
@@ -82,10 +79,9 @@ class StatusRingView(ctx: Context) : View(ctx) {
         val inP = live(gd?.input, 400)
         val reachedAge = if (gd != null) (nowMs - gd.goalReachedMs) / 1000.0 else 99.0
         val bumpAge = if (sur != null) (System.currentTimeMillis() - sur.bumpMs) / 1000.0 else 99.0
-        val sweep = 360f / N
         for (k in 0 until N) {
             // Screen angle (canvas: 0 = right, clockwise) → truck direction (CCW from forward)
-            val alpha = (k + 0.5) * 2 * PI / N
+            val alpha = k * 2 * PI / N
             val phi = atan2(-cos(alpha), -sin(alpha))
             var r = 0.0; var g = 0.0; var b = 0.0
             fun mix(cr: Int, cg: Int, cb: Int, a: Double) {
@@ -131,9 +127,12 @@ class StatusRingView(ctx: Context) : View(ctx) {
             if (reachedAge < 1.2) mix(34, 197, 94, 0.8 * (1 - reachedAge / 1.2))
             // Bump
             if (bumpAge < 0.7) mix(255, 255, 255, 1 - bumpAge / 0.7)
-            paint.color = Color.rgb(r.toInt(), g.toInt(), b.toInt())
-            c.drawArc(oval, k * sweep - 0.4f, sweep + 0.8f, true, paint)
+            colors[k] = Color.rgb(r.toInt(), g.toInt(), b.toInt())
         }
+        // One fill: a sweep gradient through the per-direction colours
+        colors[N] = colors[0]
+        paint.shader = android.graphics.SweepGradient(cx, cy, colors, stops)
+        c.drawRect(0f, 0f, w, h, paint)
         // Dark under the lidar's footprint (the visible rim starts at its edge)
         c.drawCircle(cx, cy, min(w, h) * HOLE, hole)
         postInvalidateOnAnimation()

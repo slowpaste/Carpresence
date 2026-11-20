@@ -43,6 +43,9 @@ class TruckService : LifecycleService() {
     val surroundings = Surroundings()
     /** Goal, path, operator input and motor output directions for the same ring. */
     val guidance = Guidance()
+    /** Latest IMU sample for the sprung picture (MainActivity): ax, ay, az (vehicle frame), yaw rate. */
+    @Volatile var motion: DoubleArray? = null; private set
+    @Volatile var motionMs = 0L; private set
     private val lidar = LidarAssembler({ a, d, n -> surroundings.onRevolution(a, d, n) }) { hub.broadcastLidar(it) }
     // The D500 is plugged into either the XIAO (scans arrive over Bluetooth) or this phone's USB port
     private lateinit var lidarUsb: LidarUsb
@@ -101,7 +104,10 @@ class TruckService : LifecycleService() {
             if (!lidarUsb.live()) lidar.onNotify(bytes) // one lidar: if USB has it, ignore anything else
         })
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
-        imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { x, y, z -> surroundings.onAccel(x, y, z) }).apply {
+        imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { a, g ->
+            surroundings.onAccel(a[0], a[1], a[2])
+            motion = doubleArrayOf(a[0], a[1], a[2], g[2]); motionMs = android.os.SystemClock.elapsedRealtime()
+        }).apply {
             prefs.getString(KEY_LEVEL, null)?.split(',')?.mapNotNull { it.toDoubleOrNull() }
                 ?.takeIf { it.size == 9 }?.let { level = it.toDoubleArray() }
         }
@@ -242,6 +248,7 @@ class TruckService : LifecycleService() {
         const val CHANNEL = "truck"
         const val PREFS = "truck"
         const val KEY_CAM_FLIP = "cameraFlip"
+        const val KEY_SWAY = "pictureSway"
         val DEFAULT_FLIP = CameraSource.Flip.BOTH
         /** Share of the screen (from its top end) that is not under the lidar. */
         const val VISIBLE_FRACTION = 0.5f
