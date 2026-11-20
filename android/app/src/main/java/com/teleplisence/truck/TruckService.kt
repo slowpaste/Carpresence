@@ -41,6 +41,8 @@ class TruckService : LifecycleService() {
 
     /** 360° clearances, tilt and bumps for the status ring under the lidar (StatusRingView). */
     val surroundings = Surroundings()
+    /** Goal, path, operator input and motor output directions for the same ring. */
+    val guidance = Guidance()
     private val lidar = LidarAssembler({ a, d, n -> surroundings.onRevolution(a, d, n) }) { hub.broadcastLidar(it) }
     // The D500 is plugged into either the XIAO (scans arrive over Bluetooth) or this phone's USB port
     private lateinit var lidarUsb: LidarUsb
@@ -83,8 +85,9 @@ class TruckService : LifecycleService() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
 
         hub = Hub { frame, from ->
-            if (BleLink.validControl(frame)) { ble.write(frame); controlCount++; lastControlFrom = from }
+            if (BleLink.validControl(frame)) { ble.write(frame); controlCount++; lastControlFrom = from; guidance.onControlFrame(frame, from) }
         }
+        hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
         ble = BleLink(this, { bytes ->
             BleLink.decodeTelemetry(bytes)?.let {
                 lastTelemetry = it

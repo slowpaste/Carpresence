@@ -26,6 +26,10 @@ import kotlin.math.sin
  *    amber pulse = connecting to the server; dim red = no network; brighter while someone drives
  *  - 360° proximity: red toward anything within 25 cm of the body, flashing under 4 cm
  *  - tilt: amber on the downhill side from 10°, flashing red from 20°
+ *  - pointers (narrow, on top): green = toward the goal; cyan = the planned path's next 30 cm;
+ *    amber = where the motors are taking the truck (wider = more throttle); violet core = what
+ *    the operator asks for (apart from amber when assist or the brain overrides). Green fills
+ *    the ring for a moment when a goal is reached.
  *  - bump: a white flash when the IMU feels a jolt (collision / drop)
  */
 class StatusRingView(ctx: Context) : View(ctx) {
@@ -69,6 +73,14 @@ class StatusRingView(ctx: Context) : View(ctx) {
         oval.set(cx - rOut, cy - rOut, cx + rOut, cy + rOut)
         val sur = TruckService.instance?.surroundings
         val (tiltRad, downhill) = sur?.tilt() ?: (0.0 to 0.0)
+        val gd = TruckService.instance?.guidance
+        val nowMs = System.currentTimeMillis()
+        fun live(p: Guidance.Pointer?, maxMs: Long) = p?.takeIf { nowMs - it.ms < maxMs }
+        val goalP = live(gd?.goal, 1500)
+        val pathP = live(gd?.path, 1500)
+        val outP = live(gd?.output, 400)
+        val inP = live(gd?.input, 400)
+        val reachedAge = if (gd != null) (nowMs - gd.goalReachedMs) / 1000.0 else 99.0
         val bumpAge = if (sur != null) (System.currentTimeMillis() - sur.bumpMs) / 1000.0 else 99.0
         val sweep = 360f / N
         for (k in 0 until N) {
@@ -106,6 +118,17 @@ class StatusRingView(ctx: Context) : View(ctx) {
                 if (tiltDeg > TILT_DANGER) mix(239, 68, 68, spread * (0.6 + 0.4 * sin(t * 10)))
                 else mix(245, 158, 11, spread * min(1.0, 0.3 + 0.7 * (tiltDeg - TILT_WARN) / (TILT_DANGER - TILT_WARN)))
             }
+            // Pointers
+            fun pointer(p: Guidance.Pointer?, halfWidthRad: Double, cr: Int, cg: Int, cb: Int, a: Double) {
+                if (p == null) return
+                var d = abs(phi - p.phi); if (d > PI) d = 2 * PI - d
+                if (d < halfWidthRad) mix(cr, cg, cb, a * (1 - 0.5 * d / halfWidthRad))
+            }
+            pointer(pathP, Math.toRadians(6.0), 34, 211, 238, 0.9)
+            pointer(goalP, Math.toRadians(8.0), 34, 197, 94, 0.75 + 0.25 * sin(t * 3))
+            outP?.let { pointer(it, Math.toRadians(5.0 + 12.0 * it.strength), 250, 204, 21, 0.95) }
+            pointer(inP, Math.toRadians(3.5), 192, 132, 252, 1.0)
+            if (reachedAge < 1.2) mix(34, 197, 94, 0.8 * (1 - reachedAge / 1.2))
             // Bump
             if (bumpAge < 0.7) mix(255, 255, 255, 1 - bumpAge / 0.7)
             paint.color = Color.rgb(r.toInt(), g.toInt(), b.toInt())

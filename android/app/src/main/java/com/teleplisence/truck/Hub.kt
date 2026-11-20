@@ -18,6 +18,9 @@ import java.util.concurrent.atomic.AtomicReference
  * Video is sent as binary WebSocket frames holding one JPEG each.
  */
 class Hub(private val onControl: (ByteArray, String) -> Unit) {
+    /** Sees brain_state from the brain and drive intents from operators (status ring guidance). */
+    @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
+
 
     /** Control packets dropped for arriving too late (status: "staleControl"). */
     @Volatile var staleControl = 0
@@ -75,6 +78,9 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type")
         if (type.startsWith("call_")) { routeCall(from, obj); return }
+        if ((type == "brain_state" && from.role == Role.BRAIN) || (type == "drive" && from.role == Role.OPERATOR)) {
+            runCatching { onWatch?.invoke(type, obj) }
+        }
         // Lag measurement: answer on the same link with the phone's clock (never forwarded)
         if (type == "ping") {
             from.text(JSONObject().put("type", "pong").put("id", obj.opt("id")).put("t", obj.opt("t"))
