@@ -1,7 +1,16 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
 }
+
+// Built-in relay login (android/truck-key.properties, gitignored): the truck connects on launch
+// with nothing to type. Without the file the app builds as before and asks for a login.
+val truckKey = Properties().apply {
+    rootProject.file("truck-key.properties").takeIf { it.exists() }?.inputStream()?.use { load(it) }
+}
+fun keyField(name: String) = "\"" + (truckKey.getProperty(name) ?: "").replace("\"", "") + "\""
 
 android {
     testOptions { unitTests.isReturnDefaultValues = true } // SystemClock etc. return 0 in JVM tests
@@ -14,7 +23,11 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "0.1"
+        buildConfigField("String", "RELAY_URL", keyField("relayUrl"))
+        buildConfigField("String", "RELAY_USER", keyField("relayUser"))
+        buildConfigField("String", "RELAY_TOKEN", keyField("relayToken"))
     }
+    buildFeatures { buildConfig = true }
 
     // The cockpit, SLAM and planner are the same files the laptop server serves
     sourceSets["main"].assets.srcDirs("../../public")

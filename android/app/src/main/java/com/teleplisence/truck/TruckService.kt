@@ -20,7 +20,7 @@ import org.json.JSONObject
 import java.net.NetworkInterface
 
 /**
- * Foreground service that owns the truck link: BLE to the ESP32, front camera, IMU, and the
+ * Foreground service that owns the truck link: BLE to the ESP32, main camera (via the hood mirror), IMU, and the
  * HTTP/WebSocket server operators (and the on-phone brain page) connect to.
  */
 class TruckService : LifecycleService() {
@@ -46,23 +46,24 @@ class TruckService : LifecycleService() {
     @Volatile private var serverError: String? = null
     @Volatile private var calibration: String? = null
 
-    /** Truck on flat floor: measure the phone's lean-back angle from gravity over 2 s and keep it. */
+    /** Truck on flat floor: measure how the phone sits on the roof from gravity over 2 s and keep it. */
     fun calibrateLevel() {
         calibration = "measuring… keep the truck still on flat floor"
         imu.beginLevelCalibration()
         main.postDelayed({
             val r = imu.finishLevelCalibration()
-            calibration = if (r == null) "failed: is the phone in the windshield mount?" else {
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putFloat(KEY_TILT, r.first.toFloat()).apply()
-                String.format(java.util.Locale.ROOT, "tilt %.1f° (spec 8.0°), roll %.1f° — saved", Math.toDegrees(r.first), Math.toDegrees(r.second))
+            calibration = if (r == null) "failed: is the phone lying flat on the roof?" else {
+                getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(KEY_LEVEL, imu.level.joinToString(",")).apply()
+                String.format(java.util.Locale.ROOT, "roof: nose %+.1f°, roll %+.1f° — saved", Math.toDegrees(r.first), Math.toDegrees(r.second))
             }
         }, 2000)
     }
 
+    fun setCameraFlip(f: CameraSource.Flip) { camera.flip = f }
+
     override fun onCreate() {
         super.onCreate()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
-        val camLeft = prefs.getBoolean(KEY_CAMERA_LEFT, true)
 
         hub = Hub { frame, from ->
             if (BleLink.validControl(frame)) { ble.write(frame); controlCount++; lastControlFrom = from }
@@ -74,10 +75,12 @@ class TruckService : LifecycleService() {
             }
         }, { bytes -> lidar.onNotify(bytes) })
         imu = ImuSource(this) { hub.broadcast(it, droppable = true) }.apply {
-            cameraOnLeft = camLeft
-            tiltRad = prefs.getFloat(KEY_TILT, 0.1396f).toDouble() // vehicle-spec.js LAYOUT.phoneTiltRad until calibrated
+            prefs.getString(KEY_LEVEL, null)?.split(',')?.mapNotNull { it.toDoubleOrNull() }
+                ?.takeIf { it.size == 9 }?.let { level = it.toDoubleArray() }
         }
-        camera = CameraSource(this, this, { hub.hasSubscribers() }) { jpeg, _, _ -> hub.broadcastVideo(jpeg) }
+        camera = CameraSource(this, this, { hub.hasSubscribers() }) { jpeg, _, _ -> hub.broadcastVideo(jpeg) }.apply {
+            flip = runCatching { CameraSource.Flip.valueOf(prefs.getString(KEY_CAM_FLIP, null) ?: DEFAULT_FLIP.name) }.getOrDefault(DEFAULT_FLIP)
+        }
 
         startForegroundNotification()
         acquireLocks()
@@ -91,7 +94,7 @@ class TruckService : LifecycleService() {
         uplink = Uplink(this, hub).also { it.start() }
         ble.start()
         imu.start()
-        camera.start(camLeft)
+        camera.start()
         if (prefs.getBoolean(KEY_BRAIN, true)) brain = BrainHost(this, PORT).also { it.start() }
 
         main.post(object : Runnable {
@@ -136,17 +139,18 @@ class TruckService : LifecycleService() {
             .put("screens", hub.count(Hub.Role.FACE)))
         put("brain", JSONObject().put("onPhone", brain != null).put("lastLog", brain?.lastLog))
         put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
-        put("imu", JSONObject().put("hz", imu.rateHz).put("cameraOnLeft", imu.cameraOnLeft)
-            .put("tiltDeg", Math.toDegrees(imu.tiltRad)).put("calibration", calibration))
+        put("imu", JSONObject().put("hz", imu.rateHz).put("mount", "flat roof").put("calibration", calibration))
         put("relay", uplink.statusJson())
         put("lidar", JSONObject().put("mtu", ble.mtu).put("notifiesPerSec", ble.lidarNotifiesPerSec)
             .put("bytesPerSec", ble.lidarBytesPerSec).put("scansPerSec", lidar.scansPerSec)
             .put("pointsPerScan", lidar.lastPoints).put("lostBatches", lidar.lostBatches).put("rpm", lidar.rpm))
-        // The truck screen's shape (landscape), so the operator's self-preview crops the same way
+        // The visible part of the truck screen (portrait, top half: the lidar covers the rest), so
+        // the operator's self-preview crops the same way the call video is shown
         val wm = getSystemService(WINDOW_SERVICE) as android.view.WindowManager
         val b = if (android.os.Build.VERSION.SDK_INT >= 30) wm.maximumWindowMetrics.bounds
             else android.graphics.Rect(0, 0, resources.displayMetrics.widthPixels, resources.displayMetrics.heightPixels)
-        put("screen", JSONObject().put("w", maxOf(b.width(), b.height())).put("h", minOf(b.width(), b.height())))
+        put("screen", JSONObject().put("w", minOf(b.width(), b.height()))
+            .put("h", (maxOf(b.width(), b.height()) * VISIBLE_FRACTION).toInt()))
         val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
         put("batteryPct", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
     }
@@ -182,9 +186,12 @@ class TruckService : LifecycleService() {
         const val HTTPS_PORT = 8443
         const val CHANNEL = "truck"
         const val PREFS = "truck"
-        const val KEY_CAMERA_LEFT = "cameraOnLeft"
+        const val KEY_CAM_FLIP = "cameraFlip"
+        val DEFAULT_FLIP = CameraSource.Flip.VERTICAL
+        /** Share of the screen (from its top end) that is not under the lidar. */
+        const val VISIBLE_FRACTION = 0.5f
         const val KEY_BRAIN = "brainOnPhone"
-        const val KEY_TILT = "mountTiltRad"
+        const val KEY_LEVEL = "mountLevel" // 9 numbers, row-major correction rotation
         @Volatile var instance: TruckService? = null
         @Volatile var latestStatus: JSONObject? = null
 

@@ -16,8 +16,15 @@ import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
 /**
- * Front ("selfie") camera → upright JPEG frames. The phone is mounted sideways, so the frame is
- * rotated by CameraX to the landscape orientation that puts the vehicle's up at the top.
+ * Main (rear) camera → upright 16:10 JPEG frames.
+ *
+ * The phone lies flat on the roof, screen up, its top end over the hood, so the main camera looks
+ * straight down at a small 45° mirror on the hood that shows it the view ahead. In portrait the
+ * frame's top is the truck's forward and its right is the truck's right; the mirror turns that
+ * into the view ahead upside down (ground at the top), left and right unchanged. [Flip.VERTICAL]
+ * undoes it. The frame is portrait (the sensor's long side runs along the truck), so the middle
+ * 16:10 band is cut out: the horizontal field of view is the sensor's short side.
+ * Output is the same 640 × 400 the simulator, SLAM and cockpit expect.
  */
 class CameraSource(
     private val ctx: Context,
@@ -30,6 +37,12 @@ class CameraSource(
     @Volatile var lastError: String? = null; private set
     @Volatile var targetFps = 15
     @Volatile var jpegQuality = 60
+    @Volatile var flip = Flip.VERTICAL
+
+    /** How to turn the mirrored picture upright. If the mirror sits differently, cycle in settings. */
+    enum class Flip(val label: String, val sx: Float, val sy: Float) {
+        VERTICAL("mirror fix", 1f, -1f), NONE("as is", 1f, 1f), HORIZONTAL("left↔right", -1f, 1f), BOTH("turned 180°", -1f, -1f)
+    }
 
     private val exec = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
@@ -37,8 +50,7 @@ class CameraSource(
     private var count = 0; private var windowNs = 0L
     private val out = ByteArrayOutputStream(64 * 1024)
 
-    /** cameraOnLeft: the lens is at the truck's left end, so the phone's top points left. */
-    fun start(cameraOnLeft: Boolean) {
+    fun start() {
         val fut = ProcessCameraProvider.getInstance(ctx)
         fut.addListener({
             try {
@@ -47,12 +59,12 @@ class CameraSource(
                 val analysis = ImageAnalysis.Builder()
                     .setResolutionSelector(
                         ResolutionSelector.Builder().setResolutionStrategy(
-                            ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
+                            ResolutionStrategy(Size(1280, 960), ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER)
                         ).build()
                     )
                     .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
                     .setOutputImageRotationEnabled(true)
-                    .setTargetRotation(if (cameraOnLeft) Surface.ROTATION_270 else Surface.ROTATION_90)
+                    .setTargetRotation(Surface.ROTATION_0) // portrait: frame top = phone top = truck forward
                     .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
                     .build()
                 analysis.setAnalyzer(exec) { img ->
@@ -60,7 +72,7 @@ class CameraSource(
                         val now = System.nanoTime()
                         if (wanted() && now - lastNs >= 1_000_000_000L / targetFps) {
                             lastNs = now
-                            val bmp = img.toBitmap()
+                            val bmp = upright(img.toBitmap())
                             out.reset()
                             bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)
                             size = Size(bmp.width, bmp.height)
@@ -74,7 +86,7 @@ class CameraSource(
                         img.close()
                     }
                 }
-                p.bindToLifecycle(owner, CameraSelector.DEFAULT_FRONT_CAMERA, analysis)
+                p.bindToLifecycle(owner, CameraSelector.DEFAULT_BACK_CAMERA, analysis)
                 lastError = null
             } catch (t: Throwable) {
                 lastError = t.message
@@ -83,9 +95,19 @@ class CameraSource(
         }, ContextCompat.getMainExecutor(ctx))
     }
 
+    /** Middle 16:10 band of the (portrait) frame, flipped upright and scaled to 640 × 400. */
+    private fun upright(src: Bitmap): Bitmap {
+        val w = src.width
+        val bandH = minOf(src.height, (w / 1.6f).toInt())
+        val y0 = (src.height - bandH) / 2
+        val f = flip
+        val m = android.graphics.Matrix().apply { setScale(f.sx * OUT_W / w, f.sy * OUT_H / bandH.toFloat()) }
+        return Bitmap.createBitmap(src, 0, y0, w, bandH, m, true)
+    }
+
     fun stop() {
         ContextCompat.getMainExecutor(ctx).execute { provider?.unbindAll() }
     }
 
-    companion object { const val TAG = "CameraSource" }
+    companion object { const val TAG = "CameraSource"; const val OUT_W = 640f; const val OUT_H = 400f }
 }

@@ -9,24 +9,23 @@ import android.os.Handler
 import android.os.HandlerThread
 import kotlin.math.atan2
 import kotlin.math.cos
-import kotlin.math.sin
 
 /**
  * Phone IMU → vehicle body frame (x forward, y left, z up), 50 Hz averages.
  *
- * Mount (public/js/vehicle-spec.js LAYOUT): the phone stands sideways at the windshield, screen
- * facing forward, leaning back by `tiltRad`, front camera at the truck's left (or right) end.
- * Android device axes: x = screen right, y = screen top, z = out of the screen.
- * Camera on the left:  device y → vehicle +y, device z → forward tilted up, device x → down tilted forward.
- * Camera on the right: the same rotated 180° about the screen normal.
+ * Mount (public/js/vehicle-spec.js LAYOUT): the phone lies flat on the roof, screen up, its top
+ * end (main camera) toward the hood. Android device axes: x = screen right, y = screen top,
+ * z = out of the screen. So device y → vehicle +x (forward), device x → vehicle −y (right),
+ * device z → vehicle +z (up). "Level" then measures how the roof actually sits and stores the
+ * small rotation that makes gravity point straight down the vehicle z axis ([level], row-major).
  *
  * Output matches the sim/vslam convention: accel = specific force (+g on z at rest),
  * gyro = right-hand body rates (rad/s), compassHeadingRad = CCW from magnetic north.
  */
 class ImuSource(ctx: Context, private val onSample: (String) -> Unit) : SensorEventListener {
 
-    @Volatile var cameraOnLeft = true
-    @Volatile var tiltRad = 0.1396
+    /** Correction rotation from "Level" (identity until calibrated), applied after the nominal mount. */
+    @Volatile var level = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
     @Volatile var rateHz = 0; private set
 
     private val sm = ctx.getSystemService(Context.SENSOR_SERVICE) as SensorManager
@@ -49,19 +48,32 @@ class ImuSource(ctx: Context, private val onSample: (String) -> Unit) : SensorEv
     fun beginLevelCalibration() { calSum.fill(0.0); calN = 0 }
 
     /**
-     * Mount tilt that makes gravity point straight down the vehicle z axis (only the lean-back
-     * angle is modelled). Returns (tiltRad, residual roll in rad), or null if the reading is unusable.
+     * Rotation that takes the measured gravity onto the vehicle z axis (smallest rotation that
+     * does so). Returns (nose-up, roll) of the roof in radians, or null if the phone is not lying
+     * roughly flat (> 25°) or the reading is too short.
      */
     fun finishLevelCalibration(): Pair<Double, Double>? {
         val n = calN; calN = -1
         if (n < 50) return null
-        val a = DoubleArray(3) { calSum[it] / n }
-        val sg = if (cameraOnLeft) 1.0 else -1.0
-        val tilt = atan2(a[2], -sg * a[0])
-        if (Math.abs(tilt) > 0.6) return null // > 35°: phone not in the windshield mount
-        tiltRad = tilt
-        val v = toVehicle(a)
-        return tilt to atan2(v[1], v[2])
+        val v = nominal(DoubleArray(3) { calSum[it] / n })
+        val norm = Math.sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2])
+        if (norm < 5) return null
+        val u = DoubleArray(3) { v[it] / norm }
+        if (u[2] < cos(Math.toRadians(25.0))) return null
+        // Rodrigues: axis k = u × z, sin = |k|, cos = u·z
+        val k = doubleArrayOf(u[1], -u[0], 0.0)
+        val sn = Math.hypot(k[0], k[1]); val cs = u[2]
+        level = if (sn < 1e-9) doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0) else {
+            val kx = doubleArrayOf(0.0, -k[2], k[1], k[2], 0.0, -k[0], -k[1], k[0], 0.0)
+            val f = (1 - cs) / (sn * sn)
+            DoubleArray(9) { i ->
+                val (row, col) = i / 3 to i % 3
+                var kk = 0.0
+                for (j in 0..2) kk += kx[row * 3 + j] * kx[j * 3 + col]
+                (if (row == col) 1.0 else 0.0) + kx[i] + f * kk
+            }
+        }
+        return Math.asin(u[0]) to atan2(u[1], u[2])
     }
 
     fun start() {
@@ -72,15 +84,13 @@ class ImuSource(ctx: Context, private val onSample: (String) -> Unit) : SensorEv
 
     fun stop() { sm.unregisterListener(this); thread.quitSafely() }
 
+    /** Device frame → vehicle frame for the flat, screen-up, top-forward mount (before levelling). */
+    private fun nominal(d: DoubleArray) = doubleArrayOf(d[1], -d[0], d[2])
+
     /** Device-frame vector → vehicle frame. */
     private fun toVehicle(d: DoubleArray): DoubleArray {
-        val s = sin(tiltRad); val c = cos(tiltRad)
-        val sg = if (cameraOnLeft) 1.0 else -1.0
-        // columns: device x, y, z expressed in the vehicle frame
-        val x = doubleArrayOf(sg * s, 0.0, -sg * c)
-        val y = doubleArrayOf(0.0, sg, 0.0)
-        val z = doubleArrayOf(c, 0.0, s)
-        return DoubleArray(3) { i -> x[i] * d[0] + y[i] * d[1] + z[i] * d[2] }
+        val v = nominal(d); val L = level
+        return DoubleArray(3) { i -> L[i * 3] * v[0] + L[i * 3 + 1] * v[1] + L[i * 3 + 2] * v[2] }
     }
 
     override fun onSensorChanged(e: SensorEvent) {
@@ -96,9 +106,10 @@ class ImuSource(ctx: Context, private val onSample: (String) -> Unit) : SensorEv
             }
             Sensor.TYPE_ROTATION_VECTOR -> {
                 SensorManager.getRotationMatrixFromVector(rotM, e.values)
-                // Vehicle forward in device coordinates is the first row of the device→vehicle matrix
-                val s = sin(tiltRad); val c = cos(tiltRad); val sg = if (cameraOnLeft) 1.0 else -1.0
-                val f = doubleArrayOf(sg * s, 0.0, c)
+                // Vehicle forward in device coordinates: first row of the device→vehicle matrix
+                // (level × nominal; nominal's rows are device y, −x, z)
+                val L = level
+                val f = doubleArrayOf(-L[1], L[0], L[2])
                 val east = rotM[0] * f[0] + rotM[1] * f[1] + rotM[2] * f[2]
                 val north = rotM[3] * f[0] + rotM[4] * f[1] + rotM[5] * f[2]
                 headingRad = atan2(-east, north) // CCW from north

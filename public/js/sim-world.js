@@ -21,9 +21,9 @@ export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y =
 export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
-export const CAM_HEIGHT = LAYOUT.camera[2]; // NX1 sideways at the windshield (vehicle-spec.js)
-export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // phone leans back ~8°: horizon 2/3 down the frame
-export const CAM_OFFSET_Y = LAYOUT.camera[1];           // front camera at the left end of the sideways phone
+export const CAM_HEIGHT = LAYOUT.camera[2]; // the main camera's view point in the hood mirror (vehicle-spec.js)
+export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // 45° hood mirror: looking straight ahead [est]
+export const CAM_OFFSET_Y = LAYOUT.camera[1];           // main camera on the centreline (via the hood mirror)
 export const TOF8X8_PITCH_DOWN = LAYOUT.tof8x8PitchDownRad;
 export const CAM_FOV_H_DEG = SPEC.cameraHfovDeg;
 export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
@@ -1022,10 +1022,12 @@ export class SyntheticSCX30World {
       if (p.tiltRad) carBodyB.addBoxTiltY([cx, cy, cz], [sx, sy, sz], p.tiltRad, col);
       else carBodyB.addBox(cx - sx / 2, cx + sx / 2, cy - sy / 2, cy + sy / 2, cz - sz / 2, cz + sz / 2, col);
     }
-    // Phone camera lens (top of the phone's back, facing forward) and D500 rotating head
-    const [lx, ly, lz] = LAYOUT.camera;
-    carBodyB.addBoxTiltY([lx + 0.0015, ly, lz], [0.003, 0.006, 0.006], LAYOUT.phoneTiltRad, [0.22, 0.74, 0.98]); // front camera lens
-    carBodyB.addBoxTiltY([lx + 0.0008, 0, lz], [0.0016, 0.070, 0.038], LAYOUT.phoneTiltRad, [0.05, 0.07, 0.10]); // screen
+    // Phone screen (top face), main camera lens (underneath, over the hood), hood mirror, D500 head
+    const pc = LAYOUT.phoneCentre;
+    carBodyB.addBox(pc[0] - 0.048, pc[0] + 0.048, -0.022, 0.022, pc[2] + 0.0062, pc[2] + 0.0072, [0.05, 0.07, 0.10]); // screen
+    const [lx, ly, lz] = LAYOUT.lens;
+    carBodyB.addBox(lx - 0.003, lx + 0.003, ly - 0.003, ly + 0.003, lz - 0.0015, lz, [0.22, 0.74, 0.98]); // main camera lens
+    carBodyB.addBoxTiltY(LAYOUT.mirror, [0.016, 0.014, 0.001], -Math.PI / 4, [0.75, 0.82, 0.88]); // 45° mirror
     const dl = COMPONENTS.find((p) => p.name === 'LDROBOT D500');
     carBodyB.addBox(dl.c[0] - 0.019, dl.c[0] + 0.019, -0.019, 0.019, D500_MOUNT_Z - 0.006, D500_MOUNT_Z + 0.006, [0.16, 0.65, 0.92]);
     this.batchCarBody = this._uploadMeshBatch(gl, carBodyB, {

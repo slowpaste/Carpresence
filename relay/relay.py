@@ -564,6 +564,15 @@ class Server:
             tok = self.sessions.issue(req["user"], "device", DEVICE_SESSION_S)
             return response("200 OK", "application/json", json.dumps({"token": tok, "user": req["user"]}).encode())
 
+        if path == "/api/renew" and method == "POST":
+            # Phone app: swap a valid device token for a fresh one (keeps a built-in key alive)
+            auth = headers.get("authorization", "")
+            who = self.sessions.verify(auth[7:]) if auth.lower().startswith("bearer ") else None
+            if not who or who["kind"] != "device":
+                return response("401 Unauthorized", "application/json", b'{"error":"not a valid device token"}')
+            tok = self.sessions.issue(who["user"], "device", DEVICE_SESSION_S)
+            return response("200 OK", "application/json", json.dumps({"token": tok, "user": who["user"]}).encode())
+
         if path == "/pair":
             return response("200 OK", "text/html; charset=utf-8", PAIR_PAGE.encode())
 

@@ -27,40 +27,60 @@ import android.widget.TextView
 import org.json.JSONObject
 
 /**
- * Faces the room. Full screen: the truck screen page (public/face.html), which shows the operator's
- * webcam during a call and the address to open otherwise; the native controls sit on top and
- * hide during a call (tap the ⚙ corner to bring them back). The phone is mounted
- * sideways with the screen forward, so the activity is landscape (reversed when the front camera
- * is at the truck's left end, which puts the phone's top on the viewer's right).
+ * The truck screen. The phone lies flat on the roof, screen up, with its top end (main camera)
+ * over the hood; the D500 lidar sits on the bottom half of the screen. So the activity is fixed
+ * portrait and everything lives in the top half ([TruckService.VISIBLE_FRACTION]): the "scan to
+ * drive" QR code and address, one status line, the call video (public/face.html) and the
+ * settings behind the ⚙ corner. The bottom half stays black. System bars are hidden so they
+ * don't eat into the top half.
  */
 class MainActivity : Activity() {
 
     private lateinit var status: TextView
-    private lateinit var url: TextView
-    private lateinit var sideBtn: Button
     private lateinit var runBtn: Button
     private lateinit var brainBtn: Button
     private lateinit var levelBtn: Button
+    private lateinit var flipBtn: Button
     private lateinit var face: WebView
-    private lateinit var panel: LinearLayout
+    private lateinit var panel: View
     private lateinit var gear: Button
     private var faceLoaded = false
     private lateinit var idle: LinearLayout
     private lateinit var qrImage: android.widget.ImageView
     private lateinit var qrUrl: TextView
     private lateinit var qrSub: TextView
+    private lateinit var line: TextView
     private var shownQrUrl: String? = null
     private var inCall = false
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(TruckService.PREFS, MODE_PRIVATE) }
 
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+    private fun label(size: Float, color: String, bold: Boolean = false, mono: Boolean = false) = TextView(this).apply {
+        textSize = size; setTextColor(Color.parseColor(color))
+        typeface = if (mono) Typeface.MONOSPACE else if (bold) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+    }
+    private fun smallButton(text: String, onClick: () -> Unit) = Button(this).apply {
+        this.text = text; textSize = 12f; isAllCaps = false; minWidth = 0; minimumWidth = 0
+        setPadding(dp(8), 0, dp(8), 0); setOnClickListener { onClick() }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-        applyOrientation()
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        // On the truck nobody unlocks the phone: show over the lock screen and switch the screen on
+        setShowWhenLocked(true)
+        setTurnScreenOn(true)
 
         volumeControlStream = AudioManager.STREAM_MUSIC // volume keys set the call loudness
+        // Top: everything visible. Bottom: black, under the lidar.
+        val screen = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
+        val vis = TruckService.VISIBLE_FRACTION
+        screen.addView(frame, LinearLayout.LayoutParams(-1, 0, vis))
+        screen.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f - vis))
+
         face = WebView(this).apply {
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
@@ -93,63 +113,74 @@ class MainActivity : Activity() {
             }, "Android")
         }
         frame.addView(face, FrameLayout.LayoutParams(-1, -1))
+
         // "Scan to drive": drawn natively so it shows even if the WebView is not working
         idle = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#0b1220"))
-            setPadding(48, 48, 48, 48)
-        }
-        qrImage = android.widget.ImageView(this).apply { setBackgroundColor(Color.WHITE) }
-        val qrCol = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(64, 0, 0, 0) }
-        qrCol.addView(TextView(this).apply {
-            text = "Scan to drive"; setTextColor(Color.parseColor("#e2e8f0")); textSize = 30f; typeface = Typeface.DEFAULT_BOLD
-        })
-        qrUrl = TextView(this).apply { setTextColor(Color.parseColor("#7dd3fc")); textSize = 20f; typeface = Typeface.MONOSPACE; setPadding(0, 16, 0, 16) }
-        qrSub = TextView(this).apply { setTextColor(Color.parseColor("#94a3b8")); textSize = 14f }
-        qrCol.addView(qrUrl); qrCol.addView(qrSub)
-        val qrSize = (resources.displayMetrics.heightPixels * 0.72).toInt()
-        idle.addView(qrImage, LinearLayout.LayoutParams(qrSize, qrSize))
-        idle.addView(qrCol, LinearLayout.LayoutParams(0, -2, 1f))
-        frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
-        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#e60b1220"))
-            setPadding(48, 96, 48, 24) // clear of the status bar in landscape
+            gravity = Gravity.CENTER_HORIZONTAL
+            setBackgroundColor(Color.parseColor("#0b1220"))
+            setPadding(dp(10), dp(8), dp(10), dp(6))
         }
-        panel = root
-        // The screen page shows the address + QR code; the native panel opens from the ⚙ corner
-        panel.visibility = View.GONE
-        url = TextView(this).apply {
-            setTextColor(Color.parseColor("#7dd3fc")); textSize = 22f; typeface = Typeface.DEFAULT_BOLD
+        idle.addView(label(17f, "#e2e8f0", bold = true).apply { text = "Scan to drive" })
+        qrImage = android.widget.ImageView(this).apply { setBackgroundColor(Color.WHITE); scaleType = android.widget.ImageView.ScaleType.FIT_CENTER }
+        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { topMargin = dp(6); bottomMargin = dp(6) })
+        qrUrl = label(16f, "#7dd3fc", bold = true).apply { gravity = Gravity.CENTER }
+        qrSub = label(11f, "#94a3b8").apply { gravity = Gravity.CENTER }
+        line = label(11f, "#cbd5e1").apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) }
+        idle.addView(qrUrl); idle.addView(qrSub); idle.addView(line)
+        frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
+
+        // Settings: same top-half area, scrolls if it doesn't fit
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(8), dp(8), dp(8), dp(8))
         }
-        status = TextView(this).apply {
-            setTextColor(Color.parseColor("#cbd5e1")); textSize = 13f; typeface = Typeface.MONOSPACE
-        }
-        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.START }
-        runBtn = Button(this).apply { setOnClickListener { toggleService() } }
-        sideBtn = Button(this).apply { setOnClickListener { toggleSide() } }
-        brainBtn = Button(this).apply { setOnClickListener { toggleBrain() } }
-        levelBtn = Button(this).apply { text = "Calibrate level"; setOnClickListener { TruckService.instance?.calibrateLevel() } }
-        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.START }
-        row.addView(runBtn); row.addView(sideBtn); row.addView(brainBtn); row2.addView(levelBtn)
-        val serverBtn = Button(this).apply { text = "Internet server"; setOnClickListener { showServerDialog() } }
-        row2.addView(serverBtn)
-        val hide = Button(this).apply { text = "Hide"; setOnClickListener { panel.visibility = View.GONE } }
-        row2.addView(hide)
-        root.addView(url); root.addView(row); root.addView(row2); root.addView(status)
-        frame.addView(root, FrameLayout.LayoutParams(-1, -2))
+        runBtn = smallButton("") { toggleService() }
+        brainBtn = smallButton("") { toggleBrain() }
+        levelBtn = smallButton("Level") { TruckService.instance?.calibrateLevel() }
+        flipBtn = smallButton("") { cycleFlip() }
+        val serverBtn = smallButton("Server") { showServerDialog() }
+        val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
+        fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
+        box.addView(row(runBtn, brainBtn, closeBtn)); box.addView(row(levelBtn, flipBtn, serverBtn))
+        status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, dp(6), 0, 0) }
+        box.addView(status)
+        panel = android.widget.ScrollView(this).apply { setBackgroundColor(Color.parseColor("#f00b1220")); addView(box); visibility = View.GONE }
+        frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
+
         gear = Button(this).apply {
-            text = "⚙"; alpha = 0.5f
+            text = "⚙"; alpha = 0.55f; textSize = 14f; minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(10), dp(4), dp(10), dp(4))
             setOnClickListener { panel.visibility = if (panel.visibility == View.VISIBLE) View.GONE else View.VISIBLE }
         }
-        frame.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.BOTTOM))
-        setContentView(frame)
+        frame.addView(gear, FrameLayout.LayoutParams(-2, -2, Gravity.END or Gravity.TOP))
+        setContentView(screen)
+        hideSystemBars() // needs the window's content in place
 
         requestNeeded()
         main.post(object : Runnable {
             override fun run() { refresh(); main.postDelayed(this, 500) }
         })
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus) hideSystemBars() }
+
+    private fun hideSystemBars() {
+        if (Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            window.decorView.windowInsetsController?.let {
+                it.hide(android.view.WindowInsets.Type.systemBars())
+                it.systemBarsBehavior = android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            }
+        }
+    }
+
+    /** Dialogs open in the visible top half, not centred under the lidar. */
+    private fun topHalf(d: android.app.Dialog) {
+        d.window?.let { w ->
+            w.setGravity(Gravity.TOP)
+            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * TruckService.VISIBLE_FRACTION).toInt())
+        }
     }
 
     override fun onDestroy() { main.removeCallbacksAndMessages(null); face.destroy(); super.onDestroy() }
@@ -174,7 +205,7 @@ class MainActivity : Activity() {
     /** Log the phone into the internet relay (relay/relay.py) so operators can reach it from anywhere. */
     private fun showServerDialog() {
         val up = TruckService.instance?.uplink
-        if (up == null) { android.widget.Toast.makeText(this, "Start the link first", android.widget.Toast.LENGTH_SHORT).show(); return }
+        if (up == null) { status.text = "Start the link first"; return }
         val pad = 48
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, 24, pad, 0) }
         val info = TextView(this).apply {
@@ -182,6 +213,7 @@ class MainActivity : Activity() {
             text = when (up.state) {
                 Uplink.State.ONLINE -> "Online at ${up.url} as ${up.user}. Operators log in there to drive."
                 Uplink.State.OFF -> "Operators anywhere can reach the truck through your server once the phone is logged in."
+                Uplink.State.LOGIN_NEEDED -> up.lastError ?: "Log in once; the truck stays logged in."
                 else -> "${up.state.name.lowercase().replace('_', ' ')}${up.lastError?.let { ": $it" } ?: ""}"
             }
         }
@@ -214,6 +246,7 @@ class MainActivity : Activity() {
             .apply { if (up.user != null && up.state != Uplink.State.OFF) setNeutralButton("Log out") { _, _ -> up.logout() } }
             .create()
         dlg.setOnShowListener {
+            topHalf(dlg)
             val ok = dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
             ok.setOnClickListener {
                 ok.isEnabled = false
@@ -248,7 +281,7 @@ class MainActivity : Activity() {
         shownQrUrl = url
         if (url == null) {
             qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
-            qrUrl.text = "No network"; qrSub.text = "Connect the phone to Wi-Fi or mobile data"
+            qrUrl.text = "Connecting…"; qrSub.text = "Waiting for Wi-Fi or mobile data"
             return
         }
         val m = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0,
@@ -259,21 +292,16 @@ class MainActivity : Activity() {
         qrImage.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
         qrImage.visibility = View.VISIBLE
         val pairing = url.contains("/pair#k=")
-        qrUrl.text = if (pairing) url.substringBefore("/pair#") else url   // the key itself is only in the QR
+        // The address people can also type: host only (the pairing key itself is only in the QR)
+        qrUrl.text = (if (pairing) url.substringBefore("/pair#") else url).removePrefix("https://").removeSuffix("/")
         qrSub.text = when {
-            pairing -> "No login needed · 2-hour guest session\nThe code changes every minute and works once"
+            pairing -> "Scan: drive now, no login · or open the address and log in"
             url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172.") ->
                 "Same Wi-Fi only · accept the certificate warning once"
-            else -> "Log in to drive"
+            else -> "Open the address and log in"
         }
     }
 
-    private fun cameraLeft() = prefs.getBoolean(TruckService.KEY_CAMERA_LEFT, true)
-
-    private fun applyOrientation() {
-        requestedOrientation = if (cameraLeft()) ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE
-        else ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE
-    }
 
     private fun needed(): Array<String> = buildList {
         add(Manifest.permission.CAMERA)
@@ -301,15 +329,16 @@ class MainActivity : Activity() {
         if (TruckService.instance != null) stopService(Intent(this, TruckService::class.java)) else requestNeeded()
     }
 
-    private fun toggleSide() {
-        prefs.edit().putBoolean(TruckService.KEY_CAMERA_LEFT, !cameraLeft()).apply()
-        applyOrientation()
-        // The camera rotation and IMU axes are set when the service starts
-        if (TruckService.instance != null) {
-            stopService(Intent(this, TruckService::class.java))
-            main.postDelayed({ startLink() }, 600)
-        }
+    /** How the hood mirror's picture is turned upright: cycles through the four possibilities. */
+    private fun cycleFlip() {
+        val next = (CameraSource.Flip.entries.indexOf(currentFlip()) + 1) % CameraSource.Flip.entries.size
+        prefs.edit().putString(TruckService.KEY_CAM_FLIP, CameraSource.Flip.entries[next].name).apply()
+        TruckService.instance?.setCameraFlip(CameraSource.Flip.entries[next])
     }
+
+    private fun currentFlip() = runCatching {
+        CameraSource.Flip.valueOf(prefs.getString(TruckService.KEY_CAM_FLIP, null) ?: TruckService.DEFAULT_FLIP.name)
+    }.getOrDefault(TruckService.DEFAULT_FLIP)
 
     private fun brainOn() = prefs.getBoolean(TruckService.KEY_BRAIN, true)
 
@@ -327,48 +356,66 @@ class MainActivity : Activity() {
             faceLoaded = true
             face.loadUrl("http://127.0.0.1:${TruckService.PORT}/face.html")
         } else if (TruckService.latestStatus == null) faceLoaded = false
-        brainBtn.text = if (brainOn()) "SLAM: on phone" else "SLAM: elsewhere"
+        brainBtn.text = if (brainOn()) "SLAM: phone" else "SLAM: elsewhere"
+        flipBtn.text = "Camera: ${currentFlip().label}"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
         if (!inCall) showQr(driveUrl(st))
         runBtn.text = if (st != null) "Stop link" else "Start link"
-        sideBtn.text = "Front camera: truck's ${if (cameraLeft()) "left" else "right"}"
+        line.text = summary(st)
         if (st == null) {
-            url.text = "Link stopped"
             if (missing().isNotEmpty()) panel.visibility = View.VISIBLE
-            status.text = if (missing().isNotEmpty()) "Waiting for permissions: ${missing().joinToString { it.substringAfterLast('.') }}" else ""
+            status.text = if (missing().isNotEmpty()) "Waiting for permissions: ${missing().joinToString { it.substringAfterLast('.') }}" else "Link stopped"
             return
         }
         val srv = st.getJSONObject("server")
         val addrs = srv.getJSONArray("addresses")
-        url.text = if (addrs.length() == 0) "No network — connect Wi-Fi (or adb forward tcp:${srv.getInt("port")})"
-        else (0 until addrs.length()).joinToString("\n") { a ->
-            val ip = addrs.getString(a)
-            if (srv.isNull("httpsPort")) "http://$ip:${srv.getInt("port")}/" else "https://$ip:${srv.getInt("httpsPort")}/  (calls)  ·  http://$ip:${srv.getInt("port")}/"
-        }
         val ble = st.getJSONObject("ble")
         val tel = ble.optJSONObject("telemetry")
         val cam = st.getJSONObject("camera")
         val cl = st.getJSONObject("clients")
         status.text = buildString {
-            append("ESP32   ${ble.getString("state")}  ${ble.optString("device", "")}  rssi ${ble.getInt("rssi")}\n")
-            if (!ble.isNull("error")) append("        ${ble.getString("error")}\n")
-            if (tel != null) append("        ${tel.getString("state")}  esc ${tel.getInt("escPwmUs")} µs  steer ${tel.getInt("servoPwmUs")} µs  rx ${tel.getInt("rxHz")} Hz\n")
-            append("Control ${ble.getInt("controlHz")} Hz in, ${ble.getInt("writesPerSec")}/s to BLE  (from ${ble.optString("controlFrom", "-")})\n")
-            append("Camera  ${cam.getInt("w")}×${cam.getInt("h")} @ ${cam.getInt("fps")} fps")
-            if (!cam.isNull("error")) append("  ${cam.getString("error")}")
-            val imu = st.getJSONObject("imu")
-            append(String.format(java.util.Locale.ROOT, "\nIMU     %d Hz (vehicle frame), mount tilt %.1f°\n", imu.getInt("hz"), imu.getDouble("tiltDeg")))
-            if (!imu.isNull("calibration")) append("        ${imu.getString("calibration")}\n")
             st.optJSONObject("relay")?.let { r ->
-                append("Internet ${r.getString("state")}  ${r.optString("url", "")}  ${if (r.isNull("user")) "" else "as " + r.getString("user")}")
-                if (!r.isNull("error")) append("  (${r.getString("error")})")
-                append("\n")
+                append("Internet ${r.getString("state")} ${r.optString("url", "").removePrefix("https://")}${if (r.isNull("user")) "" else " as " + r.getString("user")}\n")
+                if (!r.isNull("error")) append("  ${r.getString("error")}\n")
             }
-            append("Clients ${cl.getInt("operators")} operator(s), ${cl.getInt("brains")} brain")
-            append(if (st.getJSONObject("brain").getBoolean("onPhone")) " (SLAM + navigation on this phone)\n" else "\n")
+            append("Wi-Fi   ${if (addrs.length() == 0) "none" else (0 until addrs.length()).joinToString { addrs.getString(it) }}\n")
+            append("ESP32   ${ble.getString("state")} rssi ${ble.getInt("rssi")}\n")
+            if (!ble.isNull("error")) append("  ${ble.getString("error")}\n")
+            if (tel != null) append("  ${tel.getString("state")} esc ${tel.getInt("escPwmUs")} steer ${tel.getInt("servoPwmUs")}\n")
+            append("Control ${ble.getInt("controlHz")} Hz in, ${ble.getInt("writesPerSec")}/s out\n")
+            st.optJSONObject("lidar")?.let { l -> append("Lidar   ${l.getInt("scansPerSec")} scans/s, ${l.getInt("pointsPerScan")} pts, MTU ${l.getInt("mtu")}\n") }
+            append("Camera  ${cam.getInt("w")}×${cam.getInt("h")} @ ${cam.getInt("fps")} fps")
+            if (!cam.isNull("error")) append(" ${cam.getString("error")}")
+            val imu = st.getJSONObject("imu")
+            append("\nIMU     ${imu.getInt("hz")} Hz\n")
+            if (!imu.isNull("calibration")) append("  ${imu.getString("calibration")}\n")
+            append("Clients ${cl.getInt("operators")} operator(s), ${cl.getInt("brains")} brain\n")
             if (!srv.isNull("error")) append("Server  ${srv.getString("error")}\n")
             append("Battery ${st.getInt("batteryPct")} %")
         }
+    }
+
+    /** One line under the QR code: is the truck reachable and ready to drive? */
+    private fun summary(st: JSONObject?): String {
+        if (st == null) return if (missing().isNotEmpty()) "Needs permissions: tap ⚙" else "Starting…"
+        val relay = st.optJSONObject("relay")?.optString("state")
+        val net = when (relay) {
+            "ONLINE" -> "● Online"
+            "CONNECTING", "RETRYING" -> "○ Connecting to server"
+            "LOGIN_NEEDED" -> "✕ Server login needed: tap ⚙"
+            else -> "○ Wi-Fi only"
+        }
+        val ble = st.optJSONObject("ble")
+        val truck = when (ble?.optString("state")) {
+            "READY" -> when (ble.optJSONObject("telemetry")?.optString("state")) {
+                "READY" -> "truck ready"; "ARMING" -> "truck arming"; null -> "truck connected"
+                else -> "truck ${ble.optJSONObject("telemetry")?.optString("state")?.lowercase()}"
+            }
+            "SCANNING", "CONNECTING" -> "looking for the truck"
+            else -> "Bluetooth off"
+        }
+        val ops = st.optJSONObject("clients")?.optInt("operators") ?: 0
+        return "$net · $truck" + if (ops > 0) " · $ops driving" else ""
     }
 }

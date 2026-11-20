@@ -25,6 +25,10 @@ import java.util.concurrent.TimeUnit
  *
  * Login: POST /api/login with user + password gives a long-lived device token, stored in prefs
  * (the password is never stored). Logging out or a 401 forgets the token.
+ *
+ * Built-in key: a build with android/truck-key.properties carries a server + device token, so a
+ * fresh install goes online on launch with nothing typed. Once online, the token is renewed
+ * weekly (POST /api/renew) and the renewed one is kept in prefs, so the key does not run out.
  */
 class Uplink(private val ctx: Context, private val hub: Hub) {
 
@@ -45,8 +49,12 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
     private var backoffMs = 1000L
     private val remote = ConcurrentHashMap<Int, Hub.Client>()
 
-    val url: String? get() = prefs.getString(KEY_URL, null)
-    val user: String? get() = prefs.getString(KEY_USER, null)
+    // Logged in by hand → those values; else the built-in key (unless it was logged out or rejected)
+    private val baked get() = BuildConfig.RELAY_TOKEN.isNotEmpty() && BuildConfig.RELAY_URL.isNotEmpty() &&
+        !prefs.getBoolean(KEY_BAKED_OFF, false)
+    val hasBuiltInKey get() = BuildConfig.RELAY_TOKEN.isNotEmpty()
+    val url: String? get() = prefs.getString(KEY_URL, null) ?: BuildConfig.RELAY_URL.takeIf { baked }
+    val user: String? get() = prefs.getString(KEY_USER, null) ?: BuildConfig.RELAY_USER.takeIf { baked && it.isNotEmpty() }
 
     /** Current scan-to-drive link (one-time pairing code), or null if the relay has not given one. */
     @Volatile var pairUrl: String? = null; private set
@@ -72,7 +80,28 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
         main.postDelayed({ requestPairCode() }, 300)
         return true
     }
-    private val token: String? get() = prefs.getString(KEY_TOKEN, null)
+    private val token: String? get() = prefs.getString(KEY_TOKEN, null) ?: BuildConfig.RELAY_TOKEN.takeIf { baked }
+
+    /** Swap the token for a fresh one (another year) about once a week while online. */
+    private fun renewIfDue() {
+        if (System.currentTimeMillis() - prefs.getLong(KEY_RENEWED_AT, 0L) < RENEW_EVERY_MS) return
+        val base = url ?: return
+        val tok = token ?: return
+        Thread {
+            runCatching {
+                http.newCall(Request.Builder().url("$base/api/renew").header("Authorization", "Bearer $tok")
+                    .post(ByteArray(0).toRequestBody(null)).build()).execute().use { r ->
+                    val fresh = runCatching { JSONObject(r.body?.string() ?: "").optString("token") }.getOrNull()
+                    if (r.isSuccessful && !fresh.isNullOrEmpty()) {
+                        prefs.edit().putString(KEY_URL, base).putString(KEY_TOKEN, fresh)
+                            .apply { user?.let { putString(KEY_USER, it) } }
+                            .putLong(KEY_RENEWED_AT, System.currentTimeMillis()).apply()
+                        Log.i(TAG, "device token renewed")
+                    } else Log.w(TAG, "renew: HTTP ${r.code}") // older relay without /api/renew: keep the current token
+                }
+            }.onFailure { Log.w(TAG, "renew failed: ${it.message}") }
+        }.start()
+    }
 
     fun start() {
         running = true
@@ -105,7 +134,8 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
                 val js = runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
                 if (!r.isSuccessful) return js?.optString("error")?.takeIf { it.isNotEmpty() } ?: "HTTP ${r.code}"
                 val tok = js?.optString("token")?.takeIf { it.isNotEmpty() } ?: return "the server gave no token"
-                prefs.edit().putString(KEY_URL, base).putString(KEY_USER, user).putString(KEY_TOKEN, tok).apply()
+                prefs.edit().putString(KEY_URL, base).putString(KEY_USER, user).putString(KEY_TOKEN, tok)
+                    .putLong(KEY_RENEWED_AT, System.currentTimeMillis()).remove(KEY_BAKED_OFF).apply()
                 main.post { ws?.cancel(); ws = null; dropAll(); backoffMs = 1000; lastError = null; if (running) connect() }
                 null
             }
@@ -115,7 +145,8 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
     }
 
     fun logout() {
-        prefs.edit().remove(KEY_TOKEN).apply()
+        // Also stops the built-in key until someone logs in again
+        prefs.edit().remove(KEY_TOKEN).putBoolean(KEY_BAKED_OFF, true).apply()
         main.post {
             ws?.close(1000, "logout"); ws = null
             dropAll()
@@ -169,6 +200,7 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
                 if (ws !== webSocket) return@post
                 state = State.ONLINE; lastError = null; backoffMs = 1000
                 main.removeCallbacks(pairTick); main.post(pairTick)
+                renewIfDue()
                 Log.i(TAG, "online: $url")
             }
         }
@@ -204,8 +236,11 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
                 main.post {
                     if (ws !== webSocket) return@post
                     ws = null; dropAll()
-                    prefs.edit().remove(KEY_TOKEN).apply()
-                    lastError = "login expired or password changed — log in again"
+                    // A rejected built-in key is not retried forever: the app then asks for a login
+                    val wasBaked = prefs.getString(KEY_TOKEN, null) == null
+                    prefs.edit().remove(KEY_TOKEN).apply { if (wasBaked) putBoolean(KEY_BAKED_OFF, true) }.apply()
+                    lastError = if (wasBaked) "the built-in key was refused (password changed?) — log in once"
+                        else "login expired or password changed — log in again"
                     state = State.LOGIN_NEEDED
                 }
                 return
@@ -228,6 +263,9 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
         const val KEY_URL = "relayUrl"
         const val KEY_USER = "relayUser"
         const val KEY_TOKEN = "relayToken"
+        const val KEY_BAKED_OFF = "builtInKeyOff"
+        const val KEY_RENEWED_AT = "relayRenewedAt"
+        const val RENEW_EVERY_MS = 7 * 24 * 3600 * 1000L
         const val MAX_QUEUE = 256 * 1024L
         const val PAIR_REFRESH_MS = 60_000L   // relay keeps each code valid 90 s
 

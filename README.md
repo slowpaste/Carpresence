@@ -31,6 +31,18 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
 
 ### Phone app (recommended): `android/`
 
+**Mount:** the NX1 lies flat on the roof, screen up, its top end over the hood. The main camera
+looks down into a small 45° mirror on the hood (the app un-mirrors and crops the picture to
+640 × 400; **⚙ → Camera** cycles the flip if your mirror sits differently). The D500 sits on the
+bottom half of the screen, so the app is portrait and everything is in the top half. **⚙ → Level**
+measures how the phone sits on the roof (truck on flat floor).
+
+**Built-in login:** put the relay address and a device token in `android/truck-key.properties`
+(gitignored; `relayUrl=`, `relayUser=`, `relayToken=`) and `android/build.sh` compiles them in.
+The app then goes online on launch, even from a locked screen, with nothing typed; it renews the
+token weekly (`POST /api/renew`) so it never expires. Anyone who scans the QR code is driving
+straight away (2-hour guest session); at glub.plub.club the driver logs in once per browser.
+
 The **Teleplisence** Android app makes the NX1 the whole truck computer. No laptop or browser is needed on the truck.
 
 ```
