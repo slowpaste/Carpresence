@@ -50,9 +50,12 @@ export function curvatureForSteering(cmd, veh = DEFAULT_VEHICLE) {
  * Inverse of the firmware throttle map (protocol.mapThrottleToUs) composed with the ESC/motor:
  * returns the normalised throttle (0..1) that yields |v| m/s, or 1 if out of range.
  */
-export function throttleForSpeed(speed, crawl, veh = DEFAULT_VEHICLE) {
+export function throttleForSpeed(speed, crawl, veh = DEFAULT_VEHICLE, dir = 1) {
   const vMax = crawl ? veh.vMaxCrawl : veh.vMaxFull;
-  const escNorm = Math.max(0, speed) / vMax; // (pwm − 1500) / 500
+  // With a learned ESC curve (speed-curve.js), invert that instead of the physics line
+  const escNorm = veh.speedCurve
+    ? veh.speedCurve.deltaForSpeed(Math.max(0, speed), dir) / 500
+    : Math.max(0, speed) / vMax; // (pwm − 1500) / 500
   if (!crawl) return Math.min(1, escNorm);
   const shaped = (escNorm * 500) / CRAWL_MAX_DELTA_US; // 0.45 t + 0.55 t³
   if (shaped >= 1) return 1;
@@ -66,6 +69,7 @@ export function throttleForSpeed(speed, crawl, veh = DEFAULT_VEHICLE) {
 
 /** Top speed (m/s) reachable at full throttle in this mode. */
 export function maxSpeed(crawl, veh = DEFAULT_VEHICLE) {
+  if (veh.speedCurve) return Math.abs(veh.speedCurve.speed(1500 + (crawl ? CRAWL_MAX_DELTA_US : 500)));
   return crawl ? (CRAWL_MAX_DELTA_US / 500) * veh.vMaxCrawl : veh.vMaxFull;
 }
 

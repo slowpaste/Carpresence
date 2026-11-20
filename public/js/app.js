@@ -19,6 +19,8 @@ import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
 import { TruckCall } from './call.js';
 import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, lidarToScan } from './brain-link.js';
+import { DrivingAids } from './driving-aids.js';
+import { tofFromSim, tofFromTelemetry } from './proximity.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -135,6 +137,7 @@ simWorld.initPhysics().then((ok) => console.info(ok ? 'Sim physics: MuJoCo rigid
 const vslam = new MonocularIMUVSLAM();
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();
+const aids = new DrivingAids(vslam);
 
 const state = {
   mode: 'sim',           // 'sim' | 'live'
@@ -163,7 +166,7 @@ const state = {
   orientPref: { desk: 'map', gamepad: 'car' },
 };
 
-window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, applyInputProfile: (...a) => applyInputProfile(...a) };
+window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
 
 // --- Telepresence call (operator webcam + mic → truck screen/speaker, truck mic → here) ---
 const btnCall = $('btn-call');
@@ -310,6 +313,8 @@ for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loo
 }
 document.addEventListener('pointerdown', (e) => {
   if (layersMenu.open && !layersMenu.contains(e.target)) layersMenu.open = false;
+  const drivingMenu = $('driving-menu');
+  if (drivingMenu?.open && !drivingMenu.contains(e.target)) drivingMenu.open = false;
 });
 
 // Sensors
@@ -616,6 +621,7 @@ function connectLiveRelay() {
     }
     try {
       const msg = JSON.parse(event.data);
+      if (aids.onMessage(msg)) return;
       if (msg.type === 'brain_state' && msg.data) {
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
@@ -637,10 +643,11 @@ function connectLiveRelay() {
         state.liveImu = msg.data;
       } else if (msg.type === 'ble_telemetry' && msg.data) {
         state.liveTelemetry = msg.data;
+        aids.obstacles.setToF(tofFromTelemetry(msg.data), vslam.pose, performance.now());
       } else if (msg.type === 'lidar') {
         // Only sent while no brain maps: this cockpit then maps with it itself
         const scan = lidarToScan(msg);
-        if (scan) { state.liveLidarScan = scan; state.liveLidarFresh = true; }
+        if (scan) { state.liveLidarScan = scan; state.liveLidarFresh = true; aids.obstacles.setLidar(scan, vslam.pose, performance.now()); }
       } else if (msg.type === 'video_frame' && msg.dataUrl) {
         const img = new Image();
         img.onload = () => { state.liveImgFallback = img; };
@@ -872,6 +879,62 @@ function updateSidebar(vslamMetrics, imuSample) {
 // One bad frame (e.g. a renderer meeting data it does not expect) must not freeze the cockpit:
 // log it and keep looping, so the camera, controls and E-STOP stay live.
 let frameErrorsLogged = 0;
+/** Draws `fn` shifted sideways by `dx` px (turn reprojection), darkening the uncovered strip. */
+function drawShifted(ctx, W, H, dx, fn) {
+  ctx.save();
+  if (dx) ctx.translate(dx, 0);
+  fn();
+  ctx.restore();
+  if (dx) {
+    ctx.fillStyle = '#020617';
+    if (dx > 0) ctx.fillRect(0, 0, dx, H); else ctx.fillRect(W + dx, 0, -dx, H);
+  }
+}
+
+const hudLag = $('hud-lag');
+function updateLagChip(nowMs) {
+  if (!hudLag || nowMs - (state.lagChipMs || 0) < 250) return;
+  state.lagChipMs = nowMs;
+  let text = '';
+  if (state.mode === 'sim') {
+    if (aids.settings.simLagMs > 0) text = `lag ${aids.settings.simLagMs} ms (simulated)`;
+  } else if (aids.clock.rttMs !== null && aids.clock.ready) {
+    const stale = state.phoneStatus?.clients?.staleControl || 0;
+    text = `link ${Math.round(aids.clock.rttMs)} ms` + (stale ? ` · ${stale} late dropped` : '');
+  } else if (state.wsConnected) text = 'link —';
+  hudLag.textContent = text;
+  hudLag.hidden = !text;
+  hudLag.classList.toggle('warn', state.mode === 'live' && aids.clock.rttMs > 300);
+}
+
+// Driving menu: assisted manual, prediction, glow, simulated lag
+{
+  const bind = (id, key) => {
+    const el = $(id);
+    if (!el) return;
+    el.checked = Boolean(aids.settings[key]);
+    el.addEventListener('change', () => { aids.settings[key] = el.checked; aids.save(); if (key === 'predict' && !el.checked) vslam.ghost = null; });
+  };
+  bind('chk-assist', 'assist');
+  bind('chk-predict', 'predict');
+  bind('chk-glow', 'glow');
+  const lagSel = $('sel-sim-lag');
+  if (lagSel) {
+    lagSel.value = String(aids.settings.simLagMs);
+    lagSel.addEventListener('change', () => { aids.settings.simLagMs = parseInt(lagSel.value, 10) || 0; aids.save(); });
+  }
+  const curveInfo = $('speed-curve-info');
+  setInterval(() => {
+    if (!curveInfo) return;
+    const sc = aids.brainFresh(performance.now()) ? aids.brain.speedCurve : null;
+    curveInfo.textContent = sc
+      ? (sc.samples
+        ? `ESC speed curve (on truck): ${sc.fwdBins} fwd / ${sc.revBins} rev bins learned · moves from ±${sc.fwdBreakawayUs}/${sc.revBreakawayUs} µs · top ${sc.fwdTopMs} m/s`
+        : 'ESC speed curve (on truck): not learned yet. It learns while you drive where the lidar sees walls.')
+      : 'ESC speed curve: learned by the brain on the truck (live mode).';
+  }, 1000);
+}
+
 function frameLoop(nowMs) {
   try {
     frameStep(nowMs);
@@ -932,9 +995,20 @@ function frameStep(nowMs) {
     else vslam.clearGoal();
   }
   const brainDriving = remoteBrain() && vslam.autonomyActive && !input.manualOverride && !state.estop;
+  aids.tickPing(state.ws, nowMs);
 
-  let cmdSteering = input.steering;
-  let cmdThrottle = input.throttle;
+  // Stick input as the truck receives it (the simulator can add link lag)
+  const stick = state.mode === 'sim'
+    ? aids.simDelayInput({ steering: input.steering, throttle: input.throttle }, nowMs)
+    : { steering: input.steering, throttle: input.throttle };
+  // What the operator is asking for right now, as speed + curvature (prediction, assisted manual)
+  const opIntent = aids.intent(input.steering, input.throttle, state.crawlMode);
+  // Assisted manual runs where SLAM runs: in the brain on the phone, or here
+  const remoteAssist = state.mode === 'live' && aids.settings.assist && remoteBrain() && aids.brainCanDrive(nowMs);
+  let assistOut = null;
+
+  let cmdSteering = stick.steering;
+  let cmdThrottle = stick.throttle;
   let driveLabel = input.manualOverride ? `Manual · ${input.source}` : 'Idle';
 
   // 2. Autonomy
@@ -952,6 +1026,15 @@ function frameStep(nowMs) {
       driveLabel = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
     }
   } else {
+    if (remoteAssist) {
+      if (input.manualOverride) driveLabel += ' · assisted on truck';
+      if (aids.brain?.assist?.limited && input.manualOverride) driveLabel += ' · held back';
+    } else if (aids.settings.assist && !remoteBrain() && !state.estop) {
+      assistOut = aids.localAssist(aids.intent(stick.steering, stick.throttle, state.crawlMode), state.crawlMode, dt, nowMs);
+      cmdSteering = assistOut.steering;
+      cmdThrottle = assistOut.throttle;
+      if (input.manualOverride) driveLabel += assistOut.limited ? ' · assisted · held back' : ' · assisted';
+    }
     vslam.lastCmdSteering = cmdSteering;
     vslam.lastCmdThrottle = cmdThrottle;
     if (vslam.collisionDetected) driveLabel = `Collision · ${driveLabel}`;
@@ -975,9 +1058,17 @@ function frameStep(nowMs) {
     packetHex = formatPacketHex(pkt);
     if (state.mode === 'sim') {
       espEmulator.receivePacket(pkt, nowMs);
-    } else if (state.ws && state.ws.readyState === WebSocket.OPEN && !brainDriving) {
-      state.ws.send(JSON.stringify({ type: 'control', packet: Array.from(pkt) }));
+    } else if (state.ws && state.ws.readyState === WebSocket.OPEN && !brainDriving && (!remoteAssist || state.estop)) {
+      // Stamped with the phone's clock: the phone drops packets that arrive too late
+      state.ws.send(JSON.stringify(aids.stamp({ type: 'control', packet: Array.from(pkt) })));
     }
+  }
+  // Assisted manual on the truck: send the stick as a speed + turn request instead (E-STOP stays raw)
+  if (remoteAssist && !state.estop && !brainDriving && state.ws?.readyState === WebSocket.OPEN && nowMs - (state.lastDriveSentMs || 0) >= 33) {
+    state.lastDriveSentMs = nowMs;
+    state.ws.send(JSON.stringify(aids.stamp({
+      type: 'drive', v: +opIntent.v.toFixed(4), k: +opIntent.k.toFixed(3), steering: +input.steering.toFixed(3), crawl: state.crawlMode,
+    })));
   }
 
   let vslamMetrics;
@@ -1006,16 +1097,30 @@ function frameStep(nowMs) {
       dt,
       { ...simStep.vehicle, tofZones, perimeterToF, d500Scan }
     );
+    // The truck's own side/rear ToFs (fitted on the real truck whatever the SLAM sensor set):
+    // the firmware twin's reflex stops and the proximity glow / assisted driving use them
+    const perim = perimeterToF || simWorld.samplePerimeterToF3();
+    const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
+    espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
+    aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
+    if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
+    if (espSnap.reflex && input.manualOverride) driveLabel = `Reflex stop (${espSnap.reflex}) · ${driveLabel}`;
 
     const W = cameraCanvas.width;
     const H = cameraCanvas.height;
     cameraCtx.clearRect(0, 0, W, H);
+    // What the operator sees, simulated link lag included, and the prediction through it
+    const seen = aids.simDelayFrame(onboardCanvas, vslam.pose, nowMs);
+    aids.predict(seen.pose, seen.ageMs, aids.settings.simLagMs / 2, opIntent, nowMs);
     if (state.cameraView === 'onboard') {
-      cameraCtx.drawImage(onboardCanvas, 0, 0, W, H);
-      if (state.showTofOverlay && vslam.sensorConfig.frontTof8x8) drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
-      if (state.showKltOverlay && vslam.sensorConfig.nx1Camera) {
-        drawKltOverlay(cameraCtx, 0, 0, W, H, simStep.vehicle.pitch, simStep.vehicle.roll);
-      }
+      drawShifted(cameraCtx, W, H, aids.pictureShift(W), () => {
+        cameraCtx.drawImage(seen.canvas, 0, 0, W, H);
+        if (state.showTofOverlay && vslam.sensorConfig.frontTof8x8) drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
+        if (state.showKltOverlay && vslam.sensorConfig.nx1Camera && !seen.ageMs) {
+          drawKltOverlay(cameraCtx, 0, 0, W, H, simStep.vehicle.pitch, simStep.vehicle.roll);
+        }
+      });
+      aids.drawPath(cameraCtx, W, H, assistOut?.free);
     } else {
       simWorld.renderChaseCamera(cameraCtx, W, H, { plannedPath: vslam.plannedPath, goal: vslam.goal });
     }
@@ -1029,9 +1134,17 @@ function frameStep(nowMs) {
     if (liveVideo.readyState >= 2 && liveVideo.videoWidth > 0) frameSource = liveVideo;
     else if (state.liveImgFallback) frameSource = state.liveImgFallback;
 
+    // Prediction: the pose shown is `age` old (brain_state carries the phone's time) and input
+    // reaches the truck half a round trip from now
+    const oneWay = aids.lagMs('live') ?? 0;
+    const age = (remoteBrain() ? aids.clock.ageOf(aids.brain?.t) : null) ?? oneWay;
+    aids.predict(vslam.pose, age, oneWay, opIntent, nowMs);
+    const shift = frameSource ? aids.pictureShift(W) : 0;
     if (remoteBrain()) {
-      if (frameSource) cameraCtx.drawImage(frameSource, 0, 0, W, H);
-      if (frameSource && state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
+      if (frameSource) drawShifted(cameraCtx, W, H, shift, () => {
+        cameraCtx.drawImage(frameSource, 0, 0, W, H);
+        if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
+      });
       const rs = vslam.remoteStats || {};
       vslamMetrics = {
         pose: vslam.pose,
@@ -1044,7 +1157,7 @@ function frameStep(nowMs) {
         compassHeadingDeg: null,
       };
     } else if (frameSource) {
-      cameraCtx.drawImage(frameSource, 0, 0, W, H);
+      drawShifted(cameraCtx, W, H, shift, () => cameraCtx.drawImage(frameSource, 0, 0, W, H));
       const liveSensors = state.liveLidarFresh ? { d500Scan: state.liveLidarScan } : null;
       state.liveLidarFresh = false;
       vslamMetrics = vslam.processFrame(
@@ -1075,6 +1188,7 @@ function frameStep(nowMs) {
       };
     }
 
+    if (frameSource) aids.drawPath(cameraCtx, W, H, remoteAssist ? aids.brain?.assist?.free : assistOut?.free);
     imuSample = state.liveImu;
     speedMs = vslam.pose.v;
     pitchDeg = (vslam.attitude.pitch * 180) / Math.PI;
@@ -1089,6 +1203,10 @@ function frameStep(nowMs) {
       crcErrors: 0,
     };
   }
+
+  // Proximity glow on the camera view (sides, front bumper, rear corners)
+  aids.drawGlow(cameraCtx, cameraCanvas.width, cameraCanvas.height, aids.clearances(nowMs), cmdSteering, speedMs, dt);
+  updateLagChip(nowMs);
 
   // 4. Map (backing store matches CSS size so pixels are square)
   const mapRect = mapCanvas.getBoundingClientRect();

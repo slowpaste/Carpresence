@@ -9,6 +9,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import time
 import mimetypes
 import os
 import ssl
@@ -173,6 +174,17 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
                 writer.write(build_ws_frame(0xA, payload))
                 await writer.drain()
             elif opcode in (0x1, 0x2):  # Text or Binary
+                # Lag measurement (cockpit driving aids): answered here with this machine's clock,
+                # like the phone app does, and not relayed
+                if opcode == 0x1 and payload.startswith(b'{"type":"ping"'):
+                    try:
+                        ping = json.loads(payload)
+                        pong = {"type": "pong", "id": ping.get("id"), "t": ping.get("t"), "phone": int(time.time() * 1000)}
+                        writer.write(build_ws_frame(0x1, json.dumps(pong).encode()))
+                        await writer.drain()
+                        continue
+                    except (ValueError, AttributeError):
+                        pass
                 await hub.relay(role, opcode, payload)
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
         pass

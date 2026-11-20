@@ -143,7 +143,7 @@ class TruckService : LifecycleService() {
         put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
             .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("controlFrom", lastControlFrom)
             .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
-        put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN))
+        put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)).put("staleControl", hub.staleControl)
             .put("screens", hub.count(Hub.Role.FACE)))
         put("brain", JSONObject().put("onPhone", brain != null).put("lastLog", brain?.lastLog))
         put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))

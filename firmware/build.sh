@@ -11,7 +11,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/xiao_esp32c6_ble_rc"
 FQBN="esp32:esp32:XIAO_ESP32C6:CDCOnBoot=cdc"   # Serial = the USB port
-PORT="${PORT:-$(ls /dev/ttyACM* 2>/dev/null | head -1)}"
+PORT="${PORT:-$(ls /dev/ttyACM* 2>/dev/null | head -1 || true)}"
 case "${1:-}" in
   --monitor) exec arduino-cli monitor -p "$PORT" -c baudrate=115200 ;;
 esac

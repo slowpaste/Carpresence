@@ -402,6 +402,19 @@ export class MonocularIMUVSLAM {
    * Captures a frame from any HTMLCanvasElement or HTMLVideoElement and processes
    * the full Monocular + IMU VSLAM update.
    */
+  _pushScanFix(f) {
+    const a = this._scanFixes || (this._scanFixes = []);
+    a.push(f);
+    if (a.length > 60) a.shift();
+  }
+
+  /** Scan-match fixes since the last call: [{t (s, processed time), x, y, theta, good}]. */
+  drainScanFixes() {
+    const a = this._scanFixes || [];
+    this._scanFixes = [];
+    return a;
+  }
+
   processFrame(sourceEl, imuSample, controlPrior, dt, groundTruth = null) {
     const dtClamped = clamp(dt, 0.005, 0.08);
     this._clockS = (this._clockS || 0) + dtClamped; // processed time (sim or real)
@@ -1642,11 +1655,14 @@ export class MonocularIMUVSLAM {
           this.P[7] = Math.min(this.P[7], 0.0004);
           this.P[14] = Math.min(this.P[14], 0.0002);
           this._lastMatchPose = { x: fused.x, y: fused.y };
+          // Scan-match fixes for the ESC speed-curve learner (only where the driving direction is pinned down)
+          this._pushScanFix({ t: this._clockS, x: fused.x, y: fused.y, theta: fused.theta, good: fwdInfo / (fwdInfo + prior) > 0.85 });
         }
       }
     }
     if (!this._lastMatchPose || !this.scanMatch.ok) {
       this._lastMatchPose = { x: this.pose.x, y: this.pose.y };
+      if (this._scanFixes?.length && this._scanFixes[this._scanFixes.length - 1].good) this._pushScanFix({ t: this._clockS, good: false });
     }
 
     // 3. Insert rays at the (corrected) pose into the voxel map + active keyframe
@@ -3014,7 +3030,7 @@ export class MonocularIMUVSLAM {
         this._stallTimer = 0;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'collision' });
       } else {
-        return this._navCmd(0, this.maneuverDir * throttleForSpeed(0.07, crawl, veh), 'COLLISION_REVERSE', { collisionDetected: true });
+        return this._navCmd(0, this.maneuverDir * throttleForSpeed(0.07, crawl, veh, this.maneuverDir), 'COLLISION_REVERSE', { collisionDetected: true });
       }
     }
 
@@ -3153,7 +3169,7 @@ export class MonocularIMUVSLAM {
     const sameDir = v * dir >= -0.005;
     const err = vRef - (sameDir ? speed : -speed);
     this._spdI = clamp(this._spdI + err * dt, -0.08, 0.08);
-    let thr = vRef > 0 ? throttleForSpeed(vRef, crawl, veh) + 1.2 * err + 1.5 * this._spdI : 0;
+    let thr = vRef > 0 ? throttleForSpeed(vRef, crawl, veh, dir) + 1.2 * err + 1.5 * this._spdI : 0;
     thr = clamp(thr, 0, 1);
     return this._navCmd(steering, dir * thr, dir > 0 ? 'FORWARD' : 'REVERSE', { kappa, vRef, remaining });
   }
@@ -3436,6 +3452,29 @@ export class MonocularIMUVSLAM {
       ctx.stroke();
     }
 
+    // Lag prediction (cockpit): where the truck will be when the current input lands, and the
+    // path it then takes. Set by driving-aids.js; display only.
+    const gh = this.ghost;
+    if (gh && gh.path && gh.path.length > 1) {
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.85)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      gh.path.forEach(([x, y], i) => { const p = toPx(x, y); if (i) ctx.lineTo(p.px, p.py); else ctx.moveTo(p.px, p.py); });
+      ctx.stroke();
+      const gp = toPx(gh.x, gh.y);
+      ctx.save();
+      ctx.translate(gp.px, gp.py);
+      ctx.rotate(-gh.theta);
+      const gL = Math.max(10, 0.16 * scale);
+      const gW = Math.max(6, 0.10 * scale);
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = 'rgba(250, 204, 21, 0.95)';
+      ctx.lineWidth = 1.5;
+      ctx.strokeRect(-gL * 0.5, -gW * 0.5, gL, gW);
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
     // Vehicle
     const rp = toPx(this.pose.x, this.pose.y);
     ctx.save();
@@ -3670,6 +3709,16 @@ export class MonocularIMUVSLAM {
     }
     if (this.goal) {
       line3([[this.goal.x, this.goal.y, 0], [this.goal.x, this.goal.y, 0.25]], this.goalReached ? '#22c55e' : '#38bdf8', 2);
+    }
+
+    // Lag prediction ghost (see the 2D map)
+    const gh = this.ghost;
+    if (gh && gh.path && gh.path.length > 1) {
+      line3(gh.path.map(([x, y]) => [x, y, this.pose.z + 0.015]), 'rgba(250, 204, 21, 0.85)', 2);
+      const ct = Math.cos(gh.theta), st = Math.sin(gh.theta);
+      const box = [[-0.08, -0.05], [0.08, -0.05], [0.08, 0.05], [-0.08, 0.05], [-0.08, -0.05]]
+        .map(([bx, by]) => [gh.x + bx * ct - by * st, gh.y + bx * st + by * ct, this.pose.z + 0.02]);
+      line3(box, 'rgba(250, 204, 21, 0.95)', 1.5, [3, 3]);
     }
 
     // Vehicle wireframe (pitched/rolled by the estimated attitude)

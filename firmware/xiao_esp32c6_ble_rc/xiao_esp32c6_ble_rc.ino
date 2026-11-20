@@ -57,6 +57,8 @@ constexpr uint32_t PWM_TICK_MS            = 20;   // 50 Hz RC PWM update
 constexpr uint32_t TOF_POLL_INTERVAL_MS   = 33;   // 30 Hz ToF laser polling
 constexpr uint32_t TELEMETRY_INTERVAL_MS  = 100;  // 10 Hz BLE telemetry notify
 constexpr uint16_t REAR_REFLEX_STOP_MM    = 65;   // Auto-halt reverse if obstacle < 65mm behind bumper
+constexpr uint16_t SIDE_REFLEX_STOP_MM    = 50;   // Auto-halt forward when steering into a side ToF reading < 50mm
+constexpr int16_t  SIDE_REFLEX_STEER      = 300;  // ...and the steering command points that way (|steer| > 30%)
 
 // PWM Pulse Limits (microseconds)
 constexpr int PWM_NEUTRAL_US     = 1500;
@@ -350,9 +352,19 @@ void updatePwmOutputs(uint32_t now) {
     sysState = SystemState::READY;
     int desiredEscUs = constrain(mapThrottleToUs(targetThrottle, flagCrawlMode), ESC_MIN_US, ESC_MAX_US);
 
-    // Hardware Rear ToF Reflex Stop: block reverse if rear TOF400C sees an obstacle < 65mm away
-    if (tofRearOnline && distRearMm < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US) {
+    // Reflex stops, on the truck so they work whatever the link lag:
+    //  - rear: block reverse if the rear TOF400C sees an obstacle < 65 mm away
+    //  - sides: block forward while steering toward a side whose ToF (aimed 25° forward of
+    //    sideways) reads < 50 mm: the inner side clipping a corner the camera can't see.
+    //    +steering turns right. Steering away, straightening or reversing is always allowed.
+    bool rearBlock = tofRearOnline && distRearMm < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;
+    bool sideBlock = desiredEscUs > PWM_NEUTRAL_US &&
+        ((tofLeftOnline && distLeftMm < SIDE_REFLEX_STOP_MM && targetSteering < -SIDE_REFLEX_STEER) ||
+         (tofRightOnline && distRightMm < SIDE_REFLEX_STOP_MM && targetSteering > SIDE_REFLEX_STEER));
+    if (rearBlock || sideBlock) {
       desiredEscUs = PWM_NEUTRAL_US;
+      // Cut at once rather than through the slew limit (the ESC's drag brake then stops the truck)
+      if ((rearBlock && currentEscUs < PWM_NEUTRAL_US) || (sideBlock && currentEscUs > PWM_NEUTRAL_US)) currentEscUs = PWM_NEUTRAL_US;
     }
 
     int delta = desiredEscUs - currentEscUs;

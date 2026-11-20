@@ -10,13 +10,19 @@
 
 import { encodeControlPacket, decodeControlPacket } from './protocol.js';
 import { MonocularIMUVSLAM } from './vslam.js';
-import { brainStateSnapshot, encodeBrainMap, speedFromEscUs, lidarToScan } from './brain-link.js';
+import { brainStateSnapshot, encodeBrainMap, lidarToScan } from './brain-link.js';
+import { SpeedCurve } from './speed-curve.js';
+import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
+import { AssistDriver } from './assist.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
 const MAP_MS = 1000;          // binary map to operators
 const TELEMETRY_FRESH_MS = 300;
 const OPERATOR_PACKET_FRESH_MS = 300;
+const DRIVE_FRESH_MS = 250;     // assisted-manual intents: neutral if none arrives for this long
+const DRIVE_MAX_AGE_MS = 350;   // an intent older than this (phone clock, or its own ttl) when it arrives is dropped
+const CURVE_KEY = 'teleplisence.speedCurve.v1';
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => {
@@ -30,6 +36,16 @@ const log = (msg) => {
 
 const vslam = new MonocularIMUVSLAM();
 vslam.reset({ x: 0, y: 0, theta: 0 });
+
+// ESC pulse → speed, learned from the lidar and kept across restarts. It is the speed prior for
+// SLAM and the throttle model for autonomy and assisted manual driving.
+const speedCurve = (() => {
+  try { return SpeedCurve.fromJSON(JSON.parse(localStorage.getItem(CURVE_KEY) || 'null')); } catch { return new SpeedCurve(); }
+})();
+vslam.vehicle.speedCurve = speedCurve;
+const saveCurve = () => { try { localStorage.setItem(CURVE_KEY, JSON.stringify(speedCurve.toJSON())); } catch { /* storage off */ } };
+const obstacles = new ObstacleField();
+const assist = new AssistDriver(vslam.vehicle);
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
 
@@ -43,6 +59,7 @@ const st = {
   telemetry: null, telemetryMs: 0,
   lidarScan: null, lidarMs: 0, lidarFresh: false,
   opPacket: null, opPacketMs: 0,
+  drive: null, driveMs: 0, driveStale: 0, driving: false,
   operators: 0,
   crawl: true, trimUs: 0,
   seq: 0,
@@ -73,7 +90,10 @@ function connect() {
     try { msg = JSON.parse(ev.data); } catch { return; }
     switch (msg.type) {
       case 'imu': onImu(msg.data); break;
-      case 'ble_telemetry': st.telemetry = msg.data; st.telemetryMs = performance.now(); break;
+      case 'ble_telemetry':
+        st.telemetry = msg.data; st.telemetryMs = performance.now();
+        obstacles.setToF(tofFromTelemetry(msg.data), vslam.pose, st.telemetryMs);
+        break;
       case 'lidar': {
         const scan = lidarToScan(msg);
         if (scan) { st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1; }
@@ -81,6 +101,7 @@ function connect() {
       }
       case 'phone_status': st.operators = msg.data?.clients?.operators ?? 0; break;
       case 'control': onOperatorPacket(msg.packet); break;
+      case 'drive': onDrive(msg); break;
       case 'brain_cmd': onCommand(msg); break;
       case 'video_frame': // phone.html bridge (via server.py) sends JPEG data URLs
         if (msg.dataUrl) fetch(msg.dataUrl).then((r) => r.blob()).then(onJpeg).catch(() => {});
@@ -135,6 +156,20 @@ function onOperatorPacket(arr) {
   }
 }
 
+/**
+ * Assisted manual driving: {type:'drive', v (m/s), k (curvature), steering, crawl, t (phone ms)}
+ * from the cockpit at ~30 Hz. The brain turns each into throttle + steering (assist.js).
+ */
+function onDrive(msg) {
+  if (!Number.isFinite(msg.v) || !Number.isFinite(msg.k)) return;
+  const maxAge = Number.isFinite(msg.ttl) ? Math.min(1000, msg.ttl) : DRIVE_MAX_AGE_MS;
+  if (Number.isFinite(msg.t) && Date.now() - msg.t > maxAge) { st.driveStale++; return; } // stale: let it lapse
+  st.drive = msg; st.driveMs = performance.now();
+  if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
+  const manual = Math.abs(msg.v) > 0.005 || Math.abs(msg.steering || 0) > 0.08;
+  if (manual && vslam.autonomyActive) { vslam.clearGoal(); log('manual input: autonomy cancelled'); }
+}
+
 function onCommand(msg) {
   switch (msg.cmd) {
     case 'goto':
@@ -147,7 +182,8 @@ function onCommand(msg) {
       log(vslam.autoExplore ? 'exploring' : 'explore stopped');
       break;
     case 'clearGoal': vslam.clearGoal(); break;
-    case 'reset': vslam.reset({ x: 0, y: 0, theta: 0 }); st.lastMapMs = 0; log('map cleared'); break;
+    case 'reset': vslam.reset({ x: 0, y: 0, theta: 0 }); vslam.vehicle.speedCurve = speedCurve; st.lastMapMs = 0; log('map cleared'); break;
+    case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); log('speed curve reset'); break;
     case 'stitch': {
       const r = vslam.stitchMapNow();
       send({ type: 'brain_event', event: 'stitched', stitched: r.stitched, elapsedMs: Math.round(r.elapsedMs) });
@@ -179,8 +215,12 @@ function tick() {
   const sensors = st.lidarFresh ? { d500Scan: st.lidarScan } : null;
   st.lidarFresh = false;
   const t0 = performance.now();
-  vslam.processFrame(st.frame, imu, { v: speedFromEscUs(escUs), omega: imu.gyro.z }, dt, sensors);
+  vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
   const ms = performance.now() - t0;
+  if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);
+  // Learn the ESC curve only from the pulse the ESP32 actually outputs
+  const fixes = vslam.drainScanFixes();
+  if (st.telemetry && now - st.telemetryMs < TELEMETRY_FRESH_MS) speedCurve.update(dt, st.telemetry.escPwmUs, fixes);
   const P = st.perf;
   P.n++; P.sum += ms; P.max = Math.max(P.max, ms); P.ticks++;
 
@@ -199,10 +239,37 @@ function tick() {
     }
   }
 
+  // Assisted manual: execute the operator's stick intent while it keeps arriving
+  const estoppedNow = st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS && st.opPacket.estop;
+  if (!vslam.autonomyActive) {
+    if (st.drive && now - st.driveMs < DRIVE_FRESH_MS && !estoppedNow) {
+      const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt });
+      sendControl(out.steering, out.throttle);
+      st.driving = true;
+    } else if (st.driving) {
+      // Intents stopped (link gone or stale): neutral, then go quiet so the ESP32's failsafe holds
+      sendControl(0, 0);
+      if (!st.drive || now - st.driveMs > DRIVE_FRESH_MS + 500) { st.driving = false; st.drive = null; }
+    }
+  }
+
   if (now - st.lastStateMs >= STATE_MS) {
     st.lastStateMs = now;
-    send({ type: 'brain_state', data: brainStateSnapshot(vslam, { perf: P.out, imuHz: P.out.imuHz }) });
+    const c = clearances(obstacles.bodyPoints(vslam.pose, now));
+    const m = (d) => (Number.isFinite(d) ? +d.toFixed(3) : null);
+    send({
+      type: 'brain_state',
+      data: brainStateSnapshot(vslam, {
+        perf: P.out, imuHz: P.out.imuHz,
+        t: Date.now(),                 // phone clock: lets the cockpit age the pose for lag prediction
+        caps: ['drive'],
+        prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
+        assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },
+        speedCurve: speedCurve.summary(),
+      }),
+    });
   }
+  if (speedCurve.samples && now - (st.curveSavedMs || 0) > 10000 && speedCurve.takeDirty()) { st.curveSavedMs = now; saveCurve(); }
   if (now - st.lastMapMs >= MAP_MS) {
     st.lastMapMs = now;
     const t1 = performance.now();
@@ -245,4 +312,4 @@ setInterval(() => {
 })();
 
 connect();
-window.__BRAIN__ = { vslam, st };
+window.__BRAIN__ = { vslam, st, speedCurve, obstacles, assist };

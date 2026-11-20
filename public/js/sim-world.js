@@ -1107,7 +1107,16 @@ export class SyntheticSCX30World {
 
     // One ESC, one motor: speed ∝ duty (5000KV on 2S through 131.58:1 → ~0.52 m/s no-load).
     // Crawl mode only limits the pulse range (protocol CRAWL_MAX_DELTA_US).
-    const targetSpeed = Math.abs(throtNorm) < 0.03 ? 0 : throtNorm * DERIVED.noLoadSpeedMs;
+    let targetSpeed = Math.abs(throtNorm) < 0.03 ? 0 : throtNorm * DERIVED.noLoadSpeedMs;
+    // Optional real-ESC response (tests of the learned speed curve): a dead band off neutral and
+    // a non-linear duty curve, e.g. { deadbandUs: 35, expo: 1.3, gain: 0.92 }
+    const em = this.escModel;
+    if (em) {
+      const a = Math.abs(escPwmUs - PWM_NEUTRAL_US);
+      const db = em.deadbandUs || 0;
+      const duty = a <= db ? 0 : (em.gain ?? 1) * Math.pow(Math.min(1, (a - db) / (500 - db)), em.expo ?? 1);
+      targetSpeed = Math.sign(escPwmUs - PWM_NEUTRAL_US) * duty * DERIVED.noLoadSpeedMs;
+    }
 
     const accelTau = Math.abs(targetSpeed) < 0.01 ? 0.10 : 0.18;
     const alphaV = 1 - Math.exp(-dtClamped / accelTau);

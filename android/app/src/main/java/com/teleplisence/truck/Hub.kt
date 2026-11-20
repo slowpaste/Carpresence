@@ -19,6 +19,9 @@ import java.util.concurrent.atomic.AtomicReference
  */
 class Hub(private val onControl: (ByteArray, String) -> Unit) {
 
+    /** Control packets dropped for arriving too late (status: "staleControl"). */
+    @Volatile var staleControl = 0
+
     enum class Role { OPERATOR, BRAIN, FACE }
 
     /** One connected client with its own sender thread so a slow link never blocks the camera. */
@@ -72,9 +75,23 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type")
         if (type.startsWith("call_")) { routeCall(from, obj); return }
+        // Lag measurement: answer on the same link with the phone's clock (never forwarded)
+        if (type == "ping") {
+            from.text(JSONObject().put("type", "pong").put("id", obj.opt("id")).put("t", obj.opt("t"))
+                .put("phone", System.currentTimeMillis()).toString())
+            return
+        }
         if (type == "control") {
-            val arr = JSONObject(text).optJSONArray("packet") ?: return
+            val arr = obj.optJSONArray("packet") ?: return
             if (arr.length() != 8) return
+            // A packet stamped with the phone clock that took too long to get here is dropped: acting
+            // on a stick position from half a second ago is worse than letting the ESP32 time out.
+            // (E-STOP packets always go through.)
+            // The cockpit sends how long it may take ("ttl", from its measured round trip)
+            val t = obj.optLong("t", 0L)
+            val ttl = obj.optLong("ttl", STALE_CONTROL_MS).coerceIn(100L, 1000L)
+            val estop = (arr.optInt(6) and 0x04) != 0
+            if (t > 0 && !estop && System.currentTimeMillis() - t > ttl) { staleControl++; return }
             onControl(ByteArray(8) { arr.optInt(it).toByte() }, from.role.name.lowercase())
         }
         when (from.role) {
@@ -127,6 +144,7 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
 
     companion object {
         const val TAG = "Hub"
+        const val STALE_CONTROL_MS = 350L
         const val SLOT_VIDEO = 0
         const val SLOT_MAP = 1
     }

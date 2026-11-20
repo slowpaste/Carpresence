@@ -18,6 +18,9 @@ export const STEER_MAX_US = 1850;
 export const CRAWL_MAX_DELTA_US = 225;
 export const SLEW_RATE_US_PER_TICK = 25;
 export const FAILSAFE_TIMEOUT_MS = 250;
+export const REAR_REFLEX_STOP_MM = 65;
+export const SIDE_REFLEX_STOP_MM = 50;
+export const SIDE_REFLEX_STEER = 300;
 
 export const ESP_STATE_NAMES = {
   0: 'ARMING',
@@ -207,6 +210,9 @@ export class ESP32C6Emulator {
     this._tickAccumMs = 0;
     this._rxWindowTimestamps = [];
     this.rxHz = 0;
+    // Perimeter ToF readings (mm) for the reflex stops; the simulator fills these in
+    this.tofMm = { left: 4000, right: 4000, rear: 4000 };
+    this.reflex = null;
   }
 
   skipArming(nowMs = performance.now()) {
@@ -286,11 +292,23 @@ export class ESP32C6Emulator {
       this._tickAccumMs %= 20;
     }
 
-    const desiredEscUs = clamp(
+    let desiredEscUs = clamp(
       mapThrottleToUs(this.targetThrottleRaw, this.flagCrawlMode),
       ESC_MIN_US,
       ESC_MAX_US
     );
+    // Reflex stops (firmware: rear < 65 mm blocks reverse; side < 50 mm blocks forward while
+    // steering toward it), cutting straight to neutral instead of through the slew limit
+    const t = this.tofMm;
+    const rearBlock = t.rear < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;
+    const sideBlock = desiredEscUs > PWM_NEUTRAL_US
+      && ((t.left < SIDE_REFLEX_STOP_MM && this.targetSteeringRaw < -SIDE_REFLEX_STEER)
+        || (t.right < SIDE_REFLEX_STOP_MM && this.targetSteeringRaw > SIDE_REFLEX_STEER));
+    this.reflex = rearBlock ? 'rear' : sideBlock ? (this.targetSteeringRaw > 0 ? 'right' : 'left') : null;
+    if (rearBlock || sideBlock) {
+      desiredEscUs = PWM_NEUTRAL_US;
+      if ((rearBlock && this.escPwmUs < PWM_NEUTRAL_US) || (sideBlock && this.escPwmUs > PWM_NEUTRAL_US)) this.escPwmUs = PWM_NEUTRAL_US;
+    }
     const maxStep = SLEW_RATE_US_PER_TICK * ticks;
     const delta = desiredEscUs - this.escPwmUs;
     if (Math.abs(delta) <= maxStep) {
@@ -318,6 +336,7 @@ export class ESP32C6Emulator {
       droppedPackets: this.droppedPackets,
       crcErrors: this.crcErrors,
       lastPacketHex: this.lastPacketHex,
+      reflex: this.reflex,
     };
   }
 }
