@@ -90,7 +90,7 @@ class Sway {
 
     companion object {
         const val G = 9.81
-        const val SLOPE_TAU_S = 1.5
+        const val SLOPE_TAU_S = 0.35  // s: how quickly the driver notices a slope (a person reacts in ~0.3 s)
         const val UPRIGHT = 0.35     // how hard the driver leans against a slope
         const val VIEW_DIST_M = 0.4  // someone looking down at the truck
         const val OVERSCAN = 1.08f   // picture enlarged so small sways never show an edge
