@@ -207,6 +207,7 @@ const truckCall = new TruckCall((msg) => {
 });
 truckCall.selfView = $('call-self-view');
 truckCall.upView = $('call-up-view');
+truckCall.onState(truckCall); // draw the call buttons (icons) before anything has changed
 btnCallUp.addEventListener('click', () => truckCall.setUpCam(!truckCall.upOn));
 btnCall.addEventListener('click', () => {
   if (truckCall.active) { truckCall.hangUp('hung up'); return; }
