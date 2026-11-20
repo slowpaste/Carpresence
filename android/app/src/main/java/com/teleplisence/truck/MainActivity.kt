@@ -175,7 +175,9 @@ class MainActivity : Activity() {
         // edge (their bottom, since they're upside down)
         frame.setOnApplyWindowInsetsListener { v, insets ->
             val cut = insets.displayCutout?.safeInsetTop ?: 0
-            idle.setPadding(dp(6), dp(6), dp(6), dp(4) + cut)
+            // Extra room toward the lidar's screw holes (screen middle = idle's top) and below the
+            // cutout, so the address's descenders and the QR's outer rows stay visible
+            idle.setPadding(dp(14), dp(20), dp(14), dp(12) + cut)
             box.setPadding(dp(8), dp(8), dp(8), dp(8) + cut)
             insets
         }
