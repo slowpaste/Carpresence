@@ -398,7 +398,7 @@ class MainActivity : Activity() {
             if (level == Sway.StrengthLevel.OFF) {
                 if (face.scaleX != 1f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f }
             } else {
-                sway.step(dt, m, m?.get(3) ?: 0.0)
+                sway.step(dt, m?.copyOfRange(0, 3), m?.copyOfRange(3, 6))
                 val pxPerM = resources.displayMetrics.xdpi / 0.0254
                 val p = sway.pose(level, pxPerM, Sway.LIMIT_FRACTION * minOf(face.width, face.height))
                 face.translationX = p.dxPx; face.translationY = p.dyPx; face.rotation = p.rotDeg

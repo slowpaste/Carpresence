@@ -43,7 +43,7 @@ class TruckService : LifecycleService() {
     val surroundings = Surroundings()
     /** Goal, path, operator input and motor output directions for the same ring. */
     val guidance = Guidance()
-    /** Latest IMU sample for the sprung picture (MainActivity): ax, ay, az (vehicle frame), yaw rate. */
+    /** Latest IMU sample for the sprung picture (MainActivity): accelerometer x, y, z then gyro x, y, z (vehicle frame). */
     @Volatile var motion: DoubleArray? = null; private set
     @Volatile var motionMs = 0L; private set
     private val lidar = LidarAssembler({ a, d, n -> surroundings.onRevolution(a, d, n) }) { hub.broadcastLidar(it) }
@@ -106,7 +106,7 @@ class TruckService : LifecycleService() {
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
         imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { a, g ->
             surroundings.onAccel(a[0], a[1], a[2])
-            motion = doubleArrayOf(a[0], a[1], a[2], g[2]); motionMs = android.os.SystemClock.elapsedRealtime()
+            motion = doubleArrayOf(a[0], a[1], a[2], g[0], g[1], g[2]); motionMs = android.os.SystemClock.elapsedRealtime()
         }).apply {
             prefs.getString(KEY_LEVEL, null)?.split(',')?.mapNotNull { it.toDoubleOrNull() }
                 ?.takeIf { it.size == 9 }?.let { level = it.toDoubleArray() }
