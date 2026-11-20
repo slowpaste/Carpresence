@@ -33,7 +33,7 @@ import kotlin.math.tanh
  */
 class Sway {
     enum class StrengthLevel(val label: String, val gain: Double) {
-        OFF("off", 0.0), GENTLE("gentle", 0.3), NORMAL("normal", 0.6), LIVELY("lively", 1.0)
+        OFF("off", 0.0), GENTLE("gentle", 0.6), NORMAL("normal", 1.0), LIVELY("lively", 1.6)
     }
 
     // Torso: ~1.5 Hz on the seat, well damped (tuned so a bump snaps and settles, never wobbles)
