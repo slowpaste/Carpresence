@@ -81,49 +81,78 @@ The **Teleplisence** Android app makes the NX1 the whole truck computer. No lapt
 
 ---
 
-## Hardware Wiring (SCX30 + GP-M32 + XIAO ESP32-C6 + 3× TOF400C VL53L1X)
+## Hardware Wiring (SCX30 + GP-M32 + XIAO ESP32-C6 + D500 + 3× TOF400C + 8x8 VL53L5CX)
+
+Everything runs from the truck's 2S LiPo through the ESC's 5 V output (BEC); the phone only
+powers itself. The D500 talks to the XIAO (not the phone's USB).
 
 ### 1. Physical XIAO ESP32-C6 Top-Down Pin Map
 ```
-                   ┌───────────[ USB-C ]───────────┐
-      (Free)  D0 ──┤ 1                          14 ├── 5V   <── GP-M32 ESC 5V BEC + Servo Red + D500 P5V
-  (ESC PWM)   D1 ──┤ 2                          13 ├── GND  <── Common Ground (ESC + Servo + 3x ToF + D500)
- (Servo PWM)  D2 ──┤ 3                          12 ├── 3V3  ──> 3x TOF400C VIN Bus (Safe 3.3V Logic!)
-(XSHUT Left)  D3 ──┤ 4                          11 ├── D10  (Free / Aux)
-  (I2C SDA)   D4 ──┤ 5                          10 ├── D9   <── D500 360° LiDAR UART TX (230400 baud)
-  (I2C SCL)   D5 ──┤ 6                           9 ├── D8   (Free / Optional Front ToF XSHUT)
-(XSHUT Right) D6 ──┤ 7                           8 ├── D7   ──> Rear TOF400C XSHUT
-                   └───────────────────────────────┘
+                       ┌───────────[ USB-C ]───────────┐
+ (D500 PWM, opt.) D0 ──┤ 1                          14 ├── 5V   <── 5 V bus: ESC red + servo middle + D500 P5V
+  (ESC throttle)  D1 ──┤ 2                          13 ├── GND  <── Ground bus: ESC black, servo, D500, ToFs, 8x8
+ (Servo signal)   D2 ──┤ 3                          12 ├── 3V3  ──> 3.3 V sensor bus: 3× TOF400C VIN + 8x8 VIN
+  (XSHUT Left)    D3 ──┤ 4                          11 ├── D10  ──> 8x8 VL53L5CX LPn (enable)
+  (I2C SDA)       D4 ──┤ 5                          10 ├── D9   <── D500 Tx (230400 baud)
+  (I2C SCL)       D5 ──┤ 6                           9 ├── D8   (free: optional front ToF XSHUT)
+  (XSHUT Right)   D6 ──┤ 7                           8 ├── D7   ──> Rear TOF400C XSHUT
+                       └───────────────────────────────┘
 ```
 
 ### 2. Master Connection Table
 
-| Signal / Bus | GP-M32 30A ESC | Axial SX112 Servo | 3× TOF400C (`VL53L1X`) | XIAO ESP32-C6 Pin |
-| :--- | :--- | :--- | :--- | :--- |
-| **5V Power Bus** | 5V BEC (Red) | Servo Red (+5V) | *Do NOT connect to 5V* | **`5V` (Pin 14)** *(splice Servo Red directly to ESC BEC Red)* |
-| **3.3V Sensor Bus** | — | — | All 3 **`VIN`** pins (Daisy-chained) | **`3V3` (Pin 12)** *(keeps I²C pull-ups strictly at 3.3V)* |
-| **Ground Bus** | GND (Black) | Servo Black/Brown | All 3 **`GND`** pins (Daisy-chained) | **`GND` (Pin 13)** |
-| **Throttle PWM** | White / Signal | — | — | **`D1` (`GPIO1`)** |
-| **Steering PWM** | — | White / Signal | — | **`D2` (`GPIO2`)** |
-| **I²C Data (`SDA`)** | — | — | All 3 **`SDA`** pins (Daisy-chained) | **`D4` (`GPIO22`)** |
-| **I²C Clock (`SCL`)** | — | — | All 3 **`SCL`** pins (Daisy-chained) | **`D5` (`GPIO23`)** |
-| **Left ToF `XSHUT`** | — | — | **Left** Sensor `XSHUT` (`+65°`) | **`D3` (`GPIO21`)** → Assigned I²C `0x30` |
-| **Right ToF `XSHUT`** | — | — | **Right** Sensor `XSHUT` (`-65°`) | **`D6` (`GPIO16`)** → Assigned I²C `0x31` |
-| **Rear ToF `XSHUT`** | — | — | **Rear** Sensor `XSHUT` (`180°`) | **`D7` (`GPIO17`)** → Assigned I²C `0x32` |
-| **D500 360° LiDAR `Tx`**| — | — | D500 Pin 1 `Tx` (`3.3V` UART, `230400` bps) | **`D9` (`GPIO20`)** (`Serial1` RX) *(or USB-UART to NX1 USB-C OTG)* |
-| **D500 360° LiDAR `P5V`**| 5V BEC (Red) | — | D500 Pin 4 `P5V` (`~290 mA`) + Pin 3 `GND` | **`5V` / `GND` Bus** *(leave D500 Pin 2 `PWM` floating for default 10 Hz spin)* |
-| **ToF `GPIO1` (`INT`)**| — | — | Leave unconnected | — |
+| Signal / Bus | Wire on this truck | XIAO ESP32-C6 pin |
+| :--- | :--- | :--- |
+| **5 V bus** | ESC lead **red** (BEC out) · servo **middle black** (+5 V) · D500 pin 4 `P5V` (dotted-with-dots wire) | **`5V`** (pin 14) |
+| **Ground bus** | ESC lead **black** · servo **outer black** · D500 pin 3 `GND` (dotted-with-+ wire) · all ToF `GND` · 8x8 `GND` | **`GND`** (pin 13) |
+| **3.3 V sensor bus** | All 3 TOF400C `VIN` · 8x8 `VIN` (*never on 5 V*) | **`3V3`** (pin 12) |
+| **Throttle** | ESC lead **white with red line** | **`D1`** (`GPIO1`) |
+| **Steering** | Servo **gray** (outer) | **`D2`** (`GPIO2`) |
+| **I²C `SDA`** | All 3 TOF400C `SDA` + 8x8 `SDA` (daisy-chained) | **`D4`** (`GPIO22`) |
+| **I²C `SCL`** | All 3 TOF400C `SCL` + 8x8 `SCL` (daisy-chained) | **`D5`** (`GPIO23`) |
+| **Left ToF `XSHUT`** | Left TOF400C (`+65°`) → I²C `0x30` | **`D3`** (`GPIO21`) |
+| **Right ToF `XSHUT`** | Right TOF400C (`−65°`) → I²C `0x31` | **`D6`** (`GPIO16`) |
+| **Rear ToF `XSHUT`** | Rear TOF400C (`180°`) → I²C `0x32` | **`D7`** (`GPIO17`) |
+| **8x8 `LPn`** | VL53L5CX enable (stays at I²C `0x29`, switched on after the ToFs are moved) | **`D10`** (`GPIO18`) |
+| **D500 `Tx`** | D500 pin 1 (**long-dashed** wire; the circle on the LDROBOT board marks it) | **`D9`** (`GPIO20`, `Serial1` RX) |
+| **D500 `PWM`** | D500 pin 2 (**mostly white** wire). Optional: unconnected = its own 10 Hz | **`D0`** (`GPIO0`), or leave it loose and insulated |
+| *Unused* | ToF `GPIO1`/`INT`; 8x8 `INT`, `I2C_RST` (tie `PWREN` to 3V3 if the board doesn't) | — |
+
+**Identifying wires.** Servo plugs put **+5 V in the middle** (signal · + · ground), whatever the
+colours: on the SX112 the gray outer wire is the signal and the *middle black* is +5 V. The D500
+cable's markings mean nothing electrically: go by the order from the circle-marked end (Tx, PWM,
+GND, P5V) and check with a meter before the XIAO is involved (P5V ≈ 5 V, GND 0 V, Tx 2.5–3.3 V
+flickering, with the lidar on its own driver board).
+
+**Reversed motors.** This truck's ESC and servo run the other way round from the commands; the
+firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Everything else
+(the cockpit, the brain, the reflexes, the telemetry) keeps "+ = forward / right".
 
 ### 3. Practical Harness & Soldering Tips for 1/30 Scale
-1. **Why power the `TOF400C` modules from `3V3` (Pin 12) instead of `5V`:**
-   - Each `TOF400C` board includes onboard `10 kΩ` pull-up resistors on `SDA`, `SCL`, and `XSHUT` tied to `VIN`. Because the ESP32-C6 is a **3.3V logic chip** (not 5V-tolerant on GPIOs), powering `VIN` from the XIAO's **`3V3`** pin guarantees all I²C and `XSHUT` lines stay strictly at 3.3V.
-   - Three `10 kΩ` pull-ups in parallel equal **`3.33 kΩ`**, which is the ideal pull-up resistance for 400 kHz Fast-Mode I²C—you do **not** need to remove any resistors from the breakout boards.
-2. **Compact Y-Splice / Daisy-Chain Harness (No Breadboard Needed):**
-   - Use flexible **28–30 AWG silicone wire**.
-   - Daisy-chain the 4 shared bus wires (**`3V3`**, **`GND`**, **`SDA`**, **`SCL`**) from the XIAO (`3V3, GND, D4, D5`) to the **Left** `TOF400C` → **Right** `TOF400C` → **Rear** `TOF400C`.
-   - Run 3 single wires for **`XSHUT`** from **`D3`** (Left), **`D6`** (Right), and **`D7`** (Rear).
-   - Leave the standard pin headers **unsoldered** on the `TOF400C` boards and solder the 30 AWG silicone wires directly into the plated through-holes to save height and weight on the 1/30 chassis.
-3. **USB Flashing Safety Note:** Disconnect the truck's 2S LiPo battery before plugging USB-C into the XIAO ESP32-C6, or place a small Schottky diode (`1N5817` / `SS14`) on the 5V BEC wire into the XIAO `5V` pin so your computer's USB 5V and the ESC's 5V BEC do not back-feed each other.
+1. **Why the ToFs and the 8x8 are on `3V3` (pin 12), not `5V`:**
+   - The breakouts' I²C (and `XSHUT`) pull-ups go to their `VIN`; the ESP32-C6 is **3.3 V logic**
+     and not 5 V tolerant, so `VIN` from **`3V3`** keeps every bus line at 3.3 V.
+   - Three `10 kΩ` TOF400C pull-ups in parallel make `3.33 kΩ`, fine for 400 kHz I²C; the 8x8
+     board's own pull-ups add in parallel, still fine. Don't remove any.
+   - The 8x8 draws ~100 mA while ranging (ToFs ~20 mA each). If the XIAO browns out with
+     everything running, give the 8x8 its own small 3.3 V regulator from the 5 V bus.
+2. **Compact daisy-chain harness (no breadboard):**
+   - **28–30 AWG silicone wire**, soldered straight into the boards' through-holes (no headers).
+   - Daisy-chain **`3V3`, `GND`, `SDA`, `SCL`** from the XIAO (`3V3, GND, D4, D5`) to the Left →
+     Right → Rear TOF400C → 8x8.
+   - Single wires for the enables: **`D3`** (Left), **`D6`** (Right), **`D7`** (Rear), **`D10`** (8x8 `LPn`).
+3. **The 5 V bus is the ESC's BEC:** it carries the servo, the XIAO and the D500 (~290 mA). If the
+   XIAO or the lidar resets when steering hard, the BEC can't keep up: add a separate 5 V
+   regulator for the electronics.
+4. **USB safety (no diode fitted):** never have the XIAO's USB-C plugged in while the LiPo is
+   connected; the computer's 5 V and the ESC's 5 V would back-feed each other. Unplug the LiPo to
+   flash or debug. (Alternative: a Schottky diode, `1N5817` / `SS14`, on the BEC wire into `5V`.)
+5. **Mounting:** the D500 level and rigid on the cabin roof, its **270° mark facing forward**; the
+   8x8 centred on the hood, ~62 mm up, tilted ~12° down, clear of the bumper.
+
+> **Firmware status:** the 8x8 (VL53L5CX) and the D500 speed control on `D0` are wired for but
+> not yet read/driven by the XIAO firmware; with `D0` and `D10` left as inputs the lidar spins at
+> its own 10 Hz and the 8x8 stays off.
 
 ---
 

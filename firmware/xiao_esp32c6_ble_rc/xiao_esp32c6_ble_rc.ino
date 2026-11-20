@@ -2,18 +2,21 @@
  * Axial SCX30 + GOUPRC GP-M32 30A ESC + Seeed Studio XIAO ESP32-C6
  * + 4x TOF400C (VL53L1X 4m Laser Ranging) BLE RC Receiver Firmware
  *
- * Pinout on Seeed Studio XIAO ESP32-C6:
- *   D1  (GPIO1)  -> GP-M32 30A Brushless ESC Throttle Signal (50 Hz PWM)
- *   D2  (GPIO2)  -> Axial SX112 Steering Servo Signal (50 Hz PWM)
+ * Pinout on Seeed Studio XIAO ESP32-C6 (README "Hardware Wiring" has the full table):
+ *   D0  (GPIO0)  -> D500 PWM (optional speed control; not driven yet: input = its own 10 Hz)
+ *   D1  (GPIO1)  -> GP-M32 30A Brushless ESC Throttle Signal (50 Hz PWM, reversed: REVERSE_ESC)
+ *   D2  (GPIO2)  -> Axial SX112 Steering Servo Signal (50 Hz PWM, reversed: REVERSE_STEER)
  *   D3  (GPIO21) -> Left  TOF400C XSHUT (Reassigned to I2C 0x30)
- *   D4  (GPIO22) -> Shared I2C SDA (All 4 TOF400C SDA pins)
- *   D5  (GPIO23) -> Shared I2C SCL (All 4 TOF400C SCL pins)
+ *   D4  (GPIO22) -> Shared I2C SDA (TOF400Cs + 8x8 VL53L5CX)
+ *   D5  (GPIO23) -> Shared I2C SCL (TOF400Cs + 8x8 VL53L5CX)
  *   D6  (GPIO16) -> Right TOF400C XSHUT (Reassigned to I2C 0x31)
  *   D7  (GPIO17) -> Rear  TOF400C XSHUT (Reassigned to I2C 0x32)
- *   D8  (GPIO19) -> Front-Low TOF400C XSHUT (Reassigned to I2C 0x33)
- *   3V3 (Pin 12) -> All 4 TOF400C VIN pins (Safe 3.3V logic domain)
- *   5V  (Pin 14) -> GP-M32 ESC 5V BEC Output (Red) + Servo Red (via common 5V bus)
- *   GND (Pin 13) -> Common Ground (ESC + Servo + 4x TOF400C + XIAO GND)
+ *   D8  (GPIO19) -> Front-Low TOF400C XSHUT (optional, Reassigned to I2C 0x33)
+ *   D9  (GPIO20) -> D500 Tx (Serial1 RX, 230400 baud)
+ *   D10 (GPIO18) -> 8x8 VL53L5CX LPn (wired; not read by this firmware yet)
+ *   3V3 (Pin 12) -> TOF400C VIN pins + 8x8 VIN (Safe 3.3V logic domain)
+ *   5V  (Pin 14) -> GP-M32 ESC 5V BEC (red) + servo middle wire + D500 P5V (common 5V bus)
+ *   GND (Pin 13) -> Common Ground (ESC + servo + D500 + TOF400Cs + 8x8)
  */
 
 #include <Arduino.h>
