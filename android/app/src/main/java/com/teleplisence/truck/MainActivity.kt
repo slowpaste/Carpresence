@@ -375,8 +375,7 @@ class MainActivity : Activity() {
             } else {
                 sway.step(dt, m, m?.get(3) ?: 0.0)
                 val pxPerM = resources.displayMetrics.xdpi / 0.0254
-                val margin = (Sway.OVERSCAN - 1) / 2 * minOf(face.width, face.height)
-                val p = sway.pose(level, pxPerM, margin.toDouble())
+                val p = sway.pose(level, pxPerM, Sway.LIMIT_FRACTION * minOf(face.width, face.height))
                 face.translationX = p.dxPx; face.translationY = p.dyPx; face.rotation = p.rotDeg
                 face.scaleX = Sway.OVERSCAN * p.zoom; face.scaleY = Sway.OVERSCAN * p.zoom
             }

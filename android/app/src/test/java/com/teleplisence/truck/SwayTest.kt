@@ -6,7 +6,7 @@ import org.junit.Test
 
 class SwayTest {
     private val pxPerM = 400 / 0.0254 // a 400 dpi screen
-    private val margin = 30.0
+    private val margin = 200.0
     private fun run(s: Sway, secs: Double, f: DoubleArray?, yaw: Double = 0.0) { repeat((secs / 0.016).toInt()) { s.step(0.016, f, yaw) } }
     private fun pose(s: Sway) = s.pose(Sway.StrengthLevel.NORMAL, pxPerM, margin)
 
@@ -25,8 +25,8 @@ class SwayTest {
     @Test fun settlesBackAndStaysInMargin() {
         val s = Sway(); run(s, 0.2, doubleArrayOf(20.0, -20.0, 30.0))
         val p = pose(s)
-        assertTrue(kotlin.math.abs(p.dxPx) <= margin * 0.6 && kotlin.math.abs(p.dyPx) <= margin * 0.6)
-        assertTrue(p.zoom in 0.97f..1.03f)
+        assertTrue(kotlin.math.abs(p.dxPx) <= margin && kotlin.math.abs(p.dyPx) <= margin)
+        assertTrue(p.zoom in 0.9f..1.1f)
         run(s, 3.0, doubleArrayOf(0.0, 0.0, 9.81))
         assertEquals(0f, pose(s).dxPx, 0.3f); assertEquals(0f, pose(s).dyPx, 0.3f)
     }

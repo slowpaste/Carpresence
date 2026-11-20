@@ -15,15 +15,15 @@ import kotlin.math.tanh
  */
 class Sway {
     enum class StrengthLevel(val label: String, val gain: Double) {
-        OFF("off", 0.0), GENTLE("gentle", 0.15), NORMAL("normal", 0.3), LIVELY("lively", 0.6)
+        OFF("off", 0.0), GENTLE("gentle", 0.3), NORMAL("normal", 0.6), LIVELY("lively", 1.0)
     }
 
     // Linear spring: ~2.5 Hz, lightly damped (a bounce or two, like a seat)
     private val k = (2 * PI * 2.5).let { it * it }
-    private val c = 2 * 0.35 * Math.sqrt(k)
+    private val c = 2 * 0.25 * Math.sqrt(k)
     // Rotational spring: ~2 Hz
     private val kr = (2 * PI * 2.0).let { it * it }
-    private val cr = 2 * 0.3 * Math.sqrt(kr)
+    private val cr = 2 * 0.25 * Math.sqrt(kr)
 
     /** Displacement (m) and velocity of the picture relative to the screen: x, y, z. */
     private val r = DoubleArray(3)
@@ -66,17 +66,17 @@ class Sway {
 
     /**
      * [pxPerM]: the screen's real pixel density, so "normal" is a fraction of true scale.
-     * [marginPx]: how far the picture may move before an edge would show (soft limit).
+     * [limitPx]: soft limit on the slide (well past the overscan: black edges may show on big hits).
      */
-    fun pose(level: StrengthLevel, pxPerM: Double, marginPx: Double): Pose {
+    fun pose(level: StrengthLevel, pxPerM: Double, limitPx: Double): Pose {
         if (level == StrengthLevel.OFF) return Pose(0f, 0f, 0f, 1f)
         val g = level.gain
         fun soft(x: Double, lim: Double) = lim * tanh(x / lim)
-        val lim = marginPx * 0.6
+        val lim = limitPx
         val dx = soft(-r[1] * pxPerM * g, lim)        // vehicle left → screen left
         val dy = soft(-r[0] * pxPerM * g, lim)        // vehicle forward → screen up
-        val rot = soft(-Math.toDegrees(th) * g / 0.3, 2.0) // CCW yaw → anticlockwise on screen
-        val zoom = 1 + soft(r[2] / VIEW_DIST_M * g / 0.3, 0.03)
+        val rot = soft(-Math.toDegrees(th) * g / 0.3, 8.0) // CCW yaw → anticlockwise on screen
+        val zoom = 1 + soft(r[2] / VIEW_DIST_M * g / 0.3, 0.10)
         return Pose(dx.toFloat(), dy.toFloat(), rot.toFloat(), zoom.toFloat())
     }
 
@@ -86,6 +86,7 @@ class Sway {
         const val G = 9.81
         const val SLOPE_TAU_S = 1.5
         const val VIEW_DIST_M = 0.4  // someone looking down at the truck
-        const val OVERSCAN = 1.08f   // picture enlarged so its edges stay off screen
+        const val OVERSCAN = 1.08f   // picture enlarged so small sways never show an edge
+        const val LIMIT_FRACTION = 0.3 // biggest slide, as a fraction of the picture's short side
     }
 }
