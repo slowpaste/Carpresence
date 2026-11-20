@@ -25,11 +25,8 @@ import kotlin.math.cos
 class ImuSource(
     ctx: Context,
     private val onSample: (String) -> Unit,
-    /**
-     * Each 50 Hz sample in the vehicle frame: accelerometer (m/s², gravity included), gyro (rad/s)
-     * and the fused linear acceleration (gravity removed; zeros if the phone has no such sensor).
-     */
-    private val onMotion: ((DoubleArray, DoubleArray, DoubleArray) -> Unit)? = null,
+    /** Each 50 Hz sample in the vehicle frame: accelerometer (m/s²) and gyro (rad/s). */
+    private val onMotion: ((DoubleArray, DoubleArray) -> Unit)? = null,
 ) : SensorEventListener {
 
     /** Correction rotation from "Level" (identity until calibrated), applied after the nominal mount. */
@@ -42,7 +39,6 @@ class ImuSource(
 
     private val accSum = DoubleArray(3); private var accN = 0
     private val gyrSum = DoubleArray(3); private var gyrN = 0
-    private val linSum = DoubleArray(3); private var linN = 0
     private var lastEmitNs = 0L
     private var emitted = 0; private var emitWindowNs = 0L
     private var headingRad: Double? = null
@@ -89,7 +85,6 @@ class ImuSource(
         sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)?.let { sm.registerListener(this, it, 5000, handler) }
         sm.getDefaultSensor(Sensor.TYPE_GYROSCOPE)?.let { sm.registerListener(this, it, 5000, handler) }
         sm.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)?.let { sm.registerListener(this, it, 20000, handler) }
-        sm.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)?.let { sm.registerListener(this, it, 5000, handler) }
     }
 
     fun stop() { sm.unregisterListener(this); thread.quitSafely() }
@@ -114,7 +109,6 @@ class ImuSource(
                 for (i in 0..2) gyrSum[i] += e.values[i].toDouble(); gyrN++
                 if (e.timestamp - lastEmitNs >= 19_000_000L) emit(e.timestamp)
             }
-            Sensor.TYPE_LINEAR_ACCELERATION -> { for (i in 0..2) linSum[i] += e.values[i].toDouble(); linN++ }
             Sensor.TYPE_ROTATION_VECTOR -> {
                 SensorManager.getRotationMatrixFromVector(rotM, e.values)
                 // Vehicle forward in device coordinates: first row of the device→vehicle matrix
@@ -138,9 +132,7 @@ class ImuSource(
         emitted++
         if (tNs - emitWindowNs >= 1_000_000_000L) { rateHz = emitted; emitted = 0; emitWindowNs = tNs }
         val h = headingRad
-        val lin = if (linN > 0) toVehicle(DoubleArray(3) { linSum[it] / linN }) else DoubleArray(3)
-        linSum.fill(0.0); linN = 0
-        onMotion?.invoke(a, g, lin)
+        onMotion?.invoke(a, g)
         onSample(
             """{"type":"imu","data":{"t":${tNs / 1e9},"frame":"vehicle",""" +
                 """"gyro":{"x":${f(g[0])},"y":${f(g[1])},"z":${f(g[2])}},""" +
