@@ -31,7 +31,7 @@ import org.json.JSONObject
  * over the hood; the D500 lidar sits on the bottom half of the screen. So the activity is fixed
  * portrait and everything lives in the top half ([TruckService.VISIBLE_FRACTION]): the "scan to
  * drive" QR code and address, one status line, the call video (public/face.html) and the
- * settings behind the ⚙ corner. The bottom half stays black. System bars are hidden so they
+ * settings behind the ⚙ corner. The bottom half, under the lidar, is a status ring (StatusRingView). System bars are hidden so they
  * don't eat into the top half.
  */
 class MainActivity : Activity() {
@@ -74,12 +74,12 @@ class MainActivity : Activity() {
         setTurnScreenOn(true)
 
         volumeControlStream = AudioManager.STREAM_MUSIC // volume keys set the call loudness
-        // Top: everything visible. Bottom: black, under the lidar.
+        // Top: everything visible. Bottom: under the lidar, only a rim shows: the status ring.
         val screen = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(Color.BLACK) }
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val vis = TruckService.VISIBLE_FRACTION
         screen.addView(frame, LinearLayout.LayoutParams(-1, 0, vis))
-        screen.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f - vis))
+        screen.addView(StatusRingView(this), LinearLayout.LayoutParams(-1, 0, 1f - vis))
 
         face = WebView(this).apply {
             settings.javaScriptEnabled = true

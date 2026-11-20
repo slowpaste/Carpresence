@@ -39,7 +39,9 @@ class TruckService : LifecycleService() {
 
     @Volatile private var lastTelemetry: String? = null
 
-    private val lidar = LidarAssembler { hub.broadcastLidar(it) }
+    /** 360° clearances, tilt and bumps for the status ring under the lidar (StatusRingView). */
+    val surroundings = Surroundings()
+    private val lidar = LidarAssembler({ a, d, n -> surroundings.onRevolution(a, d, n) }) { hub.broadcastLidar(it) }
     // The D500 is plugged into either the XIAO (scans arrive over Bluetooth) or this phone's USB port
     private lateinit var lidarUsb: LidarUsb
     @Volatile private var bleLidarMs = 0L
@@ -86,6 +88,9 @@ class TruckService : LifecycleService() {
         ble = BleLink(this, { bytes ->
             BleLink.decodeTelemetry(bytes)?.let {
                 lastTelemetry = it
+                runCatching { org.json.JSONObject(it) }.getOrNull()?.let { t ->
+                    surroundings.onToF(t.optInt("leftCm", 255), t.optInt("rightCm", 255), t.optInt("rearCm", 255))
+                }
                 hub.broadcast("""{"type":"ble_telemetry","data":$it}""")
             }
         }, { bytes ->
@@ -93,7 +98,7 @@ class TruckService : LifecycleService() {
             if (!lidarUsb.live()) lidar.onNotify(bytes) // one lidar: if USB has it, ignore anything else
         })
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
-        imu = ImuSource(this) { hub.broadcast(it, droppable = true) }.apply {
+        imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { x, y, z -> surroundings.onAccel(x, y, z) }).apply {
             prefs.getString(KEY_LEVEL, null)?.split(',')?.mapNotNull { it.toDoubleOrNull() }
                 ?.takeIf { it.size == 9 }?.let { level = it.toDoubleArray() }
         }

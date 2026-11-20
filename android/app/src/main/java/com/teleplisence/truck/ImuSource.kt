@@ -22,7 +22,12 @@ import kotlin.math.cos
  * Output matches the sim/vslam convention: accel = specific force (+g on z at rest),
  * gyro = right-hand body rates (rad/s), compassHeadingRad = CCW from magnetic north.
  */
-class ImuSource(ctx: Context, private val onSample: (String) -> Unit) : SensorEventListener {
+class ImuSource(
+    ctx: Context,
+    private val onSample: (String) -> Unit,
+    /** Vehicle-frame acceleration of each 50 Hz sample (status ring: tilt, bumps). */
+    private val onAccel: ((Double, Double, Double) -> Unit)? = null,
+) : SensorEventListener {
 
     /** Correction rotation from "Level" (identity until calibrated), applied after the nominal mount. */
     @Volatile var level = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
@@ -127,6 +132,7 @@ class ImuSource(ctx: Context, private val onSample: (String) -> Unit) : SensorEv
         emitted++
         if (tNs - emitWindowNs >= 1_000_000_000L) { rateHz = emitted; emitted = 0; emitWindowNs = tNs }
         val h = headingRad
+        onAccel?.invoke(a[0], a[1], a[2])
         onSample(
             """{"type":"imu","data":{"t":${tNs / 1e9},"frame":"vehicle",""" +
                 """"gyro":{"x":${f(g[0])},"y":${f(g[1])},"z":${f(g[2])}},""" +

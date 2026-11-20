@@ -13,7 +13,11 @@ import android.os.SystemClock
  * {"type":"lidar","seq":n,"rpm":r,"a":[0.01 deg...],"d":[mm...],"i":[intensity...]}.
  * Angles are the sensor's own: clockwise seen from above, 0 at its marked front.
  */
-class LidarAssembler(private val emit: (String) -> Unit) {
+class LidarAssembler(
+    /** Each complete revolution as raw arrays (angles 0.01°, mm, count), before it is sent on. */
+    private val onRevolution: ((IntArray, IntArray, Int) -> Unit)? = null,
+    private val emit: (String) -> Unit,
+) {
     private val a = IntArray(MAX_POINTS)
     private val d = IntArray(MAX_POINTS)
     private val i = IntArray(MAX_POINTS)
@@ -73,6 +77,7 @@ class LidarAssembler(private val emit: (String) -> Unit) {
     private fun flush(speedDegPerSec: Int) {
         if (n >= MIN_POINTS) {
             rpm = speedDegPerSec / 6
+            onRevolution?.invoke(a, d, n)
             val sb = StringBuilder(n * 14 + 64)
             sb.append("{\"type\":\"lidar\",\"seq\":").append(seq++).append(",\"rpm\":").append(rpm).append(",\"a\":[")
             for (k in 0 until n) { if (k > 0) sb.append(','); sb.append(a[k]) }
