@@ -69,8 +69,17 @@ constexpr int STEER_MAX_US       = 1850;
 constexpr int CRAWL_MAX_DELTA_US = 225;  // 45% of +/-500us range
 constexpr int SLEW_RATE_US_TICK  = 25;   // Max ESC us change per 20ms tick
 
+// This truck's ESC and servo run the other way round from the commands (checked on the truck:
+// forward drove it backwards, right steered left). Everything inside the firmware and in the
+// telemetry stays "+ = forward / right"; only the pulse on the wire is mirrored around 1500 µs.
+constexpr bool REVERSE_ESC   = true;
+constexpr bool REVERSE_STEER = true;
+
 Servo escServo;
 Servo steerServo;
+
+void writeEsc(int us)   { escServo.writeMicroseconds(REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us); }
+void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us); }
 
 VL53L1X tofLeft;
 VL53L1X tofRight;
@@ -334,8 +343,8 @@ void updatePwmOutputs(uint32_t now) {
     sysState = SystemState::BOOT_ARMING;
     currentEscUs = PWM_NEUTRAL_US;
     currentSteerUs = PWM_NEUTRAL_US + trimOffsetUs;
-    escServo.writeMicroseconds(currentEscUs);
-    steerServo.writeMicroseconds(constrain(currentSteerUs, STEER_MIN_US, STEER_MAX_US));
+    writeEsc(currentEscUs);
+    writeSteer(constrain(currentSteerUs, STEER_MIN_US, STEER_MAX_US));
     return;
   }
 
@@ -374,8 +383,8 @@ void updatePwmOutputs(uint32_t now) {
     currentSteerUs = mapSteeringToUs(targetSteering, trimOffsetUs);
   }
 
-  escServo.writeMicroseconds(currentEscUs);
-  steerServo.writeMicroseconds(currentSteerUs);
+  writeEsc(currentEscUs);
+  writeSteer(currentSteerUs);
 }
 
 void publishTelemetry(uint32_t now) {
@@ -421,8 +430,8 @@ void setup() {
   escServo.attach(PIN_ESC_THROTTLE, ESC_MIN_US, ESC_MAX_US);
   steerServo.attach(PIN_SERVO_STEER, STEER_MIN_US, STEER_MAX_US);
 
-  escServo.writeMicroseconds(PWM_NEUTRAL_US);
-  steerServo.writeMicroseconds(PWM_NEUTRAL_US);
+  writeEsc(PWM_NEUTRAL_US);
+  writeSteer(PWM_NEUTRAL_US);
   bootMs = millis();
 
   // Initialize 3x TOF400C (VL53L1X) perimeter sensors via XSHUT address reassignment
