@@ -252,7 +252,9 @@ export function dropReplica(vslam) {
  * Bench check: put a box 50 cm straight ahead of the truck; its points must land at the front of
  * the map. If they land elsewhere, set this to minus the angle where they appear.
  */
-export const D500_ZERO_YAW_RAD = 0;
+// Measured on the bench (2026-11-19): the truck's front is at 270° on the D500's own clockwise
+// scale, so its 0° points at the truck's right: -(270°) + offset = 0 → offset = -90°.
+export const D500_ZERO_YAW_RAD = -Math.PI / 2;
 const D500_MIN_MM = 100; // closer returns are the truck itself (phone cradle, standoff)
 
 /**
