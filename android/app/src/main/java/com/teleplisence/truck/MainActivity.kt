@@ -144,7 +144,7 @@ class MainActivity : Activity() {
         idle.addView(qrUrl) // qrSub / line are kept up to date but not shown
         frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
 
-        // Settings: same top-half area, scrolls if it doesn't fit
+        // Settings: same top-half area
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(8), dp(8), dp(8), dp(8))
@@ -158,16 +158,13 @@ class MainActivity : Activity() {
         val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
         fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
         // Status first, buttons last: upside down that puts the buttons along the screen's top edge
-        // (the near edge from the hood end), clear of the camera cutout by the box's padding
+        // (the near edge from the hood end), clear of the camera cutout by the box's padding. Only
+        // the status lines scroll, so however long they get the buttons stay put.
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, 0, 0, dp(6)) }
-        box.addView(status)
-        box.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+        box.addView(android.widget.ScrollView(this).apply { addView(status) }, LinearLayout.LayoutParams(-1, 0, 1f))
         box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn, serverBtn)); box.addView(row(runBtn, brainBtn, closeBtn))
         // Upside down, like the face: it's used from the hood end (touch follows the rotation)
-        panel = android.widget.ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#f00b1220")); isFillViewport = true
-            addView(box); visibility = View.GONE; rotation = 180f
-        }
+        panel = box.apply { setBackgroundColor(Color.parseColor("#f00b1220")); visibility = View.GONE; rotation = 180f }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
 
         gear = Button(this).apply {
