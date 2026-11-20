@@ -384,7 +384,10 @@ class MainActivity : Activity() {
             if (!ble.isNull("error")) append("  ${ble.getString("error")}\n")
             if (tel != null) append("  ${tel.getString("state")} esc ${tel.getInt("escPwmUs")} steer ${tel.getInt("servoPwmUs")}\n")
             append("Control ${ble.getInt("controlHz")} Hz in, ${ble.getInt("writesPerSec")}/s out\n")
-            st.optJSONObject("lidar")?.let { l -> append("Lidar   ${l.getInt("scansPerSec")} scans/s, ${l.getInt("pointsPerScan")} pts, MTU ${l.getInt("mtu")}\n") }
+            st.optJSONObject("lidar")?.let { l ->
+                val where = when (l.getString("source")) { "phone" -> "on phone USB"; "esp32" -> "on ESP32"; else -> "not found" }
+                append("Lidar   $where, ${l.getInt("scansPerSec")} scans/s, ${l.getInt("pointsPerScan")} pts\n  ${l.getString("detail")}\n")
+            }
             append("Camera  ${cam.getInt("w")}×${cam.getInt("h")} @ ${cam.getInt("fps")} fps")
             if (!cam.isNull("error")) append(" ${cam.getString("error")}")
             val imu = st.getJSONObject("imu")
@@ -393,6 +396,7 @@ class MainActivity : Activity() {
             append("Clients ${cl.getInt("operators")} operator(s), ${cl.getInt("brains")} brain\n")
             if (!srv.isNull("error")) append("Server  ${srv.getString("error")}\n")
             append("Battery ${st.getInt("batteryPct")} %")
+            if (!st.isNull("batteryMa")) append(if (st.getBoolean("charging")) ", charging" else ", using ${st.getInt("batteryMa")} mA")
         }
     }
 
@@ -416,6 +420,7 @@ class MainActivity : Activity() {
             else -> "Bluetooth off"
         }
         val ops = st.optJSONObject("clients")?.optInt("operators") ?: 0
-        return "$net · $truck" + if (ops > 0) " · $ops driving" else ""
+        val lidar = when (st.optJSONObject("lidar")?.optString("source")) { "phone", "esp32" -> " · lidar ✓"; else -> " · no lidar" }
+        return "$net · $truck$lidar" + if (ops > 0) " · $ops driving" else ""
     }
 }

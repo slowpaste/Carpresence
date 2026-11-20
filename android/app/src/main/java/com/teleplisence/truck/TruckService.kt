@@ -40,6 +40,9 @@ class TruckService : LifecycleService() {
     @Volatile private var lastTelemetry: String? = null
 
     private val lidar = LidarAssembler { hub.broadcastLidar(it) }
+    // The D500 is plugged into either the XIAO (scans arrive over Bluetooth) or this phone's USB port
+    private lateinit var lidarUsb: LidarUsb
+    @Volatile private var bleLidarMs = 0L
     @Volatile private var lastControlFrom: String? = null
     @Volatile private var controlCount = 0
     @Volatile private var controlHz = 0
@@ -73,7 +76,11 @@ class TruckService : LifecycleService() {
                 lastTelemetry = it
                 hub.broadcast("""{"type":"ble_telemetry","data":$it}""")
             }
-        }, { bytes -> lidar.onNotify(bytes) })
+        }, { bytes ->
+            bleLidarMs = System.currentTimeMillis()
+            if (!lidarUsb.live()) lidar.onNotify(bytes) // one lidar: if USB has it, ignore anything else
+        })
+        lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
         imu = ImuSource(this) { hub.broadcast(it, droppable = true) }.apply {
             prefs.getString(KEY_LEVEL, null)?.split(',')?.mapNotNull { it.toDoubleOrNull() }
                 ?.takeIf { it.size == 9 }?.let { level = it.toDoubleArray() }
@@ -93,6 +100,7 @@ class TruckService : LifecycleService() {
         }
         uplink = Uplink(this, hub).also { it.start() }
         ble.start()
+        lidarUsb.start()
         imu.start()
         camera.start()
         if (prefs.getBoolean(KEY_BRAIN, true)) brain = BrainHost(this, PORT).also { it.start() }
@@ -123,7 +131,7 @@ class TruckService : LifecycleService() {
         tlsServer?.stop()
         brain?.stop()
         uplink.stop()
-        ble.stop(); imu.stop(); camera.stop()
+        ble.stop(); lidarUsb.stop(); imu.stop(); camera.stop()
         wakeLock?.release(); wifiLock?.release()
         instance = null
         latestStatus = null
@@ -141,9 +149,13 @@ class TruckService : LifecycleService() {
         put("camera", JSONObject().put("fps", camera.fps).put("w", camera.size.width).put("h", camera.size.height).put("error", camera.lastError))
         put("imu", JSONObject().put("hz", imu.rateHz).put("mount", "flat roof").put("calibration", calibration))
         put("relay", uplink.statusJson())
-        put("lidar", JSONObject().put("mtu", ble.mtu).put("notifiesPerSec", ble.lidarNotifiesPerSec)
-            .put("bytesPerSec", ble.lidarBytesPerSec).put("scansPerSec", lidar.scansPerSec)
-            .put("pointsPerScan", lidar.lastPoints).put("lostBatches", lidar.lostBatches).put("rpm", lidar.rpm))
+        val (src, why) = lidarSource()
+        put("lidar", JSONObject().put("source", src).put("detail", why)
+            .put("scansPerSec", lidar.scansPerSec).put("pointsPerScan", lidar.lastPoints).put("rpm", lidar.rpm)
+            .put("usb", JSONObject().put("state", lidarUsb.state.name).put("packetsPerSec", lidarUsb.packetsPerSec)
+                .put("badCrc", lidarUsb.badCrc).put("error", lidarUsb.error))
+            .put("ble", JSONObject().put("mtu", ble.mtu).put("notifiesPerSec", ble.lidarNotifiesPerSec)
+                .put("bytesPerSec", ble.lidarBytesPerSec).put("lostBatches", lidar.lostBatches)))
         // The visible part of the truck screen (portrait, top half: the lidar covers the rest), so
         // the operator's self-preview crops the same way the call video is shown
         val wm = getSystemService(WINDOW_SERVICE) as android.view.WindowManager
@@ -153,6 +165,29 @@ class TruckService : LifecycleService() {
             .put("h", (maxOf(b.width(), b.height()) * VISIBLE_FRACTION).toInt()))
         val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
         put("batteryPct", bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY))
+        // Drain (mA, positive = discharging; sign conventions differ between phones, so normalise)
+        val ua = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CURRENT_NOW)
+        val charging = bm.isCharging
+        put("batteryMa", if (ua == Int.MIN_VALUE) JSONObject.NULL else Math.abs(ua / 1000) * if (charging) -1 else 1)
+        put("charging", charging)
+    }
+
+    /**
+     * Where the D500 is plugged in, judged by where scans actually arrive:
+     * "phone" (its USB port), "esp32" (the XIAO's serial pin, forwarded over Bluetooth) or "none".
+     */
+    private fun lidarSource(): Pair<String, String> {
+        val now = System.currentTimeMillis()
+        return when {
+            lidarUsb.live() -> "phone" to "USB, ${lidarUsb.packetsPerSec} packets/s"
+            now - bleLidarMs < 1500 -> "esp32" to "via Bluetooth, ${ble.lidarBytesPerSec / 1000} KB/s"
+            lidarUsb.state == LidarUsb.State.NO_PERMISSION -> "none" to "USB board attached: allow it in the prompt (unplug and replug to ask again)"
+            lidarUsb.state == LidarUsb.State.OPEN -> "none" to "USB board attached but no data: lidar not spinning?"
+            lidarUsb.state == LidarUsb.State.ERROR -> "none" to "USB board: ${lidarUsb.error}"
+            ble.state != BleLink.State.READY -> "none" to "not on USB; ESP32 not connected, so its pin can't be checked"
+            ble.mtu - 3 < BleLink.LIDAR_NOTIFY_BYTES -> "none" to "not on USB; Bluetooth packets too small for the lidar (MTU ${ble.mtu})"
+            else -> "none" to "not on USB, nothing from the ESP32"
+        }
     }
 
     private fun startForegroundNotification() {

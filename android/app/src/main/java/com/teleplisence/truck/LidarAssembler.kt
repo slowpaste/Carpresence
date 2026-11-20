@@ -38,6 +38,14 @@ class LidarAssembler(private val emit: (String) -> Unit) {
         val count = b[2].toInt() and 0xFF
         if (b.size < 3 + count * PKT) return
         for (p in 0 until count) packet(b, 3 + p * PKT)
+        updateRate()
+    }
+
+    /** One packet body (42 bytes from [o]) straight from the D500 on the phone's USB port. */
+    @Synchronized
+    fun onBody(b: ByteArray, o: Int) { packet(b, o); updateRate() }
+
+    private fun updateRate() {
         val now = SystemClock.elapsedRealtime()
         if (now - windowStart >= 1000) { scansPerSec = scans; scans = 0; windowStart = now }
     }

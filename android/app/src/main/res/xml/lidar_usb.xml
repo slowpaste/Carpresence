@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The D500's stock USB board (Silicon Labs CP2102): plugging it in opens the app, and ticking
+     "always" once grants the app the device from then on. -->
+<resources>
+    <usb-device vendor-id="4292" product-id="60000" />
+</resources>
