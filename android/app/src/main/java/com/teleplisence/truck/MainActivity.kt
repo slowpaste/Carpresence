@@ -157,11 +157,17 @@ class MainActivity : Activity() {
         val serverBtn = smallButton("Server") { showServerDialog() }
         val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
         fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
-        box.addView(row(runBtn, brainBtn, closeBtn)); box.addView(row(levelBtn, flipBtn, serverBtn)); box.addView(row(swayBtn))
-        status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, dp(6), 0, 0) }
+        // Status first, buttons last: upside down that puts the buttons along the screen's top edge
+        // (the near edge from the hood end), clear of the camera cutout by the box's padding
+        status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, 0, 0, dp(6)) }
         box.addView(status)
+        box.addView(View(this), LinearLayout.LayoutParams(-1, 0, 1f))
+        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn, serverBtn)); box.addView(row(runBtn, brainBtn, closeBtn))
         // Upside down, like the face: it's used from the hood end (touch follows the rotation)
-        panel = android.widget.ScrollView(this).apply { setBackgroundColor(Color.parseColor("#f00b1220")); addView(box); visibility = View.GONE; rotation = 180f }
+        panel = android.widget.ScrollView(this).apply {
+            setBackgroundColor(Color.parseColor("#f00b1220")); isFillViewport = true
+            addView(box); visibility = View.GONE; rotation = 180f
+        }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
 
         gear = Button(this).apply {
@@ -178,7 +184,7 @@ class MainActivity : Activity() {
             // Extra room toward the lidar's screw holes (screen middle = idle's top) and below the
             // cutout, so the address's descenders and the QR's outer rows stay visible
             idle.setPadding(dp(14), dp(20), dp(14), dp(12) + cut)
-            box.setPadding(dp(8), dp(8), dp(8), dp(8) + cut)
+            box.setPadding(dp(8), dp(20), dp(8), dp(8) + cut)
             insets
         }
         setContentView(screen)
