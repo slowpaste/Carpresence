@@ -3,6 +3,9 @@
  * pitch, a sub-harmonic rasp, a breathy onset and goose-like formants. Every call is different
  * (one to three honks, pitch, length, rasp, formants) but reproducible from a seed, so the
  * cockpit and the truck can play the same one.
+ *
+ * Sound files in public/sounds/honks (listed by /api/honks on the phone and the relay) take over
+ * when there are any: the seed then picks which one, so everyone hears the same file.
  */
 
 /** Small seeded PRNG (mulberry32): same seed, same honk. */
@@ -141,4 +144,50 @@ export function playHonk(ctx, { seed = (Math.random() * 2 ** 32) >>> 0, volume =
   let t = t0;
   for (let i = 0; i < n; i++) t = oneHonk(ctx, master, t, r, base * (i ? 0.97 + r() * 0.08 : 1)) + 0.05 + r() * 0.07;
   return t - t0;
+}
+
+/** Honk player: a random file from /api/honks when there are any, else the synthesised honk. */
+export class Honker {
+  constructor(ctx) {
+    this.ctx = ctx;
+    this.list = null;     // paths, once fetched
+    this.buffers = new Map();
+    this._loading = null;
+    this.refresh();
+  }
+
+  refresh() {
+    this._loading = fetch('/api/honks', { cache: 'no-store' })
+      .then((r) => (r.ok ? r.json() : []))
+      .then((l) => { this.list = Array.isArray(l) ? l.filter((x) => typeof x === 'string') : []; })
+      .catch(() => { this.list = []; });
+    return this._loading;
+  }
+
+  async _buffer(path) {
+    if (this.buffers.has(path)) return this.buffers.get(path);
+    const data = await fetch(path).then((r) => { if (!r.ok) throw new Error(`${path}: ${r.status}`); return r.arrayBuffer(); });
+    const buf = await this.ctx.decodeAudioData(data);
+    this.buffers.set(path, buf);
+    return buf;
+  }
+
+  /** Plays the honk for `seed` at `volume`; resolves to its length (s). */
+  async play(seed = (Math.random() * 2 ** 32) >>> 0, volume = 0.8) {
+    if (this.list === null) await this._loading;
+    const list = this.list || [];
+    if (list.length) {
+      try {
+        const buf = await this._buffer(list[(seed >>> 0) % list.length]);
+        const src = this.ctx.createBufferSource();
+        src.buffer = buf;
+        const g = this.ctx.createGain();
+        g.gain.value = volume;
+        src.connect(g).connect(this.ctx.destination);
+        src.start();
+        return buf.duration;
+      } catch (err) { console.warn('honk file', err); } // bad file: the synthesised one instead
+    }
+    return playHonk(this.ctx, { seed, volume });
+  }
 }

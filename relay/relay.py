@@ -605,6 +605,10 @@ class Server:
             return response("200 OK", "application/json", json.dumps(self.relay.status()).encode())
         if path == "/api/ice":
             return response("200 OK", "application/json", json.dumps({"iceServers": await self.ice.get()}).encode())
+        if path == "/api/honks":  # the user's honk sounds (public/sounds/honks), for the cockpit's own preview
+            d = PUBLIC_DIR / "sounds" / "honks"
+            names = sorted(p.name for p in d.iterdir() if p.suffix.lower() in (".wav", ".mp3", ".ogg", ".m4a", ".webm")) if d.is_dir() else []
+            return response("200 OK", "application/json", json.dumps([f"/sounds/honks/{n}" for n in names]).encode())
         if path == "/api/whoami":
             return response("200 OK", "application/json", json.dumps(who).encode())
         if method not in ("GET", "HEAD"):

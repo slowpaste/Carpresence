@@ -1,4 +1,4 @@
-import { playHonk } from './honk.js';
+import { Honker } from './honk.js';
 /**
  * Truck screen (runs full-screen in the phone app, facing the room): shows the operator's webcam
  * and plays their voice on the speaker, and sends the phone's microphone back to them.
@@ -155,14 +155,16 @@ async function setUpCam(on) {
 }
 
 // Honk from an operator: synthesised here, on the phone's loudspeaker
-let honkCtx = null;
+let honker = null;
 let honkUntil = 0;
-function honk(seed) {
+async function honk(seed) {
   try {
-    honkCtx = honkCtx || new AudioContext();
-    honkCtx.resume?.();
-    if (honkCtx.currentTime < honkUntil - 0.3) return; // one at a time (several operators)
-    honkUntil = honkCtx.currentTime + playHonk(honkCtx, { seed: Number.isFinite(seed) ? seed : undefined, volume: 0.9 });
+    honker = honker || new Honker(new AudioContext());
+    honker.ctx.resume?.();
+    const now = honker.ctx.currentTime;
+    if (now < honkUntil - 0.3) return; // one at a time (several operators)
+    honkUntil = now + 0.5;
+    honkUntil = now + await honker.play(Number.isFinite(seed) ? seed : undefined, 0.9);
   } catch (err) { console.error('honk', err); }
 }
 

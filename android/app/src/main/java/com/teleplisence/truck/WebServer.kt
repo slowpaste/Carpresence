@@ -46,6 +46,7 @@ class WebServer(
     override fun serveHttp(session: IHTTPSession): Response {
         val uri = session.uri.substringBefore('?')
         if (uri == "/api/status") return cors(newFixedLengthResponse(Response.Status.OK, "application/json", statusJson()))
+        if (uri == "/api/honks") return newFixedLengthResponse(Response.Status.OK, "application/json", honkList())
         var path = uri.trimStart('/').ifEmpty { "index.html" }
         if (path.endsWith("/")) path += "index.html"
         if (path.contains("..")) return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "forbidden")
@@ -61,6 +62,13 @@ class WebServer(
 
     private fun cors(r: Response) = r.apply { addHeader("Access-Control-Allow-Origin", "*") }
 
+    /** Honk sound files bundled from public/sounds/honks (the user's own), as a JSON list of paths. */
+    private fun honkList(): String {
+        val names = runCatching { assets.list(HONK_DIR)?.toList() }.getOrNull().orEmpty()
+            .filter { it.substringAfterLast('.').lowercase() in HONK_EXTS }.sorted()
+        return org.json.JSONArray(names.map { "/$HONK_DIR/$it" }).toString()
+    }
+
     private fun mime(p: String) = when (p.substringAfterLast('.').lowercase()) {
         "html" -> "text/html; charset=utf-8"
         "js", "mjs" -> "text/javascript; charset=utf-8"
@@ -72,6 +80,11 @@ class WebServer(
         "svg" -> "image/svg+xml"
         "glb" -> "model/gltf-binary"
         "ico" -> "image/x-icon"
+        "wav" -> "audio/wav"
+        "mp3" -> "audio/mpeg"
+        "ogg" -> "audio/ogg"
+        "m4a" -> "audio/mp4"
+        "webm" -> "audio/webm"
         else -> "application/octet-stream"
     }
 
@@ -95,5 +108,9 @@ class WebServer(
         return true
     }
 
-    companion object { const val TAG = "WebServer" }
+    companion object {
+        const val TAG = "WebServer"
+        const val HONK_DIR = "sounds/honks"
+        val HONK_EXTS = setOf("wav", "mp3", "ogg", "m4a", "webm")
+    }
 }

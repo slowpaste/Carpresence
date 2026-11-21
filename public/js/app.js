@@ -22,7 +22,7 @@ import { TruckCall } from './call.js';
 import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, lidarToScan } from './brain-link.js';
 import { DrivingAids } from './driving-aids.js';
 import { tofFromSim, tofFromTelemetry } from './proximity.js';
-import { playHonk } from './honk.js';
+import { Honker } from './honk.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -171,7 +171,7 @@ const state = {
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
 
 // --- Honk: a synthesised goose honk on the truck's speaker (its screen plays it) -------------
-let honkCtx = null;
+let honker = null;
 let lastHonkMs = 0;
 function honk() {
   const now = performance.now();
@@ -182,9 +182,9 @@ function honk() {
   // Here too, quietly, unless a call carries the truck's own speaker back anyway
   if (truckCall.state === 'connected') return;
   try {
-    honkCtx = honkCtx || new AudioContext();
-    honkCtx.resume?.();
-    playHonk(honkCtx, { seed, volume: state.mode === 'live' ? 0.35 : 0.8 });
+    honker = honker || new Honker(new AudioContext());
+    honker.ctx.resume?.();
+    honker.play(seed, state.mode === 'live' ? 0.35 : 0.8).catch(() => {});
   } catch { /* no audio here */ }
 }
 $('btn-honk')?.addEventListener('click', honk);
