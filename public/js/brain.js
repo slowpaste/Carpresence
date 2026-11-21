@@ -20,8 +20,11 @@ const STATE_MS = 100;         // brain_state to operators
 const MAP_MS = 1000;          // binary map to operators
 const TELEMETRY_FRESH_MS = 300;
 const OPERATOR_PACKET_FRESH_MS = 300;
-const DRIVE_FRESH_MS = 250;     // assisted-manual intents: neutral if none arrives for this long
-const DRIVE_MAX_AGE_MS = 350;   // an intent older than this (phone clock, or its own ttl) when it arrives is dropped
+// Assisted-manual intents: ride through Wi-Fi gaps (consistent movement first). The last intent is
+// held in full for DRIVE_HOLD_MS, its throttle fades to 0 by DRIVE_FRESH_MS, steering held.
+const DRIVE_HOLD_MS = 600;
+const DRIVE_FRESH_MS = 1500;
+const DRIVE_MAX_AGE_MS = 1500;  // an intent older than this (phone clock) when it arrives is dropped
 const CURVE_KEY = 'teleplisence.speedCurve.v1';
 
 const $ = (id) => document.getElementById(id);
@@ -162,7 +165,7 @@ function onOperatorPacket(arr) {
  */
 function onDrive(msg) {
   if (!Number.isFinite(msg.v) || !Number.isFinite(msg.k)) return;
-  const maxAge = Number.isFinite(msg.ttl) ? Math.min(1000, msg.ttl) : DRIVE_MAX_AGE_MS;
+  const maxAge = Number.isFinite(msg.ttl) ? Math.max(DRIVE_MAX_AGE_MS, Math.min(2000, msg.ttl)) : DRIVE_MAX_AGE_MS;
   if (Number.isFinite(msg.t) && Date.now() - msg.t > maxAge) { st.driveStale++; return; } // stale: let it lapse
   st.drive = msg; st.driveMs = performance.now();
   if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
@@ -246,7 +249,9 @@ function tick() {
   if (!vslam.autonomyActive) {
     if (st.drive && now - st.driveMs < DRIVE_FRESH_MS && !estoppedNow) {
       const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt });
-      sendControl(out.steering, out.throttle);
+      const age = now - st.driveMs;
+      const fade = age <= DRIVE_HOLD_MS ? 1 : Math.max(0, 1 - (age - DRIVE_HOLD_MS) / (DRIVE_FRESH_MS - DRIVE_HOLD_MS));
+      sendControl(out.steering, out.throttle * fade);
       st.lastSteering = out.steering;
       st.driving = true;
     } else if (st.driving) {

@@ -10,9 +10,10 @@ package com.teleplisence.truck
  * So each stamped frame is played out at its send time + the fastest transit seen lately +
  * [DELAY_MS] (a small fixed latency that absorbs most of the clumping; a frame later than that
  * goes out on arrival), and [tick] is called every 20 ms to re-send the current frame, so short gaps
- * never reach the ESP32's failsafe. The phone does the safety cut instead: nothing new for
- * [HOLD_MS] → throttle 0 with the steering where it was; nothing for [STOP_MS] → stop sending
- * (the ESP32's own failsafe takes over). E-STOP frames skip the queue.
+ * never reach the ESP32's failsafe. Consistent movement comes first: through a gap the last
+ * command is held in full for [HOLD_MS], then its throttle fades to 0 by [FADE_END_MS] (steering
+ * held); only after [STOP_MS] of silence does the phone stop sending and leave it to the ESP32's
+ * own failsafe. E-STOP frames skip the queue.
  *
  * Frames without a stamp (the on-phone brain) are played on arrival, with the same keep-alive.
  */
@@ -49,23 +50,32 @@ class ControlPacer {
         val f = current ?: return null
         val quiet = now - lastArrival
         if (quiet > STOP_MS) { current = null; queue.clear(); return null }
-        if (quiet > HOLD_MS && !isEstop(f)) return withoutThrottle(f)
+        if (quiet > HOLD_MS && !isEstop(f)) {
+            val k = 1.0 - (quiet - HOLD_MS).toDouble() / (FADE_END_MS - HOLD_MS)
+            return withThrottleScaled(f, k.coerceIn(0.0, 1.0))
+        }
         return f
     }
 
     companion object {
         const val DELAY_MS = 120L         // added above the fastest recent transit
         const val BASE_WINDOW_MS = 10_000L
-        const val HOLD_MS = 400L          // nothing new for this long: throttle 0, steering held
+        const val HOLD_MS = 600L          // a gap this long is ridden through at the last command
+        const val FADE_END_MS = 1_500L    // then the throttle fades to 0 by here (steering held)
         const val STOP_MS = 3_000L        // then stop sending; the ESP32 failsafe takes over
         const val TICK_MS = 20L
 
         fun isEstop(f: ByteArray) = (f[6].toInt() and 0x04) != 0
 
         /** Same frame with throttle 0 (bytes 4-5) and the CRC (XOR of bytes 0-6) redone. */
-        fun withoutThrottle(f: ByteArray): ByteArray {
+        fun withoutThrottle(f: ByteArray) = withThrottleScaled(f, 0.0)
+
+        /** Same frame with its throttle (int16 LE, bytes 4-5) times [k], CRC redone. */
+        fun withThrottleScaled(f: ByteArray, k: Double): ByteArray {
             val g = f.copyOf()
-            g[4] = 0; g[5] = 0
+            val thr = ((f[4].toInt() and 0xFF) or (f[5].toInt() shl 8)).toShort().toInt()
+            val v = Math.round(thr * k).toInt()
+            g[4] = v.toByte(); g[5] = (v shr 8).toByte()
             var crc = 0
             for (i in 0 until 7) crc = crc xor (g[i].toInt() and 0xFF)
             g[7] = crc.toByte()

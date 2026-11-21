@@ -90,12 +90,10 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
         if (type == "control") {
             val arr = obj.optJSONArray("packet") ?: return
             if (arr.length() != 8) return
-            // A packet stamped with the phone clock that took too long to get here is dropped: acting
-            // on a stick position from half a second ago is worse than letting the ESP32 time out.
-            // (E-STOP packets always go through.)
-            // The cockpit sends how long it may take ("ttl", from its measured round trip)
+            // Only a packet that took absurdly long is dropped: on this Wi-Fi a late frame is still
+            // the newest word on the stick, and ControlPacer rides gaps smoothly. (E-STOP always goes.)
             val t = obj.optLong("t", 0L)
-            val ttl = obj.optLong("ttl", STALE_CONTROL_MS).coerceIn(100L, 1000L)
+            val ttl = obj.optLong("ttl", STALE_CONTROL_MS).coerceIn(STALE_CONTROL_MS, 2000L)
             val estop = (arr.optInt(6) and 0x04) != 0
             if (t > 0 && !estop && System.currentTimeMillis() - t > ttl) { staleControl++; return }
             onControl(ByteArray(8) { arr.optInt(it).toByte() }, from.role.name.lowercase(), t)
@@ -150,7 +148,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
 
     companion object {
         const val TAG = "Hub"
-        const val STALE_CONTROL_MS = 350L
+        const val STALE_CONTROL_MS = 1500L
         const val SLOT_VIDEO = 0
         const val SLOT_MAP = 1
     }

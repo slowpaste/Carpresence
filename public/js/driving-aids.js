@@ -62,7 +62,8 @@ export class DrivingAids {
     const t = this.clock.phoneNow();
     if (t !== null) {
       obj.t = Math.round(t);
-      obj.ttl = Math.round(Math.max(300, Math.min(900, (this.clock.rttMs || 0) / 2 + 200)));
+      // Late is better than nothing on a jittery link: the truck drops only really old frames
+      obj.ttl = 1500;
     }
     return obj;
   }

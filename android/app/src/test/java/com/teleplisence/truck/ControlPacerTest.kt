@@ -45,10 +45,14 @@ class ControlPacerTest {
         assertEquals(300, steer(f)); assertEquals(600, thr(f))
     }
 
-    @Test fun longGapCutsThrottleButHoldsSteering() {
+    @Test fun longGapFadesThrottleButHoldsSteering() {
         val p = ControlPacer()
         p.offer(frame(-700, 800), 0, now = 0)
-        val f = p.tick(ControlPacer.HOLD_MS + 20)!!
+        assertEquals("held in full", 800, thr(p.tick(ControlPacer.HOLD_MS)!!))
+        val mid = p.tick((ControlPacer.HOLD_MS + ControlPacer.FADE_END_MS) / 2)!!
+        assertEquals(-700, steer(mid)); assertEquals(400, thr(mid))
+        assertTrue("valid CRC", BleLink.validControl(mid))
+        val f = p.tick(ControlPacer.FADE_END_MS + 20)!!
         assertEquals(-700, steer(f)); assertEquals(0, thr(f))
         assertTrue("valid CRC", BleLink.validControl(f))
         assertNull("then silent", p.tick(ControlPacer.STOP_MS + 20))
