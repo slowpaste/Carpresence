@@ -136,7 +136,8 @@ export class GamepadController {
         }
       }
 
-      // Left stick steers; the right stick drives the view camera (map, or the sim chase camera)
+      // Left stick steers (sideways only); the triggers drive (R2 forward, L2 reverse / brake), so
+      // steering and throttle are fully independent. The right stick drives the view camera.
       gpSteer = leftX;
       look.x = rightX;
       look.y = rightY;
@@ -147,7 +148,7 @@ export class GamepadController {
         || r2 > 0.3 || l2 > 0.3
         || activePad.buttons.some((b) => b?.pressed);
       const triggerThrot = Math.abs(r2 - l2) > 0.08 ? r2 - l2 : 0;
-      gpThrot = Math.abs(triggerThrot) > 0 ? triggerThrot : -leftY;
+      gpThrot = triggerThrot;
       gpActive = Math.abs(gpSteer) > 0 || Math.abs(gpThrot) > 0;
 
       // Edge-triggered buttons: A(0), B(1), X(2), Y(3), D-Left(14), D-Right(15)
