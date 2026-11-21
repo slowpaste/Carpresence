@@ -52,6 +52,8 @@ BROWSER_SESSION_S = 7 * 24 * 3600
 GUEST_SESSION_S = 2 * 3600              # "scan to drive" sessions from the truck's QR code
 PAIR_CODE_S = 90                        # the phone shows a new code every 60 s; a little grace
 GUEST_EPOCH_FILE = DATA_DIR / "guest_epoch"
+TURN_FILE = DATA_DIR / "turn.json"   # Cloudflare Realtime TURN key: {"keyId", "token"} (relay.py turn set)
+TURN_TTL_S = 24 * 3600
 DEVICE_SESSION_S = 365 * 24 * 3600
 MAX_OPERATOR_BUFFER = 2 * 1024 * 1024   # drop video/map for an operator whose link is this far behind
 MAX_UPLINK_BUFFER = 1 * 1024 * 1024
@@ -602,7 +604,7 @@ class Server:
         if path == "/api/status":
             return response("200 OK", "application/json", json.dumps(self.relay.status()).encode())
         if path == "/api/ice":
-            return response("200 OK", "application/json", json.dumps({"iceServers": self.ice}).encode())
+            return response("200 OK", "application/json", json.dumps({"iceServers": await self.ice.get()}).encode())
         if path == "/api/whoami":
             return response("200 OK", "application/json", json.dumps(who).encode())
         if method not in ("GET", "HEAD"):
@@ -718,6 +720,64 @@ class Server:
             fl.cancel()
 
 
+class TurnCredentials:
+    """
+    Short-lived TURN credentials from Cloudflare Realtime TURN, for calls between networks where
+    peer-to-peer can't connect (carrier NAT on 4G, strict hotel / office Wi-Fi). The key lives in
+    the data volume (relay.py turn set), never in the page; browsers only ever get credentials that
+    expire in a day. Cached until 2 h before expiry. Without a key: the static ICE list (STUN).
+    """
+
+    def __init__(self, fallback):
+        self.fallback = fallback
+        self.cached = None
+        self.expires = 0.0
+        self.lock = asyncio.Lock()
+
+    @staticmethod
+    def key():
+        try:
+            k = json.loads(TURN_FILE.read_text())
+            if k.get("keyId") and k.get("token"):
+                return k
+        except (OSError, ValueError):
+            pass
+        kid, tok = os.environ.get("RELAY_TURN_KEY_ID"), os.environ.get("RELAY_TURN_KEY_TOKEN")
+        return {"keyId": kid, "token": tok} if kid and tok else None
+
+    @staticmethod
+    def _fetch(k):
+        import urllib.request
+        req = urllib.request.Request(
+            f"https://rtc.live.cloudflare.com/v1/turn/keys/{k['keyId']}/credentials/generate-ice-servers",
+            data=json.dumps({"ttl": TURN_TTL_S}).encode(), method="POST",
+            headers={"Authorization": f"Bearer {k['token']}", "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=8) as r:
+            servers = json.loads(r.read()).get("iceServers") or []
+        # Port 53 is blocked by browsers and only makes ICE wait for a timeout
+        for srv in servers:
+            urls = srv.get("urls")
+            if isinstance(urls, list):
+                srv["urls"] = [u for u in urls if ":53?" not in u and not u.endswith(":53")]
+        return servers
+
+    async def get(self):
+        k = self.key()
+        if not k:
+            return self.fallback
+        async with self.lock:
+            if self.cached and time.time() < self.expires - 2 * 3600:
+                return self.cached
+            try:
+                self.cached = await asyncio.to_thread(self._fetch, k)
+                self.expires = time.time() + TURN_TTL_S
+                print(f"[relay] TURN credentials renewed ({sum(len(s.get('urls') or []) for s in self.cached)} urls)", flush=True)
+            except Exception as e:  # noqa: BLE001 - any failure: STUN only, try again next call
+                print(f"[relay] TURN credentials failed: {e}", flush=True)
+                return self.cached if self.cached and time.time() < self.expires else self.fallback
+            return self.cached
+
+
 async def keepalive(relay: Relay):
     """Pings every 20 s so idle sockets survive Cloudflare's 100 s idle timeout."""
     while True:
@@ -729,7 +789,8 @@ async def keepalive(relay: Relay):
 async def serve(host: str, port: int):
     ice = json.loads(os.environ.get("RELAY_ICE_SERVERS", "[]")) or [{"urls": "stun:stun.cloudflare.com:3478"}]
     relay = Relay()
-    server = Server(relay, Sessions(load_secret()), ice)
+    server = Server(relay, Sessions(load_secret()), TurnCredentials(ice))
+    print(f"[relay] calls: {'STUN + Cloudflare TURN' if TurnCredentials.key() else 'STUN only (add TURN: relay.py turn set KEY_ID)'}", flush=True)
     if not load_users():
         print(f"[relay] WARNING: no users yet. Add one: docker compose exec relay python relay.py user add NAME", flush=True)
     srv = await asyncio.start_server(server.handle, host, port, limit=1 << 20)
@@ -754,7 +815,35 @@ def main():
     u.add_argument("action", choices=["add", "remove", "list"])
     u.add_argument("name", nargs="?")
     u.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    t = sub.add_parser("turn", help="Cloudflare Realtime TURN key for calls across networks")
+    t.add_argument("action", choices=["set", "remove", "test"])
+    t.add_argument("key_id", nargs="?")
+    t.add_argument("--token-stdin", action="store_true", help="read the API token from stdin")
     args = ap.parse_args()
+
+    if args.cmd == "turn":
+        if args.action == "remove":
+            TURN_FILE.unlink(missing_ok=True)
+            print("TURN key removed: calls use STUN only")
+        elif args.action == "set":
+            if not args.key_id:
+                sys.exit("usage: relay.py turn set KEY_ID   (then paste the API token)")
+            tok = sys.stdin.readline().strip() if args.token_stdin else getpass.getpass("TURN key API token: ").strip()
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            TURN_FILE.write_text(json.dumps({"keyId": args.key_id.strip(), "token": tok}))
+            os.chmod(TURN_FILE, 0o600)
+            print("saved; testing…")
+            args.action = "test"
+        if args.action == "test":
+            k = TurnCredentials.key()
+            if not k:
+                sys.exit("no TURN key set")
+            try:
+                servers = TurnCredentials._fetch(k)
+                print("OK:", ", ".join(u for s in servers for u in (s.get("urls") or [])))
+            except Exception as e:  # noqa: BLE001
+                sys.exit(f"failed: {e}")
+        return
 
     if args.cmd == "user":
         users = load_users()

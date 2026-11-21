@@ -28,7 +28,12 @@ Users: `relay.py user list | add NAME | remove NAME`. Changing or removing a use
 
 ## Calls across the internet
 
-By default calls use Cloudflare's public STUN server only. That connects most home and 4G networks, but not all: some carrier NATs need a TURN relay. If calls fail with "connection failed", set `RELAY_ICE_SERVERS` in compose.yaml to include a TURN server (for example coturn on the rack, with its UDP port forwarded, or Cloudflare Realtime TURN).
+By default calls use Cloudflare's public STUN server only. That connects devices on the same network and many home networks, but not phones on 4G (carrier NAT) or strict Wi-Fi: those need a TURN relay. The relay can hand out short-lived **Cloudflare Realtime TURN** credentials (relayed over UDP, TCP or TLS on 443, so it works behind almost any NAT and needs no port forwarding):
+
+1. Cloudflare dashboard → **Realtime** → **TURN Server** → create a key. Note its **Key ID** and **API token**.
+2. On the NAS: `sudo docker exec -it teleplisence-relay python /app/relay.py turn set KEY_ID` and paste the API token when asked. It is saved in the data volume (`/data/turn.json`) and tested at once; `turn test` re-checks it, `turn remove` deletes it.
+
+Browsers get credentials that expire in a day, renewed by the relay as needed; the key itself never leaves the NAS. Alternatively, `RELAY_ICE_SERVERS` in the compose file takes a static ICE list (e.g. your own coturn).
 
 ## Security notes
 
