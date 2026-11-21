@@ -438,7 +438,7 @@ class ControlCallbacks : public BLECharacteristicCallbacks {
     int trimSteps = static_cast<int>((flags >> 3) & 0x1F) - 16;
 
     uint32_t nowRx = millis();
-    if (lastPacketMs && nowRx - lastPacketMs > maxGapMs) maxGapMs = nowRx - lastPacketMs;
+    if (lastPacketMs && nowRx - lastPacketMs > maxGapMs) maxGapMs = nowRx - lastPacketMs; // same task: no race
     lastRxSeq      = buf[1];
     targetSteering = steer;
     targetThrottle = throt;
@@ -479,7 +479,12 @@ void updatePwmOutputs(uint32_t now) {
     return;
   }
 
-  bool linkTimeout = !bleConnected || (now - lastPacketMs > FAILSAFE_TIMEOUT_MS);
+  // lastPacketMs is set by the BLE task and can be a few ms *after* `now` (read at the top of
+  // loop()). Unsigned, now - lastPacketMs then wraps to ~4e9 and read as a timeout, tripping the
+  // failsafe for one 20 ms tick whenever a frame landed in that window: the jitter. Signed age.
+  uint32_t lastPkt = lastPacketMs;
+  int32_t pktAgeMs = static_cast<int32_t>(now - lastPkt);
+  bool linkTimeout = !bleConnected || pktAgeMs > static_cast<int32_t>(FAILSAFE_TIMEOUT_MS);
   if (linkTimeout || flagEstop) {
     // Lost link / E-stop: throttle to neutral at once; steering stays where it was (re-centring
     // on every link hiccup made the wheels twitch, and a stopped truck doesn't need it centred)
