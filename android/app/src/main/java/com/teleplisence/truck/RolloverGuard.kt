@@ -1,40 +1,67 @@
 package com.teleplisence.truck
 
 /**
- * Stops all input while the truck is on its side or upside down.
+ * Stops all input while the truck is on its side or upside down, and keeps it stopped until a
+ * driver has acknowledged it.
  *
- * Trips when the (low-passed) tilt stays above [TRIP_DEG] for [TRIP_MS], so a jump or a bump
- * doesn't. Releases only after it has stayed under [CLEAR_DEG] for [CLEAR_MS] *and* the
- * incoming throttle is back near zero, so a truck set back on its wheels with the trigger still
- * held doesn't lurch off.
+ *  - OK → FALLEN when the (low-passed) tilt stays above [TRIP_DEG] for [TRIP_MS], so a jump or a
+ *    bump doesn't trip it.
+ *  - FALLEN → WAIT_ACK once it has stayed under [CLEAR_DEG] (stably flat again) for [CLEAR_MS].
+ *    Tipping past [CLEAR_DEG] again goes back to FALLEN.
+ *  - WAIT_ACK → OK after a driver acknowledges ([ack]) *and* the incoming throttle is back near
+ *    zero, so a truck set back on its wheels with the trigger still held doesn't lurch off.
+ *
+ * The brain pauses mapping while this isn't OK (and takes back what it mapped while falling).
  */
 class RolloverGuard {
-    @Volatile var tripped = false; private set
+    enum class State { OK, FALLEN, WAIT_ACK }
+
+    @Volatile var state = State.OK; private set
+    val tripped get() = state != State.OK
     private var overSince = -1L
     private var underSince = -1L
+    @Volatile private var acked = false
 
-    /** [tiltDeg] from level, [throttle] of the frame about to go out (−1000..1000). True = block it. */
+    /** [tiltDeg] from level, [throttle] of the frame about to go out (−1000..1000, 0 if none). True = block input. */
     @Synchronized
     fun update(tiltDeg: Double, now: Long, throttle: Int): Boolean {
-        if (!tripped) {
-            if (tiltDeg > TRIP_DEG) {
-                if (overSince < 0) overSince = now
-                if (now - overSince >= TRIP_MS) { tripped = true; underSince = -1L }
-            } else overSince = -1L
-        } else {
-            if (tiltDeg < CLEAR_DEG) {
-                if (underSince < 0) underSince = now
-                if (now - underSince >= CLEAR_MS && kotlin.math.abs(throttle) <= THROTTLE_IDLE) { tripped = false; overSince = -1L }
-            } else underSince = -1L
+        when (state) {
+            State.OK -> {
+                if (tiltDeg > TRIP_DEG) {
+                    if (overSince < 0) overSince = now
+                    if (now - overSince >= TRIP_MS) { state = State.FALLEN; underSince = -1L; acked = false }
+                } else overSince = -1L
+            }
+            State.FALLEN -> {
+                if (tiltDeg < CLEAR_DEG) {
+                    if (underSince < 0) underSince = now
+                    if (now - underSince >= CLEAR_MS) state = State.WAIT_ACK
+                } else underSince = -1L
+            }
+            State.WAIT_ACK -> {
+                if (tiltDeg >= CLEAR_DEG) { state = State.FALLEN; underSince = -1L; acked = false }
+                else if (acked && kotlin.math.abs(throttle) <= THROTTLE_IDLE) { state = State.OK; overSince = -1L; acked = false }
+            }
         }
         return tripped
     }
 
+    /** A driver confirms (safety course taken). Only counts once the truck is flat again. */
+    @Synchronized
+    fun ack(): Boolean {
+        if (state != State.WAIT_ACK) return false
+        acked = true
+        return true
+    }
+
+    /** Acknowledged, waiting only for the throttle to be released. */
+    val waitingForThrottle get() = state == State.WAIT_ACK && acked
+
     companion object {
         const val TRIP_DEG = 60.0
         const val TRIP_MS = 300L
-        const val CLEAR_DEG = 30.0
-        const val CLEAR_MS = 1_000L
+        const val CLEAR_DEG = 15.0     // "flat again"
+        const val CLEAR_MS = 1_500L    // ... and stable for this long
         const val THROTTLE_IDLE = 50   // of 1000
 
         /** The same frame with steering and throttle at neutral (flags kept), CRC redone. */

@@ -735,3 +735,12 @@ kbd {
 }
 .call-controls .btn.pending .icon { animation: icon-pending 0.9s ease-in-out infinite alternate; }
 @keyframes icon-pending { from { opacity: 1; } to { opacity: 0.3; } }
+
+/* Rollover notice (the truck fell over) */
+.rollover-overlay { position: fixed; inset: 0; z-index: 1000; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(7, 11, 20, 0.72); backdrop-filter: blur(2px); }
+.rollover-overlay[hidden] { display: none; }
+.rollover-card { max-width: 30rem; width: 100%; background: var(--bg-card); border: 2px solid #e11d48; border-radius: 12px; padding: 20px 22px; box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5); }
+.rollover-card h2 { margin: 0 0 10px; font-size: 1.15rem; color: #fda4af; }
+.rollover-card p { margin: 0 0 12px; line-height: 1.45; }
+.rollover-check { display: flex; gap: 8px; align-items: flex-start; margin: 4px 0 12px; }
+.rollover-note { font-size: 0.8rem; color: var(--text-muted); margin: 0; min-height: 1em; }

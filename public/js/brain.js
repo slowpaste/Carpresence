@@ -29,6 +29,17 @@ const DRIVE_MAX_AGE_MS = 1500;  // an intent older than this (phone clock) when 
 const CURVE_KEY = 'teleplisence.speedCurve.v1';
 const MOTION_KEY = 'teleplisence.motionModel.v1';
 const MODEL_MS = 2000;        // learned models to operators (lag prediction there)
+// Rollover: mapping stops the moment the truck tips past FALL_DEG (its own IMU, faster than the
+// phone's guard), and everything mapped since it started tipping (past TIP_DEG, minus a margin for
+// the lidar's own lag) is taken back. It resumes when the phone's guard is OK again: flat, stable
+// and acknowledged by a driver.
+const TIP_DEG = 12;
+const FALL_DEG = 50;
+const FALL_MS = 150;
+const ROLLBACK_MARGIN_S = 0.4;
+const UPRIGHT_DEG = 15;
+const UPRIGHT_MS = 1000;
+const CHECKPOINT_KEEP_S = 5;
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => {
@@ -80,6 +91,13 @@ const st = {
   lastStateMs: 0, lastMapMs: 0,
   perf: { n: 0, sum: 0, max: 0, ticks: 0, frames: 0, imu: 0, out: {} },
   decoding: false,
+  // Rollover (see FALL_DEG)
+  tiltHist: [],           // [t (vslam clock s), tilt deg]
+  checkpoints: [],        // vslam.checkpoint() each tick, last CHECKPOINT_KEEP_S
+  overSinceMs: -1, uprightSinceMs: -1,
+  phoneRollover: 'OK',    // the phone guard: OK | FALLEN | WAIT_ACK
+  phoneTripped: false,    // it tripped during this pause (so OK again means a driver acknowledged)
+  rollover: null,         // while paused: {sinceMs, rolledBackS, restored}
 };
 
 function send(obj) {
@@ -112,7 +130,11 @@ function connect() {
         if (scan) { st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1; }
         break;
       }
-      case 'phone_status': st.operators = msg.data?.clients?.operators ?? 0; break;
+      case 'phone_status':
+        st.operators = msg.data?.clients?.operators ?? 0;
+        if (msg.data?.ble?.rolloverState) onPhoneRollover(msg.data.ble.rolloverState);
+        break;
+      case 'rollover': onPhoneRollover(msg.state); break;
       case 'control': onOperatorPacket(msg.packet); break;
       case 'drive': onDrive(msg); break;
       case 'brain_cmd': onCommand(msg); break;
@@ -183,6 +205,65 @@ function onDrive(msg) {
   if (manual && vslam.autonomyActive) { vslam.clearGoal(); log('manual input: autonomy cancelled'); }
 }
 
+function onPhoneRollover(state) {
+  if (typeof state !== 'string') return;
+  st.phoneRollover = state;
+  if (state !== 'OK') st.phoneTripped = true;
+}
+
+/** Tilt from level (deg) from the IMU's gravity (vehicle frame). */
+function tiltDeg(imu) {
+  const a = imu?.accel;
+  if (!a) return 0;
+  const n = Math.hypot(a.x, a.y, a.z);
+  return n > 1 ? (Math.acos(Math.max(-1, Math.min(1, a.z / n))) * 180) / Math.PI : 0;
+}
+
+/**
+ * Rollover bookkeeping, once per tick before SLAM. Returns true while mapping is paused.
+ * On a fall: rolls the map, keyframes and pose back to just before it started tipping.
+ */
+function rolloverStep(now, imu) {
+  const t = vslam._clockS || 0;
+  const tilt = tiltDeg(imu);
+  st.lastTilt = tilt;
+  st.tiltHist.push([t, tilt]);
+  while (st.tiltHist.length > 2 && t - st.tiltHist[0][0] > CHECKPOINT_KEEP_S) st.tiltHist.shift();
+  const falling = tilt > FALL_DEG ? (st.overSinceMs < 0 ? (st.overSinceMs = now, false) : now - st.overSinceMs >= FALL_MS) : (st.overSinceMs = -1, false);
+
+  if (!st.rollover) {
+    if (!falling && st.phoneRollover === 'OK') return false;
+    // Fell over: back to the last moment it was still level (with a margin), then stop mapping
+    let tStart = t;
+    for (let i = st.tiltHist.length - 1; i >= 0 && st.tiltHist[i][1] > TIP_DEG; i--) tStart = st.tiltHist[i][0];
+    const tCut = tStart - ROLLBACK_MARGIN_S;
+    let cp = null;
+    for (let i = st.checkpoints.length - 1; i >= 0; i--) { if (st.checkpoints[i].t <= tCut) { cp = st.checkpoints[i]; break; } }
+    cp = cp || st.checkpoints[0] || null;
+    const restored = cp ? vslam.rollbackTo(cp) : -1;
+    st.checkpoints = [];
+    st.rollover = { sinceMs: now, rolledBackS: cp ? +(t - cp.t).toFixed(2) : 0, restored };
+    st.phoneTripped = st.phoneRollover !== 'OK';
+    st.uprightSinceMs = -1;
+    if (vslam.autonomyActive) vslam.clearGoal();
+    st.lastMapMs = 0; // send the cleaned map at once
+    log(`fell over: mapping paused, ${st.rollover.rolledBackS} s of data taken back (${restored} map columns)`);
+    send({ type: 'brain_event', event: 'rollover', rolledBackS: st.rollover.rolledBackS, restored });
+    return true;
+  }
+  // Paused: resume once flat and stable here, and the phone's guard is OK again (acknowledged if it tripped)
+  if (tilt < UPRIGHT_DEG) { if (st.uprightSinceMs < 0) st.uprightSinceMs = now; } else st.uprightSinceMs = -1;
+  const flat = st.uprightSinceMs >= 0 && now - st.uprightSinceMs >= UPRIGHT_MS;
+  if (flat && st.phoneRollover === 'OK') {
+    log(st.phoneTripped ? 'upright and acknowledged: mapping resumed' : 'upright again: mapping resumed');
+    st.rollover = null;
+    st.phoneTripped = false;
+    st.lastTick = now;
+    return false;
+  }
+  return true;
+}
+
 function onCommand(msg) {
   switch (msg.cmd) {
     case 'goto':
@@ -222,6 +303,14 @@ function tick() {
   else if (st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS) escUs = 1500 + st.opPacket.throttle * (st.crawl ? 225 : 500);
 
   const imu = takeImu();
+  // Fallen over: nothing is mapped, learned or driven until it is back on its wheels (and acknowledged)
+  if (rolloverStep(now, imu)) {
+    st.lidarFresh = false;
+    publish(now);
+    return;
+  }
+  st.checkpoints.push(vslam.checkpoint());
+  while (st.checkpoints.length > 2 && st.checkpoints[st.checkpoints.length - 1].t - st.checkpoints[0].t > CHECKPOINT_KEEP_S) st.checkpoints.shift();
   // Camera counts only while frames keep coming (it pauses while a call borrows it for the top
   // camera); a frozen last frame would read as "not moving" to visual odometry
   vslam.sensorConfig.nx1Camera = Boolean(st.frame) && now - (st.frameMs || 0) < 700;
@@ -276,6 +365,12 @@ function tick() {
     }
   }
 
+  publish(now);
+}
+
+/** brain_state / brain_model / the map to operators, and saving what was learned. */
+function publish(now) {
+  const P = st.perf;
   if (now - st.lastStateMs >= STATE_MS) {
     st.lastStateMs = now;
     const c = clearances(obstacles.bodyPoints(vslam.pose, now));
@@ -290,6 +385,7 @@ function tick() {
         assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },
         speedCurve: speedCurve.summary(),
         motion: motion.summary(),
+        rollover: st.rollover ? { paused: true, phone: st.phoneRollover, tiltDeg: Math.round(st.lastTilt || 0), rolledBackS: st.rollover.rolledBackS } : null,
       }),
     });
   }
@@ -341,4 +437,4 @@ setInterval(() => {
 })();
 
 connect();
-window.__BRAIN__ = { vslam, st, speedCurve, motion, obstacles, assist };
+window.__BRAIN__ = { vslam, st, speedCurve, motion, obstacles, assist, onPhoneRollover };

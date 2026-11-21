@@ -54,6 +54,15 @@ class TruckService : LifecycleService() {
     @Volatile private var controlCount = 0
     private val pacer = ControlPacer()
     private val rollover = RolloverGuard()
+    @Volatile private var lastRolloverState = "OK"
+
+    /** Rollover state changes go to everyone at once (operators, the brain, the truck screen). */
+    private fun announceRollover() {
+        val msg = JSONObject().put("type", "rollover").put("state", rollover.state.name)
+            .put("acked", rollover.waitingForThrottle).put("t", System.currentTimeMillis()).toString()
+        hub.broadcast(msg, faceToo = true)
+        uplink.sendStatus(msg)
+    }
     private val pacerTicker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { Thread(it, "control-pacer").apply { priority = Thread.MAX_PRIORITY } }
     // Longest gap between control frames arriving at the phone, this second and the last (ms)
     @Volatile private var lastControlMs = 0L
@@ -106,6 +115,7 @@ class TruckService : LifecycleService() {
             }
         }
         hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
+        hub.onRolloverAck = { rollover.ack().also { if (it) main.post { announceRollover() } } }
         ble = BleLink(this, { bytes ->
             BleLink.decodeTelemetry(bytes)?.let {
                 lastTelemetry = it
@@ -149,13 +159,15 @@ class TruckService : LifecycleService() {
         pacerTicker.scheduleAtFixedRate({
             try {
                 val now = System.currentTimeMillis()
-                pacer.tick(now)?.let { f ->
-                    // On its side / upside down: all input stopped (E-STOP frames still go as they are)
-                    val tiltDeg = Math.toDegrees(surroundings.tilt().first)
-                    val thr = ((f[4].toInt() and 0xFF) or (f[5].toInt() shl 8)).toShort().toInt()
-                    val blocked = rollover.update(tiltDeg, now, thr) && !ControlPacer.isEstop(f)
-                    ble.write(if (blocked) RolloverGuard.neutral(f) else f)
-                }
+                val f = pacer.tick(now)
+                // On its side / upside down: all input stopped (E-STOP frames still go as they are),
+                // until it is flat again and a driver has acknowledged. Watched every tick, driving or not.
+                val tiltDeg = Math.toDegrees(surroundings.tilt().first)
+                val thr = f?.let { ((it[4].toInt() and 0xFF) or (it[5].toInt() shl 8)).toShort().toInt() } ?: 0
+                val blocked = rollover.update(tiltDeg, now, thr)
+                if (f != null) ble.write(if (blocked && !ControlPacer.isEstop(f)) RolloverGuard.neutral(f) else f)
+                val rs = rollover.state.name + if (rollover.waitingForThrottle) "+ACK" else ""
+                if (rs != lastRolloverState) { lastRolloverState = rs; main.post { announceRollover() } }
             } catch (e: Exception) { Log.w(TAG, "pacer", e) }
         }, ControlPacer.TICK_MS, ControlPacer.TICK_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
 
@@ -197,7 +209,7 @@ class TruckService : LifecycleService() {
     fun statusJson(): JSONObject = JSONObject().apply {
         put("server", JSONObject().put("port", PORT).put("httpsPort", if (tlsServer != null) HTTPS_PORT else JSONObject.NULL).put("addresses", org.json.JSONArray(localAddresses())).put("error", serverError))
         put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
-            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("rollover", rollover.tripped).put("controlMaxGapMs", controlMaxGapMs).put("pacingMs", Math.round(pacer.marginMs)).put("controlFrom", lastControlFrom)
+            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("rollover", rollover.tripped).put("rolloverState", rollover.state.name).put("rolloverAcked", rollover.waitingForThrottle).put("controlMaxGapMs", controlMaxGapMs).put("pacingMs", Math.round(pacer.marginMs)).put("controlFrom", lastControlFrom)
             .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
         put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)).put("staleControl", hub.staleControl)
             .put("screens", hub.count(Hub.Role.FACE)))

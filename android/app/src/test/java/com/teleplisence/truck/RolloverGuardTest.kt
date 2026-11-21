@@ -1,10 +1,12 @@
 package com.teleplisence.truck
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class RolloverGuardTest {
+
     @Test fun briefSpikeDoesNotTrip() {
         val g = RolloverGuard()
         assertFalse(g.update(80.0, 0, 600))
@@ -13,23 +15,35 @@ class RolloverGuardTest {
         assertFalse(g.update(80.0, 400, 600))
     }
 
-    @Test fun onItsSideTripsAndStaysUntilUprightAndIdle() {
+    @Test fun fallenStaysBlockedUntilFlatAcknowledgedAndIdle() {
         val g = RolloverGuard()
-        g.update(90.0, 0, 600)
-        assertTrue("tripped", g.update(90.0, RolloverGuard.TRIP_MS, 600))
-        // Righted, but the trigger is still held: stays blocked
-        g.update(5.0, 1000, 600)
-        assertTrue(g.update(5.0, 2500, 600))
-        // Trigger released: clears
-        assertFalse(g.update(5.0, 2600, 0))
+        g.update(90.0, 0, 0)
+        assertTrue("tripped", g.update(90.0, RolloverGuard.TRIP_MS, 0))
+        assertEquals(RolloverGuard.State.FALLEN, g.state)
+        assertFalse("no ack while still on its side", g.ack())
+        // Set back down: flat, but only stable after CLEAR_MS
+        g.update(5.0, 1000, 0)
+        g.update(5.0, 2000, 0); assertEquals(RolloverGuard.State.FALLEN, g.state)
+        g.update(5.0, 1000 + RolloverGuard.CLEAR_MS, 0)
+        assertEquals(RolloverGuard.State.WAIT_ACK, g.state)
+        // Flat for a long time but nobody acknowledged: still blocked
+        assertTrue(g.update(5.0, 60_000, 0))
+        assertTrue(g.ack())
+        // Acknowledged with the trigger held: waits for it to be released
+        assertTrue(g.update(5.0, 60_020, 600))
+        assertTrue(g.waitingForThrottle)
+        assertFalse(g.update(5.0, 60_040, 0))
+        assertEquals(RolloverGuard.State.OK, g.state)
     }
 
-    @Test fun mustStayUprightForASecond() {
+    @Test fun tippingAgainBeforeTheAckStartsOver() {
         val g = RolloverGuard()
         g.update(170.0, 0, 0); g.update(170.0, 400, 0)
-        g.update(5.0, 1000, 0)
-        assertTrue(g.update(5.0, 1500, 0))
-        assertFalse(g.update(5.0, 2000, 0))
+        g.update(3.0, 1000, 0); g.update(3.0, 1000 + RolloverGuard.CLEAR_MS, 0)
+        assertEquals(RolloverGuard.State.WAIT_ACK, g.state)
+        g.update(40.0, 3000, 0)
+        assertEquals(RolloverGuard.State.FALLEN, g.state)
+        assertFalse(g.ack())
     }
 
     @Test fun neutralKeepsAValidFrame() {

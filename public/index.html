@@ -276,6 +276,19 @@
     </aside>
   </main>
 
+  <!-- Rollover: shown while the phone's guard has the truck stopped (it fell over) -->
+  <div id="rollover-overlay" class="rollover-overlay" role="alertdialog" aria-modal="true" aria-labelledby="rollover-title" hidden>
+    <div class="rollover-card">
+      <h2 id="rollover-title">Controls paused due to a catastrophic tragedy</h2>
+      <p id="rollover-text"></p>
+      <div id="rollover-ack" hidden>
+        <label class="check rollover-check"><input id="rollover-course" type="checkbox"> I have taken a motor vehicle safety course</label>
+        <button id="rollover-resume" class="btn btn-danger" type="button" disabled>Resume driving</button>
+      </div>
+      <p id="rollover-note" class="rollover-note"></p>
+    </div>
+  </div>
+
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>

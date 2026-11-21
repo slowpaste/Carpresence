@@ -404,6 +404,45 @@ export class MonocularIMUVSLAM {
   }
 
   /** Scan-match fixes since the last call: [{t (s, processed time), x, y, theta, good}]. */
+  /**
+   * A cheap marker of the SLAM state now (for undoing a few seconds of bad data, e.g. the truck
+   * falling over): pose, how many keyframes / loop closures / trail points there are, the newest
+   * keyframe's ray count, the explored area. Also starts a new map-journal segment.
+   */
+  checkpoint() {
+    const t = this._clockS || 0;
+    this.voxelMap.journalMark?.(t);
+    const kf = this.keyframes[this.keyframes.length - 1];
+    return {
+      t,
+      pose: { ...this.pose },
+      kfN: this.keyframes.length, kfRays: kf ? kf.rayCount : 0,
+      lcN: this.loopClosures.length, trailN: this.vioTrail.length,
+      bounds: { ...this.exploredBounds },
+    };
+  }
+
+  /**
+   * Back to checkpoint `cp`: the map as it was then (voxel journal), keyframes / rays / loop
+   * closures / trail added since dropped, the pose put back. Returns the map columns restored, or
+   * -1 if the journal no longer reached back (the map is then left as it is).
+   */
+  rollbackTo(cp) {
+    const n = this.voxelMap.journalRollback ? this.voxelMap.journalRollback(cp.t) : -1;
+    if (this.keyframes.length > cp.kfN && cp.kfN > 0) this.keyframes.length = cp.kfN;
+    const kf = this.keyframes[this.keyframes.length - 1];
+    if (kf && kf.rayCount > cp.kfRays) {
+      for (const [key, idx] of kf.rayKeys) if (idx >= cp.kfRays) kf.rayKeys.delete(key);
+      kf.rayCount = cp.kfRays;
+    }
+    if (this.loopClosures.length > cp.lcN) this.loopClosures.length = cp.lcN;
+    if (this.vioTrail.length > cp.trailN && cp.trailN > 0) this.vioTrail.length = cp.trailN;
+    Object.assign(this.pose, cp.pose, { v: 0 });
+    Object.assign(this.exploredBounds, cp.bounds);
+    this._scanFixes = [];
+    return n;
+  }
+
   drainScanFixes() {
     const a = this._scanFixes || [];
     this._scanFixes = [];

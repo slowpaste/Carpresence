@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicReference
 class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     /** Sees brain_state from the brain and drive intents from operators (status ring guidance). */
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
+    /** An operator acknowledges a rollover (safety course taken); true if it counted. */
+    @Volatile var onRolloverAck: (() -> Boolean)? = null
 
 
     /** Control packets dropped for arriving too late (status: "staleControl"). */
@@ -79,6 +81,11 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
         val type = obj.optString("type")
         if (type.startsWith("call_")) { routeCall(from, obj); return }
         // Honk: an operator's goose honk, played by the truck screen (face.html) on the loudspeaker
+        if (type == "rollover_ack" && from.role == Role.OPERATOR) {
+            val ok = runCatching { onRolloverAck?.invoke() }.getOrNull() == true
+            from.text(JSONObject().put("type", "rollover_ack_result").put("ok", ok).toString())
+            return
+        }
         if (type == "honk") { if (from.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text(text) }; return }
         if ((type == "brain_state" && from.role == Role.BRAIN) || (type == "drive" && from.role == Role.OPERATOR)) {
             runCatching { onWatch?.invoke(type, obj) }

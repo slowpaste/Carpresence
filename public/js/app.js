@@ -170,6 +170,65 @@ const state = {
 
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
 
+// --- Rollover: the phone stopped the truck because it fell over --------------------------------
+// It stays stopped (and the brain doesn't map) until it is flat and steady again and a driver
+// acknowledges here; then the throttle has to be released once.
+const rolloverUi = (() => {
+  const box = $('rollover-overlay');
+  const text = $('rollover-text');
+  const ack = $('rollover-ack');
+  const course = $('rollover-course');
+  const resume = $('rollover-resume');
+  const note = $('rollover-note');
+  let phase = 'OK';
+  let rolledBackS = null;
+  const render = (acked) => {
+    const live = state.mode === 'live';
+    box.hidden = !live || phase === 'OK';
+    if (box.hidden) { course.checked = false; resume.disabled = true; note.textContent = ''; return; }
+    const lost = rolledBackS ? ` The last ${rolledBackS.toFixed(1)} s it scanned while falling ${rolledBackS === 1 ? 'was' : 'were'} removed from the map.` : '';
+    if (phase === 'FALLEN') {
+      text.textContent = `The truck has fallen over. Driving is stopped and mapping is paused.${lost} Set it back on its wheels, on a flat surface.`;
+      ack.hidden = true;
+      note.textContent = 'Waiting for it to be flat and steady…';
+    } else if (acked) {
+      text.textContent = 'Acknowledged. Driving resumes as soon as the throttle is released.';
+      ack.hidden = true;
+      note.textContent = '';
+    } else {
+      text.textContent = `It is back on its wheels. Driving and mapping stay paused until you confirm.${lost}`;
+      ack.hidden = false;
+      resume.disabled = !course.checked;
+    }
+  };
+  course.addEventListener('change', () => { resume.disabled = !course.checked; });
+  resume.addEventListener('click', () => {
+    if (!course.checked || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    state.ws.send(JSON.stringify({ type: 'rollover_ack' }));
+    resume.disabled = true;
+    note.textContent = 'Sending…';
+  });
+  return {
+    fromPhone(s, acked) {
+      if (typeof s !== 'string') return;
+      if (s !== phase) {
+        if (s === 'OK') rolledBackS = null; // resolved: the next fall reports its own
+        if (s === 'FALLEN') course.checked = false;
+        note.textContent = '';
+        phase = s;
+      }
+      render(Boolean(acked));
+    },
+    rolledBack(s) { if (Number.isFinite(s) && s > 0) rolledBackS = s; render(false); },
+    ackResult(ok) {
+      note.textContent = ok ? '' : 'Not yet: it has to stay flat and steady first.';
+      if (!ok) resume.disabled = !course.checked;
+    },
+  };
+})();
+
+window.__SCX30_APP__.rolloverUi = rolloverUi;
+
 // --- Honk: a synthesised goose honk on the truck's speaker (its screen plays it) -------------
 let honker = null;
 let lastHonkMs = 0;
@@ -273,6 +332,7 @@ function setMode(mode) {
     disconnectLiveRelay();
     dropReplica(vslam);
     aids.applyModel(null, vslam.vehicle); // the simulated truck is the spec one
+    rolloverUi.fromPhone('OK');
     resetSimulation();
   }
 }
@@ -665,7 +725,10 @@ function connectLiveRelay() {
         state.brainLastMs = performance.now();
         return;
       }
-      if (msg.type === 'phone_status') { state.phoneStatus = msg.data; setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
+      if (msg.type === 'rollover') { rolloverUi.fromPhone(msg.state, msg.acked); return; }
+      if (msg.type === 'rollover_ack_result') { rolloverUi.ackResult(msg.ok); return; }
+      if (msg.type === 'brain_event' && msg.event === 'rollover') { rolloverUi.rolledBack(msg.rolledBackS); return; }
+      if (msg.type === 'phone_status') { if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;

@@ -55,7 +55,61 @@ export class VoxelMap {
     this._dirtyList = new Int32Array(nCol);
     this._dirtyCount = 0;
     this.version = 0;
+
+    // Undo journal (journalMark / journalRollback): per segment, each column's state before its
+    // first change in that segment, so a few seconds of bad scans (the truck falling over) can be
+    // taken back exactly. Off until the first journalMark.
+    this._jSegs = [];
+    this._jStamp = new Uint32Array(nCol); // segment id that last saved the column
+    this._jId = 0;
   }
+
+  /** Starts a new journal segment at time t (s) and drops segments older than keepS. */
+  journalMark(t, keepS = 4) {
+    this._jId++;
+    this._jSegs.push({ id: this._jId, t, cols: [] });
+    while (this._jSegs.length > 1 && t - this._jSegs[0].t > keepS) this._jSegs.shift();
+  }
+
+  _jSave(col) {
+    const seg = this._jSegs[this._jSegs.length - 1];
+    if (!seg || this._jStamp[col] === seg.id) return;
+    this._jStamp[col] = seg.id;
+    const b = col * Z_DIM;
+    seg.cols.push({
+      col, lo: this.lo.slice(b, b + Z_DIM), hits: this.hits.slice(b, b + Z_DIM), frac: this.frac.slice(b, b + Z_DIM),
+      g: this.groundZ[col], fx: this.colFx[col], fy: this.colFy[col], ch: this.colHits[col],
+    });
+  }
+
+  /**
+   * Undoes every change made since time t (the segments that started at or after it), newest
+   * first, so each column ends as it was when the oldest of them began. Returns the number of
+   * column states restored, or -1 if the journal doesn't reach back that far.
+   */
+  journalRollback(t) {
+    const segs = this._jSegs;
+    if (!segs.length || segs[0].t > t) return -1;
+    let n = 0;
+    while (segs.length && segs[segs.length - 1].t >= t) {
+      const seg = segs.pop();
+      for (let i = seg.cols.length - 1; i >= 0; i--) {
+        const c = seg.cols[i];
+        const b = c.col * Z_DIM;
+        this.lo.set(c.lo, b); this.hits.set(c.hits, b); this.frac.set(c.frac, b);
+        this.groundZ[c.col] = c.g; this.colFx[c.col] = c.fx; this.colFy[c.col] = c.fy; this.colHits[c.col] = c.ch;
+        this._jStamp[c.col] = 0;
+        this._markDirty(c.col);
+        n++;
+      }
+    }
+    this.updateDerived();
+    this.version++;
+    this.journalMark(t); // a fresh segment for whatever comes next
+    return n;
+  }
+
+  _jReset() { this._jSegs = []; this._jStamp.fill(0); }
 
   clear() {
     this.lo.fill(0);
@@ -72,6 +126,7 @@ export class VoxelMap {
     this._dirty.fill(0);
     this._dirtyCount = 0;
     this.version++;
+    this._jReset();
   }
 
   _markDirty(col) {
@@ -97,6 +152,7 @@ export class VoxelMap {
   setGround(wx, wy, z, blend = 0.3) {
     const col = this.worldToCol(wx, wy);
     if (col < 0) return;
+    if (this._jSegs.length) this._jSave(col);
     const g = this.groundZ[col];
     this.groundZ[col] = Number.isNaN(g) ? z : g + (z - g) * blend;
     this._markDirty(col);
@@ -157,6 +213,7 @@ export class VoxelMap {
           const v = col * Z_DIM + iz;
           const old = this.lo[v];
           if (old > Q_MIN) {
+            if (this._jSegs.length) this._jSave(col);
             const nv = old + missQ;
             this.lo[v] = nv < Q_MIN ? Q_MIN : nv;
             this._markDirty(col);
@@ -187,6 +244,7 @@ export class VoxelMap {
     if (gx < 0 || gy < 0 || gx >= this.dim || gy >= this.dim || gz < 0 || gz >= Z_DIM) return;
     const col = gy * this.dim + gx;
     const v = col * Z_DIM + gz;
+    if (this._jSegs.length) this._jSave(col);
     const nv = this.lo[v] + q;
     this.lo[v] = nv > Q_MAX ? Q_MAX : nv;
     const fr = Math.round((zc - gz) * 255);
@@ -221,6 +279,7 @@ export class VoxelMap {
   stampObstacle(wx, wy, strength = 1) {
     const col = this.worldToCol(wx, wy);
     if (col < 0) return;
+    if (this._jSegs.length) this._jSave(col);
     const g = this.groundAt(col);
     for (let l = 0; l < Z_DIM; l++) {
       const zc = Z_MIN + (l + 0.5) * Z_RES;
@@ -238,6 +297,7 @@ export class VoxelMap {
   clearFootprint(wx, wy) {
     const col = this.worldToCol(wx, wy);
     if (col < 0) return;
+    if (this._jSegs.length) this._jSave(col);
     const g = this.groundAt(col);
     const base = col * Z_DIM;
     let changed = false;
@@ -315,6 +375,7 @@ export class VoxelMap {
 
   /** Shifts all layers by whole cells (sliding window). Positive shift moves the window +x/+y. */
   shift(shiftCellsX, shiftCellsY) {
+    this._jReset(); // journal columns no longer line up
     const dim = this.dim;
     const shiftArr = (arr, stride, fillVal) => {
       const next = new arr.constructor(arr.length);
