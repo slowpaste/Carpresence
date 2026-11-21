@@ -81,13 +81,17 @@ export class LagPredictor {
     let v = obs.v || 0;
     // 1. Replay what is in flight: the truck at time (now − age + s) executes what was sent at (now − age + s − uplink)
     const tObs = nowMs - ageMs;
+    const v0 = v;
+    const headings = [[tObs, th]]; // [local ms, heading] along the replay, for headingAt()
     for (let s = 0; s < ageMs + uplinkMs; s += dt * 1000) {
       const cmd = this._cmdAt(tObs + s - uplinkMs);
       v += (cmd.v - v) * (1 - Math.exp(-dt / SPEED_TAU));
       th += v * cmd.k * dt;
       x += v * Math.cos(th) * dt;
       y += v * Math.sin(th) * dt;
+      headings.push([tObs + s + dt * 1000, th]);
     }
+    this._replay = { tObs, th0: obs.theta, v0, uplinkMs, headings };
     const ghost = { x, y, theta: th, v };
     // 2. The current input from there on
     const path = [[x, y, th]];
@@ -101,6 +105,31 @@ export class LagPredictor {
       path.push([x, y, th]);
     }
     return { ghost, path, horizonS };
+  }
+
+  /**
+   * The truck's heading at local time `tMs` along the last prediction: interpolated in the replay
+   * after the observed pose, and wound back from it (at the observed speed) before. Used to turn
+   * each camera frame by what happened since *it* was taken, so frames arriving unevenly don't
+   * make the picture jump.
+   */
+  headingAt(tMs) {
+    const r = this._replay;
+    if (!r) return null;
+    const h = r.headings;
+    if (tMs >= r.tObs) {
+      for (let i = 1; i < h.length; i++) {
+        if (h[i][0] >= tMs) {
+          const f = (tMs - h[i - 1][0]) / (h[i][0] - h[i - 1][0] || 1);
+          return h[i - 1][1] + f * (h[i][1] - h[i - 1][1]);
+        }
+      }
+      return h[h.length - 1][1];
+    }
+    let th = r.th0;
+    const step = 20;
+    for (let t = r.tObs; t > tMs; t -= step) th -= r.v0 * this._cmdAt(t - r.uplinkMs).k * (Math.min(step, t - tMs) / 1000);
+    return th;
   }
 }
 

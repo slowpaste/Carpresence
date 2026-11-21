@@ -77,6 +77,18 @@ export class DrivingAids {
     return this.clock.rttMs !== null ? this.clock.rttMs / 2 : null;
   }
 
+  /**
+   * How long until input given now moves the truck (live). The phone plays control frames out at
+   * the fastest recent transit + its pacing margin (phone status ble.pacingMs), then writes them
+   * on a 20 ms tick; without that figure, half the round trip.
+   */
+  uplinkMs(phoneStatus) {
+    const pacing = phoneStatus?.ble?.pacingMs;
+    const minRtt = this.clock.samples.length ? Math.min(...this.clock.samples.map((s) => s.rtt)) : null;
+    if (!Number.isFinite(pacing) || minRtt === null) return this.lagMs('live');
+    return minRtt / 2 + pacing + 10;
+  }
+
   /* ---------------- simulator link lag ---------------- */
 
   /** Simulated uplink: what the truck receives now from stick input given `upMs` ago. */
@@ -145,10 +157,11 @@ export class DrivingAids {
   /* ---------------- drawing ---------------- */
 
   /** Horizontal shift (px) for the camera picture: the turn predicted since it was taken. */
-  pictureShift(W) {
+  pictureShift(W, frameCapturedMs = null) {
     const p = this.lastPrediction;
     if (!this.settings.predict || !p || !p.moving) return 0;
-    return frameShift(p.obs.theta, p.ghost.theta, W);
+    const th0 = frameCapturedMs !== null ? this.predictor.headingAt(frameCapturedMs) : null;
+    return frameShift(th0 ?? p.obs.theta, p.ghost.theta, W);
   }
 
   /**

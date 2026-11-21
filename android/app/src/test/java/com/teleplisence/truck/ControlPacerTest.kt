@@ -73,4 +73,35 @@ class ControlPacerTest {
         p.offer(frame(400, 0), sentAt = 1033, now = 1500) // 467 ms in transit
         assertEquals(400, steer(p.tick(1500)!!))
     }
+
+    @Test fun steadyLinkLowersTheMargin() {
+        val p = ControlPacer()
+        var t = 0L
+        for (k in 0 until 300) { p.offer(frame(0, 0), sentAt = 1000 + t, now = 1010 + t + (k % 3)); t += 33 } // ±2 ms jitter, 10 s
+        assertTrue("margin ${p.marginMs}", p.marginMs < 40)
+        // Then a clumpy patch: back up at once
+        p.offer(frame(0, 0), sentAt = 1000 + t, now = 1010 + t + 100)
+        for (k in 0 until 9) { t += 33; p.offer(frame(0, 0), sentAt = 1000 + t, now = 1010 + t + 100) }
+        assertTrue("margin ${p.marginMs}", p.marginMs >= 100)
+    }
+
+    @Test fun jumpsComeOutAtHandSpeed() {
+        val p = ControlPacer()
+        p.offer(frame(0, 0), 0, now = 0); p.tick(0)
+        p.offer(frame(1000, 1000), 0, now = 1)
+        val steps = (1..5).map { p.tick(it * 20L)!! }
+        assertEquals(listOf(500, 1000, 1000), steps.take(3).map { steer(it) })
+        assertEquals(listOf(333, 666, 999, 1000), steps.take(4).map { thr(it) })
+        assertTrue(steps.all { BleLink.validControl(it) })
+    }
+
+    @Test fun easingOffAndReversingAreNotHeldBack() {
+        val p = ControlPacer()
+        p.offer(frame(0, 900), 0, now = 0); p.tick(0)
+        p.offer(frame(0, 100), 0, now = 1)
+        assertEquals("release at once", 100, thr(p.tick(20)!!))
+        p.offer(frame(0, -900), 0, now = 21)
+        assertEquals("through zero: cut first", 0, thr(p.tick(40)!!))
+        assertEquals(-333, thr(p.tick(60)!!))
+    }
 }

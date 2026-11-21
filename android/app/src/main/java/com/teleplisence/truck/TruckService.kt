@@ -197,7 +197,7 @@ class TruckService : LifecycleService() {
     fun statusJson(): JSONObject = JSONObject().apply {
         put("server", JSONObject().put("port", PORT).put("httpsPort", if (tlsServer != null) HTTPS_PORT else JSONObject.NULL).put("addresses", org.json.JSONArray(localAddresses())).put("error", serverError))
         put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
-            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("rollover", rollover.tripped).put("controlMaxGapMs", controlMaxGapMs).put("controlFrom", lastControlFrom)
+            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("rollover", rollover.tripped).put("controlMaxGapMs", controlMaxGapMs).put("pacingMs", Math.round(pacer.marginMs)).put("controlFrom", lastControlFrom)
             .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
         put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)).put("staleControl", hub.staleControl)
             .put("screens", hub.count(Hub.Role.FACE)))

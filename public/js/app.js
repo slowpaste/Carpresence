@@ -704,6 +704,7 @@ async function handleRtcOffer(sdp) {
   pc.ontrack = (ev) => {
     if (ev.streams && ev.streams[0]) {
       liveVideo.srcObject = ev.streams[0];
+      watchVideoFrames();
     }
   };
 
@@ -913,6 +914,25 @@ function drawTopCamera(ctx, W, H, video) {
   ctx.textBaseline = 'alphabetic';
 }
 
+/**
+ * When the frame on screen was taken (performance.now clock), from the browser's per-frame
+ * metadata: the WebRTC capture time when it has one, else its arrival minus the one-way delay.
+ * Wi-Fi delivers frames unevenly, so assuming every frame is equally old made the turn
+ * reprojection jump each time a late frame landed.
+ */
+function watchVideoFrames() {
+  if (state.videoFrameWatch || !liveVideo.requestVideoFrameCallback) return;
+  state.videoFrameWatch = true;
+  const onFrame = (now, meta) => {
+    const oneWay = aids.lagMs('live') ?? 0;
+    let t = Number.isFinite(meta.captureTime) ? meta.captureTime : null;
+    if (t === null || t > now || now - t > 2000) t = (Number.isFinite(meta.receiveTime) ? meta.receiveTime : now) - oneWay;
+    state.videoFrameT = t;
+    liveVideo.requestVideoFrameCallback(onFrame);
+  };
+  liveVideo.requestVideoFrameCallback(onFrame);
+}
+
 /** Draws `fn` shifted sideways by `dx` px (turn reprojection), darkening the uncovered strip. */
 function drawShifted(ctx, W, H, dx, fn) {
   ctx.save();
@@ -934,7 +954,8 @@ function updateLagChip(nowMs) {
     if (aids.settings.simLagMs > 0) text = `lag ${aids.settings.simLagMs} ms (simulated)`;
   } else if (aids.clock.rttMs !== null && aids.clock.ready) {
     const stale = state.phoneStatus?.clients?.staleControl || 0;
-    text = `link ${Math.round(aids.clock.rttMs)} ms` + (stale ? ` · ${stale} late dropped` : '');
+    const pacing = state.phoneStatus?.ble?.pacingMs;
+    text = `link ${Math.round(aids.clock.rttMs)} ms` + (Number.isFinite(pacing) ? ` · pacing ${pacing} ms` : '') + (stale ? ` · ${stale} late dropped` : '');
   } else if (state.wsConnected) text = 'link —';
   hudLag.textContent = text;
   hudLag.hidden = !text;
@@ -1172,12 +1193,13 @@ function frameStep(nowMs) {
     // reaches the truck half a round trip from now
     const oneWay = aids.lagMs('live') ?? 0;
     const age = (remoteBrain() ? aids.clock.ageOf(aids.brain?.t) : null) ?? oneWay;
-    aids.predict(vslam.pose, age, oneWay, opIntent, nowMs);
+    aids.predict(vslam.pose, age, aids.uplinkMs(state.phoneStatus) ?? oneWay, opIntent, nowMs);
     // The truck's top camera (switched on in a call) takes over the vehicle camera view; the
     // driving camera is paused meanwhile, so its overlays (path, reprojection) don't apply
     const upView = truckCall.upOn ? $('call-up-view') : null;
     const topCam = Boolean(upView && upView.readyState >= 2 && upView.videoWidth > 0);
-    const shift = frameSource && !topCam ? aids.pictureShift(W) : 0;
+    const frameT = frameSource === liveVideo && Number.isFinite(state.videoFrameT) && nowMs - state.videoFrameT < 2000 ? state.videoFrameT : null;
+    const shift = frameSource && !topCam ? aids.pictureShift(W, frameT) : 0;
     if (remoteBrain()) {
       if (frameSource && !topCam) drawShifted(cameraCtx, W, H, shift, () => {
         cameraCtx.drawImage(frameSource, 0, 0, W, H);
