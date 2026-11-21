@@ -568,6 +568,11 @@ void setup() {
 
   escServo.setPeriodHertz(50);
   steerServo.setPeriodHertz(50);
+  // ESP32Servo defaults to a 10-bit timer: 19.5 us steps at 50 Hz, i.e. ~36 steering positions
+  // and ~11 crawl-throttle steps, and a stick resting near a step edge flickers between two.
+  // 16 bits = 0.3 us steps. Must be set before attach().
+  escServo.setTimerWidth(16);
+  steerServo.setTimerWidth(16);
   escServo.attach(PIN_ESC_THROTTLE, ESC_MIN_US, ESC_MAX_US);
   steerServo.attach(PIN_SERVO_STEER, STEER_MIN_US, STEER_MAX_US);
 
@@ -660,6 +665,8 @@ void loop() {
                   kStateNames[static_cast<uint8_t>(sysState)], bleConnected ? "connected" : "advertising",
                   measuredRxHz, currentEscUs, currentSteerUs,
                   tofLeftOnline, tofRightOnline, tofRearOnline, tofFrontOnline, d500Online ? "online" : "none");
+    Serial.printf("[SCX30] link: failsafe entries %u, longest frame gap %lu ms (since last telemetry)\n",
+                  failsafeTrips, static_cast<unsigned long>(maxGapMs));
     Serial.printf("[SCX30] mm left=%u right=%u rear=%u front3cx=%s%u\n", distLeftMm, distRightMm, distRearMm,
                   frontL3cxOnline ? "" : "offline/", distFrontL3cxMm);
   }
