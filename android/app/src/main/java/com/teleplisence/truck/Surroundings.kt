@@ -52,10 +52,11 @@ class Surroundings {
             val r = max(0.03, cm / 100.0)
             add(tofSec, x + r * cos(ang), y + r * sin(ang), selfCheck = false)
         }
-        beam(leftCm, 0.03, 0.038, Math.toRadians(65.0))
-        beam(rightCm, 0.03, -0.038, Math.toRadians(-65.0))
-        beam(rearCm, -0.08, 0.0, Math.PI)
-        beam(frontCm, 0.08, 0.0, 0.0) // front board on the hood (floor echoes filtered on the ESP32)
+        // Measured mounts (same as vehicle-spec.js LAYOUT.tofs)
+        beam(leftCm, 0.005, 0.038, Math.toRadians(60.0))
+        beam(rightCm, 0.005, -0.038, Math.toRadians(-60.0))
+        beam(rearCm, -0.079, 0.0, Math.PI)
+        beam(frontCm, 0.079, 0.0, 0.0) // front board on the hood (floor echoes filtered on the ESP32)
         tofMs = System.currentTimeMillis()
         merge()
     }
@@ -105,7 +106,7 @@ class Surroundings {
         const val SECTORS = 48
         const val HL = 0.081
         const val HW = 0.036
-        const val LIDAR_X = -0.023              // D500 centre (vehicle-spec.js LAYOUT.d500Centre)
+        const val LIDAR_X = -0.029              // D500 centre, measured (vehicle-spec.js LAYOUT.d500Centre)
         val ZERO_YAW_RAD = -Math.PI / 2         // its 270° mark faces forward (brain-link.js)
         const val MIN_MM = 100                  // same cut as the brain: nearer is the truck / phone
         const val STALE_MS = 600L

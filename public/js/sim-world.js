@@ -1751,18 +1751,16 @@ export class SyntheticSCX30World {
    * Simulates the 4x TOF400C (VL53L1X 4m) perimeter laser sensors wired to the XIAO ESP32-C6
    * at mounting height z = 40mm (TOF400C_MOUNT_Z):
    *   - Front-Low (I2C 0x33, XSHUT D8): angled 0 deg (front bumper lower skid)
-   *   - Left      (I2C 0x30, XSHUT D3): angled +65 deg (front-left rock slider)
-   *   - Right     (I2C 0x31, XSHUT D6): angled -65 deg (front-right rock slider)
+   *   - Left      (I2C 0x30, XSHUT D3): angled +60 deg (measured)
+   *   - Right     (I2C 0x31, XSHUT D6): angled -60 deg (measured)
    *   - Rear      (I2C 0x32, XSHUT D7): angled 180 deg (rear bumper center)
    */
   samplePerimeterToF3() {
     const v = this.vehicle;
-    const sensorSpecs = [
-      { id: 'front', relAngle: 0.0, lx: 0.082, ly: 0.0 },
-      { id: 'left', relAngle: (65 * Math.PI) / 180, lx: 0.03, ly: 0.038 },
-      { id: 'right', relAngle: (-65 * Math.PI) / 180, lx: 0.03, ly: -0.038 },
-      { id: 'rear', relAngle: Math.PI, lx: -0.08, ly: 0.0 },
-    ];
+    const sensorSpecs = ['front', 'left', 'right', 'rear'].map((id) => {
+      const m = LAYOUT.tofs[id]; // measured (vehicle-spec.js)
+      return { id, relAngle: m.yawRad, lx: m.x, ly: m.y };
+    });
 
     const cosT = Math.cos(v.theta);
     const sinT = Math.sin(v.theta);

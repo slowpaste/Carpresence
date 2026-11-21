@@ -82,13 +82,23 @@ export const LAYOUT = {
   mirror: [LENS_X, 0, MIRROR_Z],
   // Effective camera = the lens seen in the mirror: at mirror height, set back by the lens'
   // height above the mirror, looking straight ahead (45° mirror) [est]
-  camera: [LENS_X - (ROOF_Z - MIRROR_Z), 0, MIRROR_Z],
+  camera: [0.029, 0, 0.070],                        // [measured] ~1" behind the front axle, 2.75" up
   cameraPitchUpRad: 0,
-  // 8x8 breakout on the hood front, centred, angled down at the floor ahead (simulator only)
-  tof8x8: [0.093, 0, HOOD_TOP_Z + 0.008],
-  tof8x8PitchDownRad: 0.21,
-  d500Centre: [PHONE_X - SPEC.phone.sizeM[2] / 4, 0, D500_BASE_Z + SPEC.d500.sizeM[2] / 2],
-  d500ScanZ: D500_BASE_Z + 0.025,                   // [est] optical window in the rotating head
+  // Front ranging board (VL53L3CX now) on the hood front, centred, about level [measured]
+  tof8x8: [0.079, 0, 0.044],
+  tof8x8PitchDownRad: 0,
+  d500Centre: [-0.029, 0, 0.1025],                  // [measured] ~0.9" ahead of the rear axle; top 4.75" up
+  d500ScanZ: 0.110,                                 // [est] optical window, ~10 mm under the top
+  // Perimeter ToFs [measured with a ruler, 2026-11-21]: x forward / y left from the wheelbase
+  // midpoint, z = lens height, yawRad = where it points (CCW from straight ahead). Sides: 1.75"
+  // behind the front tyre's contact, 3" apart, turned 30° forward from straight out; front and
+  // rear 6.25" apart (assumed symmetric). All eyeballed level.
+  tofs: {
+    left: { x: 0.005, y: 0.038, z: 0.038, yawRad: (60 * Math.PI) / 180 },
+    right: { x: 0.005, y: -0.038, z: 0.038, yawRad: (-60 * Math.PI) / 180 },
+    rear: { x: -0.079, y: 0, z: 0.038, yawRad: Math.PI },
+    front: { x: 0.079, y: 0, z: 0.044, yawRad: 0 },
+  },
 };
 LAYOUT.tof8x8Z = LAYOUT.tof8x8[2];
 

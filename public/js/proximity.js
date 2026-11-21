@@ -14,14 +14,11 @@ import { SPEC, LAYOUT } from './vehicle-spec.js';
 export const BODY_HALF_LENGTH = SPEC.lengthM / 2;
 export const BODY_HALF_WIDTH = SPEC.widthM / 2;
 
-// Perimeter ToFs (firmware: left +65°, right −65°, rear 180°, at 40 mm). Their raw readings
+// Perimeter ToFs (measured: left +60°, right −60°, rear 180°, front 0°, lenses 38-44 mm up). Their raw readings
 // below ~40 mm are not trustworthy (VL53L1X minimum range).
-export const TOF_MOUNTS = {
-  left: { x: 0.03, y: 0.038, a: (65 * Math.PI) / 180 },
-  right: { x: 0.03, y: -0.038, a: (-65 * Math.PI) / 180 },
-  rear: { x: -0.08, y: 0, a: Math.PI },
-  front: { x: 0.08, y: 0, a: 0 }, // the hood board (VL53L3CX now; floor echoes filtered on the ESP32)
-};
+export const TOF_MOUNTS = Object.fromEntries(
+  Object.entries(LAYOUT.tofs).map(([k, m]) => [k, { x: m.x, y: m.y, a: m.yawRad }]),
+); // measured (vehicle-spec.js); the front board's floor echoes are filtered on the ESP32
 const TOF_MAX_M = 1.2;     // beyond this a reading says nothing about "close"
 const LIDAR_MAX_M = 1.5;
 const POINT_TTL_MS = 350;  // a scan / reading older than this is dropped

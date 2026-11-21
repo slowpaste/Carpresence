@@ -109,9 +109,10 @@ bool frontL3cxOnline = false;
 uint16_t distFrontL3cxMm = 0;           // nearest real target, 0 = nothing
 uint32_t frontL3cxMs = 0;               // last good reading
 constexpr uint8_t I2C_ADDR_FRONT_L3CX = 0x34;
-// Where the beam meets the floor when mounted (62 mm up, ~12° down: 62 / sin 12° ≈ 300 mm along
-// the beam). A target within ±20 % of that is the floor, not an obstacle. 0 = no floor filter.
-constexpr uint16_t FRONT_FLOOR_MM = 300;
+// Where the beam meets the floor: measured 44 mm up and about level, so the bottom of its ~25°
+// cone reaches the floor at 44 / tan 12.5° ≈ 200 mm (the bench read a steady ~203 mm). A target
+// within ±20 % of that is the floor, not an obstacle. 0 = no floor filter.
+constexpr uint16_t FRONT_FLOOR_MM = 200;
 
 // D500 360° LiDAR (LD19 / STL-19P 47-byte 0x54 0x2C packet parser on Serial1 @ 230400 baud)
 bool     d500Online = false;
@@ -281,8 +282,8 @@ void initPerimeterToFSensors() {
   Wire.setClock(400000); // 400 kHz Fast-Mode I2C
 
   // 2. Wake & reassign each sensor one at a time
-  tofLeftOnline  = initSingleToF(tofLeft,  PIN_XSHUT_LEFT,  I2C_ADDR_LEFT,  "LEFT (+65 deg)");
-  tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-65 deg)");
+  tofLeftOnline  = initSingleToF(tofLeft,  PIN_XSHUT_LEFT,  I2C_ADDR_LEFT,  "LEFT (+60 deg)");
+  tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-60 deg)");
   tofRearOnline  = initSingleToF(tofRear,  PIN_XSHUT_REAR,  I2C_ADDR_REAR,  "REAR (180 deg)");
   tofFrontOnline = initSingleToF(tofFront, PIN_XSHUT_FRONT, I2C_ADDR_FRONT, "FRONT-LOW (0 deg)");
   if (probeFrontBoard() == FrontChip::L3CX) initFrontL3cx();
@@ -505,7 +506,7 @@ void updatePwmOutputs(uint32_t now) {
 
     // Reflex stops, on the truck so they work whatever the link lag:
     //  - rear: block reverse if the rear TOF400C sees an obstacle < 65 mm away
-    //  - sides: block forward while steering toward a side whose ToF (aimed 25° forward of
+    //  - sides: block forward while steering toward a side whose ToF (aimed 30° forward of
     //    sideways) reads < 50 mm: the inner side clipping a corner the camera can't see.
     //    +steering turns right. Steering away, straightening or reversing is always allowed.
     bool rearBlock = tofRearOnline && distRearMm < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;

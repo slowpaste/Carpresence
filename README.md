@@ -110,8 +110,8 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
 | **Steering** | Servo **gray** (outer) | **`D2`** (`GPIO2`) |
 | **I²C `SDA`** | All 3 TOF400C `SDA` + 8x8 `SDA` (daisy-chained) | **`D5`** (`GPIO23`) |
 | **I²C `SCL`** | All 3 TOF400C `SCL` + 8x8 `SCL` (daisy-chained) | **`D4`** (`GPIO22`) |
-| **Left ToF `XSHUT`** | Left TOF400C (`+65°`) → I²C `0x30` | **`D3`** (`GPIO21`) |
-| **Right ToF `XSHUT`** | Right TOF400C (`−65°`) → I²C `0x31` | **`D6`** (`GPIO16`) |
+| **Left ToF `XSHUT`** | Left TOF400C (`+60°`, 30° forward of straight out) → I²C `0x30` | **`D3`** (`GPIO21`) |
+| **Right ToF `XSHUT`** | Right TOF400C (`−60°`) → I²C `0x31` | **`D6`** (`GPIO16`) |
 | **Rear ToF `XSHUT`** | Rear TOF400C (`180°`) → I²C `0x32` | **`D7`** (`GPIO17`) |
 | **8x8 `XSHUT`** | VL53L5CX enable (stays at I²C `0x29`, switched on after the ToFs are moved) | **`D10`** (`GPIO18`) |
 | **D500 `Tx`** | D500 pin 1 (**long-dashed** wire; the circle on the LDROBOT board marks it) | **`D9`** (`GPIO20`, `Serial1` RX) |
@@ -158,7 +158,7 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
 
 > **Firmware status:** the front VL53L3CX is read (moved to I²C `0x34`, short mode, 33 ms) and
 > sent as `frontCm`, byte 11 of the now 12-byte telemetry; targets near the floor's distance
-> (`FRONT_FLOOR_MM`, 300 mm for the planned hood mount) are ignored. A VL53L7CX is on order to
+> (`FRONT_FLOOR_MM`, 200 mm: 44 mm up and level, measured) are ignored. A VL53L7CX is on order to
 > replace it (same wiring; its `LPn` goes to `D10`). The D500 speed control on `D0` is not driven yet.
 
 ---

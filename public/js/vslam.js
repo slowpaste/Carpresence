@@ -99,12 +99,7 @@ const CLS_BAND = 2;
 const CLS_OVER = 3;
 
 // TOF400C mount points in the vehicle frame (m, x forward / y left)
-const TOF400C_MOUNTS = {
-  front: { x: 0.082, y: 0.0 },
-  left: { x: 0.03, y: 0.038 },
-  right: { x: 0.03, y: -0.038 },
-  rear: { x: -0.08, y: 0.0 },
-};
+const TOF400C_MOUNTS = LAYOUT.tofs; // measured (vehicle-spec.js)
 
 function wrapAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2;
@@ -308,7 +303,7 @@ export class MonocularIMUVSLAM {
         nx1Camera: true,     // Bluefox NX1 Rear Camera (Monocular KLT + BRIEF Place Recognition)
         nx1Imu: true,        // Bluefox NX1 6-DOF IMU (Gyro + Accel EKF + ZUPT)
         nx1Compass: true,    // Bluefox NX1 3-Axis Magnetometer / Compass Heading EKF Fusion
-        tof400c3x: true,     // 3x TOF400C (VL53L1X 4m) Side/Rear Perimeter Lasers (+65°, -65°, 180°)
+        tof400c3x: true,     // 3x TOF400C (VL53L1X 4m) Side/Rear Perimeter Lasers (+60°, -60°, 180°)
         d500Lidar360: true,  // D500 360° 12m Spinning DTOF LiDAR (Omnidirectional SLAM + 360° ICP)
         frontTof8x8: true,   // Front VL53L5CX 8x8 Multizone ToF Array (45°x45°)
       };
