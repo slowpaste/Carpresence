@@ -747,13 +747,19 @@ class TurnCredentials:
 
     @staticmethod
     def _fetch(k):
+        import urllib.error
         import urllib.request
         req = urllib.request.Request(
             f"https://rtc.live.cloudflare.com/v1/turn/keys/{k['keyId']}/credentials/generate-ice-servers",
             data=json.dumps({"ttl": TURN_TTL_S}).encode(), method="POST",
-            headers={"Authorization": f"Bearer {k['token']}", "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=8) as r:
-            servers = json.loads(r.read()).get("iceServers") or []
+            # A User-Agent of our own: Cloudflare refuses Python's default one (error 1010)
+            headers={"Authorization": f"Bearer {k['token']}", "Content-Type": "application/json",
+                     "User-Agent": "teleplisence-relay/1"})
+        try:
+            with urllib.request.urlopen(req, timeout=8) as r:
+                servers = json.loads(r.read()).get("iceServers") or []
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code}: {e.read()[:200].decode(errors='replace').strip()}") from None
         # Port 53 is blocked by browsers and only makes ICE wait for a timeout
         for srv in servers:
             urls = srv.get("urls")
