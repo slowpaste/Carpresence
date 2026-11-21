@@ -252,6 +252,7 @@ function setMode(mode) {
     truckCall.hangUp('', false);
     disconnectLiveRelay();
     dropReplica(vslam);
+    aids.applyModel(null, vslam.vehicle); // the simulated truck is the spec one
     resetSimulation();
   }
 }
@@ -634,6 +635,10 @@ function connectLiveRelay() {
     try {
       const msg = JSON.parse(event.data);
       if (aids.onMessage(msg)) return;
+      if (msg.type === 'brain_model') {
+        if (state.mode === 'live') aids.applyModel(msg, vslam.vehicle);
+        return;
+      }
       if (msg.type === 'brain_state' && msg.data) {
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
@@ -981,12 +986,23 @@ function updateLagChip(nowMs) {
   const curveInfo = $('speed-curve-info');
   setInterval(() => {
     if (!curveInfo) return;
-    const sc = aids.brainFresh(performance.now()) ? aids.brain.speedCurve : null;
-    curveInfo.textContent = sc
-      ? (sc.samples
-        ? `ESC speed curve (on truck): ${sc.fwdBins} fwd / ${sc.revBins} rev bins learned · moves from ±${sc.fwdBreakawayUs}/${sc.revBreakawayUs} µs · top ${sc.fwdTopMs} m/s`
-        : 'ESC speed curve (on truck): not learned yet. It learns while you drive where the lidar sees walls.')
-      : 'ESC speed curve: learned by the brain on the truck (live mode).';
+    const fresh = aids.brainFresh(performance.now());
+    const sc = fresh ? aids.brain.speedCurve : null;
+    const mm = fresh ? aids.brain.motion : null;
+    const cm = (m) => (m ? `${Math.round(m * 100)} cm` : '—');
+    curveInfo.textContent = !sc
+      ? 'Driving model: learned by the brain on the truck while you drive (live mode).'
+      : (sc.samples
+        ? `Speed: ${sc.fwdBins} fwd / ${sc.revBins} rev bins learned · moves from ±${sc.fwdBreakawayUs}/${sc.revBreakawayUs} µs · top ${sc.fwdTopMs} m/s`
+        : 'Speed: not learned yet.')
+        + (mm
+          ? (mm.samples
+            ? ` · Turning: ${mm.bins} of ${mm.binsTotal} steering bins · full lock ${cm(mm.leftRadiusM)} left / ${cm(mm.rightRadiusM)} right radius`
+              + (mm.centreDriftDir ? ` · drifts ${mm.centreDriftDir} at centre (${cm(mm.centreDriftRadiusM)})` : '')
+            : ' · Turning: not learned yet.')
+            + ` · Response: speed up ${mm.tauUpMs} ms${mm.steps.up < 3 ? ' (default)' : ''}, slow down ${mm.tauDownMs} ms${mm.steps.down < 3 ? ' (default)' : ''}, steering ${mm.steerTauMs} ms${mm.steps.steer < 3 ? ' (default)' : ''}`
+          : '')
+        + ' · Learns while you drive where the lidar sees walls.';
   }, 1000);
 }
 
@@ -1095,6 +1111,10 @@ function frameStep(nowMs) {
     if (vslam.collisionDetected) driveLabel = `Collision · ${driveLabel}`;
   }
   if (state.estop) driveLabel = 'E-STOP';
+  // What prediction replays: the operator's intent where the brain on the truck turns it into
+  // commands (assisted, autonomy), else what this frame commands, through the truck's ESC and
+  // steering response (learned when the brain has)
+  const predIntent = brainDriving || remoteAssist ? opIntent : aids.commandMotion(cmdSteering, cmdThrottle, state.crawlMode);
 
   // 3. 8-byte BLE control frame at 50 Hz
   let packetHex = bleHexText.textContent;
@@ -1166,7 +1186,7 @@ function frameStep(nowMs) {
     cameraCtx.clearRect(0, 0, W, H);
     // What the operator sees, simulated link lag included, and the prediction through it
     const seen = aids.simDelayFrame(onboardCanvas, vslam.pose, nowMs);
-    aids.predict(seen.pose, seen.ageMs, aids.settings.simLagMs / 2, opIntent, nowMs);
+    aids.predict(seen.pose, seen.ageMs, aids.settings.simLagMs / 2, predIntent, nowMs);
     if (state.cameraView === 'onboard') {
       drawShifted(cameraCtx, W, H, aids.pictureShift(W), () => {
         cameraCtx.drawImage(seen.canvas, 0, 0, W, H);
@@ -1193,7 +1213,7 @@ function frameStep(nowMs) {
     // reaches the truck half a round trip from now
     const oneWay = aids.lagMs('live') ?? 0;
     const age = (remoteBrain() ? aids.clock.ageOf(aids.brain?.t) : null) ?? oneWay;
-    aids.predict(vslam.pose, age, aids.uplinkMs(state.phoneStatus) ?? oneWay, opIntent, nowMs);
+    aids.predict(vslam.pose, age, aids.uplinkMs(state.phoneStatus) ?? oneWay, predIntent, nowMs);
     // The truck's top camera (switched on in a call) takes over the vehicle camera view; the
     // driving camera is paused meanwhile, so its overlays (path, reprojection) don't apply
     const upView = truckCall.upOn ? $('call-up-view') : null;

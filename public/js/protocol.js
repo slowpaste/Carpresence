@@ -16,7 +16,7 @@ export const ESC_MAX_US = 2000;
 export const STEER_MIN_US = 1150;
 export const STEER_MAX_US = 1850;
 export const CRAWL_MAX_DELTA_US = 225;
-export const SLEW_RATE_US_PER_TICK = 25;
+export const SLEW_RATE_US_PER_TICK = 167; // firmware: away from neutral only, 0 to full in 60 ms
 export const FAILSAFE_TIMEOUT_MS = 250;
 export const REAR_REFLEX_STOP_MM = 65;
 export const SIDE_REFLEX_STOP_MM = 50;
@@ -311,13 +311,14 @@ export class ESP32C6Emulator {
       desiredEscUs = PWM_NEUTRAL_US;
       if ((rearBlock && this.escPwmUs < PWM_NEUTRAL_US) || (sideBlock && this.escPwmUs > PWM_NEUTRAL_US)) this.escPwmUs = PWM_NEUTRAL_US;
     }
+    // As the firmware: easing off is immediate, crossing neutral stops at neutral first, only
+    // pushing further from neutral is ramped
     const maxStep = SLEW_RATE_US_PER_TICK * ticks;
-    const delta = desiredEscUs - this.escPwmUs;
-    if (Math.abs(delta) <= maxStep) {
-      this.escPwmUs = desiredEscUs;
-    } else {
-      this.escPwmUs += Math.sign(delta) * maxStep;
-    }
+    const curOff = this.escPwmUs - PWM_NEUTRAL_US;
+    const desOff = desiredEscUs - PWM_NEUTRAL_US;
+    if (curOff !== 0 && desOff !== 0 && (curOff > 0) !== (desOff > 0)) this.escPwmUs = PWM_NEUTRAL_US;
+    else if (Math.abs(desOff) <= Math.abs(curOff)) this.escPwmUs = desiredEscUs;
+    else this.escPwmUs += Math.max(-maxStep, Math.min(maxStep, desiredEscUs - this.escPwmUs));
 
     this.servoPwmUs = mapSteeringToUs(this.targetSteeringRaw, this.trimUs);
     return this.getSnapshot(0);

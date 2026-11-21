@@ -72,7 +72,8 @@ constexpr int ESC_MAX_US         = 2000;
 constexpr int STEER_MIN_US       = 1150; // Safe endpoint for Axial SX112
 constexpr int STEER_MAX_US       = 1850;
 constexpr int CRAWL_MAX_DELTA_US = 225;  // 45% of +/-500us range
-constexpr int SLEW_RATE_US_TICK  = 25;   // Max ESC us change per 20ms tick
+constexpr int SLEW_RATE_US_TICK  = 167;  // Max ESC us step away from neutral per 20 ms tick: 0 to full (500 us) in 60 ms,
+                                          // a little faster than a trigger squeeze. Toward neutral is never limited.
 
 // This truck's ESC and servo run the other way round from the commands (checked on the truck:
 // forward drove it backwards, right steered left). Everything inside the firmware and in the
@@ -519,10 +520,13 @@ void updatePwmOutputs(uint32_t now) {
       if ((rearBlock && currentEscUs < PWM_NEUTRAL_US) || (sideBlock && currentEscUs > PWM_NEUTRAL_US)) currentEscUs = PWM_NEUTRAL_US;
     }
 
-    int delta = desiredEscUs - currentEscUs;
-    if (delta > SLEW_RATE_US_TICK) delta = SLEW_RATE_US_TICK;
-    if (delta < -SLEW_RATE_US_TICK) delta = -SLEW_RATE_US_TICK;
-    currentEscUs += delta;
+    // Hand speed: easing off (toward neutral) follows at once, crossing neutral goes to neutral
+    // first, and only pushing further from neutral is ramped
+    int curOff = currentEscUs - PWM_NEUTRAL_US;
+    int desOff = desiredEscUs - PWM_NEUTRAL_US;
+    if (curOff != 0 && desOff != 0 && ((curOff > 0) != (desOff > 0))) currentEscUs = PWM_NEUTRAL_US;
+    else if (abs(desOff) <= abs(curOff)) currentEscUs = desiredEscUs;
+    else currentEscUs += constrain(desiredEscUs - currentEscUs, -SLEW_RATE_US_TICK, SLEW_RATE_US_TICK);
     currentSteerUs = mapSteeringToUs(targetSteering, trimOffsetUs);
   }
 

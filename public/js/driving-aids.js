@@ -13,6 +13,9 @@
 import { LagClock, LagPredictor, projectGround, frameShift } from './predict.js';
 import { ObstacleField, clearances, glowLevels, GlowSmoother, BODY_HALF_WIDTH } from './proximity.js';
 import { AssistDriver, intentFromStick } from './assist.js';
+import { SpeedCurve } from './speed-curve.js';
+import { MotionModel } from './motion-model.js';
+import { DEFAULT_VEHICLE, speedForThrottle, curvatureForSteering } from './navigation.js';
 
 const PREFS_KEY = 'teleplisence.drivingAids.v1';
 
@@ -82,6 +85,26 @@ export class DrivingAids {
    * the fastest recent transit + its pacing margin (phone status ble.pacingMs), then writes them
    * on a 20 ms tick; without that figure, half the round trip.
    */
+  /**
+   * The truck's learned driving model (brain_model from the brain on the phone): the ESC speed
+   * curve, steering → curvature and the response times, so prediction, the path ribbon and local
+   * planning use the measured truck. `veh` is this cockpit's vehicle model; null clears it (sim).
+   */
+  applyModel(msg, veh) {
+    if (!msg) {
+      delete veh.speedCurve; delete veh.motion; veh.steerTauS = DEFAULT_VEHICLE.steerTauS;
+      this.predictor.taus = null;
+      return;
+    }
+    if (msg.speedCurve) veh.speedCurve = SpeedCurve.fromJSON(msg.speedCurve);
+    if (msg.motion) {
+      veh.motion = MotionModel.fromJSON(msg.motion);
+      const T = veh.motion.taus();
+      veh.steerTauS = T.steer;
+      this.predictor.taus = T;
+    }
+  }
+
   uplinkMs(phoneStatus) {
     const pacing = phoneStatus?.ble?.pacingMs;
     const minRtt = this.clock.samples.length ? Math.min(...this.clock.samples.map((s) => s.rtt)) : null;
@@ -122,6 +145,12 @@ export class DrivingAids {
   /* ---------------- driving ---------------- */
 
   intent(steering, throttle, crawl) { return intentFromStick(steering, throttle, crawl, this.vslam.vehicle); }
+
+  /** What the truck will do with a raw command (no assist in between): ESC speed + curvature. */
+  commandMotion(steering, throttle, crawl) {
+    const veh = this.vslam.vehicle;
+    return { v: speedForThrottle(throttle, crawl, veh), k: curvatureForSteering(steering, veh) };
+  }
 
   /** Local assisted driving (SLAM in this cockpit). */
   localAssist(intent, crawl, dt, nowMs) {

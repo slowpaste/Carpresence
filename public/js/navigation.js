@@ -11,7 +11,7 @@
  *    of the firmware throttle curve so the tracker can command a speed in m/s.
  */
 
-import { CRAWL_MAX_DELTA_US } from './protocol.js';
+import { CRAWL_MAX_DELTA_US, mapThrottleToUs } from './protocol.js';
 import { SPEC, DERIVED } from './vehicle-spec.js';
 
 export const DEFAULT_VEHICLE = {
@@ -31,19 +31,40 @@ export const DEFAULT_VEHICLE = {
 /* Vehicle model helpers                                                                      */
 /* ------------------------------------------------------------------------------------------ */
 
+// With a learned driving model on the vehicle (veh.motion, motion-model.js) steering goes through
+// the curvature the truck was measured to drive at each servo pulse; otherwise the bicycle model.
+const STEER_SPAN_US = 350; // protocol.mapSteeringToUs: ±350 µs at |cmd| = 1
+const servoUsFor = (cmd, veh) => 1500 + Math.max(-1, Math.min(1, cmd)) * STEER_SPAN_US + (veh.trimUs || 0);
+
+/** Tightest turning radius at a fraction of full lock; with a learned model, the wider side's. */
 export function minTurnRadius(veh = DEFAULT_VEHICLE, steerFrac = 1) {
+  if (veh.motion) {
+    const kl = Math.abs(veh.motion.curvature(servoUsFor(-steerFrac, veh)));
+    const kr = Math.abs(veh.motion.curvature(servoUsFor(steerFrac, veh)));
+    const k = Math.min(kl, kr);
+    if (k > 0.2) return 1 / k;
+  }
   return veh.wheelbase / Math.tan(veh.maxSteerRad * steerFrac);
 }
 
 /** Path curvature (dθ/dx_body, CCW +) → normalised steering command in −1..1. */
 export function steeringForCurvature(kappa, veh = DEFAULT_VEHICLE) {
+  if (veh.motion) return Math.max(-1, Math.min(1, (veh.motion.usForCurvature(kappa) - 1500 - (veh.trimUs || 0)) / STEER_SPAN_US));
   const delta = Math.atan(kappa * veh.wheelbase);
   return Math.max(-1, Math.min(1, (veh.steerSign * delta) / veh.maxSteerRad));
 }
 
 /** Normalised steering command → curvature (dθ/dx_body). */
 export function curvatureForSteering(cmd, veh = DEFAULT_VEHICLE) {
+  if (veh.motion) return veh.motion.curvature(servoUsFor(cmd, veh));
   return Math.tan(veh.steerSign * cmd * veh.maxSteerRad) / veh.wheelbase;
+}
+
+/** Steady speed (m/s, signed) the ESC gives for a normalised throttle: learned curve, else physics. */
+export function speedForThrottle(throttle, crawl, veh = DEFAULT_VEHICLE) {
+  const us = mapThrottleToUs(Math.round(throttle * 1000), crawl);
+  if (veh.speedCurve) return veh.speedCurve.speed(us);
+  return ((us - 1500) / 500) * veh.vMaxFull;
 }
 
 /**

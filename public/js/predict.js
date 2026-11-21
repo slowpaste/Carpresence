@@ -53,10 +53,25 @@ export class LagClock {
   ageOf(phoneMs) { return this.ready && Number.isFinite(phoneMs) ? Math.max(0, Date.now() + this.offsetMs - phoneMs) : null; }
 }
 
-const SPEED_TAU = 0.18; // s, ESC/motor speed response (as the simulator and planner assume)
+// Response times until the brain has learned the truck's own (motion-model.js, via brain_model)
+const DEFAULT_TAUS = { up: 0.18, down: 0.18, steer: 0.08 };
 
 export class LagPredictor {
-  constructor() { this.history = []; } // [{t (local ms), v, k}] commands as sent
+  constructor() {
+    this.history = []; // [{t (local ms), v, k}] commands as sent
+    this.taus = null;  // learned {up, down, steer} (s), or null for the defaults
+  }
+
+  /** One step of the truck's response: speed toward cmd.v (up / down rates), curvature toward cmd.k (servo lag). */
+  _step(s, cmd, dt) {
+    const T = this.taus || DEFAULT_TAUS;
+    const faster = Math.abs(cmd.v) > Math.abs(s.v) && cmd.v * s.v >= 0;
+    s.v += (cmd.v - s.v) * (1 - Math.exp(-dt / (faster ? T.up : T.down)));
+    s.k += (cmd.k - s.k) * (1 - Math.exp(-dt / T.steer));
+    s.th += s.v * s.k * dt;
+    s.x += s.v * Math.cos(s.th) * dt;
+    s.y += s.v * Math.sin(s.th) * dt;
+  }
 
   record(v, k, tMs = performance.now()) {
     this.history.push({ t: tMs, v, k });
@@ -75,34 +90,26 @@ export class LagPredictor {
    * horizonS } in world coordinates. Without history it simply extrapolates.
    */
   predict(obs, ageMs, uplinkMs, cur, { horizonS = 1.4, maxLen = 0.7, nowMs = performance.now(), dt = 0.02 } = {}) {
-    let x = obs.x;
-    let y = obs.y;
-    let th = obs.theta;
-    let v = obs.v || 0;
-    // 1. Replay what is in flight: the truck at time (now − age + s) executes what was sent at (now − age + s − uplink)
     const tObs = nowMs - ageMs;
-    const v0 = v;
-    const headings = [[tObs, th]]; // [local ms, heading] along the replay, for headingAt()
-    for (let s = 0; s < ageMs + uplinkMs; s += dt * 1000) {
-      const cmd = this._cmdAt(tObs + s - uplinkMs);
-      v += (cmd.v - v) * (1 - Math.exp(-dt / SPEED_TAU));
-      th += v * cmd.k * dt;
-      x += v * Math.cos(th) * dt;
-      y += v * Math.sin(th) * dt;
-      headings.push([tObs + s + dt * 1000, th]);
+    // The wheels at the observed moment: where the command then had steered them
+    const s = { x: obs.x, y: obs.y, th: obs.theta, v: obs.v || 0, k: this._cmdAt(tObs - uplinkMs).k };
+    const v0 = s.v;
+    // 1. Replay what is in flight: the truck at time (now − age + s) executes what was sent at (now − age + s − uplink)
+    const headings = [[tObs, s.th]]; // [local ms, heading] along the replay, for headingAt()
+    for (let e = 0; e < ageMs + uplinkMs; e += dt * 1000) {
+      this._step(s, this._cmdAt(tObs + e - uplinkMs), dt);
+      headings.push([tObs + e + dt * 1000, s.th]);
     }
     this._replay = { tObs, th0: obs.theta, v0, uplinkMs, headings };
-    const ghost = { x, y, theta: th, v };
+    const ghost = { x: s.x, y: s.y, theta: s.th, v: s.v };
     // 2. The current input from there on
-    const path = [[x, y, th]];
+    const path = [[s.x, s.y, s.th]];
+    const c = { v: cur?.v || 0, k: cur?.k || 0 };
     let len = 0;
-    for (let s = 0; s < horizonS && len < maxLen; s += dt) {
-      v += ((cur?.v || 0) - v) * (1 - Math.exp(-dt / SPEED_TAU));
-      th += v * (cur?.k || 0) * dt;
-      x += v * Math.cos(th) * dt;
-      y += v * Math.sin(th) * dt;
-      len += Math.abs(v) * dt;
-      path.push([x, y, th]);
+    for (let e = 0; e < horizonS && len < maxLen; e += dt) {
+      this._step(s, c, dt);
+      len += Math.abs(s.v) * dt;
+      path.push([s.x, s.y, s.th]);
     }
     return { ghost, path, horizonS };
   }

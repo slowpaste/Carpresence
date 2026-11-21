@@ -12,6 +12,7 @@ import { encodeControlPacket, decodeControlPacket } from './protocol.js';
 import { MonocularIMUVSLAM } from './vslam.js';
 import { brainStateSnapshot, encodeBrainMap, lidarToScan } from './brain-link.js';
 import { SpeedCurve } from './speed-curve.js';
+import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
 import { AssistDriver } from './assist.js';
 
@@ -26,6 +27,8 @@ const DRIVE_HOLD_MS = 600;
 const DRIVE_FRESH_MS = 1500;
 const DRIVE_MAX_AGE_MS = 1500;  // an intent older than this (phone clock) when it arrives is dropped
 const CURVE_KEY = 'teleplisence.speedCurve.v1';
+const MOTION_KEY = 'teleplisence.motionModel.v1';
+const MODEL_MS = 2000;        // learned models to operators (lag prediction there)
 
 const $ = (id) => document.getElementById(id);
 const log = (msg) => {
@@ -47,6 +50,13 @@ const speedCurve = (() => {
 })();
 vslam.vehicle.speedCurve = speedCurve;
 const saveCurve = () => { try { localStorage.setItem(CURVE_KEY, JSON.stringify(speedCurve.toJSON())); } catch { /* storage off */ } };
+// Steering → curvature and the speed / steering response times, learned the same way
+const motion = (() => {
+  try { return MotionModel.fromJSON(JSON.parse(localStorage.getItem(MOTION_KEY) || 'null')); } catch { return new MotionModel(); }
+})();
+const applyMotion = (veh) => { veh.motion = motion; veh.steerTauS = motion.taus().steer; };
+applyMotion(vslam.vehicle);
+const saveMotion = () => { try { localStorage.setItem(MOTION_KEY, JSON.stringify(motion.toJSON())); } catch { /* storage off */ } };
 const obstacles = new ObstacleField();
 const assist = new AssistDriver(vslam.vehicle);
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
@@ -185,8 +195,8 @@ function onCommand(msg) {
       log(vslam.autoExplore ? 'exploring' : 'explore stopped');
       break;
     case 'clearGoal': vslam.clearGoal(); break;
-    case 'reset': vslam.reset({ x: 0, y: 0, theta: 0 }); vslam.vehicle.speedCurve = speedCurve; st.lastMapMs = 0; log('map cleared'); break;
-    case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); log('speed curve reset'); break;
+    case 'reset': vslam.reset({ x: 0, y: 0, theta: 0 }); vslam.vehicle.speedCurve = speedCurve; applyMotion(vslam.vehicle); st.lastMapMs = 0; log('map cleared'); break;
+    case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); motion.reset(); saveMotion(); applyMotion(vslam.vehicle); log('learned driving model reset'); break;
     case 'stitch': {
       const r = vslam.stitchMapNow();
       send({ type: 'brain_event', event: 'stitched', stitched: r.stitched, elapsedMs: Math.round(r.elapsedMs) });
@@ -194,7 +204,7 @@ function onCommand(msg) {
     }
     case 'config':
       if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
-      if (Number.isFinite(msg.trimUs)) st.trimUs = msg.trimUs;
+      if (Number.isFinite(msg.trimUs)) { st.trimUs = msg.trimUs; vslam.vehicle.trimUs = msg.trimUs; }
       break;
     default: break;
   }
@@ -225,7 +235,11 @@ function tick() {
   if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);
   // Learn the ESC curve only from the pulse the ESP32 actually outputs
   const fixes = vslam.drainScanFixes();
-  if (st.telemetry && now - st.telemetryMs < TELEMETRY_FRESH_MS) speedCurve.update(dt, st.telemetry.escPwmUs, fixes);
+  const telFresh = st.telemetry && now - st.telemetryMs < TELEMETRY_FRESH_MS;
+  if (telFresh) speedCurve.update(dt, st.telemetry.escPwmUs, fixes);
+  if (motion.update(vslam._clockS, telFresh ? st.telemetry.servoPwmUs : null, telFresh ? st.telemetry.escPwmUs : null, imu.gyro.z, fixes)) {
+    vslam.vehicle.steerTauS = motion.taus().steer;
+  }
   const P = st.perf;
   P.n++; P.sum += ms; P.max = Math.max(P.max, ms); P.ticks++;
 
@@ -275,9 +289,15 @@ function tick() {
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
         assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },
         speedCurve: speedCurve.summary(),
+        motion: motion.summary(),
       }),
     });
   }
+  if (now - (st.lastModelMs || 0) >= MODEL_MS) {
+    st.lastModelMs = now;
+    send({ type: 'brain_model', speedCurve: speedCurve.toJSON(), motion: motion.toJSON() });
+  }
+  if (now - (st.motionSavedMs || 0) > 10000 && motion.takeDirty()) { st.motionSavedMs = now; saveMotion(); }
   if (speedCurve.samples && now - (st.curveSavedMs || 0) > 10000 && speedCurve.takeDirty()) { st.curveSavedMs = now; saveCurve(); }
   if (now - st.lastMapMs >= MAP_MS) {
     st.lastMapMs = now;
@@ -321,4 +341,4 @@ setInterval(() => {
 })();
 
 connect();
-window.__BRAIN__ = { vslam, st, speedCurve, obstacles, assist };
+window.__BRAIN__ = { vslam, st, speedCurve, motion, obstacles, assist };
