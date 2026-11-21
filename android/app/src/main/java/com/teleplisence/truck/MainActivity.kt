@@ -307,9 +307,17 @@ class MainActivity : Activity() {
         return if (srv.isNull("httpsPort")) "http://$ip:${srv.getInt("port")}/" else "https://$ip:${srv.getInt("httpsPort")}/"
     }
 
-    private fun showQr(url: String?) {
-        if (url == shownQrUrl) return
-        shownQrUrl = url
+    private fun showQr(url: String?, stopped: Boolean = false) {
+        val key = if (stopped) "stopped" else url
+        if (key == shownQrUrl) return
+        shownQrUrl = key
+        if (stopped) {
+            // Stop link shut everything down (truck BLE, relay, server, brain, sensors): say so,
+            // rather than "Connecting…", which read as if it were still trying
+            qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
+            qrUrl.text = "Link stopped"; qrSub.text = "Settings → Start link"
+            return
+        }
         if (url == null) {
             qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
             qrUrl.text = "Connecting…"; qrSub.text = "Waiting for Wi-Fi or mobile data"
@@ -436,7 +444,7 @@ class MainActivity : Activity() {
         swayBtn.text = "Picture sway: ${swayLevel().label}"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
-        if (!inCall) showQr(driveUrl(st))
+        if (!inCall) showQr(driveUrl(st), stopped = st == null && TruckService.instance == null && missing().isEmpty())
         runBtn.text = if (st != null) "Stop link" else "Start link"
         line.text = summary(st)
         if (st == null) {
