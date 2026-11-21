@@ -119,6 +119,9 @@ uint8_t  d500Buf[47];
 uint8_t  d500Idx = 0;
 uint16_t d500SectorMinMm[8] = {12000, 12000, 12000, 12000, 12000, 12000, 12000, 12000};
 uint32_t d500GoodPackets = 0, d500BadCrc = 0, lidarNotifies = 0;
+uint16_t d500SpeedDps = 0;                 // the lidar's own reported speed (degrees per second)
+constexpr int PIN_D500_PWM = D0;
+int d500PwmDuty = -1;                      // -1 = D0 released (lidar's own speed control)
 
 constexpr size_t LIDAR_PKT_BYTES = 42;      // speed .. end angle of one LD packet
 constexpr size_t LIDAR_PKTS_PER_NOTIFY = 5; // 3 + 5*42 = 213 bytes: needs the 247-byte MTU the phone requests
@@ -150,6 +153,7 @@ void pollD500LidarUart() {
       if (crc != d500Buf[46]) { d500BadCrc++; continue; }
       d500Online = true;
       d500GoodPackets++;
+      d500SpeedDps = static_cast<uint16_t>(d500Buf[2]) | (static_cast<uint16_t>(d500Buf[3]) << 8);
       memcpy(&lidarBatch[3 + lidarBatchCount * LIDAR_PKT_BYTES], &d500Buf[2], LIDAR_PKT_BYTES);
       if (++lidarBatchCount == LIDAR_PKTS_PER_NOTIFY) publishLidarBatch();
       uint16_t startAngHundredths = static_cast<uint16_t>(d500Buf[4]) | (static_cast<uint16_t>(d500Buf[5]) << 8);
@@ -631,8 +635,32 @@ void setup() {
   enableLoopWDT();
 }
 
+// Bench command on USB serial: "p<0-100>" = D500 PWM duty on D0 (30 kHz), "p-" = release D0
+void handleSerialCommand() {
+  static char line[16]; static uint8_t n = 0;
+  while (Serial.available()) {
+    char c = Serial.read();
+    if (c != '\n' && c != '\r') { if (n < sizeof(line) - 1) line[n++] = c; continue; }
+    line[n] = 0; n = 0;
+    if (line[0] != 'p') continue;
+    if (line[1] == '-') {
+      if (d500PwmDuty >= 0) ledcDetach(PIN_D500_PWM);
+      pinMode(PIN_D500_PWM, INPUT);
+      d500PwmDuty = -1;
+      Serial.println("[SCX30] D0 released (lidar's own speed)");
+    } else {
+      int duty = constrain(atoi(line + 1), 0, 100);
+      if (d500PwmDuty < 0) ledcAttach(PIN_D500_PWM, 30000, 10);
+      ledcWrite(PIN_D500_PWM, duty * 1023 / 100);
+      d500PwmDuty = duty;
+      Serial.printf("[SCX30] D0 PWM %d%%\n", duty);
+    }
+  }
+}
+
 void loop() {
   uint32_t now = millis();
+  handleSerialCommand();
   pollD500LidarUart();
 
   if (now - lastTofPollMs >= TOF_POLL_INTERVAL_MS) {
@@ -662,8 +690,11 @@ void loop() {
     lastStatusMs = now;
     static const char* const kStateNames[] = {"ARMING", "DISARMED", "READY", "FAILSAFE"};
     static uint32_t lastGood = 0, lastNotifies = 0;
-    Serial.printf("[SCX30] lidar %lu pkt/s (%lu bad crc total), %lu notifies/s\n",
-                  static_cast<unsigned long>(d500GoodPackets - lastGood), static_cast<unsigned long>(d500BadCrc),
+    Serial.printf("[SCX30] lidar %lu pkt/s, %.1f rev/s, pwm %s%d (%lu bad crc total), %lu notifies/s\n",
+                  static_cast<unsigned long>(d500GoodPackets - lastGood),
+                  (d500GoodPackets - lastGood) ? d500SpeedDps / 360.0f : 0.0f,
+                  d500PwmDuty < 0 ? "released" : "", d500PwmDuty < 0 ? 0 : d500PwmDuty,
+                  static_cast<unsigned long>(d500BadCrc),
                   static_cast<unsigned long>(lidarNotifies - lastNotifies));
     lastGood = d500GoodPackets; lastNotifies = lidarNotifies;
     Serial.printf("[SCX30] %s ble=%s rx=%uHz esc=%dus steer=%dus tof=%d%d%d%d d500=%s\n",
