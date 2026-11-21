@@ -234,7 +234,7 @@ let honker = null;
 let lastHonkMs = 0;
 function honk() {
   const now = performance.now();
-  if (now - lastHonkMs < 250) return; // no machine-gun honking
+  if (now - lastHonkMs < 60) return; // presses stack (up to 4 at once); this only stops key-repeat floods
   lastHonkMs = now;
   const seed = (Math.random() * 2 ** 32) >>> 0;
   if (state.mode === 'live' && state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ type: 'honk', seed }));

@@ -146,10 +146,19 @@ export function playHonk(ctx, { seed = (Math.random() * 2 ** 32) >>> 0, volume =
   return t - t0;
 }
 
-/** Honk player: a random file from /api/honks when there are any, else the synthesised honk. */
+/** Most honks sounding at once; one more stops the oldest (so every press is heard). */
+export const MAX_HONK_VOICES = 4;
+
+/**
+ * Honk player: a random file from /api/honks when there are any, else the synthesised honk.
+ * Presses stack: up to MAX_HONK_VOICES play over each other, each a little quieter as more
+ * overlap so the pile-up doesn't clip.
+ */
 export class Honker {
-  constructor(ctx) {
+  constructor(ctx, maxVoices = MAX_HONK_VOICES) {
     this.ctx = ctx;
+    this.maxVoices = maxVoices;
+    this.voices = [];     // [{gain, until}] sounding now, oldest first
     this.list = null;     // paths, once fetched
     this.buffers = new Map();
     this._loading = null;
@@ -172,22 +181,44 @@ export class Honker {
     return buf;
   }
 
-  /** Plays the honk for `seed` at `volume`; resolves to its length (s). */
+  /** A new voice: its own gain node (so it can be cut), the oldest cut if already at the limit. */
+  _voice(volume) {
+    const now = this.ctx.currentTime;
+    this.voices = this.voices.filter((v) => v.until > now);
+    while (this.voices.length >= this.maxVoices) {
+      const old = this.voices.shift();
+      old.gain.gain.setTargetAtTime(0, now, 0.01); // quick fade instead of a click
+      setTimeout(() => { try { old.gain.disconnect(); } catch { /* gone */ } }, 80);
+    }
+    const g = this.ctx.createGain();
+    g.gain.value = volume / Math.sqrt(1 + this.voices.length * 0.5); // overlapping: a bit quieter each
+    g.connect(this.ctx.destination);
+    const v = { gain: g, until: now + 2 };
+    this.voices.push(v);
+    return v;
+  }
+
+  /** Plays the honk for `seed` at `volume` (over any still sounding); resolves to its length (s). */
   async play(seed = (Math.random() * 2 ** 32) >>> 0, volume = 0.8) {
     if (this.list === null) await this._loading;
     const list = this.list || [];
     if (list.length) {
       try {
         const buf = await this._buffer(list[(seed >>> 0) % list.length]);
+        const v = this._voice(volume);
         const src = this.ctx.createBufferSource();
         src.buffer = buf;
-        const g = this.ctx.createGain();
-        g.gain.value = volume;
-        src.connect(g).connect(this.ctx.destination);
+        src.connect(v.gain);
         src.start();
+        v.until = this.ctx.currentTime + buf.duration;
+        src.onended = () => { try { v.gain.disconnect(); } catch { /* cut already */ } };
         return buf.duration;
       } catch (err) { console.warn('honk file', err); } // bad file: the synthesised one instead
     }
-    return playHonk(this.ctx, { seed, volume });
+    const v = this._voice(1);
+    const len = playHonk(this.ctx, { seed, volume, out: v.gain });
+    v.until = this.ctx.currentTime + len + 0.05;
+    setTimeout(() => { try { v.gain.disconnect(); } catch { /* cut already */ } }, (len + 0.3) * 1000);
+    return len;
   }
 }

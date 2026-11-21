@@ -156,15 +156,11 @@ async function setUpCam(on) {
 
 // Honk from an operator: synthesised here, on the phone's loudspeaker
 let honker = null;
-let honkUntil = 0;
 async function honk(seed) {
   try {
     honker = honker || new Honker(new AudioContext());
     honker.ctx.resume?.();
-    const now = honker.ctx.currentTime;
-    if (now < honkUntil - 0.3) return; // one at a time (several operators)
-    honkUntil = now + 0.5;
-    honkUntil = now + await honker.play(Number.isFinite(seed) ? seed : undefined, 0.9);
+    await honker.play(Number.isFinite(seed) ? seed : undefined, 0.9); // stacks, up to MAX_HONK_VOICES at once
   } catch (err) { console.error('honk', err); }
 }
 
