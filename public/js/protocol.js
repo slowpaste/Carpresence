@@ -273,9 +273,9 @@ export class ESP32C6Emulator {
       !this.bleConnected || (nowMs - this.lastPacketMs > this.failsafeTimeoutMs);
 
     if (linkTimeout || this.flagEstop) {
+      // Firmware: throttle to neutral, steering held where it was
       this.state = 'FAILSAFE';
       this.escPwmUs = PWM_NEUTRAL_US;
-      this.servoPwmUs = clamp(PWM_NEUTRAL_US + this.trimUs, STEER_MIN_US, STEER_MAX_US);
       return this.getSnapshot(0);
     }
 

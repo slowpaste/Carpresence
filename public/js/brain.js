@@ -247,10 +247,12 @@ function tick() {
     if (st.drive && now - st.driveMs < DRIVE_FRESH_MS && !estoppedNow) {
       const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt });
       sendControl(out.steering, out.throttle);
+      st.lastSteering = out.steering;
       st.driving = true;
     } else if (st.driving) {
-      // Intents stopped (link gone or stale): neutral, then go quiet so the ESP32's failsafe holds
-      sendControl(0, 0);
+      // Intents stopped (link gone or stale): throttle to neutral but keep the wheels where they
+      // were, then go quiet so the ESP32's failsafe holds (it also keeps the steering)
+      sendControl(st.lastSteering || 0, 0);
       if (!st.drive || now - st.driveMs > DRIVE_FRESH_MS + 500) { st.driving = false; st.drive = null; }
     }
   }

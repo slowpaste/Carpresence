@@ -475,9 +475,10 @@ void updatePwmOutputs(uint32_t now) {
 
   bool linkTimeout = !bleConnected || (now - lastPacketMs > FAILSAFE_TIMEOUT_MS);
   if (linkTimeout || flagEstop) {
+    // Lost link / E-stop: throttle to neutral at once; steering stays where it was (re-centring
+    // on every link hiccup made the wheels twitch, and a stopped truck doesn't need it centred)
     sysState = SystemState::FAILSAFE;
     currentEscUs = PWM_NEUTRAL_US;
-    currentSteerUs = constrain(PWM_NEUTRAL_US + trimOffsetUs, STEER_MIN_US, STEER_MAX_US);
   } else if (!flagArmed) {
     sysState = SystemState::DISARMED;
     currentEscUs = PWM_NEUTRAL_US;
