@@ -52,6 +52,10 @@ class TruckService : LifecycleService() {
     @Volatile private var bleLidarMs = 0L
     @Volatile private var lastControlFrom: String? = null
     @Volatile private var controlCount = 0
+    // Longest gap between control frames arriving at the phone, this second and the last (ms)
+    @Volatile private var lastControlMs = 0L
+    @Volatile private var gapNow = 0L
+    @Volatile private var controlMaxGapMs = 0L
     @Volatile private var controlHz = 0
     @Volatile private var serverError: String? = null
     @Volatile private var calibration: String? = null
@@ -88,7 +92,12 @@ class TruckService : LifecycleService() {
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
 
         hub = Hub { frame, from ->
-            if (BleLink.validControl(frame)) { ble.write(frame); controlCount++; lastControlFrom = from; guidance.onControlFrame(frame, from) }
+            if (BleLink.validControl(frame)) {
+                ble.write(frame); controlCount++; lastControlFrom = from; guidance.onControlFrame(frame, from)
+                val t = android.os.SystemClock.elapsedRealtime()
+                if (lastControlMs != 0L && t - lastControlMs < 5000) gapNow = maxOf(gapNow, t - lastControlMs)
+                lastControlMs = t
+            }
         }
         hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
         ble = BleLink(this, { bytes ->
@@ -134,6 +143,7 @@ class TruckService : LifecycleService() {
         main.post(object : Runnable {
             override fun run() {
                 controlHz = controlCount; controlCount = 0
+                controlMaxGapMs = gapNow; gapNow = 0
                 hub.prune()
                 val st = statusJson()
                 instance = this@TruckService
@@ -167,7 +177,7 @@ class TruckService : LifecycleService() {
     fun statusJson(): JSONObject = JSONObject().apply {
         put("server", JSONObject().put("port", PORT).put("httpsPort", if (tlsServer != null) HTTPS_PORT else JSONObject.NULL).put("addresses", org.json.JSONArray(localAddresses())).put("error", serverError))
         put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
-            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("controlFrom", lastControlFrom)
+            .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("controlMaxGapMs", controlMaxGapMs).put("controlFrom", lastControlFrom)
             .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
         put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)).put("staleControl", hub.staleControl)
             .put("screens", hub.count(Hub.Role.FACE)))
