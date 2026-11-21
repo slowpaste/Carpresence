@@ -22,6 +22,7 @@ import { TruckCall } from './call.js';
 import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, lidarToScan } from './brain-link.js';
 import { DrivingAids } from './driving-aids.js';
 import { tofFromSim, tofFromTelemetry } from './proximity.js';
+import { playHonk } from './honk.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -168,6 +169,25 @@ const state = {
 };
 
 window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
+
+// --- Honk: a synthesised goose honk on the truck's speaker (its screen plays it) -------------
+let honkCtx = null;
+let lastHonkMs = 0;
+function honk() {
+  const now = performance.now();
+  if (now - lastHonkMs < 250) return; // no machine-gun honking
+  lastHonkMs = now;
+  const seed = (Math.random() * 2 ** 32) >>> 0;
+  if (state.mode === 'live' && state.ws && state.ws.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify({ type: 'honk', seed }));
+  // Here too, quietly, unless a call carries the truck's own speaker back anyway
+  if (truckCall.state === 'connected') return;
+  try {
+    honkCtx = honkCtx || new AudioContext();
+    honkCtx.resume?.();
+    playHonk(honkCtx, { seed, volume: state.mode === 'live' ? 0.35 : 0.8 });
+  } catch { /* no audio here */ }
+}
+$('btn-honk')?.addEventListener('click', honk);
 
 // --- Telepresence call (operator webcam + mic → truck screen/speaker, truck mic → here) ---
 const btnCall = $('btn-call');
@@ -1033,6 +1053,7 @@ function frameStep(nowMs) {
       if (state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase') simWorld.resetChaseCamera();
       else toggleMapOrientation();
     }
+    if (act === 'honk') honk();
     if (act === 'trimLeft') adjustTrim(-5);
     if (act === 'trimRight') adjustTrim(5);
   }

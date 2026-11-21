@@ -78,6 +78,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type")
         if (type.startsWith("call_")) { routeCall(from, obj); return }
+        // Honk: an operator's goose honk, played by the truck screen (face.html) on the loudspeaker
+        if (type == "honk") { if (from.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text(text) }; return }
         if ((type == "brain_state" && from.role == Role.BRAIN) || (type == "drive" && from.role == Role.OPERATOR)) {
             runCatching { onWatch?.invoke(type, obj) }
         }

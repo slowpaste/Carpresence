@@ -27,6 +27,7 @@ export class GamepadController {
         if (code === 'KeyM') this._queuedActions.push('toggleCrawl');
         if (code === 'KeyR') this._queuedActions.push('resetVslam');
         if (code === 'KeyT') this._queuedActions.push('toggleMap3D');
+        if (code === 'KeyH') this._queuedActions.push('honk');
       }
       this.keys.add(code);
     };
@@ -158,6 +159,7 @@ export class GamepadController {
         [2, 'resetVslam'],
         [3, 'toggleCamera'],
         [8, 'swapPip'], // Select / Back / Share: main view camera ↔ map
+        [isStandard ? 12 : -1, 'honk'], // D-pad up (raw Linux layout: 12 is the right-stick click)
         [14, 'trimLeft'],
         [15, 'trimRight'],
         // Right-stick click: toggle map/car view lock (raw Linux layout reports it as 12)

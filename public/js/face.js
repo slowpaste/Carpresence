@@ -1,3 +1,4 @@
+import { playHonk } from './honk.js';
 /**
  * Truck screen (runs full-screen in the phone app, facing the room): shows the operator's webcam
  * and plays their voice on the speaker, and sends the phone's microphone back to them.
@@ -153,6 +154,18 @@ async function setUpCam(on) {
   }
 }
 
+// Honk from an operator: synthesised here, on the phone's loudspeaker
+let honkCtx = null;
+let honkUntil = 0;
+function honk(seed) {
+  try {
+    honkCtx = honkCtx || new AudioContext();
+    honkCtx.resume?.();
+    if (honkCtx.currentTime < honkUntil - 0.3) return; // one at a time (several operators)
+    honkUntil = honkCtx.currentTime + playHonk(honkCtx, { seed: Number.isFinite(seed) ? seed : undefined, volume: 0.9 });
+  } catch (err) { console.error('honk', err); }
+}
+
 function connect() {
   ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws?role=face`);
   ws.onmessage = async (ev) => {
@@ -167,6 +180,7 @@ function connect() {
     else if (msg.type === 'call_media' && msg.from === peer) setRemoteMedia(msg);
     else if (msg.type === 'call_upcam' && msg.from === peer) await setUpCam(Boolean(msg.on));
     else if (msg.type === 'phone_status') showStatus(msg.data);
+    else if (msg.type === 'honk') honk(msg.seed);
   };
   ws.onclose = () => { endCall(false); setTimeout(connect, 1000); };
 }
