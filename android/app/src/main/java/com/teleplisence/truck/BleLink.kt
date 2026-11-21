@@ -257,7 +257,7 @@ class BleLink(
 
         /** Same fields as decodeTelemetryPacket() in protocol.js, as JSON. Null if the frame is bad. */
         fun decodeTelemetry(b: ByteArray): String? {
-            if (b.size != 8 && b.size != 11 && b.size != 12) return null
+            if (b.size != 8 && b.size !in 11..20) return null
             if (b[0] != 0x5A.toByte()) return null
             var crc = 0
             for (i in 0 until 7) crc = crc xor (b[i].toInt() and 0xFF)
@@ -268,7 +268,8 @@ class BleLink(
             return """{"stateCode":$st,"state":"${STATE_NAMES[st] ?: "UNKNOWN"}","escPwmUs":${u8(2) or (u8(3) shl 8)},""" +
                 """"servoPwmUs":${u8(4) or (u8(5) shl 8)},"rxHz":${u8(6)},"leftCm":${if (ext) u8(8) else 255},""" +
                 """"rightCm":${if (ext) u8(9) else 255},"rearCm":${if (ext) u8(10) else 255},""" +
-                """"frontCm":${if (b.size >= 12) u8(11) else 255}}"""
+                """"frontCm":${if (b.size >= 12) u8(11) else 255}""" +
+                (if (b.size >= 14) ""","failsafeTrips":${u8(12)},"maxGapMs":${u8(13) * 10}""" else "") + "}"
         }
 
         /** Same check as decodeControlPacket(): magic 0xA5 and XOR CRC. */

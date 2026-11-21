@@ -196,6 +196,10 @@ volatile bool     bleConnected      = false;
 volatile uint32_t lastPacketMs      = 0;
 volatile uint8_t  lastRxSeq         = 0;
 volatile uint32_t rxPacketCount     = 0;
+// Link diagnostics (telemetry bytes 12-13): failsafe entries since boot, longest gap between
+// control frames since the last telemetry packet
+volatile uint32_t maxGapMs          = 0;
+uint8_t failsafeTrips               = 0;
 volatile int16_t  targetSteering    = 0;     // -1000..1000
 volatile int16_t  targetThrottle    = 0;     // -1000..1000
 volatile bool     flagArmed         = false;
@@ -433,6 +437,8 @@ class ControlCallbacks : public BLECharacteristicCallbacks {
     uint8_t flags = buf[6];
     int trimSteps = static_cast<int>((flags >> 3) & 0x1F) - 16;
 
+    uint32_t nowRx = millis();
+    if (lastPacketMs && nowRx - lastPacketMs > maxGapMs) maxGapMs = nowRx - lastPacketMs;
     lastRxSeq      = buf[1];
     targetSteering = steer;
     targetThrottle = throt;
@@ -477,6 +483,7 @@ void updatePwmOutputs(uint32_t now) {
   if (linkTimeout || flagEstop) {
     // Lost link / E-stop: throttle to neutral at once; steering stays where it was (re-centring
     // on every link hiccup made the wheels twitch, and a stopped truck doesn't need it centred)
+    if (sysState == SystemState::READY || sysState == SystemState::DISARMED) failsafeTrips++;
     sysState = SystemState::FAILSAFE;
     currentEscUs = PWM_NEUTRAL_US;
   } else if (!flagArmed) {
@@ -523,10 +530,11 @@ void publishTelemetry(uint32_t now) {
     lastHzCalcMs = now;
   }
 
-  // 12-byte extended telemetry packet (backward-compatible 8-byte prefix + 4 ToF cm bytes):
+  // 14-byte extended telemetry packet (backward-compatible 8-byte prefix + 4 ToF cm bytes + link):
   // [0] 0x5A, [1] state, [2..3] escUs LE, [4..5] steerUs LE, [6] rxHz, [7] crc8(0..6),
-  // [8] leftCm, [9] rightCm, [10] rearCm, [11] frontCm (0..254; 255 = nothing / not fitted)
-  uint8_t pkt[12];
+  // [8] leftCm, [9] rightCm, [10] rearCm, [11] frontCm (0..254; 255 = nothing / not fitted),
+  // [12] failsafe entries since boot (wraps), [13] longest control-frame gap since last packet (10 ms units)
+  uint8_t pkt[14];
   pkt[0] = 0x5A;
   pkt[1] = static_cast<uint8_t>(sysState);
   pkt[2] = static_cast<uint8_t>(currentEscUs & 0xFF);
@@ -540,6 +548,9 @@ void publishTelemetry(uint32_t now) {
   pkt[10] = static_cast<uint8_t>(min<uint16_t>(255, distRearMm / 10));
   bool frontFresh = frontL3cxOnline && distFrontL3cxMm > 0 && now - frontL3cxMs < 300;
   pkt[11] = frontFresh ? static_cast<uint8_t>(min<uint16_t>(254, distFrontL3cxMm / 10)) : 255;
+  pkt[12] = failsafeTrips;
+  pkt[13] = static_cast<uint8_t>(min<uint32_t>(255, (maxGapMs + 9) / 10));
+  maxGapMs = 0;
 
   pTelemetryChar->setValue(pkt, sizeof(pkt));
   pTelemetryChar->notify();
