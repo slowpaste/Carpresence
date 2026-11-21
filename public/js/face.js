@@ -17,6 +17,7 @@ let peer = null; // operator id in the call
 let mic = null;
 let upCam = null;   // the NX1's top (selfie) camera, sent to the operator while they switch it on
 let videoTr = null; // the call's video transceiver: operator's webcam in, top camera out
+let pendingIce = [];  // caller's ICE candidates that arrived before its offer was set
 
 function send(msg) {
   if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(msg));
@@ -57,6 +58,7 @@ async function onOffer(msg) {
   }
   endCall(false);
   peer = msg.from;
+  pendingIce = [];
   setRemoteMedia(msg);
   // The operator sends its ICE servers (STUN/TURN from the relay) when calling over the internet
   pc = new RTCPeerConnection({ iceServers: Array.isArray(msg.iceServers) ? msg.iceServers : [] });
@@ -71,13 +73,20 @@ async function onOffer(msg) {
     if (myPc === pc && (pc.connectionState === 'failed' || pc.connectionState === 'closed')) endCall();
   };
   try {
+    // The offer first, then the microphone (slow to open on this phone): the caller's ICE
+    // candidates arrive right behind the offer, and any that came before the remote description
+    // was set used to be rejected, so over the internet (TURN needs them for its permissions)
+    // the call never connected. Early ones are kept and added once the offer is in.
+    await pc.setRemoteDescription(msg.sdp);
+    if (myPc !== pc) return;
+    for (const c of pendingIce.splice(0)) await pc.addIceCandidate(c).catch(() => {});
     if (!mic || mic.getAudioTracks().every((t) => t.readyState === 'ended')) {
       mic = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         video: false, // the top camera only opens when the operator asks (setUpCam)
       });
     }
-    await pc.setRemoteDescription(msg.sdp);
+    if (myPc !== pc) return; // hung up while the microphone opened
     const audioTr = pc.getTransceivers().find((t) => t.receiver.track.kind === 'audio');
     if (audioTr) {
       await audioTr.sender.replaceTrack(mic.getAudioTracks()[0]);
@@ -150,7 +159,10 @@ function connect() {
     let msg;
     try { msg = JSON.parse(ev.data); } catch { return; }
     if (msg.type === 'call_offer') await onOffer(msg);
-    else if (msg.type === 'call_ice' && pc && msg.from === peer && msg.candidate) await pc.addIceCandidate(msg.candidate).catch(() => {});
+    else if (msg.type === 'call_ice' && pc && msg.from === peer && msg.candidate) {
+      if (pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(() => {});
+      else pendingIce.push(msg.candidate); // the offer is still being set up: added right after
+    }
     else if (msg.type === 'call_end' && msg.from === peer) endCall(false);
     else if (msg.type === 'call_media' && msg.from === peer) setRemoteMedia(msg);
     else if (msg.type === 'call_upcam' && msg.from === peer) await setUpCam(Boolean(msg.on));

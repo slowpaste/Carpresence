@@ -97,6 +97,7 @@ export class TruckCall {
       this.iceServers = iceServers;
       const pc = new RTCPeerConnection({ iceServers });
       this.pc = pc;
+      this.pendingIce = [];
       this.local.getTracks().forEach((t) => pc.addTrack(t, this.local));
       pc.ontrack = (ev) => {
         if (ev.track.kind === 'audio') {
@@ -129,8 +130,16 @@ export class TruckCall {
     const pc = this.pc;
     try {
       // Only the first answer counts (a duplicate would throw "Cannot set remote answer in state stable")
-      if (msg.type === 'call_answer' && pc) { if (pc.signalingState === 'have-local-offer') await pc.setRemoteDescription(msg.sdp); }
-      else if (msg.type === 'call_ice' && pc && msg.candidate) await pc.addIceCandidate(msg.candidate);
+      if (msg.type === 'call_answer' && pc) {
+        if (pc.signalingState === 'have-local-offer') {
+          await pc.setRemoteDescription(msg.sdp);
+          for (const c of (this.pendingIce || []).splice(0)) await pc.addIceCandidate(c).catch(() => {});
+        }
+      } else if (msg.type === 'call_ice' && pc && msg.candidate) {
+        // Kept until the answer is in (added before it they'd be rejected and lost)
+        if (pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(() => {});
+        else (this.pendingIce || (this.pendingIce = [])).push(msg.candidate);
+      }
       else if (msg.type === 'call_busy') this.hangUp('the truck is in another call', false);
       else if (msg.type === 'call_unavailable') this.hangUp('the truck screen is not running', false);
       else if (msg.type === 'call_end') this.hangUp('call ended by the truck', false);
