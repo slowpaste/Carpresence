@@ -156,9 +156,10 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
 > **The "8x8" board is a VL53L3CX** (its ID registers read `EA AA`; a VL53L5CX reads `F0 02`):
 > single zone, ~3 m, multi-target. It's wired the same way; it just has no 8×8 grid.
 
-> **Firmware status:** the 8x8 (VL53L5CX) and the D500 speed control on `D0` are wired for but
-> not yet read/driven by the XIAO firmware. `D0` stays an input (the lidar spins at its own
-> 10 Hz); `D10` is held low, so the 8x8 stays off and can't clash with the ToFs at I²C `0x29`.
+> **Firmware status:** the front VL53L3CX is read (moved to I²C `0x34`, short mode, 33 ms) and
+> sent as `frontCm`, byte 11 of the now 12-byte telemetry; targets near the floor's distance
+> (`FRONT_FLOOR_MM`, 300 mm for the planned hood mount) are ignored. A VL53L7CX is on order to
+> replace it (same wiring; its `LPn` goes to `D10`). The D500 speed control on `D0` is not driven yet.
 
 ---
 

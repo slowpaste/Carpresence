@@ -95,7 +95,7 @@ class TruckService : LifecycleService() {
             BleLink.decodeTelemetry(bytes)?.let {
                 lastTelemetry = it
                 runCatching { org.json.JSONObject(it) }.getOrNull()?.let { t ->
-                    surroundings.onToF(t.optInt("leftCm", 255), t.optInt("rightCm", 255), t.optInt("rearCm", 255))
+                    surroundings.onToF(t.optInt("leftCm", 255), t.optInt("rightCm", 255), t.optInt("rearCm", 255), t.optInt("frontCm", 255))
                 }
                 hub.broadcast("""{"type":"ble_telemetry","data":$it}""")
             }

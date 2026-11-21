@@ -43,9 +43,9 @@ class Surroundings {
         merge()
     }
 
-    /** Perimeter ToFs from the ESP32 telemetry (cm, 255 = nothing / not fitted). */
+    /** Perimeter ToFs (and the front board) from the ESP32 telemetry (cm, 255 = nothing / not fitted). */
     @Synchronized
-    fun onToF(leftCm: Int, rightCm: Int, rearCm: Int) {
+    fun onToF(leftCm: Int, rightCm: Int, rearCm: Int, frontCm: Int = 255) {
         tofSec.fill(Double.POSITIVE_INFINITY)
         fun beam(cm: Int, x: Double, y: Double, ang: Double) {
             if (cm <= 0 || cm >= 120) return
@@ -55,6 +55,7 @@ class Surroundings {
         beam(leftCm, 0.03, 0.038, Math.toRadians(65.0))
         beam(rightCm, 0.03, -0.038, Math.toRadians(-65.0))
         beam(rearCm, -0.08, 0.0, Math.PI)
+        beam(frontCm, 0.08, 0.0, 0.0) // front board on the hood (floor echoes filtered on the ESP32)
         tofMs = System.currentTimeMillis()
         merge()
     }

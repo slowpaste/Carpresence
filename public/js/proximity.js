@@ -20,6 +20,7 @@ export const TOF_MOUNTS = {
   left: { x: 0.03, y: 0.038, a: (65 * Math.PI) / 180 },
   right: { x: 0.03, y: -0.038, a: (-65 * Math.PI) / 180 },
   rear: { x: -0.08, y: 0, a: Math.PI },
+  front: { x: 0.08, y: 0, a: 0 }, // the hood board (VL53L3CX now; floor echoes filtered on the ESP32)
 };
 const TOF_MAX_M = 1.2;     // beyond this a reading says nothing about "close"
 const LIDAR_MAX_M = 1.5;
@@ -105,7 +106,7 @@ export class ObstacleField {
 export function tofFromTelemetry(t) {
   if (!t) return null;
   const m = (cm) => (Number.isFinite(cm) && cm > 0 && cm < 250 ? cm / 100 : null);
-  return { left: m(t.leftCm), right: m(t.rightCm), rear: m(t.rearCm) };
+  return { left: m(t.leftCm), right: m(t.rightCm), rear: m(t.rearCm), front: m(t.frontCm) };
 }
 
 /** Simulator samplePerimeterToF3() → metres or null. */

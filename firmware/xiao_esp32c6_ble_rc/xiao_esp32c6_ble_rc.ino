@@ -22,6 +22,7 @@
 #include <Arduino.h>
 #include <Wire.h>
 #include <VL53L1X.h>
+#include <vl53lx_class.h> // STM32duino VL53L3CX (the front board on D10)
 #include <BLEDevice.h>
 #include <BLEServer.h>
 #include <BLEUtils.h>
@@ -81,7 +82,9 @@ constexpr bool REVERSE_STEER = true;
 
 Servo escServo;
 Servo steerServo;
-void probe8x8();
+enum class FrontChip { NONE, L3CX, L5CX, OTHER };
+FrontChip probeFrontBoard();
+void initFrontL3cx();
 
 void writeEsc(int us)   { escServo.writeMicroseconds(REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us); }
 void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us); }
@@ -100,6 +103,15 @@ uint16_t distLeftMm  = 4000;
 uint16_t distRightMm = 4000;
 uint16_t distRearMm  = 4000;
 uint16_t distFrontMm = 4000;
+// Front board on D10 (a VL53L3CX until the VL53L7CX arrives), moved to 0x34
+VL53LX frontL3cx(&Wire, PIN_L5CX_LPN);
+bool frontL3cxOnline = false;
+uint16_t distFrontL3cxMm = 0;           // nearest real target, 0 = nothing
+uint32_t frontL3cxMs = 0;               // last good reading
+constexpr uint8_t I2C_ADDR_FRONT_L3CX = 0x34;
+// Where the beam meets the floor when mounted (62 mm up, ~12° down: 62 / sin 12° ≈ 300 mm along
+// the beam). A target within ±20 % of that is the floor, not an obstacle. 0 = no floor filter.
+constexpr uint16_t FRONT_FLOOR_MM = 300;
 
 // D500 360° LiDAR (LD19 / STL-19P 47-byte 0x54 0x2C packet parser on Serial1 @ 230400 baud)
 bool     d500Online = false;
@@ -256,6 +268,7 @@ void initPerimeterToFSensors() {
     Serial.println("  (1 = board pulls it up = wired and powered)");
     for (int i = 2; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
   }
+  Wire.setBufferSize(256);  // the VL53L3CX driver reads up to 256 bytes at a time
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000); // 400 kHz Fast-Mode I2C
 
@@ -264,7 +277,7 @@ void initPerimeterToFSensors() {
   tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-65 deg)");
   tofRearOnline  = initSingleToF(tofRear,  PIN_XSHUT_REAR,  I2C_ADDR_REAR,  "REAR (180 deg)");
   tofFrontOnline = initSingleToF(tofFront, PIN_XSHUT_FRONT, I2C_ADDR_FRONT, "FRONT-LOW (0 deg)");
-  probe8x8();
+  if (probeFrontBoard() == FrontChip::L3CX) initFrontL3cx();
   // What's on the bus now (expect 0x30 0x31 0x32; the 8x8 is off again)
   Serial.print("[SCX30] I2C scan:");
   int found = 0;
@@ -285,16 +298,17 @@ static bool readReg16(uint16_t reg, uint8_t* out, uint8_t n) {
   return true;
 }
 
-// The "8x8" on D10: switch it on briefly (the ToFs have left 0x29 by now), report what chip
-// answers, then switch it off again until the firmware reads it properly.
-void probe8x8() {
+// The front board on D10: switch it on briefly (the ToFs have left 0x29 by now), report what
+// chip answers, then switch it off again (initFrontL3cx() brings a VL53L3CX up properly).
+FrontChip probeFrontBoard() {
+  FrontChip kind = FrontChip::OTHER;
   digitalWrite(PIN_L5CX_LPN, HIGH);
   delay(20);
   Wire.beginTransmission(0x29);
   if (Wire.endTransmission() != 0) {
     Serial.println("[SCX30] 8x8 (D10): nothing answers at 0x29 (check VCC/GND/SDA/SCL/XSHUT)");
     digitalWrite(PIN_L5CX_LPN, LOW);
-    return;
+    return FrontChip::NONE;
   }
   delay(5);
   uint8_t id[2] = {0, 0};
@@ -303,16 +317,60 @@ void probe8x8() {
     const char* name = (id[0] == 0xEA && id[1] == 0xCC) ? "VL53L1X (single zone / up to 4x4)"
                      : (id[0] == 0xEA && id[1] == 0xAA) ? "VL53L3CX (single zone, multi-target, ~3 m)"
                      : (id[0] == 0xEB && id[1] == 0xAA) ? "VL53L4CD (single zone, ~1.3 m)" : "an unknown VL53Lx";
-    Serial.printf("[SCX30] 8x8 board (D10): %s, id %02X %02X - not a VL53L5CX, so no 8x8 grid\n", name, id[0], id[1]);
+    Serial.printf("[SCX30] front board (D10): %s, id %02X %02X\n", name, id[0], id[1]);
+    if (id[0] == 0xEA && id[1] == 0xAA) kind = FrontChip::L3CX;
   } else {
     // VL53L5CX: select page 0, device id F0 02 at 0x0000, then back to page 2
     Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x00); Wire.endTransmission();
     bool ok = readReg16(0x0000, id, 2);
     Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x02); Wire.endTransmission();
-    if (ok && id[0] == 0xF0 && id[1] == 0x02) Serial.println("[SCX30] 8x8 (D10): VL53L5CX found (8x8) - firmware support still to come");
-    else Serial.printf("[SCX30] 8x8 (D10): unknown chip at 0x29 (id %02X %02X)\n", id[0], id[1]);
+    if (ok && id[0] == 0xF0 && id[1] == 0x02) { Serial.println("[SCX30] front board (D10): VL53L5CX/L7CX found (8x8) - firmware support still to come"); kind = FrontChip::L5CX; }
+    else Serial.printf("[SCX30] front board (D10): unknown chip at 0x29 (id %02X %02X)\n", id[0], id[1]);
   }
   digitalWrite(PIN_L5CX_LPN, LOW);
+  return kind;
+}
+
+void initFrontL3cx() {
+  frontL3cx.begin();                                   // D10 as output
+  if (frontL3cx.InitSensor(I2C_ADDR_FRONT_L3CX << 1) != 0 ||   // library takes 8-bit addresses
+      frontL3cx.VL53LX_SetDistanceMode(VL53LX_DISTANCEMODE_SHORT) != 0 ||  // ~1.3 m, best in daylight
+      frontL3cx.VL53LX_SetMeasurementTimingBudgetMicroSeconds(33000) != 0 ||
+      frontL3cx.VL53LX_StartMeasurement() != 0) {
+    Serial.println("[SCX30] front VL53L3CX: init failed (continuing without it)");
+    frontL3cx.VL53LX_Off();
+    return;
+  }
+  frontL3cxOnline = true;
+  Serial.printf("[SCX30] front VL53L3CX online at I2C 0x%02X (short mode, 33 ms)\n", I2C_ADDR_FRONT_L3CX);
+}
+
+// The ST driver retries a failed I2C read forever, which would freeze the control loop: only
+// talk to it while it answers (a loose wire takes it offline instead; the loop watchdog backs this up).
+void pollFrontL3cx() {
+  if (!frontL3cxOnline) return;
+  Wire.beginTransmission(I2C_ADDR_FRONT_L3CX);
+  if (Wire.endTransmission() != 0) {
+    frontL3cxOnline = false; distFrontL3cxMm = 0;
+    Serial.println("[SCX30] front VL53L3CX stopped answering: taken offline");
+    return;
+  }
+  uint8_t ready = 0;
+  if (frontL3cx.VL53LX_GetMeasurementDataReady(&ready) != 0 || !ready) return;
+  VL53LX_MultiRangingData_t data;
+  if (frontL3cx.VL53LX_GetMultiRangingData(&data) == 0) {
+    uint16_t best = 0;
+    for (int j = 0; j < data.NumberOfObjectsFound; j++) {
+      const auto& r = data.RangeData[j];
+      if (r.RangeStatus != 0 || r.RangeMilliMeter <= 0) continue;     // 0 = valid
+      uint16_t mm = r.RangeMilliMeter;
+      if (FRONT_FLOOR_MM && mm > FRONT_FLOOR_MM * 8 / 10 && mm < FRONT_FLOOR_MM * 12 / 10) continue; // the floor
+      if (!best || mm < best) best = mm;
+    }
+    distFrontL3cxMm = best;
+    frontL3cxMs = millis();
+  }
+  frontL3cx.VL53LX_ClearInterruptAndStartMeasurement();
 }
 
 void pollPerimeterToFSensors() {
@@ -464,10 +522,10 @@ void publishTelemetry(uint32_t now) {
     lastHzCalcMs = now;
   }
 
-  // 11-byte extended telemetry packet (backward-compatible 8-byte prefix + 3 ToF cm bytes):
+  // 12-byte extended telemetry packet (backward-compatible 8-byte prefix + 4 ToF cm bytes):
   // [0] 0x5A, [1] state, [2..3] escUs LE, [4..5] steerUs LE, [6] rxHz, [7] crc8(0..6),
-  // [8] leftCm (0..255), [9] rightCm (0..255), [10] rearCm (0..255)
-  uint8_t pkt[11];
+  // [8] leftCm, [9] rightCm, [10] rearCm, [11] frontCm (0..254; 255 = nothing / not fitted)
+  uint8_t pkt[12];
   pkt[0] = 0x5A;
   pkt[1] = static_cast<uint8_t>(sysState);
   pkt[2] = static_cast<uint8_t>(currentEscUs & 0xFF);
@@ -479,6 +537,8 @@ void publishTelemetry(uint32_t now) {
   pkt[8] = static_cast<uint8_t>(min<uint16_t>(255, distLeftMm / 10));
   pkt[9] = static_cast<uint8_t>(min<uint16_t>(255, distRightMm / 10));
   pkt[10] = static_cast<uint8_t>(min<uint16_t>(255, distRearMm / 10));
+  bool frontFresh = frontL3cxOnline && distFrontL3cxMm > 0 && now - frontL3cxMs < 300;
+  pkt[11] = frontFresh ? static_cast<uint8_t>(min<uint16_t>(254, distFrontL3cxMm / 10)) : 255;
 
   pTelemetryChar->setValue(pkt, sizeof(pkt));
   pTelemetryChar->notify();
@@ -543,7 +603,10 @@ void setup() {
   pAdvertising->setMinPreferred(0x06);
   BLEDevice::startAdvertising();
 
-  Serial.println("[SCX30] XIAO ESP32-C6 BLE RC + 4x TOF400C Receiver Ready, advertising as SCX30-XIAO-C6");
+  Serial.println("[SCX30] XIAO ESP32-C6 BLE RC + ToFs Receiver Ready, advertising as SCX30-XIAO-C6");
+  // If loop() ever stalls (e.g. a sensor driver stuck on I2C), reset: the ESC then loses its
+  // signal and stops, rather than holding the last throttle.
+  enableLoopWDT();
 }
 
 void loop() {
@@ -553,6 +616,7 @@ void loop() {
   if (now - lastTofPollMs >= TOF_POLL_INTERVAL_MS) {
     lastTofPollMs = now;
     pollPerimeterToFSensors();
+    pollFrontL3cx();
   }
 
   if (now - lastPwmTickMs >= PWM_TICK_MS) {
@@ -584,5 +648,7 @@ void loop() {
                   kStateNames[static_cast<uint8_t>(sysState)], bleConnected ? "connected" : "advertising",
                   measuredRxHz, currentEscUs, currentSteerUs,
                   tofLeftOnline, tofRightOnline, tofRearOnline, tofFrontOnline, d500Online ? "online" : "none");
+    Serial.printf("[SCX30] mm left=%u right=%u rear=%u front3cx=%s%u\n", distLeftMm, distRightMm, distRearMm,
+                  frontL3cxOnline ? "" : "offline/", distFrontL3cxMm);
   }
 }

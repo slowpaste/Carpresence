@@ -130,7 +130,7 @@ export function decodeControlPacket(bytes) {
 }
 
 export function decodeTelemetryPacket(bytes) {
-  if (!bytes || (bytes.length !== 8 && bytes.length !== 11)) return null;
+  if (!bytes || (bytes.length !== 8 && bytes.length !== 11 && bytes.length !== 12)) return null;
   const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   if (u8[0] !== PACKET_MAGIC_TELEMETRY) return null;
   if (computeCRC8(u8, 7) !== u8[7]) return null;
@@ -146,6 +146,7 @@ export function decodeTelemetryPacket(bytes) {
     leftCm: u8.length >= 11 ? u8[8] : 255,
     rightCm: u8.length >= 11 ? u8[9] : 255,
     rearCm: u8.length >= 11 ? u8[10] : 255,
+    frontCm: u8.length >= 12 ? u8[11] : 255,
   };
 }
 

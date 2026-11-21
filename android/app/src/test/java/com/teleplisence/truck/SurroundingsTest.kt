@@ -37,6 +37,13 @@ class SurroundingsTest {
         assertTrue(s.clearanceAt(Math.PI / 2) == Double.POSITIVE_INFINITY)
     }
 
+    @Test fun frontBoardLightsAhead() {
+        val s = Surroundings()
+        s.onToF(255, 255, 255, 10)
+        assertTrue("ahead: ${s.clearanceAt(0.0)}", s.clearanceAt(0.0) < 0.12)
+        assertTrue(s.clearanceAt(Math.PI) == Double.POSITIVE_INFINITY)
+    }
+
     @Test fun tiltPointsDownhill() {
         val s = Surroundings()
         // Nose down 30°: gravity has a forward component
