@@ -52,6 +52,8 @@ class TruckService : LifecycleService() {
     @Volatile private var bleLidarMs = 0L
     @Volatile private var lastControlFrom: String? = null
     @Volatile private var controlCount = 0
+    private val pacer = ControlPacer()
+    private val pacerTicker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { Thread(it, "control-pacer").apply { priority = Thread.MAX_PRIORITY } }
     // Longest gap between control frames arriving at the phone, this second and the last (ms)
     @Volatile private var lastControlMs = 0L
     @Volatile private var gapNow = 0L
@@ -91,9 +93,12 @@ class TruckService : LifecycleService() {
         super.onCreate()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
 
-        hub = Hub { frame, from ->
+        hub = Hub { frame, from, sentAt ->
             if (BleLink.validControl(frame)) {
-                ble.write(frame); controlCount++; lastControlFrom = from; guidance.onControlFrame(frame, from)
+                // Paced and kept alive by [pacer] (Wi-Fi delivers in clumps); written by the 20 ms ticker
+                pacer.offer(frame, sentAt, System.currentTimeMillis())
+                if (ControlPacer.isEstop(frame)) pacer.tick(System.currentTimeMillis())?.let { ble.write(it) }
+                controlCount++; lastControlFrom = from; guidance.onControlFrame(frame, from)
                 val t = android.os.SystemClock.elapsedRealtime()
                 if (lastControlMs != 0L && t - lastControlMs < 5000) gapNow = maxOf(gapNow, t - lastControlMs)
                 lastControlMs = t
@@ -140,6 +145,10 @@ class TruckService : LifecycleService() {
         camera.start()
         if (prefs.getBoolean(KEY_BRAIN, true)) brain = BrainHost(this, PORT).also { it.start() }
 
+        pacerTicker.scheduleAtFixedRate({
+            try { pacer.tick(System.currentTimeMillis())?.let { ble.write(it) } } catch (e: Exception) { Log.w(TAG, "pacer", e) }
+        }, ControlPacer.TICK_MS, ControlPacer.TICK_MS, java.util.concurrent.TimeUnit.MILLISECONDS)
+
         main.post(object : Runnable {
             override fun run() {
                 controlHz = controlCount; controlCount = 0
@@ -168,6 +177,7 @@ class TruckService : LifecycleService() {
         brain?.stop()
         uplink.stop()
         ble.stop(); lidarUsb.stop(); imu.stop(); camera.stop()
+        pacerTicker.shutdownNow()
         wakeLock?.release(); wifiLock?.release()
         instance = null
         latestStatus = null

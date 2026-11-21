@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Video is sent as binary WebSocket frames holding one JPEG each.
  */
-class Hub(private val onControl: (ByteArray, String) -> Unit) {
+class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     /** Sees brain_state from the brain and drive intents from operators (status ring guidance). */
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
 
@@ -98,7 +98,7 @@ class Hub(private val onControl: (ByteArray, String) -> Unit) {
             val ttl = obj.optLong("ttl", STALE_CONTROL_MS).coerceIn(100L, 1000L)
             val estop = (arr.optInt(6) and 0x04) != 0
             if (t > 0 && !estop && System.currentTimeMillis() - t > ttl) { staleControl++; return }
-            onControl(ByteArray(8) { arr.optInt(it).toByte() }, from.role.name.lowercase())
+            onControl(ByteArray(8) { arr.optInt(it).toByte() }, from.role.name.lowercase(), t)
         }
         when (from.role) {
             // Operators' commands (goals, joystick, settings) also reach the brain
