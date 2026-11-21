@@ -7,8 +7,8 @@
  *   D1  (GPIO1)  -> GP-M32 30A Brushless ESC Throttle Signal (50 Hz PWM, reversed: REVERSE_ESC)
  *   D2  (GPIO2)  -> Axial SX112 Steering Servo Signal (50 Hz PWM, reversed: REVERSE_STEER)
  *   D3  (GPIO21) -> Left  TOF400C XSHUT (Reassigned to I2C 0x30)
- *   D4  (GPIO22) -> Shared I2C SDA (TOF400Cs + 8x8 VL53L5CX)
- *   D5  (GPIO23) -> Shared I2C SCL (TOF400Cs + 8x8 VL53L5CX)
+ *   D4  (GPIO22) -> Shared I2C SCL (TOF400Cs + front board)  [this harness: SCL on D4]
+ *   D5  (GPIO23) -> Shared I2C SDA (TOF400Cs + front board)  [this harness: SDA on D5]
  *   D6  (GPIO16) -> Right TOF400C XSHUT (Reassigned to I2C 0x31)
  *   D7  (GPIO17) -> Rear  TOF400C XSHUT (Reassigned to I2C 0x32)
  *   D8  (GPIO19) -> Front-Low TOF400C XSHUT (optional, Reassigned to I2C 0x33)
@@ -39,8 +39,8 @@
 constexpr int PIN_ESC_THROTTLE = D1;
 constexpr int PIN_SERVO_STEER  = D2;
 constexpr int PIN_XSHUT_LEFT   = D3;
-constexpr int PIN_I2C_SDA      = D4;
-constexpr int PIN_I2C_SCL      = D5;
+constexpr int PIN_I2C_SDA      = D5; // this harness: sensor SDA is on D5, SCL on D4
+constexpr int PIN_I2C_SCL      = D4;
 constexpr int PIN_XSHUT_RIGHT  = D6;
 constexpr int PIN_XSHUT_REAR   = D7;
 constexpr int PIN_XSHUT_FRONT  = D8;
@@ -81,6 +81,7 @@ constexpr bool REVERSE_STEER = true;
 
 Servo escServo;
 Servo steerServo;
+void probe8x8();
 
 void writeEsc(int us)   { escServo.writeMicroseconds(REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us); }
 void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us); }
@@ -245,6 +246,16 @@ void initPerimeterToFSensors() {
   digitalWrite(PIN_L5CX_LPN, LOW);
   delay(15);
 
+  // Wiring check: the boards pull SDA/SCL/XSHUT up to their VCC, so against a weak pull-down a
+  // pin reads 1 only if its wire is connected and that board is powered.
+  {
+    const int pins[] = {PIN_I2C_SDA, PIN_I2C_SCL, PIN_XSHUT_LEFT, PIN_XSHUT_RIGHT, PIN_XSHUT_REAR, PIN_L5CX_LPN};
+    const char* names[] = {"SDA(D5)", "SCL(D4)", "XSHUT-L(D3)", "XSHUT-R(D6)", "XSHUT-Rear(D7)", "XSHUT-8x8(D10)"};
+    Serial.print("[SCX30] pull-up check:");
+    for (int i = 0; i < 6; i++) { pinMode(pins[i], INPUT_PULLDOWN); delay(3); Serial.printf(" %s=%d", names[i], digitalRead(pins[i])); }
+    Serial.println("  (1 = board pulls it up = wired and powered)");
+    for (int i = 2; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
+  }
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000); // 400 kHz Fast-Mode I2C
 
@@ -253,6 +264,55 @@ void initPerimeterToFSensors() {
   tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-65 deg)");
   tofRearOnline  = initSingleToF(tofRear,  PIN_XSHUT_REAR,  I2C_ADDR_REAR,  "REAR (180 deg)");
   tofFrontOnline = initSingleToF(tofFront, PIN_XSHUT_FRONT, I2C_ADDR_FRONT, "FRONT-LOW (0 deg)");
+  probe8x8();
+  // What's on the bus now (expect 0x30 0x31 0x32; the 8x8 is off again)
+  Serial.print("[SCX30] I2C scan:");
+  int found = 0;
+  for (uint8_t ad = 1; ad < 127; ad++) {
+    Wire.beginTransmission(ad);
+    if (Wire.endTransmission() == 0) { Serial.printf(" 0x%02X", ad); found++; }
+  }
+  Serial.println(found ? "" : " nothing (check SDA=D5, SCL=D4, 3V3, GND)");
+}
+
+// Read a register at a 16-bit index from the device at 0x29; false if it doesn't answer.
+static bool readReg16(uint16_t reg, uint8_t* out, uint8_t n) {
+  Wire.beginTransmission(0x29);
+  Wire.write(reg >> 8); Wire.write(reg & 0xFF);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((uint8_t)0x29, n) != n) return false;
+  for (uint8_t i = 0; i < n; i++) out[i] = Wire.read();
+  return true;
+}
+
+// The "8x8" on D10: switch it on briefly (the ToFs have left 0x29 by now), report what chip
+// answers, then switch it off again until the firmware reads it properly.
+void probe8x8() {
+  digitalWrite(PIN_L5CX_LPN, HIGH);
+  delay(20);
+  Wire.beginTransmission(0x29);
+  if (Wire.endTransmission() != 0) {
+    Serial.println("[SCX30] 8x8 (D10): nothing answers at 0x29 (check VCC/GND/SDA/SCL/XSHUT)");
+    digitalWrite(PIN_L5CX_LPN, LOW);
+    return;
+  }
+  delay(5);
+  uint8_t id[2] = {0, 0};
+  // ST's VL53Lx family keeps model / module type at 0x010F: L1X = EA CC, L3CX = EA AA, L4CD = EB AA
+  if (readReg16(0x010F, id, 2) && (id[0] == 0xEA || id[0] == 0xEB)) {
+    const char* name = (id[0] == 0xEA && id[1] == 0xCC) ? "VL53L1X (single zone / up to 4x4)"
+                     : (id[0] == 0xEA && id[1] == 0xAA) ? "VL53L3CX (single zone, multi-target, ~3 m)"
+                     : (id[0] == 0xEB && id[1] == 0xAA) ? "VL53L4CD (single zone, ~1.3 m)" : "an unknown VL53Lx";
+    Serial.printf("[SCX30] 8x8 board (D10): %s, id %02X %02X - not a VL53L5CX, so no 8x8 grid\n", name, id[0], id[1]);
+  } else {
+    // VL53L5CX: select page 0, device id F0 02 at 0x0000, then back to page 2
+    Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x00); Wire.endTransmission();
+    bool ok = readReg16(0x0000, id, 2);
+    Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x02); Wire.endTransmission();
+    if (ok && id[0] == 0xF0 && id[1] == 0x02) Serial.println("[SCX30] 8x8 (D10): VL53L5CX found (8x8) - firmware support still to come");
+    else Serial.printf("[SCX30] 8x8 (D10): unknown chip at 0x29 (id %02X %02X)\n", id[0], id[1]);
+  }
+  digitalWrite(PIN_L5CX_LPN, LOW);
 }
 
 void pollPerimeterToFSensors() {
@@ -426,6 +486,8 @@ void publishTelemetry(uint32_t now) {
 
 void setup() {
   Serial.begin(115200);
+  // Give a serial monitor up to 3 s to attach so the sensor bring-up log isn't lost
+  for (uint32_t t0 = millis(); !Serial && millis() - t0 < 3000;) delay(10);
   pinMode(PIN_STATUS_LED, OUTPUT);
   digitalWrite(PIN_STATUS_LED, LOW);
 

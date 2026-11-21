@@ -93,8 +93,8 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
   (ESC throttle)  D1 ──┤ 2                          13 ├── GND  <── Ground bus: ESC black, servo, D500, ToFs, 8x8
  (Servo signal)   D2 ──┤ 3                          12 ├── 3V3  ──> 3.3 V sensor bus: 3× TOF400C VIN + 8x8 VIN
   (XSHUT Left)    D3 ──┤ 4                          11 ├── D10  ──> 8x8 VL53L5CX XSHUT (enable)
-  (I2C SDA)       D4 ──┤ 5                          10 ├── D9   <── D500 Tx (230400 baud)
-  (I2C SCL)       D5 ──┤ 6                           9 ├── D8   (free: optional front ToF XSHUT)
+  (I2C SCL)       D4 ──┤ 5                          10 ├── D9   <── D500 Tx (230400 baud)
+  (I2C SDA)       D5 ──┤ 6                           9 ├── D8   (free: optional front ToF XSHUT)
   (XSHUT Right)   D6 ──┤ 7                           8 ├── D7   ──> Rear TOF400C XSHUT
                        └───────────────────────────────┘
 ```
@@ -108,8 +108,8 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
 | **3.3 V sensor bus** | All 3 TOF400C `VIN` · 8x8 `VCC` (*never on 5 V*) | **`3V3`** (pin 12) |
 | **Throttle** | ESC lead **white with red line** | **`D1`** (`GPIO1`) |
 | **Steering** | Servo **gray** (outer) | **`D2`** (`GPIO2`) |
-| **I²C `SDA`** | All 3 TOF400C `SDA` + 8x8 `SDA` (daisy-chained) | **`D4`** (`GPIO22`) |
-| **I²C `SCL`** | All 3 TOF400C `SCL` + 8x8 `SCL` (daisy-chained) | **`D5`** (`GPIO23`) |
+| **I²C `SDA`** | All 3 TOF400C `SDA` + 8x8 `SDA` (daisy-chained) | **`D5`** (`GPIO23`) |
+| **I²C `SCL`** | All 3 TOF400C `SCL` + 8x8 `SCL` (daisy-chained) | **`D4`** (`GPIO22`) |
 | **Left ToF `XSHUT`** | Left TOF400C (`+65°`) → I²C `0x30` | **`D3`** (`GPIO21`) |
 | **Right ToF `XSHUT`** | Right TOF400C (`−65°`) → I²C `0x31` | **`D6`** (`GPIO16`) |
 | **Rear ToF `XSHUT`** | Rear TOF400C (`180°`) → I²C `0x32` | **`D7`** (`GPIO17`) |
@@ -138,7 +138,7 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
      everything running, give the 8x8 its own small 3.3 V regulator from the 5 V bus.
 2. **Compact daisy-chain harness (no breadboard):**
    - **28–30 AWG silicone wire**, soldered straight into the boards' through-holes (no headers).
-   - Daisy-chain **`3V3`, `GND`, `SDA`, `SCL`** from the XIAO (`3V3, GND, D4, D5`) to the Left →
+   - Daisy-chain **`3V3`, `GND`, `SDA`, `SCL`** from the XIAO (`3V3, GND, D5 = SDA, D4 = SCL`) to the Left →
      Right → Rear TOF400C → 8x8.
    - Single wires for the enables: **`D3`** (Left), **`D6`** (Right), **`D7`** (Rear), **`D10`** (8x8 `XSHUT`).
 3. **The 5 V bus is the ESC's BEC:** it carries the servo, the XIAO and the D500 (~290 mA). If the
@@ -149,6 +149,12 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
    flash or debug. (Alternative: a Schottky diode, `1N5817` / `SS14`, on the BEC wire into `5V`.)
 5. **Mounting:** the D500 level and rigid on the cabin roof, its **270° mark facing forward**; the
    8x8 centred on the hood, ~62 mm up, tilted ~12° down, clear of the bumper.
+
+> **SDA on `D5`, SCL on `D4`:** that's how this truck's harness was soldered; the ESP32-C6 can
+> put I²C on any pins, so the firmware follows the harness (`PIN_I2C_SDA` / `PIN_I2C_SCL`).
+>
+> **The "8x8" board is a VL53L3CX** (its ID registers read `EA AA`; a VL53L5CX reads `F0 02`):
+> single zone, ~3 m, multi-target. It's wired the same way; it just has no 8×8 grid.
 
 > **Firmware status:** the 8x8 (VL53L5CX) and the D500 speed control on `D0` are wired for but
 > not yet read/driven by the XIAO firmware. `D0` stays an input (the lidar spins at its own
