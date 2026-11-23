@@ -169,6 +169,7 @@ async function run() {
   const sim = new SyntheticSCX30World();
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  if(params.get('legacyStationary')==='1')vslam._hasRecentVisualMotion=()=>false;
   // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
   if (params.get('physics') !== '0' && !await sim.initPhysics()) throw Error('MuJoCo initialization failed');
   sim.reset();
@@ -583,6 +584,7 @@ async function run() {
     meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
   };
   const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
+  result.legacyStationary = params.get('legacyStationary') === '1';
   log(JSON.stringify(result, null, 2));
   window.__BENCH_RESULT__ = result;
   const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);

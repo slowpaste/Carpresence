@@ -21,7 +21,8 @@ const assert = require('node:assert/strict');
     const keepCleared = process.argv.includes('--keep-cleared-paint');
     const smoothFloor = process.argv.includes('--smooth-measured-floor');
     const heldout = process.argv.includes('--heldout');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout }) => {
+    const legacyStationary = process.argv.includes('--legacy-stationary');
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -42,6 +43,7 @@ const assert = require('node:assert/strict');
         sim = new SyntheticSCX30World(),
         slam = new MonocularIMUVSLAM();
       sim.sensorGeometry = 'mesh';
+      if(legacyStationary)slam._hasRecentVisualMotion=()=>false;
       const scoreScene=new TriangleScene([{...sim.batchFloor,kind:'floor'},{...sim.batchRug,kind:'floor'},
         {...sim.batchRoom,kind:'wall'},{...sim.batchRocks,kind:'rock'}]);
       slam.sensorConfig.nx1Camera = cameraVO;
@@ -112,7 +114,7 @@ const assert = require('node:assert/strict');
         for (const stream of streams) stream.collect(slam, t * 1000, 1000000 + t * 1000, 'map');
         poseError2 += (slam.pose.x - v.x) ** 2 + (slam.pose.y - v.y) ** 2;
         samples++;
-        if(i%30===0)poseTrace.push({t,truth:{x:v.x,y:v.y,theta:v.theta,z:v.z},estimated:{...slam.pose},
+        if(i%30===0)poseTrace.push({t,truth:{x:v.x,y:v.y,theta:v.theta,z:v.z,v:v.v,omega:v.omega},estimated:{...slam.pose},controlPrior:{...slam.lastControlPrior},
           errorCm:100*Math.hypot(slam.pose.x-v.x,slam.pose.y-v.y),
           headingErrorDeg:Math.atan2(Math.sin(slam.pose.theta-v.theta),Math.cos(slam.pose.theta-v.theta))*180/Math.PI,
           pitchErrorDeg:(slam.attitude.pitch-v.pitch)*180/Math.PI,rollErrorDeg:(slam.attitude.roll-v.roll)*180/Math.PI,
@@ -376,6 +378,7 @@ const assert = require('node:assert/strict');
         cameraVO,
         smoothFloor,
         heldout,
+        legacyStationary,
         keepCleared,
         sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',
         durationSeconds: DURATION,
@@ -393,9 +396,9 @@ const assert = require('node:assert/strict');
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout});
+    }, {cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary});
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));

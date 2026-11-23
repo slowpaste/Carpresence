@@ -835,6 +835,15 @@ export class MonocularIMUVSLAM {
     return visualVelocity(samples, this.w, this.pose.v, this.P[21]);
   }
 
+  _hasRecentVisualMotion() {
+    // A fresh, scene-supported observation can contradict a near-zero ESC prior.
+    // Keep it between image ticks; uncertain flow cannot wake mapping or block ZUPT.
+    const m = this.lastVisualMotion, age = this._clockS - (m?.atS ?? -Infinity);
+    return Boolean(this.sensorConfig?.nx1Camera && m?.accepted && age >= 0 && age <= 0.25 &&
+      Number.isFinite(m.velocity) && Number.isFinite(m.sigma) &&
+      Math.abs(m.velocity) > Math.max(0.012, 2 * m.sigma));
+  }
+
   /** 6-State Visual-Inertial Extended Kalman Filter update. */
   _updateVIO(trackedPairs, imuSample, controlPrior, dt, visual = null) {
     this.visualMotion = { accepted: false, reason: 'no-observation', candidates: 0, inliers: 0 };
@@ -867,6 +876,7 @@ export class MonocularIMUVSLAM {
       medFlowMag = mags[mags.length >> 1];
     }
     const isStationary =
+      !this._hasRecentVisualMotion() &&
       Math.abs(vPrior) < 0.012 &&
       Math.abs(omegaPrior) < 0.02 &&
       Math.abs(this.pose.v) < 0.025 &&
@@ -1669,6 +1679,7 @@ export class MonocularIMUVSLAM {
 
     // 2. Scan-to-map matching against the likelihood field of the current map
     const moving =
+      this._hasRecentVisualMotion() ||
       Math.abs(this.pose.v) > 0.015 ||
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
       Math.abs(this.lastControlPrior?.omega || 0) > 0.03;

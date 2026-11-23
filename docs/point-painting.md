@@ -779,3 +779,62 @@ pending-return discard, preserved trustworthy colour, blocked delayed frames, fr
 and reset. Existing cockpit painting, isolated phone range publication and real click/cancel/
 E-STOP browser checks pass. This guards against declared loss only; a better detector for
 slow/unmodelled movement and drift remains necessary. Floor fitting remains disabled.
+
+## Visual motion keeps slow tracking awake
+
+The stress trace identified a stationary/mapping interaction: near-zero ESC speed satisfied
+the zero-velocity gate between camera observations, despite recent coherent visual motion.
+That forced velocity to zero, learned actual slow yaw as gyro bias, and left lidar matching
+asleep. The simulator's contact/projection handling can change XY while its reported forward
+speed stays around 6 mm/s; this is a low-speed/unmodelled-motion stress case, not clean wheel
+odometry. The trace now includes reported true speed/yaw and the exact control prior.
+
+`_hasRecentVisualMotion` uses only an accepted scene-supported visual observation, at most
+250 ms old in the existing processed-time clock, with speed above both 12 mm/s and twice its
+robust dispersion. While present, this hint prevents stationary zeroing/bias learning and
+permits the existing lidar matcher to run. It does not increase visual fusion gain, weaken
+scan-match acceptance, treat optical flow as floor geometry or drive the vehicle. Camera-off,
+rejected/local, uncertain, stale/future and tiny observations cannot wake mapping. No separate
+brain or sensor is added.
+
+Matched 30 s stress replays, floor smoothing disabled, phase 0:
+
+| Sensors | Pose RMSE before -> after | Median / p95 surface cm before -> after | Retained colours before -> after | Colours within 4 cm before -> after | Surface RGB MAE before -> after |
+| --- | --- | --- | --- | --- | --- |
+| Current camera/lidar | 16.01 -> 2.99 cm | 4.87/18.50 -> 1.56/7.87 | 4,008 -> 3,760 | 1,802 -> 3,135 | 21.14 -> 5.69/255 |
+| Prospective front/perimeter + camera/lidar | 16.06 -> 2.76 cm | 3.67/18.00 -> 1.06/6.40 | 6,001 -> 5,857 | 3,098 -> 5,222 | 21.17 -> 7.10/255 |
+
+Prospective floor surface RGB MAE is 12.66-12.77/255 across publication phases, versus the
+previous 42.78-42.96. Reference membership changes with the corrected geometry, so those are
+cloud-level scores, not errors on an identical retained point subset. Correctly placed point
+counts increase even though the total cloud shrinks. The ordinary current-sensor replay is
+unchanged: 0.99 cm pose RMSE and phase-0 1,254 retained colours, 1.30 cm median surface distance,
+2.05/255 surface RGB MAE. Large stress-route surface outliers remain; no physical-device
+accuracy or user preference is established.
+
+`--legacy-stationary` overrides only the visual wake predicate and writes a separate control
+artifact; route, camera/ranges, confidence estimator and scorer are identical. Run the live
+paint benchmark with `--camera-vo --heldout`, then add `--legacy-stationary`; repeat both with
+`--lidar-only` for current hardware. `tests/visual_wake_browser.cjs` verifies forward/reverse
+hints, rejection/expiry/disabled behavior, actual scan matching from zero speed, and a 10 s
+tracked static-image sequence with gyro bias: drift stays below 2 mm and stationary calibration
+recovers. Existing distributed/mixed/local/outlier visual-fusion controls pass. This addresses
+the reproduced creep failure; it is not a general detector of arbitrary undetected drift.
+
+Physical camera/lidar click-drive validation is mixed. The matched previous-behavior full
+control reaches 11/11 goals, 10/11 contact-free, with two contacts totaling 0.37 s. The first
+visual-wake full run reaches 10/11, 8/11 contact-free: out-of-corner stops short after four
+corrections (9.3 cm true goal error, no false arrival). A subsequent traced full run reaches
+11/11, 9/11 contact-free, mean true final error 5.6 cm; both new runs have three contacts
+totaling 0.69 s. The additional between-rocks contact is in space the flat lidar reports clear.
+This is not a navigation safety improvement, and sequence/planner-time sensitivity remains.
+
+The isolated out-of-corner comparison reaches the adjusted goal with both versions, same
+3.2 cm true final error and no contact. Its full-sequence failure therefore still needs
+map/history/parking investigation. No clearance, 5 cm controller arrival tolerance, 15 cm
+truth gate or correction limit was relaxed. The navigation bench accepts diagnostic
+`legacyStationary=1` and records it in new results. Artifacts are navigation-visual-wake-
+{control-full,lidar,traced-full,corner-control,corner}.json. The traced new run's maximum
+desktop command call is 7.8 ms, mean SLAM work 0.61 ms. Real cockpit click/cancel/E-STOP and
+declared-loss paint controls pass after the final source change. Keep this draft: stress
+localization/painting gains are substantial, but contacts and parking robustness remain open.

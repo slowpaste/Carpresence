@@ -260,3 +260,18 @@ quarantines queued exposures/ranges until fresh history is available. That flag 
 the new route's drift. Per-second traces show zero estimated speed with continuing true/visual
 motion, so motion classification and scan-match scheduling are the next investigation. See
 point-painting.md for the failed experiment, exact metrics and loss-guard regression controls.
+
+The reproduced low-speed stress drift now has a production fix: fresh, confident visual
+movement keeps stationary zeroing/gyro calibration from overriding it between images and wakes
+the existing lidar matcher. Paired controls reduce stress pose RMSE from about 16 cm to 3.0 cm
+with current camera/lidar and 2.8 cm with prospective depth. Correctly placed paint counts and
+surface RGB improve while the ordinary route remains unchanged. Static-image, stale/local/
+uncertain motion and real scan-matching controls guard the parked case. Stress surface outliers,
+contact behavior, full phone verification and preference evidence remain open; the floor fitter
+is still test-only. Details and `--legacy-stationary` reproduction are in point-painting.md.
+
+Physical click-drive tests expose a tradeoff that remains unresolved: matched prior behavior
+reaches 11/11 with two contacts; new full runs reach 10/11 then 11/11, both with three contacts.
+The corner goal passes in isolation with both versions. Preserve these failures and unchanged
+arrival/clearance gates; next work must address sequence-dependent parking and unseen low
+obstacles rather than claim navigation is solved by the localization gain.
