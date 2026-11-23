@@ -34,6 +34,7 @@ export class LiveColourFeed {
     this._lastScanKey = '';
     this._paintSeen = new Set();
     this._frameId = 0;
+    this._revisionKnown = null;
     this.stats = {
       frames: 0,
       coloured: 0,
@@ -73,20 +74,19 @@ export class LiveColourFeed {
       // images; pose interpolation will still reject exposures before known history.
       if (!firstState) this.reset();
     }
-    if (Number.isFinite(d.loopClosureCount)) {
-      if (Number.isFinite(this._loops) && this._loops !== d.loopClosureCount) {
-        this.capture.clear();
-        this.reset();
-      }
-      this._loops = d.loopClosureCount;
+    const hasRevision = Number.isFinite(d.mapRevision);
+    const modeChanged = this._revisionKnown !== null && this._revisionKnown !== hasRevision;
+    const revisionChanged = hasRevision && Number.isFinite(this._revision) && this._revision !== d.mapRevision;
+    const loopChanged = Number.isFinite(d.loopClosureCount) && Number.isFinite(this._loops) && this._loops !== d.loopClosureCount;
+    // A consistent loop adds a record without moving the map. Preserve paint only
+    // when both states use the explicit revision; older senders retain count fallback.
+    if (modeChanged || revisionChanged || (loopChanged && (!hasRevision || d.loopClosureCount < this._loops))) {
+      this.capture.clear();
+      this.reset();
     }
-    if (Number.isFinite(d.mapRevision)) {
-      if (Number.isFinite(this._revision) && this._revision !== d.mapRevision) {
-        this.capture.clear();
-        this.reset();
-      }
-      this._revision = d.mapRevision;
-    }
+    if (Number.isFinite(d.loopClosureCount)) this._loops = d.loopClosureCount;
+    this._revisionKnown = hasRevision;
+    this._revision = hasRevision ? d.mapRevision : null;
     // Discard queued exposures/ranges when SLAM itself has stopped trusting insertion.
     // Existing trusted colours remain; resumption needs a fresh pose/image history.
     if (d.rollover || d.mapLost) {

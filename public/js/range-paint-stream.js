@@ -20,10 +20,10 @@ export class RangePaintStream {
   }
   synchronize(slam, epoch) {
     const loops = slam.loopClosures?.length || 0;
-    const revision = slam.mapRevision || 0;
+    const revision = Number.isFinite(slam.mapRevision) ? slam.mapRevision : null;
     if (
       this.keyframes !== slam.keyframes ||
-      this.loops !== loops ||
+      (this.loops !== loops && (revision === null || loops < this.loops)) ||
       this.revision !== revision ||
       this.epoch !== epoch
     ) {
@@ -38,6 +38,9 @@ export class RangePaintStream {
       // Discard that pre-correction cloud; the next range generation is safe to collect.
       this.lastFrame = initialized ? slam.rangeFrameId : -1;
     }
+    // LOOP_OK adds a constraint without moving coordinates. Revision-aware senders
+    // retain their observations; older senders still invalidate on loop count.
+    this.loops = loops;
   }
   trim(nowMs) {
     while (this.frames.length && nowMs - this.frames[0].at > this.maxAgeMs) {

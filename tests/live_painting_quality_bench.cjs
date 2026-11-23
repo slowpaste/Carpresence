@@ -10,7 +10,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     .update(fs.readFileSync(path.join(__dirname,'../public/js',p))).digest('hex')]));
 (async () => {
   const flags=new Set(['--camera-vo','--lidar-only','--front-only','--screenshots','--keep-cleared-paint',
-    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop']);
+    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop','--legacy-loop-clear','--consistent-loop']);
   for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg),
     'unknown painting benchmark flag: '+arg);
   const sourceBefore=sourceSnapshot();
@@ -28,6 +28,17 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
   assert(!(confidence&&colourOnly),'choose one confidence weighting mode');
   let captureSource=originalCaptureSource.replace(sampleConstant[0],`const SAMPLE_W = ${sampleWidth};`);
   if(colourOnly)captureSource=require('./colour-only-confidence.cjs')(captureSource);
+  const consistentLoop=process.argv.includes('--consistent-loop');
+  const legacyLoop=process.argv.includes('--legacy-loop-clear');
+  let rangePaintSource=fs.readFileSync(path.join(__dirname,'../public/js/range-paint-stream.js'),'utf8');
+  let liveColourSource=fs.readFileSync(path.join(__dirname,'../public/js/live-colour.js'),'utf8');
+  if(legacyLoop){
+    const rangeMarker='(this.loops !== loops && (revision === null || loops < this.loops))';
+    const liveMarker='modeChanged || revisionChanged || (loopChanged && (!hasRevision || d.loopClosureCount < this._loops))';
+    assert(rangePaintSource.includes(rangeMarker)&&liveColourSource.includes(liveMarker),'legacy loop control must intercept production revision guards');
+    rangePaintSource=rangePaintSource.replace(rangeMarker,'this.loops !== loops');
+    liveColourSource=liveColourSource.replace(liveMarker,'modeChanged || revisionChanged || loopChanged');
+  }
   const legacyFloor=process.argv.includes('--legacy-floor-backdrop');
   let renderSource=fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8');
   if(legacyFloor){
@@ -42,6 +53,8 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
   });
   try {
     const page = await browser.newPage();
+    await page.route('**/js/range-paint-stream.js',route=>route.fulfill({contentType:'application/javascript',body:rangePaintSource}));
+    await page.route('**/js/live-colour.js',route=>route.fulfill({contentType:'application/javascript',body:liveColourSource}));
     await page.route('**/js/splat-capture.js',route=>route.fulfill({contentType:'application/javascript',body:captureSource}));
     if(legacyFloor)await page.route('**/js/vslam.js',route=>route.fulfill({contentType:'application/javascript',body:renderSource}));
     await page.route('**/__test_render_paint_audit.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'render-paint-audit.mjs'),'utf8')}));
@@ -59,7 +72,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     const heldout = process.argv.includes('--heldout');
     const legacyStationary = process.argv.includes('--legacy-stationary');
     const legacyReference = process.argv.includes('--legacy-reference');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence }) => {
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -105,6 +118,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       const trackingContext = trackingImage.getContext('2d'), cameraQueue = [];
       let latestTracking = null;
       const events = [], mapEncodeTimes = [], mapSizes = [], poseTrace = [];
+      let loopFixtureAt=null;
       let lastMapVoxels=0;
       const references = new Map(),
         K = {fx:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),fy:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),
@@ -151,6 +165,13 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
           { v: step.vehicle.v * 1.12, omega: step.vehicle.omega }, DT, data,
           latestTracking ? { id: latestTracking.seq, clock: 'sensor', timeMs: latestTracking.timeMs,
             ageMs: step.imu.t*1000-latestTracking.timeMs } : null);
+        if(consistentLoop&&loopFixtureAt===null&&t>=DURATION/2){
+          // Controlled bookkeeping notification, not a detected physical revisit.
+          // No pose/edge/geometry is changed and no scorer truth is used.
+          const k=slam.keyframes.at(-1);
+          slam.loopClosures.push({a:k,b:k,corrCm:0,corrDeg:0,mode:'TEST_UNCHANGED'});
+          loopFixtureAt=t;
+        }
         sensors.observe(t, step.imu.gyro.z, slam.pose.v);
         for (const stream of streams) stream.collect(slam, t * 1000, 1000000 + t * 1000, 'map');
         poseError2 += (slam.pose.x - v.x) ** 2 + (slam.pose.y - v.y) ** 2;
@@ -489,6 +510,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         sensors: lidarOnly ? 'lidar-only' : frontOnly ? 'lidar-front' : 'lidar-front-perimeter',
         durationSeconds: DURATION,
         source: {
+          loopFixtureAt,mapRevision:slam.mapRevision,loopRecords:slam.loopClosures.map(l=>({mode:l.mode,corrCm:l.corrCm,corrDeg:l.corrDeg})),
           range: sensors.stats,
           mapped: slam.rangeStats,
           poseRmseCm: 100 * Math.sqrt(poseError2 / samples),
@@ -502,11 +524,14 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence});
+    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop});
     result.sampleWidth=sampleWidth;
     result.imageConfidence=confidence;
     result.colourOnlyConfidence=colourOnly;
     result.legacyFloorBackdrop=legacyFloor;
+    result.legacyLoopClear=legacyLoop;
+    result.consistentLoopFixture=consistentLoop;
+    if(consistentLoop)assert.equal(result.source.loopFixtureAt,15,'controlled unchanged-coordinate notification must execute');
     const sourceAfter=sourceSnapshot();
     const changed=[...new Set([...Object.keys(sourceBefore),...Object.keys(sourceAfter)])]
       .filter(p=>sourceBefore[p]!==sourceAfter[p]);
@@ -514,10 +539,12 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     changed.push(...Object.keys(testSourceBefore).filter(p=>testSourceBefore[p]!==testSourceAfter[p]).map(p=>'tests/'+p));
     result.localSource={sha256:sourceBefore,changedDuringRun:changed,
       captureModuleSha256:createHash('sha256').update(captureSource).digest('hex'),
-      renderModuleSha256:createHash('sha256').update(renderSource).digest('hex'),testSha256:testSourceBefore};
+      renderModuleSha256:createHash('sha256').update(renderSource).digest('hex'),
+      rangePaintModuleSha256:createHash('sha256').update(rangePaintSource).digest('hex'),
+      liveColourModuleSha256:createHash('sha256').update(liveColourSource).digest('hex'),testSha256:testSourceBefore};
     result.validBaseline=changed.length===0;
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));

@@ -60,6 +60,17 @@ const path = require('node:path');
   assert.equal(quarantine.snapshot(lossSlam,80,'loss').length,0,'publishing during loss also quarantines pending frames');
   lossSlam.mapLost=false;quarantine.collect(lossSlam,90,1090,'loss');
   assert.equal(quarantine.frames.length,0);assert(quarantine.stats.invalidated>=2);
+  const backwards={keyframes:[],loopClosures:[{},{}],mapRevision:0,rangeFrameId:1,lastScanWorld:[.1,0,.1,2,0]};
+  const rollback=new RangePaintStream();rollback.collect(backwards,0,1000,'rollback');backwards.loopClosures.pop();
+  assert.equal(rollback.snapshot(backwards,10,'rollback').length,0,'a backwards loop counter is a possible reset');
+  const legacySlam={keyframes:[],loopClosures:[],rangeFrameId:1,lastScanWorld:[.1,0,.1,2,0]};
+  const legacy=new RangePaintStream();legacy.collect(legacySlam,0,1000,'legacy');legacySlam.loopClosures.push({});
+  assert.equal(legacy.snapshot(legacySlam,10,'legacy').length,0,'legacy source must retain loop-count invalidation');
+  const schema={...legacySlam,keyframes:[],loopClosures:[],mapRevision:0};const modes=new RangePaintStream();
+  modes.collect(schema,0,1000,'schema');delete schema.mapRevision;
+  assert.equal(modes.snapshot(schema,10,'schema').length,0,'missing revision cannot reuse revision-aware queued coordinates');
+  schema.rangeFrameId++;modes.collect(schema,20,1020,'schema');schema.mapRevision=0;
+  assert.equal(modes.snapshot(schema,30,'schema').length,0,'adding revision metadata establishes a fresh source baseline');
   console.log(
     'PASS range stream: every observation once, timestamps, provenance, rounding, correction/epoch invalidation, age and size bounds',
   );
