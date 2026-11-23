@@ -92,9 +92,9 @@ has been fixed and has a silhouette-preservation regression test.
   A paired 20-second camera/range replay processes 268 images once versus 598 repeated updates.
   Fresh fixed projection scores 1.03 cm pose / 2.51 cm/s velocity RMSE; shared projection with
   estimated tilt scores 1.04 cm / 2.39 cm/s (previously 1.10 / 2.87 before the tracker fix).
-  Known-tilt diagnosis scores 1.12 cm / 1.95 cm/s and is never a production input. This does
-  not prove floor inference: multi-frame coverage remains zero, with rejection counters now
-  locating most mature, observable candidates at the residual gate. Single-pair precision
+  Known-tilt diagnosis scores 1.12 cm / 1.95 cm/s and is never a production input. This did
+  not prove floor inference: the earlier uncorrected benchmark accepted none, with rejection
+  counters locating most mature candidates at the residual gate; corrected results are below. Single-pair precision
   changes to 91.2/90.4/96.2% for forward/low-rock/sideways, still below the floor-paint target.
 - Visual velocity now requires robust consensus and support across image/depth buckets, with
   spread-based variance and an innovation gate. It never marks a track as floor. Independent
@@ -113,11 +113,11 @@ has been fixed and has a silhouette-preservation regression test.
   depth is prospective; see runs/navigation-visual-confidence-{lidar,tof-heldout}.json.
 - Live-paint scoring now optionally runs camera VO using 10 Hz images delayed 50–66 ms. With
   all three range sensors, source pose RMSE is 1.02 cm; across publication phases the stream
-  retains 4,890–4,896 cells, scores 94.87% depth consistency, median depth discrepancy 1.20 cm
-  and RGB MAE 3.89–3.98/255 on depth-consistent points. It processes 300 unique camera frames;
+  retains 4,890–4,896 cells, scores 95.32-95.33% depth consistency, median depth discrepancy 1.17 cm
+  and RGB MAE 4.01-4.10/255 on depth-consistent points. It processes 300 unique camera frames;
   truth stays scorer-only. A separate camera-VO/current-lidar-only replay maps zero front and
-  perimeter frames, retains 1,295–1,298 coloured cells, scores 98.85–98.86% depth consistency,
-  1.09 cm median depth discrepancy and RGB MAE 2.33–2.35/255; source pose RMSE is 0.99 cm.
+  perimeter frames, retains 1,295–1,298 coloured cells, scores 99.37-99.38% depth consistency,
+  1.07 cm median depth discrepancy and RGB MAE 2.42-2.44/255; source pose RMSE is 0.99 cm.
   This is sparse scan-plane coverage, not dense floor or full 3D. It extends controlled
   validation to current hardware configuration, not physical calibration or real phone
   performance. Inferred floor remains disabled.
@@ -143,7 +143,7 @@ has been fixed and has a silhouette-preservation regression test.
   tests. A full Android build and hardware timing/calibration still need device evidence.
 - Measured paint depth consistency is 93.2%, with 1.47 cm pose RMSE and RGB MAE 4.25/255;
   the matched exact-pose diagnostic scores 99.0%. Geometry/cache regressions pass.
-- Paired live-publication replay on the corrected survey route retains 4,908–4,912 coloured
+- Historical v1 paired live-publication replay on the corrected survey route retains 4,908–4,912 coloured
   cells at all three state phases versus legacy 4,880/4,872/0, with 94.66–94.67% depth
   consistency and RGB MAE 3.94–3.96/255. Source pose RMSE is 1.10 cm. This uses all three
   sensor types, so it cannot establish current lidar-only quality. The same-source A/B
@@ -151,10 +151,27 @@ has been fixed and has a silhouette-preservation regression test.
   Fresh range ingestion, bounded sequenced publication, exposure matching and map-revision
   invalidation have controlled browser and isolated relay/WebView regressions. Input
   overwrite/rejection counters expose deliberate latest-packet loss under overload.
-- Floor inference has independent semantic/depth and floor-only RGB scoring. The RGB reference
-  preserves visible floor exactly in all four paths. The simple flow rule has false positives;
-  the stricter multi-frame candidate accepts no rendered tracks (zero useful coverage).
-  Inferred floor painting remains disabled.
+- The initial v1 floor evaluator reported zero stricter multi-frame coverage. Corrected
+  centre-aware evaluation below recovers sparse tracks in both classifiers; the earlier
+  zero was partly a coordinate mismatch. Inferred floor painting remains disabled.
+
+- Truth rendering now uses a reusable native-resolution, single-sample RGBA8/depth target.
+  It bypasses antialiasing and Canvas resampling of encoded bytes. Independent CPU mesh-ray
+  controls at two poses/four resolutions verify categorical labels, depth within a 1.5 mm
+  raster-subpixel envelope, and unchanged ordinary RGB. Latest camera-VO painting scores above use
+  native-single-sample-v2 / pixel-centres-v3. Historical scores below that version are not
+  comparable as algorithm gains. Current oracle geometry control is 99.72% consistent / RGB
+  MAE 2.50/255. Floor colour scoring now checks the real surface at proposed world XY, reports
+  missing references and separates interior floor from antialiased silhouette controls.
+- A bounded perspective-warped patch experiment recovers 50 true-floor observations out of
+  51 initial acceptances, and 35/36 held-out, but only 13/15 unique floor tracks respectively.
+  Forward and held-out slow travel each admit an object patch. Colour placement still fails
+  on some routes (24.5-26.7/255 RGB error), and 2 mm / 0.2 degree pose perturbations retain only
+  three observations from two tracks. No useful dense coverage or 99% precision is proven.
+  Pixel-centre correction in this benchmark also recovers the older KLT multi-frame evidence;
+  prior zero coverage was partly a coordinate mismatch. Both experiments preserve fitted
+  small heights instead of flattening them. They remain disconnected from the live painter
+  and navigation. Analytic plane/occlusion/brightness controls and held-out scorer checks pass.
 
 ## Remaining work
 
@@ -168,7 +185,8 @@ separately from configurations with perimeter/front ToF. Default route benches d
 to isolate range localization; the camera-enabled run is separate and still has contacts.
 Extend visual confidence to coherent floor-like objects and improve estimated attitude/ground-plane
 accuracy. The paired velocity regression is resolved, but navigation final error remains worse
-than the earlier baseline, and multi-frame floor coverage remains zero.
+than the earlier baseline. Floor evidence is now nonzero but too sparse, pose-sensitive and
+insufficiently precise; pixel-centre handling in production calibration still needs correction.
 Interactive simulated camera rendering still
 follows display cadence; independent cadence/nav benches exercise 15 Hz observations.
 Measure actual-phone ingestion/overwrite rates; controlled source accounting does not establish

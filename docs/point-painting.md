@@ -85,6 +85,10 @@ filter, and proves rejected local/mixed/spike input preserves IMU/prior predicti
 counts and the last observation's age are published to cockpits; repeated images cannot add
 confidence decisions, and map resets clear them. Real JPEG tests exercise that accounting.
 
+Simulation accuracy scores are versioned. The current evaluator uses native single-sample
+truth images and pixel-centre/world-XY scoring. Historical paint/floor scores below predate
+those corrections; the current results and limits are recorded in the final evaluator section.
+
 ## Applying camera calibration
 
 Solve the camera calibration at `/calibrate.html`, then choose **Apply to phone**. The phone
@@ -415,7 +419,7 @@ Run `node tests/live_painting_quality_bench.cjs http://127.0.0.1:18081 --camera-
 live painter with visual motion active. This uses 10 Hz images delayed 50–66 ms for tracking,
 all three measured range sensors, independent depth/RGB scoring, network delay/jitter and three
 state publication phases. The stream retains 4,890–4,896 coloured cells, depth consistency
-94.87%, median depth discrepancy 1.20 cm, RGB MAE 3.89–3.98/255 on depth-consistent samples;
+95.32-95.33%, median depth discrepancy 1.17 cm, RGB MAE 4.01-4.10/255 on depth-consistent samples;
 source pose RMSE is 1.02 cm. The old latest-cloud control still paints zero cells at one phase.
 300 camera frames are consumed once, 255 accepted for visual velocity and 38 rejected for
 broad/mixed motion (seven have few tracks). This extends painting validation to camera-based
@@ -424,9 +428,77 @@ or universal user preference. The range-only control remains the default benchma
 
 Add `--lidar-only` for the user's current camera-plus-flat-lidar configuration. In that separate
 camera-VO run, 300 lidar frames are mapped with zero front/perimeter frames. Across three state
-phases it retains 1,295–1,298 coloured cells, scores 98.85–98.86% depth consistency, 1.09 cm median
-depth discrepancy and RGB MAE 2.33–2.35/255 on consistent samples; source pose RMSE is 0.99 cm.
+phases it retains 1,295–1,298 coloured cells, scores 99.37-99.38% depth consistency, 1.07 cm median
+depth discrepancy and RGB MAE 2.42-2.44/255 on consistent samples; source pose RMSE is 0.99 cm.
 Coverage is much sparser than with 3D ToF: these are measured scan-plane surfaces, not a dense
 floor or full 3D reconstruction. The source simulator still samples unused perimeter data for
 its cadence diagnostics, but sensor gates exclude it and the benchmark asserts zero mapped
 front/perimeter frames. Results: runs/live-paint-quality-camera-vo-lidar-only.json.
+
+## Evaluator integrity and perspective-aware floor patches
+
+Current outputs record `truthVersion: native-single-sample-v2` and `scoringVersion:
+pixel-centres-v3` (floor inference uses `pixel-centres-world-xy-v3`). Earlier truth images
+passed encoded depth through antialiased default-framebuffer resolve and Canvas resizing.
+Blending RGB bytes is invalid for packed depth and creates intermediate semantic labels.
+Truth now renders into a reusable single-sample RGBA8/depth framebuffer at the requested
+resolution and copies bytes directly into ImageData. Ordinary RGB rendering is unchanged.
+
+`tests/truth_render_browser.cjs` compares truth with independent CPU triangle intersections
+at two poses and four sizes, including 127x79. Labels are exactly 0/128/255. Depth stays within
+1.5 mm of the CPU envelope over the reported raster subpixel grid (this device reports four
+bits). Pixel-centre depth alone can select a different surface at a silhouette, so that
+quantization is reported rather than hidden in a looser absolute-depth tolerance. Eight
+before/after RGB controls are identical. This verifies the evaluator, not physical sensors.
+
+Scorers now respect pixel centres when resizing feature locations and sampling the reference.
+For inferred floor, colour is compared with the actual floor surface at the proposed WORLD XY,
+using a scorer-only vertical floor-mesh intersection and floor-only RGB render. Comparing the
+same projected camera pixel could hide misplaced colours. Missing references are counted
+separately. Floor-only RGB controls compare interior floor; antialiased object-edge colours
+are reported separately because those pixels genuinely blend surfaces in the ordinary camera.
+
+The corrected measured-paint replay scores 99.37-99.38% depth consistency / 2.42-2.44 RGB MAE
+for camera plus lidar, and 95.32-95.33% / 4.01-4.10 for all three range sensors. Cell counts and
+source poses are unchanged. These differences from prior percentages come from evaluator
+corrections, not improved live painting. The oracle-pose/mesh/real-sensors diagnostic scores
+99.72% depth consistency, 0.72 cm median depth discrepancy and RGB MAE 2.50/255; truth pose is
+never a production input. Old percentages must not be compared as algorithm gains.
+
+`GroundPatchEvidence` is a disconnected experiment. It stores up to 48 textured 5x5 reference
+patches, warps them through competing proposed planes (-4 to +12 cm), and compares normalized
+appearance over translated views. It needs at least 8 cm baseline and three separated views,
+distinguishable +/-2 cm alternatives and a fitted height near ground. Fitted millimetre-scale
+height is preserved rather than flattened, because grazing rays amplify small height errors.
+Inputs are ordinary grayscale, image features, calibration and camera poses; labels, mesh
+intersections and floor-reference colours are evaluator-only. Analytic plane controls verify
+floor, small rug height, brightness changes, raised/lower surfaces, occlusion and insufficient
+motion. Correct pixel-centre calibration also recovers sparse tracks in the older KLT-based
+multi-frame filter: its previous zero coverage was partly a coordinate mismatch.
+
+Current patch results with exact camera poses:
+
+| Route | Accepted / true floor | Unique floor tracks | Mean depth error | World-XY RGB MAE |
+| --- | --- | --- | --- | --- |
+| Forward | 16 / 15 | 5 | 1.32 cm | 9.0/255 |
+| Past low rock | 20 / 20 | 4 | 1.44 cm | 5.9/255 |
+| Sideways | 15 / 15 | 4 | 0.42 cm | 6.7/255 |
+| Held-out reverse | 5 / 5 | 2 | 3.95 cm | 24.5/255 |
+| Held-out doorway | 10 / 10 | 5 | 0.17 cm | 0.0/255 |
+| Held-out translate/turn | 13 / 13 | 4 | 0.49 cm | 2.8/255 |
+| Held-out slow travel | 8 / 7 | 4 | 1.46 cm | 26.7/255 |
+
+Book approach and both rotation-only controls accept none. Counts include repeated observations
+of each patch; they are not dense area coverage or independent trials. Two routes admit an
+object patch, so this fails the 99% precision target even before real pose error. The held-out
+pose-jitter control (2 mm position / 0.0035 rad angle amplitudes) retains only three observations
+from two tracks, with RGB errors 57.8 and 23.0/255. These are deterministic perturbations of
+known poses, not an end-to-end SLAM accuracy test. The experiment remains disabled in mapping,
+navigation and painting. Better plane/pose estimates, centre-aware production calibration,
+measured depth support and useful held-out coverage are required before enabling it.
+
+Run `node tests/ground_flow_bench.cjs http://127.0.0.1:18081`, then add `--heldout` and optionally
+`--pose-jitter`. `--legacy-pixel-corners` retains the earlier uncorrected inference coordinates
+as an explicit diagnostic control; scorers always use correct pixel centres. JSON outputs in
+runs/ground-flow-results*.json include reference misses, false positives, depth, colour and
+compute costs. These results supersede earlier floor scores. Production painting/navigation gates are unchanged.

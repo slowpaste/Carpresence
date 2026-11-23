@@ -85,7 +85,8 @@ export class GroundFlowEvidence {
         continue;
       }
       stats.accepted++;
-      accepted.push({ id: f.id, x: f.x, y: f.y, point: floor.point, residual: floor.rms });
+      const fitted = error(bestHeight);
+      accepted.push({ id: f.id, x: f.x, y: f.y, point: fitted.point, height: bestHeight, residual: fitted.rms });
     }
     this.history = current; // Lost tracks cannot transfer confidence to a new feature.
     return accepted;

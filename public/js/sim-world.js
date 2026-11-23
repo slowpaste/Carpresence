@@ -22,6 +22,7 @@ export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y =
 export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y = +2.0m)
 export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
+export const SIM_TRUTH_VERSION = 'native-single-sample-v2';
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
 export const CAM_HEIGHT = LAYOUT.camera[2]; // the driving camera (vehicle-spec.js)
 export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // 45° hood mirror: looking straight ahead [est]
@@ -1448,7 +1449,7 @@ export class SyntheticSCX30World {
     return [this.batchCarBody, ...wheelInstances];
   }
 
-  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false, groundTruth = false, referenceFloorOnly = false } = {}) {
+  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false, groundTruth = false, referenceFloorOnly = false, truthWidth = 640, truthHeight = 400 } = {}) {
     const gl = this.gl;
     if (!gl) return;
 
@@ -1472,17 +1473,39 @@ export class SyntheticSCX30World {
     // Evaluation-only render: semantic floor label + camera-space depth, with the exact
     // meshes and depth test of the camera image. Never supplied to a mapping algorithm.
     if (groundTruth) {
+      // Encoded semantic/depth bytes must never pass through MSAA resolve or
+      // canvas image scaling. Both can blend unrelated depths at object edges.
+      let target = this._truthTarget;
+      if (!target || target.width !== truthWidth || target.height !== truthHeight) {
+        if (target) {
+          gl.deleteFramebuffer(target.fbo); gl.deleteTexture(target.colour);
+          gl.deleteRenderbuffer(target.depth);
+        }
+        target = this._truthTarget = { width: truthWidth, height: truthHeight,
+          fbo: gl.createFramebuffer(), colour: gl.createTexture(), depth: gl.createRenderbuffer(),
+          raw: new Uint8Array(truthWidth*truthHeight*4), pixels: new Uint8ClampedArray(truthWidth*truthHeight*4) };
+        gl.bindFramebuffer(gl.FRAMEBUFFER,target.fbo);
+        gl.bindTexture(gl.TEXTURE_2D,target.colour);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,truthWidth,truthHeight,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,target.colour,0);
+        gl.bindRenderbuffer(gl.RENDERBUFFER,target.depth);
+        gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,truthWidth,truthHeight);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,target.depth);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Truth framebuffer incomplete');
+      }
       if (!this._truthProg) this._truthProg = this._createProgram(gl, `#version 300 es
         layout(location=0) in vec3 position;
-        uniform mat4 mvp; out float depth;
-        void main(){gl_Position=mvp*vec4(position,1);depth=gl_Position.w;}`, `#version 300 es
-        precision highp float; in float depth; uniform float ground; out vec4 colour;
-        void main(){float mm=round(clamp(depth,0.0,65.535)*1000.0);
+        uniform mat4 mvp;
+        void main(){gl_Position=mvp*vec4(position,1);}`, `#version 300 es
+        precision highp float; uniform float ground; out vec4 colour;
+        void main(){float mm=round(clamp(1.0/gl_FragCoord.w,0.0,65.535)*1000.0);
           colour=vec4(ground,floor(mm/256.0)/255.0,mod(mm,256.0)/255.0,1);}`);
       const dither = gl.isEnabled(gl.DITHER);
       gl.disable(gl.DITHER); gl.disable(gl.BLEND);
-      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-      gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.viewport(0, 0, truthWidth, truthHeight);
       gl.clearColor(0.5, 0, 0, 1);
       gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
       gl.useProgram(this._truthProg);
@@ -1494,8 +1517,13 @@ export class SyntheticSCX30World {
         gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
       }
       gl.bindVertexArray(null);
+      gl.readPixels(0,0,truthWidth,truthHeight,gl.RGBA,gl.UNSIGNED_BYTE,target.raw);
+      const stride = truthWidth*4;
+      for (let row=0;row<truthHeight;row++) target.pixels.set(
+        target.raw.subarray((truthHeight-1-row)*stride,(truthHeight-row)*stride),row*stride);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);
       if (dither) gl.enable(gl.DITHER);
-      return;
+      return target;
     }
 
     if (drawCar) {
@@ -1576,16 +1604,17 @@ export class SyntheticSCX30World {
     const [fwdX, fwdY, fwdZ] = this._toWorldDir(Rb, Math.cos(CAM_PITCH_DOWN), 0, -Math.sin(CAM_PITCH_DOWN));
     const [upX, upY, upZ] = this._toWorldDir(Rb, Math.sin(CAM_PITCH_DOWN), 0, Math.cos(CAM_PITCH_DOWN));
 
-    this._renderWebGLScene(
+    const rendered = this._renderWebGLScene(
       [camX, camY, camZ],
       [camX + fwdX, camY + fwdY, camZ + fwdZ],
       [upX, upY, upZ],
       CAM_FOV_H_DEG,
       w / h,
-      { drawCar: false, groundTruth, referenceFloorOnly }
+      { drawCar: false, groundTruth, referenceFloorOnly, truthWidth:w, truthHeight:h }
     );
 
-    ctx.drawImage(this.glCanvas, 0, 0, w, h);
+    if (groundTruth && rendered) ctx.putImageData(new ImageData(rendered.pixels,w,h),0,0);
+    else ctx.drawImage(this.glCanvas, 0, 0, w, h);
   }
 
   /**

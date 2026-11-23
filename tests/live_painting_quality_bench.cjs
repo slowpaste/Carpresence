@@ -15,7 +15,7 @@ const assert = require('node:assert/strict');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
     const result = await page.evaluate(async ({ cameraVO, lidarOnly }) => {
-      const { SyntheticSCX30World } = await import('/js/sim-world.js');
+      const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { RangePaintStream } = await import('/js/range-paint-stream.js');
@@ -52,6 +52,8 @@ const assert = require('node:assert/strict');
         references = new Map(),
         K = cameraIntrinsics(W, H),
         nextStates = phases.slice();
+      // Pixel indices sample centres; the simulator's estimated K uses image edges.
+      K.cx -= .5; K.cy -= .5;
       let nextCamera = 0,
         nextMap = 0,
         frameId = 0,
@@ -232,6 +234,8 @@ const assert = require('node:assert/strict');
           };
         }
       return {
+        truthVersion: SIM_TRUTH_VERSION,
+        scoringVersion: 'pixel-centres-v3',
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
         sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',

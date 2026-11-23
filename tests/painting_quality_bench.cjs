@@ -16,7 +16,7 @@ const fs = require('node:fs');
     const realSensors = process.argv.includes('--real-sensors');
     const result = await page.evaluate(
       async ({ oraclePose, meshGeometry, realSensors }) => {
-        const { SyntheticSCX30World } = await import('/js/sim-world.js');
+        const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
         const { MonocularIMUVSLAM } = await import('/js/vslam.js');
         const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
         const { setCameraCalOverride, simCameraCal, distortToPixel } = await import('/js/camera-model.js');
@@ -47,6 +47,7 @@ const fs = require('node:fs');
           paintTimes = [],
           depthErrors = [],
           colourErrors = [];
+        K.cx -= .5; K.cy -= .5;
         const original = capture.points.add.bind(capture.points);
         capture.points.add = (anchor, lx, ly, z, r, g, b, w) => {
           events.push({ anchor, lx, ly, z, r, g, b });
@@ -187,6 +188,8 @@ const fs = require('node:fs');
           shots[key] = map.toDataURL('image/png');
         }
         return {
+          truthVersion: SIM_TRUTH_VERSION,
+          scoringVersion: 'pixel-centres-v3',
           oraclePose,
           meshGeometry,
           realSensors,
