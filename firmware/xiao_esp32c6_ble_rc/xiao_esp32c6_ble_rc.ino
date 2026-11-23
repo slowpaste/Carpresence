@@ -287,6 +287,30 @@ void initPerimeterToFSensors() {
     Serial.println("  (1 = board pulls it up = wired and powered)");
     for (int i = 2; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
   }
+  // Bus clear: a sensor cut off mid-read (the XIAO reset, the sensor didn't) keeps SDA low and
+  // the whole bus is dead. Clocking SCL until it lets go, then a STOP, frees it. If SDA stays low
+  // after 9 clocks, nothing is holding it: the SDA wire is off (or shorted to GND).
+  // (SDA sensed against the weak pull-down: a wire that's off reads a firm 0, not a floating pin)
+  pinMode(PIN_I2C_SDA, INPUT_PULLDOWN);
+  pinMode(PIN_I2C_SCL, INPUT);
+  delay(1);
+  if (digitalRead(PIN_I2C_SDA) == LOW) {
+    int clocks = 0;
+    pinMode(PIN_I2C_SCL, OUTPUT_OPEN_DRAIN);
+    while (clocks < 9 && digitalRead(PIN_I2C_SDA) == LOW) {
+      digitalWrite(PIN_I2C_SCL, LOW); delayMicroseconds(5);
+      digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(5);
+      clocks++;
+    }
+    const bool freed = digitalRead(PIN_I2C_SDA) == HIGH;
+    if (freed) { // STOP: SDA low -> high while SCL is high
+      pinMode(PIN_I2C_SDA, OUTPUT_OPEN_DRAIN); digitalWrite(PIN_I2C_SDA, LOW); delayMicroseconds(5);
+      digitalWrite(PIN_I2C_SDA, HIGH); delayMicroseconds(5);
+    }
+    pinMode(PIN_I2C_SDA, INPUT); pinMode(PIN_I2C_SCL, INPUT);
+    Serial.printf(freed ? "[SCX30] I2C: SDA was held low by a sensor, freed after %d clocks\n"
+                        : "[SCX30] I2C: SDA stays low after %d clocks: SDA wire off at D5 or shorted to GND\n", clocks);
+  }
   Wire.setBufferSize(256);  // the VL53L3CX driver reads up to 256 bytes at a time
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000); // 400 kHz Fast-Mode I2C
@@ -385,11 +409,21 @@ void initFrontL3cx() {
 
 void initFrontTof8() {
 #if CARPRESENCE_TOF8_MODEL
+  // Setup uploads the sensor's firmware over I2C and now and then fails once (seen on the first
+  // boot after the harness plug was reseated), so try a few times. A retry is safe: the driver
+  // remembers the 0x35 it already gave the sensor, and init_sensor() reboots it either way.
   frontTof8.begin();
-  if (frontTof8.init_sensor(0x35 << 1) != 0 ||
-      frontTof8.TOF8_FN(set_resolution)(64) != 0 ||
-      frontTof8.TOF8_FN(set_ranging_frequency_hz)(5) != 0 ||
-      frontTof8.TOF8_FN(start_ranging)() != 0) {
+  const char* failedAt = nullptr;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    failedAt = frontTof8.init_sensor(0x35 << 1) != 0 ? "init"
+             : frontTof8.TOF8_FN(set_resolution)(64) != 0 ? "resolution"
+             : frontTof8.TOF8_FN(set_ranging_frequency_hz)(5) != 0 ? "frequency"
+             : frontTof8.TOF8_FN(start_ranging)() != 0 ? "start" : nullptr;
+    if (!failedAt) break;
+    Serial.printf("[SCX30] 8x8 setup attempt %d failed at %s\n", attempt, failedAt);
+    delay(50);
+  }
+  if (failedAt) {
     digitalWrite(PIN_L5CX_LPN, LOW);
     Serial.println("[SCX30] 8x8 init failed: check selected model and wiring");
     return;
