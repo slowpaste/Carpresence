@@ -64,8 +64,8 @@ scan height. Neither result validates inferred floor painting.
 
 ## Click-to-drive validation
 
-Navigation now reports `arrived`, `arrived-adjusted`, `stopped-short` or `rejected`. Exhausting
-two final corrections does not imply arrival. An occupied requested point may move to a nearby
+Navigation now reports `arrived`, `arrived-adjusted`, `stopped-short`, `unreachable` or `rejected`.
+Exhausting correction attempts does not imply arrival. An occupied requested point may move to a nearby
 point where the footprint fits (up to the existing 60 cm search limit); the cockpit displays both
 markers and the displacement, including in the phone-driven replica. If no such point exists,
 the command stops and reports rejection. A 3D click through an occupied voxel or above the
@@ -82,13 +82,56 @@ node tests/navigation_browser.cjs http://127.0.0.1:18081/
 node tests/browser_bench.cjs 'http://127.0.0.1:18081/navbench.html?physics=1&lidarReal=1&geometry=mesh&sensors=d500,tof4&laps=1&timeout=75' runs/navigation-current.json
 ```
 
-The latest full current-hardware suite reaches 11/11 with honest arrival semantics, 3.2 cm
-average requested-goal error and no reported physics contacts. The equivalent VL53L7CX run
-(`sensors=d500,tof4,tof8`, shared 60-degree FoV) reaches 10/11, 4.9 cm average error: the remaining
-corner exit correctly reports stopping short. These are fixed synthetic routes with the existing
-15 cm requested-goal success gate, not evidence for arbitrary scenes or physical deployment.
-Analytic circle-clearance scores can disagree with the mesh/physics contact model. Held-out
-routes, dynamic obstacles, loss of localization and device tests remain necessary.
+The fixed synthetic routes retain the existing 15 cm requested-goal success gate. Analytic
+circle-clearance scores can disagree with the mesh/physics contact model. Held-out routes,
+dynamic obstacles, loss of localization and device tests remain necessary.
+
+The latest controller removes the point-robot grid fallback and clears stale plans after search
+failure. It retries while stopped and reports unreachable after bounded failed searches. A
+second curvature-constrained state lattice can recover from discretization failure. A short
+escape grace covers one quantized cell diagonal; it does not permit moving deeper into an
+obstacle or indefinitely following a wall with insufficient clearance. The coarse Dijkstra
+graph is a heuristic, not a hard reachability gate for continuous vehicle poses.
+
+Goal connectors are now sampled, footprint-checked steering arcs. The previous connector could
+append a sideways chord labelled straight steering; independent arc-continuity tests detect it.
+Short parking segments track curvature, heading and lateral offset instead of only pursuing
+an endpoint. They finish their turn before changing gear. Four corrections are allowed at most;
+repeated lack of both movement and rotation stops earlier. The isolated firmware/MuJoCo parking
+diagnostic passes all four forward/reverse turn combinations (1.7–2.1 cm final error). It uses
+exact poses to isolate control and must not be claimed as live localization accuracy.
+
+Latest realistic mesh-sensor results are **11/11 lidar/perimeter configuration** (4.3 cm mean requested-goal
+error) and **11/11 VL53L7CX** (4.6 cm). Six held-out routes in the same room score **5/6**; the
+annex reverse stops short at 6.5 cm estimated target error, 11.1 cm actual requested-goal error.
+All report zero physics contacts. The held-out failure remains a real gap even though its
+actual distance happens to be inside the benchmark's 15 cm radius. Use `suite=heldout` to run it.
+
+The user's currently described camera-plus-flat-lidar hardware must be separated from those
+ToF-equipped configurations. The lidar-only range-localization run (`sensors=d500`) reaches
+11/11 but reports **two physics contacts, 0.74 s total**, including low-obstacle interaction.
+This is not collision-free click-to-drive. These route benches disable camera VO to isolate
+range localization; camera/range freshness and end-to-end visual obstacle handling still need
+validation. Low objects below a planar scan cannot be assumed absent just because the scan
+passes over them. The optional measured-depth sensor materially changes that evidence.
+
+## Interactive sensor delivery
+
+The cockpit now shares the benchmark's rolling/delayed lidar and noise model: 450 rays per
+revolution at 10 Hz, a 100 ms sweep and 50 ms delivery lag, front depth at 5 Hz, and perimeter
+readings at 20 Hz. Range rays use the rendered static meshes. Fresh lidar is prepared using
+gyro/speed history before SLAM. Missed delivery slots are skipped instead of being duplicated;
+histories and noise state are bounded and reset with the simulation/map. Camera painting queues
+returns only when the map's range-frame generation changes. ToF overlays retain the last
+measurement briefly for display without mapping it again, then expire. Walking legs remain
+range-only models; mesh sensing preserves their returns, but they are not complete visual or
+physical actors. Camera rendering still follows the display cadence.
+
+Checks: `tests/sim_sensors_test.cjs`, `tests/sim_sensors_browser.cjs`,
+`tests/navigation_browser.cjs`, `tests/js/navigation_test.js` and
+`tests/parking_control_bench.cjs`. Timed delivery alone does not prove every source is ingested:
+depth/perimeter observations between scheduled map steps and observations between phone state
+publications still need ingestion/painting accounting. Full phone performance is unverified.
 
 ## Experimental floor inference
 

@@ -1701,7 +1701,20 @@ export class SyntheticSCX30World {
       {...this.batchFloor,kind:'floor'},{...this.batchRug,kind:'floor'},
       {...this.batchRoom,kind:'wall'},{...this.batchRocks,kind:'rock'},
     ]);
-    return this._sensorScene.trace(origin,direction,maximum,minimum);
+    let hit = this._sensorScene.trace(origin,direction,maximum,minimum);
+    // Preserve range-only walking-person models when mesh geometry is selected.
+    for (const w of this.walkers || []) for (const leg of w.legs) {
+      const ox = origin[0] - leg.x, oy = origin[1] - leg.y;
+      const a = direction[0] ** 2 + direction[1] ** 2;
+      if (a < 1e-8) continue;
+      const b = 2 * (ox * direction[0] + oy * direction[1]);
+      const c = ox * ox + oy * oy - w.legR ** 2, disc = b * b - 4 * a * c;
+      if (disc < 0) continue;
+      const distance = (-b - Math.sqrt(disc)) / (2 * a), z = origin[2] + distance * direction[2];
+      if (distance < minimum || distance >= (hit?.distance ?? maximum) || z < 0 || z > 0.7) continue;
+      hit = {distance,kind:'leg',point:origin.map((v,i)=>v+distance*direction[i])};
+    }
+    return hit;
   }
 
   sampleToFGrid8x8() {

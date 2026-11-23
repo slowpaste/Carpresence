@@ -63,6 +63,16 @@ const TASKS = [
   { id: 'home', start: [1.45, 1.6, -90], goal: [-1.18, -1.05], note: 'return to the start' },
 ];
 
+// Routes held out from the original controller tuning, in the same room geometry.
+const HELDOUT_TASKS = [
+  { id:'reverse-diagonal', start:[1.4,-1.55,120], goal:[0.5,-1.5] },
+  { id:'doorway-east', start:[1.45,1.5,135], goal:[-0.8,3.4] },
+  { id:'annex-reverse', start:[-0.9,3.4,90], goal:[0.2,2.8] },
+  { id:'annex-return', start:[1.35,4.1,-80], goal:[-1.3,1.5] },
+  { id:'west-reverse', start:[-1.7,0.7,90], goal:[-1.65,-0.7] },
+  { id:'short-offset', start:[-0.6,3.7,100], goal:[-0.4,3.8] },
+];
+
 /** Shortest collision-free (holonomic, 2 cm margin) path length from (sx, sy) to (gx, gy). */
 function shortestPathLen(sim, sx, sy, gx, gy) {
   const res = 0.025;
@@ -142,7 +152,7 @@ function shortestPathLen(sim, sx, sy, gx, gy) {
 let progressWs = null;
 const progressQueue = [];
 function progress(data) {
-  const msg = JSON.stringify({ type: 'bench_progress', data });
+  const msg = JSON.stringify({ type: 'bench_progress', data: { ...data, runId: params.get('runId') } });
   if (progressWs && progressWs.readyState === 1) progressWs.send(msg);
   else progressQueue.push(msg);
 }
@@ -372,7 +382,8 @@ async function run() {
   // Phase 2: goal chain
   const only = params.get('tasks') ? params.get('tasks').split(',') : null;
   const results = [];
-  for (const task of TASKS) {
+  const taskSuite = params.get('suite') === 'heldout' ? HELDOUT_TASKS : TASKS;
+  for (const task of taskSuite) {
     if (only && !only.includes(task.id)) continue;
     const [gx, gy] = task.goal;
     // Teleport (sim + SLAM pose), then let SLAM settle for 0.5 s
@@ -396,9 +407,16 @@ async function run() {
     const w1 = performance.now();
     const startAngleDeg = Math.round(Math.abs(Math.atan2(Math.sin(Math.atan2(gy - start.y, gx - start.x) - start.theta), Math.cos(Math.atan2(gy - start.y, gx - start.x) - start.theta))) * 180 / Math.PI);
 
-    if (vslam.navStats) { vslam.navStats.plans = 0; vslam.navStats.replanReasons = {}; vslam.navStats.failures = 0; vslam.navStats.fallbacks = 0; }
+    if (vslam.navStats) { vslam.navStats.plans = 0; vslam.navStats.replanReasons = {}; vslam.navStats.failures = 0; vslam.navStats.fallbacks = 0; vslam.navStats.lastFailure = null; }
     if (vslam.driveConfig) vslam.driveConfig.crawl = CRAWL;
     const pp0 = performance.now();
+    const planTrace = [];
+    const setPlan = vslam._setNavPlan;
+    if (params.get('trace') === '1') vslam._setNavPlan = function(plan) {
+      planTrace.push({ t: +t.toFixed(3), correction: this._navArriveTries, pose: { ...this.pose }, target: { ...this.navTarget },
+        segments: plan.segments.map(s => ({ dir: s.dir, pts: s.pts.map(p => ({ ...p })) })) });
+      return setPlan.call(this, plan);
+    };
     vslam.planPathTo(gx, gy);
     planMs = Math.max(planMs, performance.now() - pp0);
 
@@ -478,7 +496,10 @@ async function run() {
       startClearCm,
       slamErrStartCm,
       plans: vslam.navStats ? vslam.navStats.plans : null,
-      ok: arrivedT !== null && finalErr <= SUCCESS_RADIUS,
+      failedPlans: vslam.navStats?.failures || 0,
+      lastPlanFailure: vslam.navStats?.lastFailure || null,
+      ok: startClearCm >= 0 && arrivedT !== null && finalErr <= SUCCESS_RADIUS,
+      fixtureWarning: startClearCm < 0 ? 'start overlaps analytic collision model' : undefined,
       navigationResult: vslam.navigationResult || null,
       targetAdjustmentCm: vslam.navTarget ? +(Math.hypot(vslam.navTarget.x - gx, vslam.navTarget.y - gy) * 100).toFixed(1) : null,
       targetErrorCm: vslam.navTarget ? +(Math.hypot(vslam.pose.x - vslam.navTarget.x, vslam.pose.y - vslam.navTarget.y) * 100).toFixed(1) : null,
@@ -501,7 +522,9 @@ async function run() {
       driveWallMs: Math.round(performance.now() - w1),
       states,
       traj: traj.length ? traj : undefined,
+      planTrace: planTrace.length ? planTrace : undefined,
     });
+    vslam._setNavPlan = setPlan;
     progress({ task: results[results.length - 1] });
     await yieldToEventLoop();
   }

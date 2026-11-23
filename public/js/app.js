@@ -15,6 +15,7 @@ import {
   formatPacketHex,
 } from './protocol.js';
 import { SyntheticSCX30World } from './sim-world.js';
+import { SimSensorStream } from './sim-sensors.js';
 import { SPEC } from './vehicle-spec.js';
 import { ICON, setIconButton } from './icons.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
@@ -144,6 +145,8 @@ const onboardCtx = onboardCanvas.getContext('2d');
 
 // Core subsystems
 const simWorld = new SyntheticSCX30World();
+simWorld.sensorGeometry = simWorld.gl ? 'mesh' : 'analytic';
+const simSensors = new SimSensorStream(simWorld);
 // The rigid-body MuJoCo truck takes over once its WASM has loaded (kinematic model until then)
 simWorld.initPhysics().then((ok) => console.info(ok ? 'Sim physics: MuJoCo rigid-body truck' : 'Sim physics: kinematic fallback'));
 const vslam = new MonocularIMUVSLAM();
@@ -178,7 +181,7 @@ const state = {
   orientPref: { desk: 'map', gamepad: 'car' },
 };
 
-window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
+window.__SCX30_APP__ = { state, simWorld, simSensors, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
 
 // --- Rollover: the phone stopped the truck because it fell over --------------------------------
 // It stays stopped (and the brain doesn't map) until it is flat and steady again and a driver
@@ -469,6 +472,7 @@ function adjustTrim(deltaUs) {
 
 function resetSimulation() {
   simWorld.reset();
+  simSensors.reset();
   vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
   espEmulator.reset(performance.now());
   toggleEstop(false);
@@ -731,6 +735,7 @@ btnResetVslam.addEventListener('click', () => {
     ? { x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta }
     : { x: 0, y: 0, theta: 0 };
   vslam.reset(pose);
+  simSensors.reset();
 });
 btnResetWorld.addEventListener('click', resetSimulation);
 
@@ -1235,8 +1240,8 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.textContent = 'Collision';
     valAutonomy.style.color = '#f43f5e';
     subAutonomy.textContent = `bump marked on map (${vslam.collisionCount})`;
-  } else if (vslam.navigationResult === 'stopped-short' || vslam.navigationResult === 'rejected') {
-    valAutonomy.textContent = vslam.navigationResult === 'stopped-short' ? 'Stopped short' : 'Target rejected';
+  } else if (['stopped-short', 'rejected', 'unreachable'].includes(vslam.navigationResult)) {
+    valAutonomy.textContent = vslam.navigationResult === 'stopped-short' ? 'Stopped short' : vslam.navigationResult === 'unreachable' ? 'No feasible path' : 'Target rejected';
     valAutonomy.style.color = '#f59e0b';
     const target = vslam.navTarget || vslam.goal;
     subAutonomy.textContent = target ? `${Math.hypot(target.x - vslam.pose.x, target.y - vslam.pose.y).toFixed(2)} m remaining · choose a new goal` : 'choose a new goal';
@@ -1542,32 +1547,30 @@ function frameStep(nowMs) {
     rollDeg = (simStep.vehicle.roll * 180) / Math.PI;
 
     simWorld.renderOnboardCamera(onboardCtx, onboardCanvas.width, onboardCanvas.height);
-    const tofZones = vslam.sensorConfig.frontTof8x8 ? simWorld.sampleToFGrid8x8() : null;
-    const perimeterToF = vslam.sensorConfig.tof400c3x ? simWorld.samplePerimeterToF3() : null;
-    // People (people.js): with someone walking in the simulator, a 1° scan finds their legs; their
-    // points are flagged, and SLAM gets every 4th ray as usual (flags and all)
-    let d500Scan = null, fineScan = null;
-    if (vslam.sensorConfig.d500Lidar360) {
+    const samples = simSensors.sample(nowMs / 1000, vslam.sensorConfig);
+    const { tofZones, perimeterToF, d500Scan, d500Partial } = samples;
+    // Flag people's legs on each fresh 450-point revolution before mapping it.
+    if (d500Scan) {
       if (simWorld.walkers?.length) {
-        fineScan = simWorld.sampleD500Lidar360(360);
-        const pr = peopleTracker.update(fineScan, vslam.pose, nowMs / 1000, (x, y) => vslam.isSeenFree(x, y));
+        const pr = peopleTracker.update(d500Scan, vslam.pose, nowMs / 1000, (x, y) => vslam.isSeenFree(x, y));
         vslam.setPeople(pr.people, pr.forget);
-        d500Scan = fineScan.filter((_, k) => k % 4 === 0);
-      } else d500Scan = simWorld.sampleD500Lidar360(90);
+      }
     }
+    const previousRangeFrame = vslam.rangeFrameId;
     vslamMetrics = vslam.processFrame(
       onboardCanvas,
       imuSample,
       { v: simStep.vehicle.v, omega: simStep.vehicle.omega },
       dt,
-      { ...simStep.vehicle, tofZones, perimeterToF, d500Scan }
+      { ...simStep.vehicle, tofZones, perimeterToF, d500Scan, d500Partial }
     );
-    if (captureUi.active()) capture.update(onboardCanvas, vslam, { t: nowMs / 1000, scanFresh: true });
-    // Follow mode: legs need a finer scan than mapping uses (1° like the real D500's ~0.8°)
-    if (follower.active) follower.step(vslam, fineScan || simWorld.sampleD500Lidar360(360), nowMs / 1000);
+    simSensors.observe(nowMs / 1000, imuSample.gyro.z, vslam.pose.v);
+    if (captureUi.active()) capture.update(onboardCanvas, vslam, { t: nowMs / 1000, scanFresh: vslam.rangeFrameId !== previousRangeFrame });
+    // As on the phone, follow mode receives the same fresh scan; no synthetic extra scan.
+    if (follower.active) follower.step(vslam, d500Scan, nowMs / 1000);
     // The truck's own side/rear ToFs (fitted on the real truck whatever the SLAM sensor set):
     // the firmware twin's reflex stops and the proximity glow / assisted driving use them
-    const perim = perimeterToF || simWorld.samplePerimeterToF3();
+    const perim = simSensors.perimeter || {};
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
     simShare.tick(nowMs, { vslam, camera: onboardCanvas });

@@ -14,6 +14,7 @@ const assert = require('node:assert/strict');
     await page.waitForFunction(() => window.__SCX30_APP__?.capture);
     const fixture = await page.evaluate(async () => {
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
+      const { ClearanceField, steeringForCurvature } = await import('/js/navigation.js');
       const { brainStateSnapshot, applyBrainState } = await import('/js/brain-link.js');
       const finish = (poseX, targetX) => {
         const s = new MonocularIMUVSLAM();
@@ -24,7 +25,7 @@ const assert = require('node:assert/strict');
         s.pose.theta = 0;
         s.pose.v = 0;
         s.autonomyActive = true;
-        s._navArriveTries = 2;
+        s._navArriveTries = 4;
         s._setNavPlan({ segments: [{ dir: 1, pts: [{ x: poseX, y: 0, th: 0, k: 0 }], length: 0 }] });
         s.maneuverState = 'SETTLE';
         s._navTimer = 0.3;
@@ -77,6 +78,43 @@ const assert = require('node:assert/strict');
         ],
       });
       const firstCmd = steering.computeAutonomyCommand(0.01);
+      const overlay = new MonocularIMUVSLAM();
+      overlay._clockS = 0;
+      overlay.projectToFZones([{ row: 3, col: 3, distM: 0.5 }], 0, 0);
+      overlay._clockS = 0.1;
+      const overlayMapping = overlay.projectToFZones(null, 0, 0);
+      const overlayHeld = overlay.projectedTofZones.length === 1 && overlayMapping.length === 0;
+      overlay._clockS = 0.4;
+      overlay.projectToFZones(null, 0, 0);
+      const overlayExpires = overlayHeld && overlay.projectedTofZones.length === 0;
+      const parking = new MonocularIMUVSLAM(),
+        k = -5.0;
+      parking.reset({ x: 0, y: 0, theta: 0 });
+      parking.autonomyActive = true;
+      const arcPoint = (distance) => ({
+        x: Math.sin(k * distance) / k,
+        y: (1 - Math.cos(k * distance)) / k,
+        th: k * distance,
+        k,
+      });
+      const end = arcPoint(0.04);
+      parking.goal = { x: end.x, y: end.y };
+      parking._setNavPlan({ segments: [{ dir: 1, pts: [arcPoint(0), arcPoint(0.02), end], length: 0.04 }] });
+      parking.maneuverState = 'FORWARD';
+      parking._steerEst = parking.lastCmdSteering = steeringForCurvature(k, parking.vehicle);
+      const parkingCmd = parking.computeAutonomyCommand(0.01);
+      const failed = new MonocularIMUVSLAM();
+      failed.reset({ x: 0, y: 0, theta: 0 });
+      const farField = new ClearanceField(40, 0.05).build(() => false, 5, 5);
+      failed._refreshNavField = () => farField;
+      failed.navPlan = { stale: true };
+      failed.plannedPath = [
+        { x: 0, y: 0 },
+        { x: 1, y: 0 },
+      ];
+      failed.planPathTo(5.5, 5.5);
+      let droveWithoutPath = false;
+      for (let i = 0; i < 20; i++) droveWithoutPath ||= failed.computeAutonomyCommand(0.1).throttle !== 0;
       return {
         short: finish(0.4, 0.6),
         arrived: finish(0.58, 0.6),
@@ -88,6 +126,13 @@ const assert = require('node:assert/strict');
         presteer: firstCmd.maneuverState === 'PRESTEER' && firstCmd.throttle === 0 && Math.abs(firstCmd.steering) > 0.1,
         blocked: !blocked.autonomyActive && blocked.navigationResult === 'rejected',
         scanPlaneOnly,
+        shortArc: Math.abs(parkingCmd.kappa - k) < 1e-5,
+        overlayExpires,
+        failedPlanStops:
+          !droveWithoutPath &&
+          failed.navPlan === null &&
+          failed.navigationResult === 'unreachable' &&
+          !failed.goalReached,
         reset: reset.navTarget === null && reset.navigationResult === null,
         invalid: !s.autonomyActive && !s.goalReached && s.navigationResult === 'rejected',
       };
@@ -103,12 +148,32 @@ const assert = require('node:assert/strict');
     assert.equal(fixture.wallPainted, null);
     assert.equal(fixture.sky, null);
     assert(Math.hypot(fixture.floor.x - 0.6, fixture.floor.y - 0.4) < 1e-6);
-    assert(fixture.invalid && fixture.blocked && fixture.presteer && fixture.scanPlaneOnly && fixture.reset);
+    assert(
+      fixture.invalid &&
+        fixture.blocked &&
+        fixture.presteer &&
+        fixture.scanPlaneOnly &&
+        fixture.reset &&
+        fixture.shortArc &&
+        fixture.failedPlanStops &&
+        fixture.overlayExpires,
+      JSON.stringify(fixture),
+    );
     await page.locator('#btn-map-2d').click();
     await page.evaluate(() => {
       const { vslam: s } = window.__SCX30_APP__;
       s.clearGoal();
-      Object.assign(s.mapView, { mode: 'manual', cx: s.pose.x, cy: s.pose.y, spanM: 3, rot2D: 0 });
+      Object.assign(s.mapView, {
+        mode: 'manual',
+        cx: s.pose.x,
+        cy: s.pose.y,
+        spanM: 3,
+        spanTarget: null,
+        rot2D: 0,
+        userRot2D: 0,
+        rotVel: 0,
+        orient: 'map',
+      });
     });
     const click = async () => {
       const p = await page.evaluate(() => {
@@ -126,7 +191,7 @@ const assert = require('node:assert/strict');
     const chosen = await page.evaluate(() => window.__SCX30_APP__.vslam.goal);
     assert(
       chosen && Math.hypot(chosen.x - goal.x, chosen.y - goal.y) < 0.02,
-      'real map pointer handler must select the clicked point',
+      `real map pointer handler must select the clicked point: ${JSON.stringify({ chosen, goal, errors })}`,
     );
     const start = await page.evaluate(() => ({ ...window.__SCX30_APP__.simWorld.vehicle }));
     await page.waitForFunction(

@@ -51,14 +51,25 @@ function validate(name, plan, start, goal) {
   let minC = Infinity;
   let maxK = 0;
   let len = 0;
+  let maxMotionError = 0;
   for (const seg of plan.segments) {
     for (const p of seg.pts) { minC = Math.min(minC, field.at(p.x, p.y)); maxK = Math.max(maxK, Math.abs(p.k)); }
     len += seg.length;
+    for (let i = 1; i < seg.pts.length; i++) {
+      const a = seg.pts[i-1], b = seg.pts[i];
+      if (Math.abs(b.k) < 1e-6) {
+        maxMotionError = Math.max(maxMotionError, Math.abs(-(b.x-a.x)*Math.sin(a.th)+(b.y-a.y)*Math.cos(a.th)), Math.abs(b.th-a.th));
+      } else {
+        maxMotionError = Math.max(maxMotionError, Math.hypot(b.x-a.x-(Math.sin(b.th)-Math.sin(a.th))/b.k,
+          b.y-a.y+(Math.cos(b.th)-Math.cos(a.th))/b.k));
+      }
+    }
   }
   const end = plan.segments.at(-1).pts.at(-1);
   check(`${name}: clearance ≥ footprint+margin`, minC >= rReq - 1e-6, `min ${minC.toFixed(3)}`);
   check(`${name}: curvature ≤ 1/Rmin`, maxK <= 1 / R + 1e-6, `max ${maxK.toFixed(2)} (limit ${(1 / R).toFixed(2)})`);
   check(`${name}: ends at goal`, Math.hypot(end.x - goal.x, end.y - goal.y) < 0.05, `${Math.hypot(end.x - goal.x, end.y - goal.y).toFixed(3)}`);
+  check(`${name}: consecutive poses follow the planned steering arc`, maxMotionError < 0.0002, maxMotionError.toFixed(5));
   print(`      segments ${plan.segments.map((s) => `${s.dir > 0 ? 'F' : 'R'}${s.length.toFixed(2)}`).join(' ')} · len ${len.toFixed(2)} · ${plan.expansions} expansions`);
 }
 
@@ -90,5 +101,20 @@ if (plan) {
   const last = plan.segments[plan.segments.length - 1].pts.at(-1);
   check('fine correction ends within 2 cm', Math.hypot(last.x - g.x, last.y - g.y) <= 0.02);
 }
+
+const escapeField = new ClearanceField(80,0.05).build(i => i % 80 === 37,-2,-2);
+const escapeStart = {x:0,y:0,theta:Math.PI/2};
+const escapePlan = planHybridAStar(escapeField,escapeStart,{x:0.4,y:0.5});
+check('escape can leave a quantized tight start', Boolean(escapePlan));
+if (escapePlan) {
+  let distance=0, escaped=true;
+  for(const seg of escapePlan.segments) for(let i=0;i<seg.pts.length;i++) {
+    const p=seg.pts[i]; if(i) distance+=Math.hypot(p.x-seg.pts[i-1].x,p.y-seg.pts[i-1].y);
+    if(escapeField.at(p.x,p.y)<escapeField.at(0,0)-0.01001 || (distance>=0.35 && escapeField.at(p.x,p.y)<rReq))escaped=false;
+  }
+  check('escape does not move deeper or slide along the wall indefinitely',escaped);
+}
+const divided = new ClearanceField(80,0.05).build(i=>i%80===40,-2,-2);
+check('heuristic fallback cannot cross a solid wall',!planHybridAStar(divided,{x:-0.5,y:0,theta:0},{x:0.5,y:0},{budgetMs:30,maxExpansions:2000}));
 
 print(fails ? `${fails} FAILED` : 'ALL PASS');

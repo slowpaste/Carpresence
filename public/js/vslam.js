@@ -111,49 +111,6 @@ function wrapAngle(a) {
   return a;
 }
 
-class MinHeap {
-  constructor() {
-    this.items = [];
-  }
-  get size() {
-    return this.items.length;
-  }
-  push(node) {
-    this.items.push(node);
-    let idx = this.items.length - 1;
-    while (idx > 0) {
-      const parent = (idx - 1) >> 1;
-      if (this.items[parent].f <= this.items[idx].f) break;
-      const tmp = this.items[parent];
-      this.items[parent] = this.items[idx];
-      this.items[idx] = tmp;
-      idx = parent;
-    }
-  }
-  pop() {
-    const top = this.items[0];
-    const last = this.items.pop();
-    if (this.items.length > 0) {
-      this.items[0] = last;
-      let idx = 0;
-      const len = this.items.length;
-      while (true) {
-        const l = idx * 2 + 1;
-        const r = l + 1;
-        let smallest = idx;
-        if (l < len && this.items[l].f < this.items[smallest].f) smallest = l;
-        if (r < len && this.items[r].f < this.items[smallest].f) smallest = r;
-        if (smallest === idx) break;
-        const tmp = this.items[idx];
-        this.items[idx] = this.items[smallest];
-        this.items[smallest] = tmp;
-        idx = smallest;
-      }
-    }
-    return top;
-  }
-}
-
 // Map zoom limits (metres of floor across the shorter canvas side)
 const MAP_MIN_SPAN_M = 1.8;
 const MAP_MAX_SPAN_M = 16.0;
@@ -333,8 +290,10 @@ export class MonocularIMUVSLAM {
       };
     }
     this.projectedTofZones = [];
+    this._tofOverlayAt = -Infinity;
     this.lastPerimeterToF = null;
     this.lastD500Scan = null;
+    this.rangeFrameId = 0;
     this._replanTimer = 0;
     this._exploreStep = 0;
 
@@ -351,6 +310,8 @@ export class MonocularIMUVSLAM {
     this._navLastPlanT = -1;
     this._navFails = 0;
     this._navArriveTries = 0;
+    this._navLastStopPose = null;
+    this._navNoMotionTries = 0;
     this._steerEst = 0;
     this._spdI = 0;
     this.navStats = { plans: 0, failures: 0, fallbacks: 0, lastPlanMs: 0, maxPlanMs: 0, expansions: 0, replanReasons: {} };
@@ -1260,9 +1221,10 @@ export class MonocularIMUVSLAM {
    */
   projectToFZones(tofZones, vehiclePitch = 0, vehicleRoll = 0) {
     if (!tofZones || tofZones.length === 0) {
-      this.projectedTofZones = [];
+      if (this._clockS - this._tofOverlayAt > 0.3) this.projectedTofZones = [];
       return [];
     }
+    this._tofOverlayAt = this._clockS;
 
     const cal = this.tofCalibration;
     const fovRad = (cal.fovDeg * Math.PI) / 180;
@@ -1776,6 +1738,7 @@ export class MonocularIMUVSLAM {
     const kc = Math.cos(kf.pose.theta);
     const ks = Math.sin(kf.pose.theta);
     this.lastScanWorld.length = 0;
+    this.rangeFrameId++;
     // Lost: the scan matcher has failed ~10 times in a row (0.5 s) against a map it normally
     // matches. Writing now would paint an offset copy of the room, so pause live insertion
     // (rays are still recorded; that keyframe gets quarantined). After 4 s assume the map, not
@@ -2459,32 +2422,6 @@ export class MonocularIMUVSLAM {
     return cost;
   }
 
-  _findNearestFreeCell(gx, gy, cost) {
-    if (cost[gy * GRID_DIM + gx] < 2) return { gx, gy };
-    for (let r = 1; r <= 10; r++) {
-      for (let dy = -r; dy <= r; dy++) {
-        for (let dx = -r; dx <= r; dx++) {
-          const nx = clamp(gx + dx, 1, GRID_DIM - 2);
-          const ny = clamp(gy + dy, 1, GRID_DIM - 2);
-          if (cost[ny * GRID_DIM + nx] < 2) {
-            return { gx: nx, gy: ny };
-          }
-        }
-      }
-    }
-    return { gx, gy };
-  }
-
-  _hasLineOfSight(a, b, cost) {
-    const steps = Math.max(2, Math.ceil(Math.hypot(b.x - a.x, b.y - a.y) / (GRID_RES_M * 0.5)));
-    for (let i = 1; i < steps; i++) {
-      const t = i / steps;
-      const { gx, gy } = this._worldToGrid(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
-      if (cost[gy * GRID_DIM + gx] >= 2) return false;
-    }
-    return true;
-  }
-
   /**
    * True if the map has seen open floor around (x, y): no cell in the ring from rIn to r above the
    * free threshold, and a few seen free (rays fan out, so far floor is only partly covered). A leg
@@ -2571,8 +2508,8 @@ export class MonocularIMUVSLAM {
 
   /**
    * Plans a kinematically feasible path (Hybrid A*: real turning radius, forward/reverse with
-   * gear-change cost, footprint clearance) from the current pose to (goalX, goalY). Falls back
-   * to the grid A* polyline if no feasible path is found.
+   * gear-change cost, footprint clearance) from the current pose to (goalX, goalY).
+   * Failed searches stop and retry; a point-robot polyline is never sent to the tracker.
    */
   planPathTo(goalX, goalY, { reason = 'new goal', budgetMs = 90 } = {}) {
     if (!Number.isFinite(goalX) || !Number.isFinite(goalY)) {
@@ -2593,6 +2530,8 @@ export class MonocularIMUVSLAM {
     this.autonomyActive = true;
     if (isNewGoal) {
       this._navArriveTries = 0;
+      this._navLastStopPose = null;
+      this._navNoMotionTries = 0;
       this._navFails = 0;
     }
     this.navStats.replanReasons[reason] = (this.navStats.replanReasons[reason] || 0) + 1;
@@ -2611,13 +2550,27 @@ export class MonocularIMUVSLAM {
     this.navTarget = target;
     const v = this.pose.v || 0;
     const out = {};
-    const plan = planHybridAStar(field, { x: this.pose.x, y: this.pose.y, theta: this.pose.theta }, target, {
+    const start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
+    const precise = this._navArriveTries > 0;
+    let plan = planHybridAStar(field, start, target, {
       vehicle: this.vehicle,
       startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
       budgetMs,
       out,
-      ...(reason === 'final correction' ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
+      ...(precise ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
     });
+    if (!plan && precise && !out.timedOut) {
+      const leftMs = budgetMs - ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
+      if (leftMs > 5) {
+        // A second state lattice can escape quantization dead ends. This is still a
+        // footprint-checked, curvature-constrained plan, never a point-robot polyline.
+        this.navStats.fallbacks++;
+        plan = planHybridAStar(field, start, target, {
+          vehicle: this.vehicle, startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
+          stepM: 0.06, stateResM: 0.03, goalTol: 0.03, budgetMs: leftMs, out,
+        });
+      } else out.timedOut = true;
+    }
     const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
     this.navStats.plans++;
     this.navStats.lastPlanMs = ms;
@@ -2632,6 +2585,10 @@ export class MonocularIMUVSLAM {
       return this.plannedPath;
     }
     this.navStats.failures++;
+    this.navStats.lastFailure = { reason, ...out, pose: { ...start }, target: { ...target } };
+    this.navPlan = null;
+    this.plannedPath = [];
+    this.lookaheadPt = null;
     // Ran out of time (slow device / busy CPU), not out of options: stop and retry once with a
     // bigger budget while stationary instead of falling back to the grid path, which ignores the
     // turning radius (that fallback caused the collisions seen when the CPU was loaded).
@@ -2644,27 +2601,7 @@ export class MonocularIMUVSLAM {
     }
     this._navRetryBig = false;
     this._navFails++;
-    // A brand-new goal must not keep following the previous (finished) plan while retrying
-    if (this._navFails >= 3 || !this.navPlan || isNewGoal) {
-      // Last resort: grid A* polyline (not curvature-limited); the tracker still respects steering limits
-      this.navStats.fallbacks++;
-      const poly = this._planGridPath(gx, gy);
-      const pts = [];
-      for (let i = 1; i < poly.length; i++) {
-        const a = poly[i - 1];
-        const b = poly[i];
-        const len = Math.hypot(b.x - a.x, b.y - a.y);
-        const th = Math.atan2(b.y - a.y, b.x - a.x);
-        const n = Math.max(1, Math.ceil(len / 0.02));
-        for (let k = i === 1 ? 0 : 1; k <= n; k++) {
-          pts.push({ x: a.x + ((b.x - a.x) * k) / n, y: a.y + ((b.y - a.y) * k) / n, th, k: 0 });
-        }
-      }
-      if (pts.length < 2) pts.push({ x: gx, y: gy, th: this.pose.theta, k: 0 });
-      let length = 0;
-      for (let i = 1; i < pts.length; i++) length += Math.hypot(pts[i].x - pts[i - 1].x, pts[i].y - pts[i - 1].y);
-      this._setNavPlan({ segments: [{ dir: 1, pts, length }], goal: { x: gx, y: gy }, fallback: true });
-    }
+    if (this._navFails >= 3) this._navStop('unreachable');
     return this.plannedPath;
   }
 
@@ -2725,127 +2662,6 @@ export class MonocularIMUVSLAM {
       budget -= seg.length;
     }
     return true;
-  }
-
-  /**
-   * Grid A* (point robot on an inflated costmap) + string pulling. Kept as the fallback planner.
-   */
-  _planGridPath(goalX, goalY) {
-    const minX = this.gridOriginX - MAP_HALF_M + 0.20;
-    const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
-    const minY = this.gridOriginY - MAP_HALF_M + 0.20;
-    const maxY = this.gridOriginY + MAP_HALF_M - 0.20;
-    const clampedX = clamp(goalX, minX, maxX);
-    const clampedY = clamp(goalY, minY, maxY);
-    this.goal = { x: clampedX, y: clampedY };
-    this.goalReached = false;
-    this.autonomyActive = true;
-
-    const cost = this._buildInflatedCostmap(3);
-    const startRaw = this._worldToGrid(this.pose.x, this.pose.y);
-    const goalRaw = this._worldToGrid(clampedX, clampedY);
-
-    // Ensure robot start cell is always traversable so A* never gets trapped on own footprint
-    for (let dy = -1; dy <= 1; dy++) {
-      for (let dx = -1; dx <= 1; dx++) {
-        const sx = clamp(startRaw.gx + dx, 0, GRID_DIM - 1);
-        const sy = clamp(startRaw.gy + dy, 0, GRID_DIM - 1);
-        cost[sy * GRID_DIM + sx] = 0;
-      }
-    }
-
-    const goalCell = this._findNearestFreeCell(goalRaw.gx, goalRaw.gy, cost);
-    const goalWorld = this._gridToWorld(goalCell.gx, goalCell.gy);
-    // Keep this.goal at the exact clicked (clampedX, clampedY) so the target reticle
-    // stays pinned to the exact pixel the user clicked.
-
-    const total = GRID_DIM * GRID_DIM;
-    const gScore = new Float32Array(total).fill(Infinity);
-    const cameFrom = new Int32Array(total).fill(-1);
-    const closed = new Uint8Array(total);
-
-    const startIdx = startRaw.gy * GRID_DIM + startRaw.gx;
-    const goalIdx = goalCell.gy * GRID_DIM + goalCell.gx;
-    gScore[startIdx] = 0;
-
-    const open = new MinHeap();
-    open.push({
-      idx: startIdx,
-      gx: startRaw.gx,
-      gy: startRaw.gy,
-      f: Math.hypot(goalCell.gx - startRaw.gx, goalCell.gy - startRaw.gy),
-    });
-
-    const dirs = [
-      [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
-      [1, 1, 1.4142], [1, -1, 1.4142], [-1, 1, 1.4142], [-1, -1, 1.4142],
-    ];
-
-    let found = false;
-    while (open.size > 0) {
-      const curr = open.pop();
-      if (curr.idx === goalIdx) {
-        found = true;
-        break;
-      }
-      if (closed[curr.idx]) continue;
-      closed[curr.idx] = 1;
-
-      for (const [dx, dy, stepCost] of dirs) {
-        const nx = curr.gx + dx;
-        const ny = curr.gy + dy;
-        if (nx < 0 || nx >= GRID_DIM || ny < 0 || ny >= GRID_DIM) continue;
-        const nIdx = ny * GRID_DIM + nx;
-        if (closed[nIdx] || cost[nIdx] >= 2) continue;
-
-        const clearancePenalty = cost[nIdx] === 1 ? 0.65 : 0;
-        const tentativeG = gScore[curr.idx] + stepCost + clearancePenalty;
-        if (tentativeG < gScore[nIdx]) {
-          gScore[nIdx] = tentativeG;
-          cameFrom[nIdx] = curr.idx;
-          const h = Math.hypot(goalCell.gx - nx, goalCell.gy - ny);
-          open.push({ idx: nIdx, gx: nx, gy: ny, f: tentativeG + h });
-        }
-      }
-    }
-
-    if (!found) {
-      this.plannedPath = [{ x: this.pose.x, y: this.pose.y }, { x: clampedX, y: clampedY }];
-      return this.plannedPath;
-    }
-
-    // Reconstruct and string-pull smooth path
-    const rawPts = [];
-    let trace = goalIdx;
-    while (trace !== -1) {
-      const gx = trace % GRID_DIM;
-      const gy = Math.floor(trace / GRID_DIM);
-      rawPts.push(this._gridToWorld(gx, gy));
-      if (trace === startIdx) break;
-      trace = cameFrom[trace];
-    }
-    rawPts.reverse();
-    rawPts[0] = { x: this.pose.x, y: this.pose.y };
-    if (goalCell.gx === goalRaw.gx && goalCell.gy === goalRaw.gy) {
-      rawPts[rawPts.length - 1] = { x: clampedX, y: clampedY };
-    }
-
-    const smoothed = [rawPts[0]];
-    let anchor = 0;
-    while (anchor < rawPts.length - 1) {
-      let furthest = anchor + 1;
-      for (let j = rawPts.length - 1; j > anchor + 1; j--) {
-        if (this._hasLineOfSight(rawPts[anchor], rawPts[j], cost)) {
-          furthest = j;
-          break;
-        }
-      }
-      smoothed.push(rawPts[furthest]);
-      anchor = furthest;
-    }
-
-    this.plannedPath = smoothed;
-    return this.plannedPath;
   }
 
   clearGoal() {
@@ -3174,7 +2990,7 @@ export class MonocularIMUVSLAM {
     this.lastCmdSteering = steering;
     this.lastCmdThrottle = 0;
     const distToGoal = this.goal ? Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y) : 0;
-    return { active: true, steering, throttle: 0, distToGoal, maneuverState: this.navPlan ? this.maneuverState : 'BLOCKED' };
+    return { active: this.autonomyActive, steering, throttle: 0, distToGoal, maneuverState: this.autonomyActive ? (this.navPlan ? this.maneuverState : 'BLOCKED') : this.maneuverState };
   }
 
   _navArrive() {
@@ -3202,7 +3018,7 @@ export class MonocularIMUVSLAM {
     this.lookaheadPt = null;
     this.lastCmdThrottle = 0;
     this.lastCmdSteering = 0;
-    this.maneuverState = result === 'stopped-short' ? 'STOPPED_SHORT' : 'REJECTED';
+    this.maneuverState = result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
@@ -3249,8 +3065,8 @@ export class MonocularIMUVSLAM {
       if (speed > 0.03) return this._navCmd(0, 0, 'BLOCKED');
       this.planPathTo(this.goal.x, this.goal.y, { reason: 'retry (timeout)', budgetMs: 300 });
     }
-    if (!this.navPlan) this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
-    if (!this.navPlan) return this._navCmd(0, 0, 'BLOCKED');
+    if (!this.navPlan && this.autonomyActive && this._navTime - this._navLastPlanT >= 0.5) this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
+    if (!this.navPlan) return this._navHold(0);
 
     // 2. Periodic validity check against the growing map
     this._navCheckT += dt;
@@ -3258,7 +3074,7 @@ export class MonocularIMUVSLAM {
       this._navCheckT = 0;
       if (!this._navPathStillClear()) {
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'blocked' });
-        if (!this.navPlan) return this._navCmd(0, 0, 'BLOCKED');
+        if (!this.navPlan) return this._navHold(0);
       }
     }
 
@@ -3305,7 +3121,9 @@ export class MonocularIMUVSLAM {
     }
 
     // 5. End of segment: stop, then either change direction (cusp) or finish
-    const endTol = isLast ? 0.012 : 0.03;
+    // A 3 cm early gear change can skip most of an 8 cm parking primitive and
+    // lose its planned heading. Finish the turn before steering for the next gear.
+    const endTol = isLast ? 0.012 : 0.006;
     if (remaining <= endTol || this.maneuverState === 'CUSP' || this.maneuverState === 'SETTLE') {
       if (!isLast) {
         const next = this.navPlan.segments[this.navSeg + 1];
@@ -3330,7 +3148,14 @@ export class MonocularIMUVSLAM {
         const tgt = this.navTarget || this.goal;
         const errTarget = Math.hypot(tgt.x - this.pose.x, tgt.y - this.pose.y);
         if (Math.min(err, errTarget) <= 0.05) return this._navArrive();
-        if (this._navArriveTries >= 2) {
+        // A parking correction may improve heading while temporarily increasing position
+        // error. Detect actual lack of motion, rather than forbidding that necessary turn.
+        const previousStop = this._navLastStopPose;
+        const noMotion = previousStop && Math.hypot(this.pose.x - previousStop.x, this.pose.y - previousStop.y) < 0.01 &&
+          Math.abs(wrapAngle(this.pose.theta - previousStop.theta)) < 0.035;
+        this._navNoMotionTries = noMotion ? this._navNoMotionTries + 1 : 0;
+        this._navLastStopPose = {x:this.pose.x,y:this.pose.y,theta:this.pose.theta};
+        if (this._navArriveTries >= 4 || this._navNoMotionTries >= 2) {
           if (this.autoExplore) { this._pickNextExploreWaypoint(); return this._navHold(0); }
           return this._navStop('stopped-short');
         }
@@ -3352,18 +3177,34 @@ export class MonocularIMUVSLAM {
     if (tx === null) {
       // Beyond the segment end: aim along the end tangent so we arrive straight
       const end = pts[pts.length - 1];
-      const ex = Math.cos(end.th) * dir;
-      const ey = Math.sin(end.th) * dir;
-      const ext = Math.max(0.05, Ld - Math.hypot(end.x - px, end.y - py));
-      tx = end.x + ex * ext;
-      ty = end.y + ey * ext;
+      if (seg.length < 0.25 || this._navArriveTries > 0) {
+        // Extending a 4 cm arc by another 5 cm flattens its steering and misses
+        // the parking pose. Follow its actual endpoint before changing gear.
+        tx = end.x;
+        ty = end.y;
+      } else {
+        const ex = Math.cos(end.th) * dir;
+        const ey = Math.sin(end.th) * dir;
+        const ext = Math.max(0.05, Ld - Math.hypot(end.x - px, end.y - py));
+        tx = end.x + ex * ext;
+        ty = end.y + ey * ext;
+      }
     }
     this.lookaheadPt = { x: tx, y: ty };
     const dx = tx - px;
     const dy = ty - py;
     const xb = Math.cos(pth) * dx + Math.sin(pth) * dy;
     const yb = -Math.sin(pth) * dx + Math.cos(pth) * dy;
-    const kappa = (2 * yb) / Math.max(1e-4, xb * xb + yb * yb);
+    let kappa = (2 * yb) / Math.max(1e-4, xb * xb + yb * yb);
+    if (seg.length < 0.25 || this._navArriveTries > 0) {
+      // A few-centimetre parking arc changes heading more than image/pose position.
+      // Track that heading explicitly; endpoint-only pursuit can cut it almost straight.
+      const referenceK = pts[Math.min(bestI + 1, pts.length - 1)].k;
+      const referenceTh = cp.th + referenceK * dir * clamp(beyond, -0.02, 0.02);
+      const headingError = wrapAngle(referenceTh - pth);
+      const lateralError = -(cp.x - px) * Math.sin(referenceTh) + (cp.y - py) * Math.cos(referenceTh);
+      kappa = referenceK + dir * 10 * headingError + 25 * lateralError;
+    }
     const steering = steeringForCurvature(kappa, veh);
 
     // 7. Speed profile

@@ -313,6 +313,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const escape = startClear < rReq ? Math.max(0, startClear - 0.01) : rReq;
   const escapeLen = 0.35;
   const escapeGain = opts.escapeGain ?? 0.4;
+  const escapeGrace = startClear < rReq ? res * Math.SQRT2 : 0;
 
   // Heuristic window: bounding box of start/goal padded by 2.5 m
   const pad = Math.ceil(2.5 / res);
@@ -329,7 +330,9 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const hField = dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win);
   const hAt = (x, y) => {
     const c = field.cellOf(x, y);
-    return c < 0 ? Infinity : hField[c];
+    // The coarse cell-centre graph is only a heuristic. Bilinear clearance can admit
+    // a continuous path through a cell whose centre the graph considers blocked.
+    return c < 0 ? Infinity : Number.isFinite(hField[c]) ? hField[c] : Math.hypot(x - goal.x, y - goal.y);
   };
   if (!Number.isFinite(hAt(start.x, start.y))) return null;
 
@@ -412,7 +415,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
           }
           const c = field.at(x, y);
           const lenHere = NL[cur] + ((s + 1) * ds) / nSamp;
-          const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * lenHere) : rReq;
+          const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * Math.max(0, lenHere - escapeGrace)) : rReq;
           if (c < need) { ok = false; break; }
           if (c < minC) minC = c;
         }
@@ -477,16 +480,28 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     // Already within tolerance: a single zero-length forward segment
     segments.push({ dir: 1, pts: [{ x: start.x, y: start.y, th: start.theta, k: 0 }], length: 0 });
   }
-  // Finish exactly on the requested goal: extend the last segment along its final tangent
-  // to the goal's projection if that is collision-free.
+  // Connect to the exact goal only with a realizable steering arc. A lateral chord
+  // labelled k=0 makes the controller aim at a pose the vehicle cannot drive through.
   const last = segments[segments.length - 1];
   const end = last.pts[last.pts.length - 1];
-  const tx = Math.cos(end.th) * last.dir;
-  const ty = Math.sin(end.th) * last.dir;
-  const along = (goal.x - end.x) * tx + (goal.y - end.y) * ty;
-  if (along > 0.005 && field.at(goal.x, goal.y) >= rReq * 0.9) {
-    last.pts.push({ x: goal.x, y: goal.y, th: end.th, k: 0 });
-    last.length += Math.hypot(goal.x - end.x, goal.y - end.y);
+  const dx = goal.x - end.x, dy = goal.y - end.y, chord = Math.hypot(dx, dy);
+  const xb = dx * Math.cos(end.th) + dy * Math.sin(end.th);
+  const yb = -dx * Math.sin(end.th) + dy * Math.cos(end.th);
+  if (last.dir * xb > 0.005 && chord > 1e-6) {
+    const k = 2 * yb / (chord * chord);
+    const angle = 2 * Math.atan2(last.dir * yb, last.dir * xb);
+    const distance = Math.abs(k) < 1e-8 ? chord : Math.abs(angle / k);
+    const samples = Math.max(1, Math.ceil(distance / 0.02)), extension = [];
+    if (Math.abs(k) <= kMax + 1e-8) {
+      for (let i = 1; i <= samples; i++) {
+        const travel = last.dir * distance * i / samples, th = end.th + k * travel;
+        const x = Math.abs(k) < 1e-8 ? end.x + travel * Math.cos(end.th) : end.x + (Math.sin(th) - Math.sin(end.th)) / k;
+        const y = Math.abs(k) < 1e-8 ? end.y + travel * Math.sin(end.th) : end.y - (Math.cos(th) - Math.cos(end.th)) / k;
+        if (field.at(x, y) < rReq) { extension.length = 0; break; }
+        extension.push({ x, y, th, k });
+      }
+      if (extension.length) { last.pts.push(...extension); last.length += distance; }
+    }
   }
   return { segments, goal: { x: goal.x, y: goal.y }, expansions, cost: NG[found] };
 }

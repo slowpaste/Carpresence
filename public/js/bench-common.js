@@ -1,5 +1,5 @@
 /**
- * Shared helpers for the headless benches: deterministic noise, ground-truth geometry of the
+ * Shared simulator/benchmark helpers: deterministic noise, ground-truth geometry of the
  * living-room + annex scene, and range-sensor perturbation.
  */
 
@@ -67,22 +67,22 @@ export function gtCollisionClearance(sim, x, y) {
   return d;
 }
 
-export function perturbScans(d500, perim, tof, enabled = true) {
+export function perturbScans(d500, perim, tof, enabled = true, gaussian = gauss) {
   if (!enabled) return;
 
   if (d500) {
     for (const r of d500) {
-      if (r.hit) r.distM = Math.max(0.03, r.distM + gauss() * (0.008 + 0.004 * r.distM));
+      if (r.hit) r.distM = Math.max(0.03, r.distM + gaussian() * (0.008 + 0.004 * r.distM));
     }
   }
   if (perim) {
     for (const k of Object.keys(perim)) {
       const b = perim[k];
-      if (b.hit) b.distM = Math.max(0.03, b.distM + gauss() * 0.012);
+      if (b.hit) b.distM = Math.max(0.03, b.distM + gaussian() * 0.012);
     }
   }
   if (tof) {
-    for (const z of tof) z.distM = Math.max(0.03, z.distM + gauss() * 0.01);
+    for (const z of tof) z.distM = Math.max(0.03, z.distM + gaussian() * 0.01);
   }
 }
 
@@ -96,7 +96,7 @@ export function perturbScans(d500, perim, tof, enabled = true) {
  * now and then a batch of packets is lost (a gap). Rays in measurement order, with tOff and i;
  * rays.t = when the last point was measured (hist clock), rays.count = points sent.
  */
-export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, rand = Math.random, off = [] } = {}) {
+export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, rand = Math.random, gaussian = gauss, off = [] } = {}) {
   if (off.includes('lag')) lagS = 0;
   if (off.includes('sweep')) dur = 0;
   const flaw = (k) => !off.includes(k);
@@ -144,8 +144,8 @@ export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, r
     if (flaw('drop') && r.hit && rand() < 0.015) continue; // no return
     r.tOff = -dur * (1 - (j + 1) / N);
     if (r.hit) {
-      if (flaw('weak') && rand() < 0.03) { r.i = 2 + Math.floor(rand() * 6); r.distM = Math.max(0.05, r.distM + gauss() * 0.25); }
-      else r.i = Math.max(20, Math.round(220 - 25 * r.distM + gauss() * 15));
+      if (flaw('weak') && rand() < 0.03) { r.i = 2 + Math.floor(rand() * 6); r.distM = Math.max(0.05, r.distM + gaussian() * 0.25); }
+      else r.i = Math.max(20, Math.round(220 - 25 * r.distM + gaussian() * 15));
     }
     rays.push(r);
   }

@@ -43,40 +43,53 @@ has been fixed and has a silhouette-preservation regression test.
 
 ## Verified progress
 
-- Full 11-goal navigation suite: 11/11, no reported physics collisions. The realistic-sensor
-  run with current lidar/perimeter hardware also reached 11/11. Mesh-based sensor geometry
-  reaches 11/11 with no reported collisions and 4.7 cm average final error; some goals stop
-  around 10–12 cm away and need more scrutiny. These use the benchmark's existing 15 cm gate.
-- Exposure-stamped JPEGs, sensor-clock pose interpolation, restart/map-frame invalidation and
-  legacy compatibility have browser regressions. The actual Kotlin encoder passes JVM tests.
-- Accurate static sensor geometry is available for evaluation through a triangle BVH. It is
-  still opt-in while sensor/physics/painting comparisons are expanded.
-- Scene-level estimated-pose paint consistency is 91.8%; the exact-pose control is 99.4%.
-  Floor inference is still disabled. See point-painting.md for commands and metric definitions.
-- Floor inference now has independent semantic/depth and floor-only RGB scoring. The RGB
-  reference preserves visible floor exactly in all four paths. The simple rule still has
-  false positives; a stricter multi-frame candidate accepts no rendered tracks, so it has
-  zero useful coverage. Neither candidate is ready to enable in the live painter.
-- Navigation now distinguishes arrival, arrival at an adjusted target, rejection and stopping
-  short. Targets that move to fit the vehicle have separate map markers and a status message.
-  The two-correction unconditional success has been removed. Stationary plans align the wheels
-  before driving; final corrections use a finer state lattice and shorter tracking lookahead.
-- Actual cockpit pointer tests cover selecting and replacing goals while moving, cancellation,
-  panning, E-STOP persistence, obstacle/horizon rejection and state replication to an operator.
-  Navigation math/planner checks also pass under Node, including a short lateral correction.
-- Latest realistic mesh-sensor suite: current lidar/perimeter 11/11, 3.2 cm average error;
-  VL53L7CX with the corrected 60-degree FoV 10/11, 4.9 cm average error. Both report no physics
-  collisions. The remaining L7CX failure is a corner exit that now correctly stops short.
-- Planar pose/loop fitting uses D500 returns, while ToF returns continue to map 3D geometry.
-  Latest estimated-pose paint consistency is 93.2%, with 1.47 cm pose RMSE and RGB MAE 4.25/255.
+- Lidar-only (`sensors=d500`) reaches 11/11 original goals but reports two physics contacts
+  totalling 0.74 s. Reaching a goal is therefore not collision-free navigation with the user's
+  currently described camera/lidar hardware. Low objects below the scan plane remain a gap.
+- Latest original 11-goal realistic mesh-sensor suites: lidar/perimeter configuration 11/11,
+  4.3 cm mean requested-goal error; VL53L7CX at 60 degrees 11/11, 4.6 cm mean error.
+  No physics contacts are reported. These retain the existing 15 cm success gate and
+  distinguish arrival at an adjusted target from the requested click.
+- Six held-out routes in the same room score 5/6, with no reported physics contacts.
+  Annex reverse stops short (6.5 cm estimated target error, 11.1 cm actual requested-goal
+  error). One initial test start overlapped a rock; it was corrected before claiming
+  held-out evidence, and invalid starts are now flagged rather than counted as successes.
+- The point-robot fallback and its unused grid planner were removed. Failed searches clear
+  old plans, retry while stopped and terminate as unreachable. Planner tests cover a
+  quantized tight start, bounded escape, a solid dividing wall and steering-arc continuity.
+- Short parking arcs track planned curvature and heading. Gear changes finish their arcs;
+  up to four corrections are permitted, with earlier termination after repeated lack of
+  translation/rotation. Exact-pose firmware/MuJoCo diagnostics pass all four forward/reverse
+  turn combinations, ending 1.7–2.1 cm away. This isolates control, not live localization.
+- Actual cockpit pointer tests cover selecting/replacing goals while moving, cancellation,
+  panning, E-STOP, obstacle/horizon rejection and phone-state replication. Adjusted targets
+  have separate markers and a displacement message; failures never count as arrival.
+- Interactive simulated range delivery uses mesh geometry, 10 Hz rolling/delayed lidar,
+  5 Hz front depth, 20 Hz perimeter readings, noise/filtering and bounded motion histories.
+  Unit/browser checks verify cadence, skipped intervals, fresh paint and walking-leg returns.
+  Walking people remain range-only models, not complete camera/physics actors.
+- Exposure-stamped JPEGs, shared sensor-clock interpolation, map-frame/clock restart handling
+  and legacy compatibility have browser regressions. The Kotlin JPEG encoder passes JVM
+  tests. A full Android build and hardware timing/calibration still need device evidence.
+- Measured paint depth consistency is 93.2%, with 1.47 cm pose RMSE and RGB MAE 4.25/255;
+  the matched exact-pose diagnostic scores 99.0%. Geometry/cache regressions pass.
+- Floor inference has independent semantic/depth and floor-only RGB scoring. The RGB reference
+  preserves visible floor exactly in all four paths. The simple flow rule has false positives;
+  the stricter multi-frame candidate accepts no rendered tracks (zero useful coverage).
+  Inferred floor painting remains disabled.
 
 ## Remaining work
 
-Improve edge/occlusion rejection and multi-frame surface evidence without losing useful colour
-coverage. Evaluate floor inference across held-out geometry, weak texture, moving objects,
-lighting and pose/timing disturbances. Fix the L7CX corner-exit correction and test additional
-held-out routes, moving obstacles, map changes and lost localization. The regular cockpit still
-samples simulated ranges faster than the realistic benchmark; align their sensor cadence and
-geometry before treating interactive demonstrations as hardware-equivalent. Measure
-representative phone cost and verify the Android build.
+Fix the held-out annex reverse and broaden dynamic, lost-localization and map-change cases.
+Resolve lidar-only low-obstacle contacts using validated camera/ground evidence or measured
+depth; do not treat goal arrival as sufficient safety evidence.
+The user described current hardware as camera plus flat lidar: report lidar-only evidence
+separately from configurations with perimeter/front ToF. The route bench currently disables
+camera VO to isolate range localization; it is not full camera-plus-range validation.
+Audit per-source range ingestion between mapping steps: timed delivery alone does not prove
+that every depth/perimeter frame reaches the map. Also audit the phone's 10 Hz state publishing
+so short range observations are not lost before painting. Improve edge/occlusion rejection and
+multi-frame surface evidence without sacrificing useful colour coverage; evaluate weak texture,
+lighting, timing/pose disturbances and moving objects. Camera-frame freshness and actual phone
+runtime/build/calibration remain necessary, as does user review of the resulting map.
 These gaps prevent declaring the full objective achieved.

@@ -3,16 +3,31 @@
 const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
+const { randomUUID } = require('node:crypto');
 (async () => {
-  const url =
+  const requestedUrl =
     process.argv[2] || 'http://127.0.0.1:18081/navbench.html?physics=1&tasks=south-corridor,behind-narrow,doorway';
+  const scopedProgress = new URL(requestedUrl).pathname.endsWith('/navbench.html');
+  const runId = randomUUID(),
+    target = new URL(requestedUrl);
+  if (scopedProgress) target.searchParams.set('runId', runId);
+  const url = target.href;
   const output = process.argv[3] || 'runs/bench-result.json';
   const timeout = Number(process.argv[4]) || 1200000;
   const listener = new WebSocket(url.replace(/^http/, 'ws').replace(/\/[^/]*$/, '/ws?role=listener'));
   listener.addEventListener('message', (e) => {
     try {
       const m = JSON.parse(e.data);
-      if (m.type === 'bench_progress') console.log('PROGRESS', JSON.stringify(m.data));
+      if (m.type === 'bench_progress') {
+        if (scopedProgress && m.data?.runId !== runId) return;
+        if (m.data?.task) {
+          const { planTrace, traj, ...task } = m.data.task;
+          console.log(
+            'PROGRESS',
+            JSON.stringify({ task, tracePlans: planTrace?.length, trajectorySamples: traj?.length }),
+          );
+        } else console.log('PROGRESS', JSON.stringify(m.data));
+      }
     } catch {}
   });
   const browser = await chromium.launch({
