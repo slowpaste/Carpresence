@@ -75,9 +75,11 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
       decoded: window.__BRAIN__.st.frameSeq,
       repeated: window.__BRAIN__.vslam.visualFrames.stats.repeated,
       kltCalls: window.__kltCalls,
+      motionDecisions: Object.values(window.__BRAIN__.vslam.visualMotionCounts).reduce((a,b) => a+b, 0),
     }));
     assert.equal(repeated.frames, 1);
     assert.equal(repeated.kltCalls, 1, 'duplicate JPEGs must not run KLT again');
+    assert.equal(repeated.motionDecisions, 1, 'control-only ticks must not multiply visual confidence decisions');
     assert(repeated.decoded > 1 && repeated.repeated > 1);
     assert(repeated.theta - before.theta > 0.005, 'IMU prediction must continue between images');
     const secondTime = time() * 1000;
@@ -96,6 +98,8 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     );
     await delay(100);
     assert.equal(await page.evaluate(() => window.__BRAIN__.vslam.visualFrames.stats.frames), 0);
+    assert.deepEqual(await page.evaluate(() => window.__BRAIN__.vslam.visualMotionCounts), {});
+    assert.equal(await page.evaluate(() => window.__BRAIN__.vslam.lastVisualMotion), null);
     assert.deepEqual(errors, []);
     console.log(
       'PASS phone JPEG freshness, exposure cadence, continuous IMU, stale rejection, legacy frames and reset',

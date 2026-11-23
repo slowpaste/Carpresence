@@ -41,6 +41,9 @@ export function brainStateSnapshot(vslam, extra = {}) {
     loopClosureCount: vslam.loopClosures.length,
     mapRevision: vslam.mapRevision || 0,
     cameraStats: { ...vslam.visualFrames.stats },
+    visualMotion: vslam.lastVisualMotion ? { ...vslam.lastVisualMotion,
+      ageMs: Math.max(0, Math.round((vslam._clockS-vslam.lastVisualMotion.atS)*1000)) } : null,
+    visualMotionCounts: { ...vslam.visualMotionCounts },
     voxel3DCount: vslam.voxel3DCount || 0,
     heightRange: { lo: r3(vslam.heightRange.lo), hi: r3(vslam.heightRange.hi) },
     lastScanWorld: Array.from(vslam.lastScanWorld || [], r3),
@@ -179,6 +182,8 @@ export function applyBrainState(vslam, s) {
   vslam.lastCmdSteering = s.lastCmdSteering;
   vslam.lastCmdThrottle = s.lastCmdThrottle;
   vslam.scanMatch = { ...vslam.scanMatch, ...s.scanMatch };
+  vslam.lastVisualMotion = s.visualMotion || null;
+  vslam.visualMotionCounts = { ...s.visualMotionCounts };
   vslam.odomScale = s.odomScale;
   vslam.voxel3DCount = s.voxel3DCount;
   vslam.lastScanWorld = s.lastScanWorld;

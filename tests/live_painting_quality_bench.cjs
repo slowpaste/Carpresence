@@ -12,7 +12,9 @@ const assert = require('node:assert/strict');
   try {
     const page = await browser.newPage();
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
-    const result = await page.evaluate(async () => {
+    const cameraVO = process.argv.includes('--camera-vo');
+    const lidarOnly = process.argv.includes('--lidar-only');
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly }) => {
       const { SyntheticSCX30World } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -29,8 +31,9 @@ const assert = require('node:assert/strict');
         sim = new SyntheticSCX30World(),
         slam = new MonocularIMUVSLAM();
       sim.sensorGeometry = 'mesh';
-      slam.sensorConfig.nx1Camera = false;
-      slam.sensorConfig.frontTof8x8 = true;
+      slam.sensorConfig.nx1Camera = cameraVO;
+      slam.sensorConfig.frontTof8x8 = !lidarOnly;
+      slam.sensorConfig.tof400c3x = !lidarOnly;
       slam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
       const sensors = new SimSensorStream(sim),
         phases = [0, 1 / 30, 2 / 30],
@@ -41,6 +44,10 @@ const assert = require('node:assert/strict');
       image.height = truth.height = H;
       const ic = image.getContext('2d', { willReadFrequently: true }),
         tc = truth.getContext('2d', { willReadFrequently: true });
+      const trackingImage = document.createElement('canvas');
+      trackingImage.width = W; trackingImage.height = H;
+      const trackingContext = trackingImage.getContext('2d'), cameraQueue = [];
+      let latestTracking = null;
       const events = [],
         references = new Map(),
         K = cameraIntrinsics(W, H),
@@ -73,7 +80,18 @@ const assert = require('node:assert/strict');
           crawlMode: true,
         });
         const data = sensors.sample(t, slam.sensorConfig);
-        slam.processFrame(image, step.imu, { v: step.vehicle.v * 1.12, omega: step.vehicle.omega }, DT, data);
+        if (cameraVO && t + 1e-8 >= nextCamera) {
+          sim.renderOnboardCamera(ic, W, H);
+          cameraQueue.push({ at: t+.05, seq: frameId, timeMs: step.imu.t*1000, rgb: ic.getImageData(0,0,W,H) });
+        }
+        while (cameraQueue.length && cameraQueue[0].at <= t) {
+          latestTracking = cameraQueue.shift();
+          trackingContext.putImageData(latestTracking.rgb,0,0);
+        }
+        slam.processFrame(latestTracking ? trackingImage : null, step.imu,
+          { v: step.vehicle.v * 1.12, omega: step.vehicle.omega }, DT, data,
+          latestTracking ? { id: latestTracking.seq, clock: 'sensor', timeMs: latestTracking.timeMs,
+            ageMs: step.imu.t*1000-latestTracking.timeMs } : null);
         sensors.observe(t, step.imu.gyro.z, slam.pose.v);
         for (const stream of streams) stream.collect(slam, t * 1000, 1000000 + t * 1000, 'map');
         poseError2 += (slam.pose.x - v.x) ** 2 + (slam.pose.y - v.y) ** 2;
@@ -214,19 +232,31 @@ const assert = require('node:assert/strict');
           };
         }
       return {
-        note: 'Both modes replay identical range-SLAM poses, ordinary images, timestamped state and map events. Truth is scorer-only; camera VO is disabled.',
+        note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
+        cameraVO,
+        sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',
         durationSeconds: DURATION,
         source: {
           range: sensors.stats,
           mapped: slam.rangeStats,
           poseRmseCm: 100 * Math.sqrt(poseError2 / samples),
           frames: frameId,
+          visual: { ...slam.visualFrames.stats },
+          motionDecisions: { ...slam.visualMotionCounts },
         },
         results,
       };
-    });
+    }, {cameraVO, lidarOnly});
     fs.mkdirSync('runs', { recursive: true });
-    fs.writeFileSync('runs/live-paint-quality.json', JSON.stringify(result, null, 2));
+    fs.writeFileSync(`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}.json`, JSON.stringify(result, null, 2));
+    if (cameraVO) {
+      assert(result.source.visual.frames > 200, 'camera-enabled paint scoring needs real tracked observations');
+      assert(result.source.motionDecisions.accepted > 100, 'confidence filtering must retain useful visual motion');
+    } else assert.equal(result.source.visual.frames, 0, 'range-only control must not consume camera images');
+    if (lidarOnly) {
+      assert.equal(result.source.mapped.depth, 0, 'current hardware must not map prospective front depth');
+      assert.equal(result.source.mapped.perimeter, 0, 'current hardware must not map perimeter ranges');
+    }
     const maximumCells = Math.max(...Object.values(result.results).map((p) => p.stream.finalColouredCells));
     for (const phase of Object.values(result.results)) {
       assert(phase.stream.accepted > 1000, 'must paint useful data at every publication phase');

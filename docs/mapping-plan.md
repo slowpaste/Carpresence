@@ -96,14 +96,31 @@ has been fixed and has a silhouette-preservation regression test.
   not prove floor inference: multi-frame coverage remains zero, with rejection counters now
   locating most mature, observable candidates at the residual gate. Single-pair precision
   changes to 91.2/90.4/96.2% for forward/low-rock/sideways, still below the floor-paint target.
-- Camera-enabled calibrated lidar/IMU navigation with 15 Hz images and 50 ms delay, after
-  the fractional tracker fix, reaches 11/11 goals with 5.7 cm mean final error, but only 9/11
-  contact-free arrivals. Four contacts total 0.68 s (south corridor and between rocks). This
-  regresses from the pre-fix run's 2.8 cm / 10/11 contact-free / 0.38 s and must not be presented
-  as a driving improvement. Survey completes 20/20 without contact but ends 4 cm from truth.
-  The current run processes 4,708 camera frames once; max desktop control is 9.3 ms. Better
-  tracker geometry alone does not establish better fusion: visual confidence and obstacle
-  sensing remain unresolved. See runs/navigation-subpixel-vo-lidar.json.
+- Visual velocity now requires robust consensus and support across image/depth buckets, with
+  spread-based variance and an innovation gate. It never marks a track as floor. Independent
+  numerical and browser controls verify valid forward/reverse corrections and rejected local,
+  mixed and spike observations preserving prediction. Counts/last-observation age are published;
+  real JPEG duplicate/reset tests verify one decision per image and cleared confidence on reset.
+  In a matched camera replay, confidence fusion scores 1.05 cm pose / 0.90 cm/s velocity RMSE
+  versus the exact former median rule's 1.04 / 2.39. Of 268 images, 220 provide corrections,
+  45 are rejected for spread and three lack tracks. More corners do not erase shared uncertainty.
+- Camera-enabled lidar/IMU furniture navigation recovers to 10/11 contact-free arrivals, 11/11
+  arrivals, mean final error 5.5 cm, two contacts totalling 0.35 s. The immediately preceding
+  fractional-tracker run was 9/11 / 5.7 cm / 0.68 s. This still has worse final error than the
+  earlier pre-tracker 2.8 cm and does not solve low-obstacle sensing. Survey completes 20/20
+  contact-free with 4.3 cm pose error; max desktop control call 11.9 ms. A separate camera-enabled
+  lidar/front-VL53L7CX held-out suite passes 6/6 without contact, mean final error 4.3 cm. Front
+  depth is prospective; see runs/navigation-visual-confidence-{lidar,tof-heldout}.json.
+- Live-paint scoring now optionally runs camera VO using 10 Hz images delayed 50–66 ms. With
+  all three range sensors, source pose RMSE is 1.02 cm; across publication phases the stream
+  retains 4,890–4,896 cells, scores 94.87% depth consistency, median depth discrepancy 1.20 cm
+  and RGB MAE 3.89–3.98/255 on depth-consistent points. It processes 300 unique camera frames;
+  truth stays scorer-only. A separate camera-VO/current-lidar-only replay maps zero front and
+  perimeter frames, retains 1,295–1,298 coloured cells, scores 98.85–98.86% depth consistency,
+  1.09 cm median depth discrepancy and RGB MAE 2.33–2.35/255; source pose RMSE is 0.99 cm.
+  This is sparse scan-plane coverage, not dense floor or full 3D. It extends controlled
+  validation to current hardware configuration, not physical calibration or real phone
+  performance. Inferred floor remains disabled.
 - The original book-overlapping click is scored separately: requested footprint clearance is
   -7 cm; navigation reports adjusted arrival 13.9 cm away, with no contacts. This is not
   evidence that the footprint can occupy the requested point. The 15 cm gate is unchanged.
@@ -149,8 +166,9 @@ depth; do not treat goal arrival as sufficient safety evidence.
 The user described current hardware as camera plus flat lidar: report camera/lidar evidence
 separately from configurations with perimeter/front ToF. Default route benches disable VO
 to isolate range localization; the camera-enabled run is separate and still has contacts.
-Improve visual measurement confidence and estimated attitude/ground-plane accuracy; the
-calibrated model has exact-geometry controls but a rendered velocity regression remains.
+Extend visual confidence to coherent floor-like objects and improve estimated attitude/ground-plane
+accuracy. The paired velocity regression is resolved, but navigation final error remains worse
+than the earlier baseline, and multi-frame floor coverage remains zero.
 Interactive simulated camera rendering still
 follows display cadence; independent cadence/nav benches exercise 15 Hz observations.
 Measure actual-phone ingestion/overwrite rates; controlled source accounting does not establish

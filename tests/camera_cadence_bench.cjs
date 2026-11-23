@@ -23,10 +23,11 @@ const assert = require('node:assert/strict');
       const { setCameraCalOverride, simCameraCal } = await import('/js/camera-model.js');
       setCameraCalOverride(simCameraCal());
       const results = [];
-      for (const [mode, hz, projection] of [
+      for (const [mode, hz, projection, fusion = 'confidence'] of [
         ['legacy', 30, 'fixed'],
         ['fresh', 30, 'fixed'],
         ['fresh', 30, 'calibrated'],
+        ['fresh', 30, 'calibrated', 'legacy-median'],
         ['fresh', 30, 'calibrated-oracle-tilt'],
         ['fresh', 60, 'calibrated'],
       ]) {
@@ -38,6 +39,15 @@ const assert = require('node:assert/strict');
         s.sensorConfig.frontTof8x8 = false;
         s.sensorConfig.tof400c3x = false;
         s.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
+        if (fusion === 'legacy-median') {
+          // Exact former fusion rule, benchmark only; all other inputs are identical.
+          s._estimateVisualVelocity = samples => {
+            const velocities = samples.map(s => s.velocity).sort((a,b) => a-b);
+            return { accepted: velocities.length >= 4, inliers: velocities.length,
+              reason: velocities.length >= 4 ? 'accepted' : 'few-tracks',
+              velocity: velocities[velocities.length >> 1], measurementVariance: .035 };
+          };
+        }
         if (projection === 'calibrated-oracle-tilt') {
           // Scorer-only diagnostic: isolate attitude-estimation error. Never a production input.
           const take = s.visualFrames.take.bind(s.visualFrames);
@@ -82,6 +92,7 @@ const assert = require('node:assert/strict');
           vError2 = 0,
           steps = 0,
           visualCorrections = 0;
+        const motionDecisions = {};
         const dt = 1 / hz,
           times = [];
         for (let i = 0; i < 20 * hz; i++) {
@@ -132,17 +143,23 @@ const assert = require('node:assert/strict');
           vError2 += (s.pose.v - v.v) ** 2;
           steps++;
           if (s.inlierFlowCount >= 4) visualCorrections++;
+          if (s._cameraFresh) {
+            const reason = s.visualMotion?.reason || 'missing';
+            motionDecisions[reason] = (motionDecisions[reason] || 0) + 1;
+          }
           if (i % 90 === 0) await new Promise((r) => setTimeout(r, 0));
         }
         times.sort((a, b) => a - b);
         results.push({
           mode,
           projection,
+          fusion,
           controlHz: hz,
           cameraHz: 15,
           uniqueObservedImages: seen.size,
           visual: { ...s.visualFrames.stats },
           visualCorrections,
+          motionDecisions,
           poseRmseCm: 100 * Math.sqrt(error2 / steps),
           velocityRmseCms: 100 * Math.sqrt(vError2 / steps),
           processMeanMs: times.reduce((a, b) => a + b, 0) / times.length,
@@ -162,7 +179,14 @@ const assert = require('node:assert/strict');
     for (const r of result.results.filter((r) => r.mode === 'fresh')) {
       assert.equal(r.visual.frames, r.uniqueObservedImages, 'each observed camera image is processed exactly once');
       assert(r.visual.reseeded >= 2, 'the outage must reseed rather than become a huge motion');
+      assert.equal(Object.values(r.motionDecisions).reduce((a,b) => a+b, 0), r.visual.frames,
+        'each fresh observation has one confidence decision');
     }
+    const paired = result.results.filter(r => r.mode === 'fresh' && r.controlHz === 30 && r.projection === 'calibrated');
+    const confidence = paired.find(r => r.fusion === 'confidence'), baseline = paired.find(r => r.fusion === 'legacy-median');
+    assert(confidence.visualCorrections > 100, 'confidence must retain useful visual observations');
+    assert(confidence.velocityRmseCms < baseline.velocityRmseCms * .8, 'paired replay must improve velocity accuracy');
+    assert(confidence.poseRmseCm < baseline.poseRmseCm + .2, 'velocity gains must preserve paired position accuracy');
     console.log(JSON.stringify(result, null, 2));
   } finally {
     await browser.close();

@@ -45,27 +45,45 @@ The 20-second `tests/camera_cadence_bench.cjs` has a 15 Hz camera, 50–66 ms de
 frames and a one-second outage. All 30 Hz rows follow the same controlled trajectory with
 lidar as the only range source; the fixed projection is a benchmark-only prior implementation.
 
-| Observation / projection | Pose RMSE | Velocity RMSE |
+| Observation / projection / fusion | Pose RMSE | Velocity RMSE |
 | --- | --- | --- |
-| Repeated images, fixed projection | 1.08 cm | 2.90 cm/s |
-| Fresh images, fixed projection | 1.03 cm | 2.51 cm/s |
-| Fresh images, shared calibration and estimated tilt | 1.04 cm | 2.39 cm/s |
-| Shared calibration, known tilt (diagnostic only) | 1.12 cm | 1.95 cm/s |
+| Repeated images, fixed projection, confidence filter | 1.29 cm | 1.90 cm/s |
+| Fresh images, fixed projection, confidence filter | 0.98 cm | 0.93 cm/s |
+| Fresh images, shared calibration, confidence filter | 1.05 cm | 0.90 cm/s |
+| Fresh shared calibration, former median fusion (A/B control) | 1.04 cm | 2.39 cm/s |
+| Shared calibration, known tilt, confidence filter (diagnostic only) | 1.12 cm | 0.74 cm/s |
 
 These results include the fractional-template KLT fix. Previously the old patch was rounded
 while the new patch used the fractional feature position, accumulating drift. The independent
 known-image-translation test (`tests/tracker_subpixel_browser.cjs`) reduced mean endpoint error
 from 3.26/3.33 pixels to 0.058/0.046 pixels after 11 fractional translations, with at least 39
 long-lived tracks per moving case. Stationary images retain zero error. Template and gradient
-patches now share the fractional centre and use three reusable 25-element arrays.
+patches share the fractional centre and use three reusable 25-element arrays.
 
-Fresh runs process the 268 unique images once, versus 598 repeated-image updates. The shared
-model improves velocity relative to the fixed fresh control in this sequence, while pose RMSE
-is slightly higher. Before the tracker fix, shared-model velocity RMSE was 2.87 cm/s; it is now
-2.39 cm/s. Known tilt helps velocity but not pose; it is never a production input. Estimated
-attitude, non-flat ground, tracking outliers and confidence still need work. A 60 Hz sensitivity
-case processes 269 images once and scores 0.93 cm pose / 1.80 cm/s velocity RMSE. It is not a
-matched 30/60 Hz trajectory comparison or actual-phone performance evidence.
+Fresh runs process the 268 unique images once, versus 598 repeated-image updates. A matched
+former-fusion control retains the original upper-median and fixed variance; the production
+confidence filter reduces calibrated velocity RMSE from 2.39 to 0.90 cm/s while pose RMSE is
+essentially unchanged. It accepts 220 camera observations, rejects 45 for broad velocity
+spread, and has three with too few tracks. It does not certify any track as floor. The known-
+tilt diagnostic is never a production input. A 60 Hz sensitivity case processes 269 images
+once and scores 0.96 cm pose / 0.92 cm/s velocity RMSE. It is not a matched 30/60 Hz trajectory
+comparison or actual-phone performance evidence.
+
+### Confidence for visual motion
+
+`visual-velocity.js` uses a median and robust spread instead of treating any four apparent
+ground tracks as a velocity measurement. It rejects broad or mixed motion, requires inliers
+on at least two horizontal image buckets and two proposed depth bands, and gates implausible
+innovations against predicted velocity uncertainty. Spread increases measurement variance;
+adding many corners cannot divide away shared plane/attitude uncertainty. A coherent wide
+object can still pass: this is motion filtering, not semantic floor recognition or dense depth.
+
+`tests/visual_velocity_test.cjs` covers distributed motion, isolated outliers, mixed motion,
+a local object, depth leverage, innovation and correlated uncertainty. The browser integration
+control projects physical ground points, proves accepted forward/reverse motion changes the
+filter, and proves rejected local/mixed/spike input preserves IMU/prior prediction. Decision
+counts and the last observation's age are published to cockpits; repeated images cannot add
+confidence decisions, and map resets clear them. Real JPEG tests exercise that accounting.
 
 ## Applying camera calibration
 
@@ -381,3 +399,34 @@ final error increases from 2.8 to 5.7 cm and contact-free arrivals fall from 10/
 Four low-obstacle contacts total 0.68 s versus the prior 0.38 s; the survey remains contact-free.
 `runs/navigation-subpixel-vo-lidar.json` records the regression. The correctly sampled tracker
 is a foundation for fixing visual fusion, not evidence that navigation is ready for release.
+
+### Confidence-filter validation
+
+The camera-enabled lidar/IMU furniture suite with confidence filtering reaches 11/11 goals,
+mean final error 5.5 cm. Contact-free arrivals recover from 9/11 to 10/11; two south-corridor
+contacts total 0.35 s versus the preceding 0.68 s. The survey completes 20/20 without contact,
+with 4.3 cm final pose error. This still does not recover the earlier 2.8 cm mean final error
+or resolve the low obstacle. Max desktop control call is 11.9 ms. A separate camera-enabled
+lidar/front-VL53L7CX held-out suite reaches 6/6 goals without contact, mean error 4.3 cm; the
+front sensor is prospective, not fitted current hardware. See runs/navigation-visual-confidence-
+lidar.json and runs/navigation-visual-confidence-tof-heldout.json.
+
+Run `node tests/live_painting_quality_bench.cjs http://127.0.0.1:18081 --camera-vo` to score the
+live painter with visual motion active. This uses 10 Hz images delayed 50–66 ms for tracking,
+all three measured range sensors, independent depth/RGB scoring, network delay/jitter and three
+state publication phases. The stream retains 4,890–4,896 coloured cells, depth consistency
+94.87%, median depth discrepancy 1.20 cm, RGB MAE 3.89–3.98/255 on depth-consistent samples;
+source pose RMSE is 1.02 cm. The old latest-cloud control still paints zero cells at one phase.
+300 camera frames are consumed once, 255 accepted for visual velocity and 38 rejected for
+broad/mixed motion (seven have few tracks). This extends painting validation to camera-based
+localization; it does not prove lidar-only paint quality, inferred floor, physical calibration
+or universal user preference. The range-only control remains the default benchmark mode.
+
+Add `--lidar-only` for the user's current camera-plus-flat-lidar configuration. In that separate
+camera-VO run, 300 lidar frames are mapped with zero front/perimeter frames. Across three state
+phases it retains 1,295–1,298 coloured cells, scores 98.85–98.86% depth consistency, 1.09 cm median
+depth discrepancy and RGB MAE 2.33–2.35/255 on consistent samples; source pose RMSE is 0.99 cm.
+Coverage is much sparser than with 3D ToF: these are measured scan-plane surfaces, not a dense
+floor or full 3D reconstruction. The source simulator still samples unused perimeter data for
+its cadence diagnostics, but sensor gates exclude it and the benchmark asserts zero mapped
+front/perimeter frames. Results: runs/live-paint-quality-camera-vo-lidar-only.json.

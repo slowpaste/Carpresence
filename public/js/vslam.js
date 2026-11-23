@@ -15,6 +15,7 @@
 import { clamp } from './protocol.js';
 import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import { VisualFrames } from './visual-frames.js';
+import { visualVelocity } from './visual-velocity.js';
 import { cameraCal, forFrame, cameraPose, pixelToNormalised, distortToPixel } from './camera-model.js';
 import {
   ClearanceField,
@@ -168,6 +169,8 @@ export class MonocularIMUVSLAM {
     this.nextFeatureId = 1;
     this.trackedCount = 0;
     this.inlierFlowCount = 0;
+    this.lastVisualMotion = null;
+    this.visualMotionCounts = {};
 
     // 3D voxel map (5 x 5 x 4 cm) with the 2D navigation layers derived from it
     if (!this.voxelMap) {
@@ -446,6 +449,11 @@ export class MonocularIMUVSLAM {
 
     // 2. Visual-Inertial EKF Fusion (respects nx1Camera and nx1Imu toggles)
     this._updateVIO(tracked, imuSample, this.lastControlPrior, dtClamped, visual);
+    if (visual.fresh) {
+      this.lastVisualMotion = { ...this.visualMotion, atS: this._clockS };
+      const reason = this.visualMotion.reason;
+      this.visualMotionCounts[reason] = (this.visualMotionCounts[reason] || 0) + 1;
+    }
 
     // 3. Attitude + range-sensor mapping (scan matching, 3D voxel insertion)
     this._updateAttitude(imuSample, dtClamped);
@@ -513,6 +521,7 @@ export class MonocularIMUVSLAM {
       pose: { ...this.pose },
       trackedCount: this.trackedCount,
       inlierFlowCount: this.inlierFlowCount,
+      visualMotion: { ...this.visualMotion },
       cameraFresh: visual.fresh,
       cameraIntervalMs: this.visualFrames.stats.intervalMs,
       keyframeCount: this.keyframes.length,
@@ -819,10 +828,13 @@ export class MonocularIMUVSLAM {
     return { u, v, zc };
   }
 
-  /**
-   * 6-State Visual-Inertial Extended Kalman Filter update.
-   */
+  _estimateVisualVelocity(samples) {
+    return visualVelocity(samples, this.w, this.pose.v, this.P[21]);
+  }
+
+  /** 6-State Visual-Inertial Extended Kalman Filter update. */
   _updateVIO(trackedPairs, imuSample, controlPrior, dt, visual = null) {
+    this.visualMotion = { accepted: false, reason: 'no-observation', candidates: 0, inliers: 0 };
     const useImu = Boolean(this.sensorConfig?.nx1Imu);
     const useCam = Boolean(this.sensorConfig?.nx1Camera);
     const visualDt = visual?.dt > 0 ? visual.dt : dt;
@@ -858,6 +870,7 @@ export class MonocularIMUVSLAM {
       (trackedPairs.length < 4 || medFlowMag < 0.16);
 
     if (isStationary) {
+      this.visualMotion.reason = 'stationary';
       this.pose.v = 0;
       this.inlierFlowCount = 0;
       this.lastCompassInnovationDeg = 0;
@@ -964,7 +977,7 @@ export class MonocularIMUVSLAM {
       // degrees of body pitch (bumps) move the projected point by many centimetres
       const near = g1.fwd - currentCamera.C[0] < (this.mapConfig.voMaxRangeM ?? 1.0);
       if (near && latErr < 0.045 && Math.abs(vSample) < 1.8) {
-        vEstimates.push(vSample);
+        vEstimates.push({ velocity: vSample, x: f.x, range: g1.fwd-currentCamera.C[0] });
       }
 
       // Also estimate yaw rate independently from optical flow horizontal shift
@@ -976,15 +989,15 @@ export class MonocularIMUVSLAM {
       }
     }
 
-    this.inlierFlowCount = vEstimates.length;
+    const motion = this._estimateVisualVelocity(vEstimates);
+    this.visualMotion = motion;
+    this.inlierFlowCount = motion.accepted ? motion.inliers : 0;
 
-    // Median filter for robustness against rock/obstacle parallax outliers
-    if (vEstimates.length >= 4) {
-      vEstimates.sort((a, b) => a - b);
-      const vVis = vEstimates[vEstimates.length >> 1];
+    if (motion.accepted) {
+      const vVis = motion.velocity;
 
       // Kalman velocity gain update
-      const R_v = 0.035;
+      const R_v = motion.measurementVariance;
       const P_v = this.P[21];
       const K_v = P_v / (P_v + R_v);
       const innovV = vVis - this.pose.v;

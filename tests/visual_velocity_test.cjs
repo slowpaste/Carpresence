@@ -1,0 +1,21 @@
+const assert = require('node:assert/strict');
+const { pathToFileURL } = require('node:url');
+const path = require('node:path');
+(async () => {
+  const { visualVelocity } = await import(pathToFileURL(path.resolve(__dirname, '../public/js/visual-velocity.js')));
+  const scene = velocities => velocities.map((velocity, i) => ({ velocity, x: 20 + i % 4 * 35, range: .25 + i % 3 * .25 }));
+  const estimate = samples => visualVelocity(samples, 160, .2, .003);
+  const clean = estimate(scene([.19,.2,.21,.2,.19,.21,.2,.2]));
+  assert(clean.accepted && Math.abs(clean.velocity-.2) < .001);
+  const contaminated = estimate(scene([.19,.2,.21,.2,.19,.21,.2,1.4]));
+  assert(contaminated.accepted && contaminated.inliers === 7);
+  assert.equal(estimate(scene([-.4,-.3,-.2,-.1,.5,.6,.7,.8])).reason, 'dispersion');
+  assert.equal(estimate(scene([.2,.2,.2,.2,.2,1,1,1])).reason, 'mixed-motion');
+  assert.equal(estimate(scene([.2,.2,.2])).reason, 'few-tracks');
+  assert.equal(estimate(scene(Array(8).fill(.2)).map(s => ({ ...s, x: 30 }))).reason, 'local-support');
+  assert.equal(estimate(scene(Array(8).fill(.2)).map(s => ({ ...s, range: .5 }))).reason, 'local-support');
+  assert.equal(estimate(scene(Array(8).fill(1.5))).reason, 'innovation');
+  const many = estimate(scene(Array.from({length: 10}, () => [.19,.2,.21,.2,.19,.21,.2,.2]).flat()));
+  assert.equal(many.measurementVariance, clean.measurementVariance, 'corners do not remove shared plane uncertainty');
+  console.log('PASS visual velocity: distributed motion, isolated outlier, broad/mixed motion, local object, depth leverage and innovation');
+})().catch(e => { console.error(e); process.exitCode = 1; });
