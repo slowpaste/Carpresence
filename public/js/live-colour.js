@@ -7,7 +7,7 @@
  *
  * The cockpit's SLAM is a display replica then: its keyframes are rebuilt from every map message,
  * so colours are anchored to the world frame instead (one fixed anchor). They don't follow loop
- * closures; desktop.html (the brain itself on a computer) does, and has exact frame poses.
+ * closures; discard them when a loop correction is reported and accumulate fresh colours.
  *
  * Falling over: frames are held DELAY_MS before colouring, so when the brain reports a fall
  * (brain_event rollover) the frames of the tip are still queued and are dropped. Nothing is
@@ -31,12 +31,13 @@ export class LiveColourFeed {
     this.frames = [];    // {t, canvas}
     this._pool = [];
     this._lastScanKey = '';
+    this._frameId = 0;
     this.stats = { frames: 0, coloured: 0, scans: 0, dropped: 0, skipped: 0, tipped: 0 };
     this.paused = false;
   }
 
   reset() {
-    this.hist.length = 0; this.scans.length = 0;
+    this.hist.length = 0; this.scans.length = 0; this._lastScanKey = '';
     for (const f of this.frames) this._pool.push(f.canvas);
     this.frames.length = 0;
   }
@@ -47,6 +48,8 @@ export class LiveColourFeed {
   /** brain_state data as it arrives. */
   onState(nowMs, d) {
     if (!d?.pose) return;
+    if (Number.isFinite(this._loops) && this._loops !== d.loopClosureCount) { this.capture.clear(); this.reset(); }
+    this._loops = d.loopClosureCount;
     if (d.rollover) { if (!this.paused) { this.paused = true; this.onRollover(); } return; }
     if (this.paused) { this.paused = false; this.reset(); } // set down again, maybe elsewhere
     const a = d.attitude || {};
@@ -59,7 +62,7 @@ export class LiveColourFeed {
     const s = d.lastScanWorld;
     if (Array.isArray(s) && s.length >= 5) {
       const key = `${s.length}:${s[0]}:${s[1]}:${s[s.length - 5]}`;
-      if (key !== this._lastScanKey) { this._lastScanKey = key; this.scans.push(s); this.stats.scans++; if (this.scans.length > 6) this.scans.shift(); }
+      if (key !== this._lastScanKey) { this._lastScanKey = key; this.scans.push({ t: nowMs, points: s }); this.stats.scans++; if (this.scans.length > 24) this.scans.shift(); }
     }
   }
 
@@ -72,7 +75,7 @@ export class LiveColourFeed {
     if (!c) c = document.createElement('canvas');
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     c.getContext('2d').drawImage(bmp, 0, 0);
-    this.frames.push({ t: nowMs, canvas: c });
+    this.frames.push({ t: nowMs, id: ++this._frameId, canvas: c });
     this.stats.frames++;
     while (this.frames.length > FRAMES_N) { this._pool.push(this.frames.shift().canvas); this.stats.dropped++; }
   }
@@ -104,10 +107,14 @@ export class LiveColourFeed {
         v.attitude = { pitch: p.pitch, roll: p.roll };
         v.keyframes = WORLD_ANCHOR;
         let scan = null;
-        if (this.scans.length) { scan = [].concat(...this.scans); this.scans.length = 0; }
+        // Match one nearby scan, not all scans accumulated during the frame delay.
+        const target = f.t + FRAME_POSE_LAG_MS;
+        const nearest = this.scans.reduce((best, s) => !best || Math.abs(s.t - target) < Math.abs(best.t - target) ? s : best, null);
+        if (nearest && Math.abs(nearest.t - target) <= 150) scan = nearest.points;
+        this.scans = this.scans.filter(s => s.t > target + 150);
         v.lastScanWorld = scan || [];
         try {
-          this.capture.update(f.canvas, v, { t: f.t / 1000, scanFresh: Boolean(scan) });
+          this.capture.update(f.canvas, v, { t: f.t / 1000, scanFresh: Boolean(scan), frameId: f.id });
           this.stats.coloured++;
         } catch (err) { this.capture.lastError = String(err?.message || err); }
       }

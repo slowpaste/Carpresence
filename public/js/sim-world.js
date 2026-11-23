@@ -1450,7 +1450,7 @@ export class SyntheticSCX30World {
     return [this.batchCarBody, ...wheelInstances];
   }
 
-  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false } = {}) {
+  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false, groundTruth = false } = {}) {
     const gl = this.gl;
     if (!gl) return;
 
@@ -1470,6 +1470,35 @@ export class SyntheticSCX30World {
 
     // Assemble active batches
     const batches = [this.batchFloor, this.batchRug, this.batchRoom, this.batchRocks];
+
+    // Evaluation-only render: semantic floor label + camera-space depth, with the exact
+    // meshes and depth test of the camera image. Never supplied to a mapping algorithm.
+    if (groundTruth) {
+      if (!this._truthProg) this._truthProg = this._createProgram(gl, `#version 300 es
+        layout(location=0) in vec3 position;
+        uniform mat4 mvp; out float depth;
+        void main(){gl_Position=mvp*vec4(position,1);depth=gl_Position.w;}`, `#version 300 es
+        precision highp float; in float depth; uniform float ground; out vec4 colour;
+        void main(){float mm=round(clamp(depth,0.0,65.535)*1000.0);
+          colour=vec4(ground,floor(mm/256.0)/255.0,mod(mm,256.0)/255.0,1);}`);
+      const dither = gl.isEnabled(gl.DITHER);
+      gl.disable(gl.DITHER); gl.disable(gl.BLEND);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.viewport(0, 0, this.glCanvas.width, this.glCanvas.height);
+      gl.clearColor(0.5, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(this._truthProg);
+      for (const b of batches) {
+        if (b.cull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
+        gl.uniformMatrix4fv(gl.getUniformLocation(this._truthProg, 'mvp'), false, mat4Multiply(vp, b.model));
+        gl.uniform1f(gl.getUniformLocation(this._truthProg, 'ground'), b === this.batchFloor || b === this.batchRug ? 1 : 0);
+        gl.bindVertexArray(b.vao);
+        gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
+      }
+      gl.bindVertexArray(null);
+      if (dither) gl.enable(gl.DITHER);
+      return;
+    }
 
     if (drawCar) {
       batches.push(...this._getCarBatches());
@@ -1538,7 +1567,7 @@ export class SyntheticSCX30World {
   /**
    * Renders the first-person Bluefox NX1 camera view via WebGL2 PBR + Shadows.
    */
-  renderOnboardCamera(ctx, w, h) {
+  renderOnboardCamera(ctx, w, h, { groundTruth = false } = {}) {
     // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
     // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
     const Rb = this._bodyFrame();
@@ -1552,7 +1581,7 @@ export class SyntheticSCX30World {
       [upX, upY, upZ],
       CAM_FOV_H_DEG,
       w / h,
-      { drawCar: false }
+      { drawCar: false, groundTruth }
     );
 
     ctx.drawImage(this.glCanvas, 0, 0, w, h);

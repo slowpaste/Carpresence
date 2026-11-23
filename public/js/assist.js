@@ -4,7 +4,7 @@
  * holds whatever the ESC's curve, and the body never drives into what the lidar and ToFs see.
  *
  * Runs in the brain on the phone (stick intents arrive over the relay as `drive` messages) and
- * in the cockpit when SLAM runs there (simulator, or "SLAM: elsewhere").
+ * in the cockpit's self-contained simulator.
  */
 
 import { steeringForCurvature, curvatureForSteering, throttleForSpeed, maxSpeed, DEFAULT_VEHICLE } from './navigation.js';

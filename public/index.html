@@ -105,9 +105,9 @@
             <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
             <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
             <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
-            <label class="check" title="The camera picture in the 3D map (T). Sphere: on a 1.5 m sphere around the camera (it passes through the floor; only the lens's curve is applied). Depth: stopped at the floor and mapped obstacles (experimental).">Camera picture in 3D map
-              <select id="sel-cam-project"><option value="off">off</option><option value="sphere" selected>sphere</option><option value="depth">depth (experimental)</option></select></label>
-            <label class="check cam-project-dist" title="How far from the camera the picture floats in the 3D map">Distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
+            <label class="check" title="Optional floating camera reference. It has no measured depth and is not painted geometry.">Camera picture in 3D map
+              <select id="sel-cam-project"><option value="off" selected>off</option><option value="sphere">floating camera reference</option></select></label>
+            <label class="check cam-project-dist" hidden title="How far from the camera the picture floats in the 3D map">Distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
           </div>
         </details>
 
@@ -130,10 +130,7 @@
             </div>
             <p id="run-log-info" class="menu-note live-only">Saved on the phone; download below on the truck's Wi-Fi.</p>
             <div id="run-log-list" class="run-log-list live-only"></div>
-            <p id="capture-info" class="menu-note">Runs where SLAM runs: here in the simulator, on desktop.html when the brain is on another computer, or here from the real truck's camera and published poses when its brain runs on the phone.</p>
-            <div class="menu-heading sim-only">Desktop brain test</div>
-            <label class="check sim-only" title="Send this simulator's camera, IMU, lidar and telemetry to the server as if it were the phone, and drive it with the brain's control frames. Open desktop.html on this server to run the brain there."><input id="chk-sim-truck" type="checkbox"> Be the truck for desktop.html (simulator)</label>
-            <p id="sim-truck-info" class="menu-note sim-only"></p>
+            <p id="capture-info" class="menu-note">Colours measured lidar and ToF points. The phone runs SLAM; this cockpit uses its camera and published poses. No separate computer is needed.</p>
             <div class="menu-heading sim-only">VR view</div>
             <label class="check sim-only" title="While simulating with no phone on the link, publish the simulated truck (pose, map, camera) to VR viewers on the same login, and let them drive it and set goals."><input id="chk-sim-share" type="checkbox" checked> Share the simulator with VR viewers</label>
             <p id="sim-share-info" class="menu-note sim-only"></p>
@@ -170,7 +167,7 @@
             </div>
             <div class="seg seg-small" role="group" aria-label="Point colours" title="3D map point colours: from the driving camera, or by height">
               <input id="chk-cam-colour" type="checkbox" hidden>
-              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour the points and floor from the driving camera">Camera</button>
+              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour measured lidar and ToF points from the driving camera">Camera</button>
               <button id="btn-colour-height" class="seg-btn active" type="button" aria-pressed="true" title="Colour the points by height">Height</button>
             </div>
             <div class="seg seg-small" role="group" aria-label="Zoom">
@@ -281,7 +278,7 @@
           </label>
           <label class="calib-row">
             <span class="calib-label">FOV <strong id="val-calib-fov">45°</strong></span>
-            <input id="slider-tof-fov" type="range" min="32" max="58" step="1" value="45">
+            <input id="slider-tof-fov" type="range" min="20" max="100" step="1" value="45">
           </label>
         </div>
       </details>

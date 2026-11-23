@@ -26,7 +26,6 @@ import { Honker } from './honk.js';
 import { SplatCapture } from './splat-capture.js';
 import { setCameraCalOverride, simCameraCal } from './camera-model.js';
 import { wireCaptureUi } from './capture-ui.js';
-import { SimTruckLink } from './sim-truck-link.js';
 import { SimShare } from './sim-share.js';
 import { LiveColourFeed } from './live-colour.js';
 import { drawMapProjection } from './camera-nav.js';
@@ -156,7 +155,7 @@ const state = {
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: false, camProject: 'sphere', camProjectM: 1.5 },
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, camProject: 'off', camProjectM: 1.5 },
   crawlMode: true,
   estop: false,
   trimUs: 0,
@@ -438,7 +437,6 @@ function setMobileView(v) {
   setSeg(...(v === 'map' ? [$('btn-mview-map'), $('btn-mview-split')] : [$('btn-mview-split'), $('btn-mview-map')]));
   setPrimaryView('map');
   if (v === 'map') {
-    if (state.mapLayers.camProject === 'off') { state.mapLayers.camProject = 'sphere'; $('sel-cam-project').value = 'sphere'; $('slider-cam-project').closest('label').hidden = false; }
     if (!vslam.mapView.is3D) setMap3D(true);
   }
   syncMapCamButtons();
@@ -508,21 +506,7 @@ const captureUi = wireCaptureUi({
 const liveColour = new LiveColourFeed(capture);
 Object.assign(window.__SCX30_APP__, { capture, liveColour });
 
-// The simulator as the truck for a brain on another page (desktop.html), see sim-truck-link.js
-const simTruck = new SimTruckLink();
-const chkSimTruck = $('chk-sim-truck');
-const simTruckInfo = $('sim-truck-info');
-chkSimTruck.addEventListener('change', () => simTruck.setEnabled(chkSimTruck.checked && state.mode === 'sim'));
-setInterval(() => {
-  if (state.mode !== 'sim' && simTruck.enabled) { simTruck.setEnabled(false); chkSimTruck.checked = false; }
-  chkSimTruck.disabled = state.mode !== 'sim';
-  simTruckInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only.'
-    : !simTruck.enabled ? `Then open ${location.origin}/desktop.html?sim=1 (any computer that reaches this server).`
-      : `${simTruck.state} · ${simTruck.sent.frames} frames, ${simTruck.sent.scans} scans sent${simTruck.remotePacket(performance.now()) ? ' · driven by the brain' : ''}`;
-}, 500);
-
-// The simulator for VR viewers (vr.html) while no phone is on the link, see sim-share.js. Not while
-// the simulator is the truck for desktop.html: that brain publishes then.
+// Share the simulator directly with VR viewers; no separate mapping process.
 const simShare = new SimShare({
   onCommand: (msg) => {
     if (state.mode !== 'sim') return;
@@ -541,9 +525,8 @@ const simShare = new SimShare({
 const chkSimShare = $('chk-sim-share');
 const simShareInfo = $('sim-share-info');
 setInterval(() => {
-  simShare.setEnabled(chkSimShare.checked && state.mode === 'sim' && !simTruck.enabled);
+  simShare.setEnabled(chkSimShare.checked && state.mode === 'sim');
   simShareInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only (a real truck shares itself).'
-    : simTruck.enabled ? 'Off while this is the truck for desktop.html (its brain shares).'
       : chkSimShare.checked ? `${simShare.status()} · open ${location.origin}/vr.html` : 'Off.';
 }, 500);
 
@@ -633,6 +616,10 @@ function syncTofCalibrationFromSliders() {
 
 [sliderTofYaw, sliderTofPitch, sliderTofOffset, sliderTofFov].forEach((el) => {
   el.addEventListener('input', syncTofCalibrationFromSliders);
+  el.addEventListener('change', () => {
+    capture.clear(); liveColour.reset();
+    if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: false } });
+  });
 });
 btnResetCalib.addEventListener('click', (e) => {
   e.preventDefault(); // don't toggle the <details>
@@ -641,6 +628,8 @@ btnResetCalib.addEventListener('click', (e) => {
   sliderTofOffset.value = '0';
   sliderTofFov.value = '45';
   syncTofCalibrationFromSliders();
+  capture.clear(); liveColour.reset();
+  if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: true } });
 });
 
 btnTrimLeft.addEventListener('click', () => adjustTrim(-5));
@@ -981,7 +970,7 @@ function connectLiveRelay() {
           .then((bmp) => {
             if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp);
             state.liveImgFallback?.close?.();
-            state.liveImgFallback = bmp;
+            state.liveImgFallback = bmp; state.liveFrameId = (state.liveFrameId || 0) + 1; state.liveFrameMs = arrivedMs;
           })
           .catch(() => {})
           .finally(() => { state.decodingFrame = false; });
@@ -996,6 +985,13 @@ function connectLiveRelay() {
         return;
       }
       if (msg.type === 'brain_state' && msg.data) {
+        const cal = msg.data.tofCalibration;
+        const calKey = JSON.stringify(cal);
+        if (cal && calKey !== state.phoneTofCalKey && ['yawDeg','pitchDeg','offsetMm','fovDeg'].every(k => Number.isFinite(cal[k]))) {
+          state.phoneTofCalKey = calKey;
+          [sliderTofYaw.value, sliderTofPitch.value, sliderTofOffset.value, sliderTofFov.value] = [cal.yawDeg, cal.pitchDeg, cal.offsetMm, cal.fovDeg];
+          syncTofCalibrationFromSliders();
+        }
         liveColour.onState(performance.now(), msg.data);
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
@@ -1012,6 +1008,7 @@ function connectLiveRelay() {
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
+        capture.clear(); liveColour.reset();
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
         mapStats.dataset.flashUntil = String(performance.now() + 4000);
         return;
@@ -1031,7 +1028,7 @@ function connectLiveRelay() {
         if (scan) { state.liveLidarScan = scan; state.liveLidarFresh = true; aids.obstacles.setLidar(scan, vslam.pose, performance.now()); }
       } else if (msg.type === 'video_frame' && msg.dataUrl) {
         const img = new Image();
-        img.onload = () => { state.liveImgFallback = img; };
+        img.onload = () => { state.liveImgFallback = img; state.liveFrameId = (state.liveFrameId || 0) + 1; state.liveFrameMs = performance.now(); };
         img.src = msg.dataUrl;
       }
     } catch {
@@ -1296,7 +1293,7 @@ function watchVideoFrames() {
     const oneWay = aids.lagMs('live') ?? 0;
     let t = Number.isFinite(meta.captureTime) ? meta.captureTime : null;
     if (t === null || t > now || now - t > 2000) t = (Number.isFinite(meta.receiveTime) ? meta.receiveTime : now) - oneWay;
-    state.videoFrameT = t;
+    state.videoFrameT = t; state.videoFrameId = meta.presentedFrames;
     liveVideo.requestVideoFrameCallback(onFrame);
   };
   liveVideo.requestVideoFrameCallback(onFrame);
@@ -1499,8 +1496,8 @@ function frameStep(nowMs) {
     });
     packetHex = formatPacketHex(pkt);
     if (state.mode === 'sim') {
-      // A brain on the link (desktop.html) drives the sim truck unless someone steers here
-      const remote = simTruck.remotePacket(nowMs) || simShare.remotePacket(nowMs);
+      // A VR viewer can drive the simulator unless someone steers here
+      const remote = simShare.remotePacket(nowMs);
       espEmulator.receivePacket(remote && !input.manualOverride && !state.estop ? remote : pkt, nowMs);
     } else if (state.ws && state.ws.readyState === WebSocket.OPEN && !brainDriving && (!remoteAssist || state.estop)) {
       // Stamped with the phone's clock: the phone drops packets that arrive too late
@@ -1559,7 +1556,6 @@ function frameStep(nowMs) {
     const perim = perimeterToF || simWorld.samplePerimeterToF3();
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
-    simTruck.tick(nowMs, { sim: simWorld, camera: onboardCanvas, imu: imuSample, esp: espSnap, perimeter: perim, tofZones });
     simShare.tick(nowMs, { vslam, camera: onboardCanvas });
     aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
@@ -1634,7 +1630,7 @@ function frameStep(nowMs) {
         dt,
         liveSensors
       );
-      if (captureUi.active()) capture.update(frameSource, vslam, { t: nowMs / 1000, scanFresh: Boolean(liveSensors) });
+      if (captureUi.active()) capture.update(frameSource, vslam, { t: nowMs / 1000, scanFresh: Boolean(liveSensors), frameId: frameSource === liveVideo ? state.videoFrameId : state.liveFrameId, frameAgeMs: nowMs - (frameSource === liveVideo ? state.videoFrameT : state.liveFrameMs || 0) });
       if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
     } else if (!topCam) {
       cameraCtx.fillStyle = '#94a3b8';
@@ -1693,10 +1689,10 @@ function frameStep(nowMs) {
   vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers });
   // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
   if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
-    const depth = state.mapLayers.camProject === 'depth';
+    // The optional floating camera picture is a reference, never map geometry.
     const cam3 = vslam._get3DCameraParams(mapCanvas.width, mapCanvas.height);
     try {
-      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...camNav.frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: depth, blocked: depth ? (x, y) => vslam.isOccupiedAt(x, y) : null, maxM: state.mapLayers.camProjectM });
+      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...camNav.frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: false, maxM: state.mapLayers.camProjectM });
     } catch (err) { console.warn('camera projection', err); }
   }
   drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));

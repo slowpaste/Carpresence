@@ -38,7 +38,6 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var runBtn: Button
-    private lateinit var brainBtn: Button
     private lateinit var levelBtn: Button
     private lateinit var flipBtn: Button
     private lateinit var swayBtn: Button
@@ -153,7 +152,6 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         runBtn = smallButton("") { toggleService() }
-        brainBtn = smallButton("") { toggleBrain() }
         levelBtn = smallButton("Level") { TruckService.instance?.calibrateLevel() }
         flipBtn = smallButton("") { cycleFlip() }
         swayBtn = smallButton("") { cycleSway() }
@@ -164,7 +162,7 @@ class MainActivity : Activity() {
         // the status lines scroll, so however long they get the buttons stay put.
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, 0, 0, dp(6)) }
         box.addView(android.widget.ScrollView(this).apply { addView(status) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, brainBtn, closeBtn))
+        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, closeBtn))
         // Upside down, like the face: it's used from the hood end (touch follows the rotation)
         panel = box.apply { setBackgroundColor(Color.parseColor("#f00b1220")); visibility = View.GONE; rotation = 180f }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
@@ -355,23 +353,12 @@ class MainActivity : Activity() {
         CameraSource.Flip.valueOf(prefs.getString(TruckService.KEY_CAM_FLIP, null) ?: TruckService.DEFAULT_FLIP.name)
     }.getOrDefault(TruckService.DEFAULT_FLIP)
 
-    private fun brainOn() = prefs.getBoolean(TruckService.KEY_BRAIN, true)
-
-    private fun toggleBrain() {
-        prefs.edit().putBoolean(TruckService.KEY_BRAIN, !brainOn()).apply()
-        if (TruckService.instance != null) {
-            stopService(Intent(this, TruckService::class.java))
-            main.postDelayed({ startLink() }, 600)
-        }
-    }
-
     private fun refresh() {
         // Load the screen page once the service's server is up (and again after a restart)
         if (TruckService.latestStatus != null && !faceLoaded) {
             faceLoaded = true
             face.loadUrl("http://127.0.0.1:${TruckService.PORT}/face.html")
         } else if (TruckService.latestStatus == null) faceLoaded = false
-        brainBtn.text = if (brainOn()) "SLAM: phone" else "SLAM: elsewhere"
         flipBtn.text = "Camera: ${currentFlip().label}"
         swayBtn.text = "Picture sway: ${swayLevel().label}"
         levelBtn.isEnabled = TruckService.latestStatus != null

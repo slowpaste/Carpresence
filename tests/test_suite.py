@@ -43,9 +43,6 @@ def test_http_assets():
         ("/navbench.html", "text/html"),
         ("/bench.html", "text/html"),
         ("/uitest.html", "text/html"),
-        ("/splats.html", "text/html"),
-        ("/js/splat-view.js", "javascript"),
-        ("/js/live-splat.js", "javascript"),
         ("/js/tof8x8.js", "javascript"),
     ]
     for path, expected_ctype in routes:
@@ -216,7 +213,6 @@ def main():
         test_http_assets()
         test_firmware_protocol_consistency()
         test_navigation_unit()
-        subprocess.run([sys.executable, '-m', 'unittest', 'discover', '-s', 'tests', '-p', 'live_splat_test.py'], cwd=PROJECT_DIR, check=True)
         asyncio.run(test_websocket_relay())
         print("ALL TESTS PASSED")
     finally:

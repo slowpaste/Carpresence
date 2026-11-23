@@ -1,8 +1,8 @@
 /**
  * Truck brain: SLAM + navigation on live data, headless.
  *
- * Runs inside the Android app (a WebView owned by the truck service), or in any browser that
- * opens /brain.html on the phone's server. It connects as /ws?role=brain and receives the
+ * Runs inside the Android app in a WebView owned by the truck service.
+ * It connects as /ws?role=brain and receives the
  * phone's camera (binary JPEG), IMU (vehicle frame), ESP32 telemetry and the operators'
  * messages; it sends `control` frames while driving autonomously and publishes its state and
  * map to the operators (see brain-link.js).
@@ -17,7 +17,7 @@ import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
-import { validTofZones, prepareTof8 } from './tof8x8.js';
+import { validTofZones, prepareTof8, validTofCalibration } from './tof8x8.js';
 import { AssistDriver } from './assist.js';
 import { LAYOUT } from './vehicle-spec.js';
 
@@ -41,9 +41,6 @@ const FALL_DEG = 65;     // really over, not a steep climb or a bump
 const FALL_MS = 400;
 const UPRIGHT_DEG = 35;  // back on its wheels, maybe on uneven ground
 const UPRIGHT_MS = 1000;
-
-/** Set by pages that run this brain with extras (desktop.html): onFrame({frame, vslam, scanFresh, now}) after each SLAM step; onMapCleared() when the map starts over. */
-export const brainHooks = { onFrame: null, onMapCleared: null };
 
 const $ = (id) => document.getElementById(id);
 const follower = new LegFollower(); // follow mode: a person's legs in the lidar (cmd 'follow')
@@ -78,6 +75,10 @@ const obstacles = new ObstacleField();
 const assist = new AssistDriver(vslam.vehicle);
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
+try {
+  const cal = JSON.parse(localStorage.getItem('carpresence.tof8Cal.phone.v1'));
+  if (validTofCalibration(cal)) { vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov !== false; }
+} catch { /* use sensor defaults */ }
 
 // Gyro + speed over the last 2 s (phone sensor clock), to move each lidar point to where the
 // truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
@@ -114,12 +115,7 @@ function send(obj) {
 
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  // Desktop-hosted mapping/training can consume the phone directly on the LAN.
-  const source = new URLSearchParams(location.search).get('truck');
-  const url = source ? new URL(source) : new URL(`${proto}//${location.host}/ws`);
-  if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error('truck must be a ws:// or wss:// URL');
-  url.searchParams.set('role', 'brain');
-  const ws = new WebSocket(url);
+  const ws = new WebSocket(`${proto}//${location.host}/ws?role=brain`);
   ws.binaryType = 'blob';
   st.ws = ws;
   ws.onopen = () => { log('connected to the truck link'); $('link').textContent = 'link: connected'; };
@@ -309,7 +305,6 @@ function clearMap() {
   vslam.vehicle.speedCurve = speedCurve;
   applyMotion(vslam.vehicle);
   st.lastMapMs = 0;
-  brainHooks.onMapCleared?.();
 }
 
 function onCommand(msg) {
@@ -329,6 +324,16 @@ function onCommand(msg) {
       log(vslam.autoExplore ? 'exploring' : 'explore stopped');
       break;
     case 'clearGoal': follower.stop(vslam); vslam.clearGoal(); break;
+    case 'tofCalibration': {
+      if (!validTofCalibration(msg.cal)) break;
+      const { yawDeg, pitchDeg, offsetMm, fovDeg } = msg.cal;
+      const cal = { yawDeg, pitchDeg, offsetMm, fovDeg, autoFov: msg.cal.autoFov === true };
+      vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov;
+      try { localStorage.setItem('carpresence.tof8Cal.phone.v1', JSON.stringify(cal)); } catch { /* storage off */ }
+      clearMap();
+      send({ type: 'brain_event', event: 'mapCleared' });
+      break;
+    }
     case 'reset': clearMap(); log('map cleared'); break;
     case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); motion.reset(); saveMotion(); applyMotion(vslam.vehicle); log('learned driving model reset'); break;
     case 'stitch': {
@@ -402,10 +407,6 @@ function tick() {
     follower.step(vslam, sensors?.d500Scan || null, now / 1000);
     if (follower.state !== was) log(`follow: ${follower.message || follower.state}`);
   }
-  // Extras on a stronger machine (desktop.html: camera colours, splat capture)
-  if (brainHooks.onFrame && st.frame) {
-    try { brainHooks.onFrame({ frame: st.frame, vslam, scanFresh: Boolean(sensors), now, frameId: st.frameSeq, frameAgeMs: now - st.frameMs, tiltDeg: st.lastTilt || 0 }); } catch (err) { log(`capture error: ${err.message}`); }
-  }
   const ms = performance.now() - t0;
   if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);
   // Learn the ESC curve only from the pulse the ESP32 actually outputs
@@ -473,6 +474,7 @@ function publish(now) {
         motion: motion.summary(),
         tof: st.tofRaw && now - (st.telemetryMs || -1e9) < 600 ? st.tofRaw : null, // perimeter ToF readings (m)
         tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
+        tofCalibration: vslam.tofCalibration,
         follow: follower.showing ? follower.summary() : null,
         people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),
         rollover: st.rollover ? {

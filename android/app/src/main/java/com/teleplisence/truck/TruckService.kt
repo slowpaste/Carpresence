@@ -173,7 +173,7 @@ class TruckService : LifecycleService() {
         lidarUsb.start()
         imu.start()
         camera.start()
-        if (prefs.getBoolean(KEY_BRAIN, true)) brain = BrainHost(this, PORT).also { it.start() }
+        brain = BrainHost(this, PORT).also { it.start() }
 
         pacerTicker.scheduleAtFixedRate({
             try {
@@ -315,7 +315,6 @@ class TruckService : LifecycleService() {
         val DEFAULT_FLIP = CameraSource.Flip.BOTH
         /** Share of the screen (from its top end) that is not under the lidar. */
         const val VISIBLE_FRACTION = 0.5f
-        const val KEY_BRAIN = "brainOnPhone"
         const val KEY_LEVEL = "mountLevel" // 9 numbers, row-major correction rotation
         @Volatile var instance: TruckService? = null
         @Volatile var latestStatus: JSONObject? = null

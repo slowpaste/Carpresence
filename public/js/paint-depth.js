@@ -21,7 +21,8 @@ export class PaintDepth {
     const x = Math.round(u),
       y = Math.round(v);
     if (x < 0 || y < 0 || x >= this.w || y >= this.h) return false;
-    return z <= this.depth[y * this.w + x] + 0.04 + 0.02 * z;
+    const measured = this.depth[y * this.w + x];
+    return Number.isFinite(measured) && z <= measured + 0.04 + 0.02 * z;
   }
 }
 

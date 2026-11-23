@@ -1,14 +1,13 @@
 /**
  * Camera colours for the map, and Gaussian-splat datasets, from the driving camera.
  *
- * Runs wherever SLAM runs (the simulator in the cockpit, or desktop.html as the truck's brain on
- * a stronger machine). Each tick it gets the camera frame and the SLAM state right after
+ * Runs in the regular cockpit, using local simulator SLAM or the phone's published state. Each tick it gets the camera frame and the SLAM state right after
  * processFrame, and:
  *
  *   - colours this tick's range returns (vslam.lastScanWorld: D500, perimeter ToF, 8×8 zones) by
  *     projecting them into the frame. The truck pitches and rolls on its suspension, so the D500
  *     plane sweeps a band of heights near the floor, not just one ring.
- *   - paints the free floor around the truck the same way (2.5 cm cells on the SLAM ground height).
+ *   - leaves unmeasured floor unpainted; camera-derived obstacle guesses are not depth returns.
  *   - while recording, keeps the sharpest frame each time the truck has moved ~8 cm or turned ~8°
  *     (keyframes), with its camera pose.
  *
@@ -20,7 +19,7 @@
  *   images/00001.jpg …
  *   sparse/0/cameras.bin, images.bin, points3D.bin   COLMAP (PINHOLE camera)
  *   transforms.json                                   nerfstudio / instant-ngp, ply_file_path below
- *   points3D.ply                                      coloured points (lidar + floor), splat init
+ *   points3D.ply                                      coloured measured points, splat init
  *
  * Camera model: camera-model.js (calibrate.html's result when there is one, else the estimates in
  * vehicle-spec.js). Colours are sampled through the lens distortion; keyframes are saved
@@ -32,11 +31,9 @@ import { cameraCal, forFrame, mountAxes, distortToPixel, hasDistortion, undistor
 import { PaintDepth, sampleColour } from './paint-depth.js';
 
 const POINT_RES_M = 0.02;
-const FLOOR_RES_M = 0.025;
 const SAMPLE_W = 240;           // frames are sampled for colour at this width (aspect kept)
 const COLOUR_EVERY_S = 0.1;     // colour at most 10× a second (each needs a pixel readback)
 const MAX_RANGE_M = 2.5;        // farther returns are too few pixels to colour well
-const FLOOR_RANGE_M = 1.4;
 const EDGE_PX = 2;
 const OCC_LO = 0.65;            // 2D occupancy log-odds that blocks the view (vslam's obstacle level)
 
@@ -131,7 +128,6 @@ export class SplatCapture {
       metaEveryS: 10, ...opts,
     };
     this.points = new Accum(POINT_RES_M);
-    this.floor = new Accum(FLOOR_RES_M);
     this.recording = false;
     this.keyframes = [];      // {name, blob|null, w, h, anchor, rel:{dx,dy,dth}, z, pitch, roll, t, sharp}
     this.dir = null;          // FileSystemDirectoryHandle while saving into a folder
@@ -162,8 +158,8 @@ export class SplatCapture {
     this._lastColourT = -1;
     this._pending = [];
     this._pendingSources = [];
+    this._pendingAt = undefined;
     this.points.clear();
-    this.floor.clear();
     this.keyframes = [];
     this._anchors = [];
     this._anchorOf = new Map();
@@ -185,7 +181,7 @@ export class SplatCapture {
       state: shown,
       keyframes: this.keyframes.length,
       points: this.points.n,
-      floorCells: this.floor.n,
+      floorCells: 0, // capture-summary compatibility; unmeasured floor is never generated
       folder: this.dirName || null,
       pendingWrites: this._pendingWrites,
       error: this.lastError,
@@ -208,11 +204,16 @@ export class SplatCapture {
       if (this._kfArr) this.clear();
       this._kfArr = vslam.keyframes;
     }
+    if (this._pendingAt !== undefined && t - this._pendingAt > 0.25) {
+      this._pending.length = 0; this._pendingSources.length = 0;
+    }
     // Range returns queue up between colour ticks (the lidar and the colouring run at different
     // rates); they are world points, so colouring them a few tens of ms later is fine
     if (scanFresh && vslam.lastScanWorld?.length) {
       const sw = vslam.lastScanWorld;
+      if (!this._pending.length) this._pendingAt = t;
       for (let i = 0; i < sw.length && this._pending.length < 60000; i += 5) {
+        if (![0, 1, 2].includes(sw[i + 4]) || !sw.slice(i, i + 3).every(Number.isFinite)) continue;
         this._pending.push(sw[i], sw[i + 1], sw[i + 2]); this._pendingSources.push(sw[i + 4]);
       }
     }
@@ -262,8 +263,7 @@ export class SplatCapture {
     pend.length = 0;
     this._pendingSources.length = 0;
 
-    // Free floor in front of the camera
-    this._paintFloor(a, vslam, cam, K, img, toLocal);
+    // No camera projection onto inferred floor: only measured range returns receive colour.
 
     if (this.recording) this._keyframeTick(frame, fw, fh, vslam, kfObj, a, t, sharp);
     if (this.dir && t - this._lastMetaT > this.opts.metaEveryS) {
@@ -323,37 +323,6 @@ export class SplatCapture {
     const edge = Math.min(u, img.w - u, v, img.h - v) / (0.5 * img.h);
     const w = Math.min(1, edge * 2) / (0.25 + zc);
     return [...rgb, w];
-  }
-
-  _paintFloor(a, vslam, cam, K, img, toLocal) {
-    const R = FLOOR_RANGE_M;
-    const cx = cam.C[0] + cam.fwd[0] * R * 0.5;
-    const cy = cam.C[1] + cam.fwd[1] * R * 0.5;
-    const x0w = vslam.gridOriginX - MAP_HALF_M;
-    const y0w = vslam.gridOriginY - MAP_HALF_M;
-    const gx0 = Math.max(0, Math.floor((cx - R * 0.6 - x0w) / GRID_RES_M));
-    const gx1 = Math.min(GRID_DIM - 1, Math.floor((cx + R * 0.6 - x0w) / GRID_RES_M));
-    const gy0 = Math.max(0, Math.floor((cy - R * 0.6 - y0w) / GRID_RES_M));
-    const gy1 = Math.min(GRID_DIM - 1, Math.floor((cy + R * 0.6 - y0w) / GRID_RES_M));
-    const vm = vslam.voxelMap;
-    const sub = GRID_RES_M / FLOOR_RES_M; // 2 × 2 floor samples per map cell
-    for (let gy = gy0; gy <= gy1; gy++) {
-      for (let gx = gx0; gx <= gx1; gx++) {
-        const col = gy * GRID_DIM + gx;
-        if (vslam.logOdds[col] >= -0.3) continue; // only floor the map has seen free
-        const gz = vm.groundAt(col);
-        for (let sy = 0; sy < sub; sy++) {
-          for (let sx = 0; sx < sub; sx++) {
-            const wx = x0w + gx * GRID_RES_M + (sx + 0.5) * FLOOR_RES_M;
-            const wy = y0w + gy * GRID_RES_M + (sy + 0.5) * FLOOR_RES_M;
-            const c = this._colourAt(wx, wy, gz, cam, K, img, vslam, 0);
-            if (!c) continue;
-            const [lx, ly] = toLocal(wx, wy);
-            this.floor.add(a, lx, ly, gz, c[0], c[1], c[2], c[3]);
-          }
-        }
-      }
-    }
   }
 
   _keyframeTick(frame, fw, fh, vslam, kfObj, a, t, sharp) {
@@ -417,7 +386,7 @@ export class SplatCapture {
    */
   forEachColoured(x0, y0, x1, y1, cb, { minW = 0.4 } = {}) {
     const poses = this._anchorPoses();
-    for (const [acc, isFloor] of [[this.floor, true], [this.points, false]]) {
+    for (const [acc, isFloor] of [[this.points, false]]) {
       for (let i = 0; i < acc.n; i++) {
         const w = acc.w[i];
         if (w < minW) continue;
@@ -464,31 +433,6 @@ export class SplatCapture {
       out.push(pts[j], pts[j + 1], pts[j + 2], pts[j + 3], pts[j + 4], pts[j + 5]);
     }
     return out;
-  }
-
-  /** Bounded training snapshot. Measured returns and inferred floor remain distinguishable. */
-  liveSnapshot(maxFrames = 160, maxPoints = 40000) {
-    const ready = this._framePoses(), last = ready[ready.length - 1]?.k;
-    // A stream resolution change must not mix incompatible intrinsics in one training batch.
-    const all = ready.filter(({k}) => k.w === last.w && k.h === last.h);
-    const selected = all.length <= maxFrames ? all : Array.from({ length: maxFrames }, (_, i) => all[Math.round(i * (all.length - 1) / (maxFrames - 1))]);
-    const K = cameraIntrinsics(selected[0]?.k.w || 640, selected[0]?.k.h || 400);
-    const transforms = nerfstudioTransforms(selected, K);
-    // Floor is an inference, not a measured range return. Limit its share of the seed cloud.
-    const measured = [], floor = [];
-    this.forEachColoured(-1e9, -1e9, 1e9, 1e9, (x, y, z, r, g, b, isFloor) => {
-      (isFloor ? floor : measured).push(x, y, z, r, g, b);
-    }, { minW: 0.4 });
-    const sample = (a, n) => {
-      if (a.length / 6 <= n) return a;
-      const out = [], step = a.length / 6 / n;
-      for (let i = 0; i < n; i++) { const k = Math.floor(i * step) * 6; out.push(...a.slice(k, k + 6)); }
-      return out;
-    };
-    return { generation: this.generation, transforms,
-      anchors: this._anchorPoses().map(p => p ? [p.x, p.y, p.theta] : null),
-      measured: sample(measured, Math.floor(maxPoints * 0.75)), floor: sample(floor, Math.floor(maxPoints * 0.25)),
-      images: selected.map(({ k }) => ({ name: k.name, blob: k.blob })) };
   }
 
   /** The dataset's metadata files: [{name, data: Uint8Array}] (images are separate). */
