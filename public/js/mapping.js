@@ -71,6 +71,9 @@ export class VoxelMap {
     this.colFy = new Uint8Array(nCol).fill(128);
     this.colHits = new Uint8Array(nCol);
     this.groundZ = new Float32Array(nCol).fill(NaN);
+    // Routing preference only: fraction of the vehicle-height column not observed free.
+    // A horizontal free ray must not imply clearance at the other heights.
+    this.clearanceRisk = new Float32Array(nCol).fill(1);
     this.defaultGround = 0;
 
     this._dirty = new Uint8Array(nCol);
@@ -93,6 +96,7 @@ export class VoxelMap {
     this.colFy.fill(128);
     this.colHits.fill(0);
     this.groundZ.fill(NaN);
+    this.clearanceRisk.fill(1);
     this._dirty.fill(0);
     this._dirtyCount = 0;
     this.version++;
@@ -329,14 +333,20 @@ export class VoxelMap {
     let topZ = 0;
     let botZ = 99;
     let occCount = 0;
+    let bandLevels = 0, freeLevels = 0;
+    const groundKnown = Number.isFinite(this.groundZ[col]);
     for (let l = 0; l < Z_DIM; l++) {
       const q = this.lo[base + l];
+      const zc = Z_MIN + (l + 0.5) * Z_RES;
+      if (groundKnown && zc >= bandLo && zc <= bandHi) {
+        bandLevels++;
+        if (q <= -12) freeLevels++;
+      }
       // A prior measured endpoint, now contradicted by several free-space rays.
       // Unknown cells and free rays at other heights cannot retire its paint.
       if (q <= -12 && this.hits[base + l] > 0) this.clearedSurfaces.add(base + l);
       else this.clearedSurfaces.delete(base + l);
       if (q === 0) continue;
-      const zc = Z_MIN + (l + 0.5) * Z_RES;
       if (q > OCC_Q) {
         occCount++;
         if (zc >= bandLo) {
@@ -357,6 +367,7 @@ export class VoxelMap {
     this.maxZ[col] = topZ;
     this.minZ[col] = botZ;
     this.colOcc[col] = occCount;
+    this.clearanceRisk[col] = bandLevels ? 1 - freeLevels / bandLevels : 1;
   }
 
   /** Shifts all layers by whole cells (sliding window). Positive shift moves the window +x/+y. */
@@ -395,6 +406,7 @@ export class VoxelMap {
     this.colFy = shiftArr(this.colFy, 1, 128);
     this.colHits = shiftArr(this.colHits, 1, 0);
     this.groundZ = shiftArr(this.groundZ, 1, NaN);
+    this.clearanceRisk = shiftArr(this.clearanceRisk, 1, 1);
     this._dirty.fill(0);
     this._dirtyCount = 0;
     this.originX += shiftCellsX * this.res;

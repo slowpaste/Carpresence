@@ -3,11 +3,17 @@
 const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
-const { randomUUID } = require('node:crypto');
+const { randomUUID, createHash } = require('node:crypto');
+const sourceSnapshot = () => {
+  const root = path.join(__dirname, '../public/js');
+  return Object.fromEntries(fs.readdirSync(root).filter(p=>/\.(m?js)$/.test(p)).sort().map(p=>
+    [p,createHash('sha256').update(fs.readFileSync(path.join(root,p))).digest('hex')]));
+};
 (async () => {
   const requestedUrl =
     process.argv[2] || 'http://127.0.0.1:18081/navbench.html?physics=1&tasks=south-corridor,behind-narrow,doorway';
   const scopedProgress = new URL(requestedUrl).pathname.endsWith('/navbench.html');
+  const sourceBefore = scopedProgress ? sourceSnapshot() : null;
   const runId = randomUUID(),
     target = new URL(requestedUrl);
   if (scopedProgress) target.searchParams.set('runId', runId);
@@ -48,6 +54,13 @@ const { randomUUID } = require('node:crypto');
     );
     const result = await page.evaluate(() => window.__BENCH_RESULT__);
     if (!result) throw Error(await page.locator('#out').innerText());
+    if (sourceBefore) {
+      const after = sourceSnapshot();
+      const changed = [...new Set([...Object.keys(sourceBefore),...Object.keys(after)])]
+        .filter(p=>sourceBefore[p]!==after[p]);
+      result.localSource = {sha256:sourceBefore,changedDuringRun:changed};
+      if (changed.length) { result.validBaseline = false; console.log('SOURCE_CHANGED',JSON.stringify(changed)); }
+    }
     fs.mkdirSync(path.dirname(output), { recursive: true });
     fs.writeFileSync(output, JSON.stringify(result, null, 2));
     console.log('RESULT', JSON.stringify(result.summary || result));

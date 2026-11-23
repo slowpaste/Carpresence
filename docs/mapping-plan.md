@@ -3,6 +3,10 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
+Latest implementation and matched synthetic results: [observed clearance and trusted traversal](clearance-confidence.md).
+The front-depth routing preference improves the tested noise-sensitive routes; current
+camera/lidar low-object localization and physical/preference validation remain open.
+
 ## Acceptance evidence
 
 - Navigation: run the full existing goal suite through SLAM, planner, firmware emulator and

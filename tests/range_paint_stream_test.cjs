@@ -45,6 +45,21 @@ const path = require('node:path');
   assert.equal(bounded.frames.length, 2);
   assert.equal(bounded.stats.overflow, 3);
   assert.equal(bounded.snapshot(slam, 510, 'b').length, 0, 'map epoch change discards old data');
+  const lossSlam = {keyframes:[],loopClosures:[],mapRevision:0,rangeFrameId:1,lastScanWorld:[.1,0,.1,2,0]};
+  const quarantine = new RangePaintStream();
+  quarantine.collect(lossSlam,0,1000,'loss');
+  lossSlam.mapLost=true;lossSlam.rangeFrameId=2;lossSlam.lastScanWorld=[.9,0,.1,2,0];
+  quarantine.collect(lossSlam,20,1020,'loss');
+  assert.equal(quarantine.frames.length,0,'declared loss must discard queued and new range paint');
+  lossSlam.mapLost=false;quarantine.collect(lossSlam,30,1030,'loss');
+  assert.equal(quarantine.snapshot(lossSlam,40,'loss').length,0,'recovery cannot resurrect the lost generation');
+  lossSlam.rangeFrameId=3;lossSlam.lastScanWorld=[.2,0,.1,2,0];
+  quarantine.collect(lossSlam,50,1050,'loss');
+  const fresh=quarantine.snapshot(lossSlam,60,'loss');assert.equal(fresh.length,1);assert.equal(fresh[0].points[0],.2);
+  lossSlam.rangeFrameId=4;quarantine.collect(lossSlam,70,1070,'loss');lossSlam.mapLost=true;
+  assert.equal(quarantine.snapshot(lossSlam,80,'loss').length,0,'publishing during loss also quarantines pending frames');
+  lossSlam.mapLost=false;quarantine.collect(lossSlam,90,1090,'loss');
+  assert.equal(quarantine.frames.length,0);assert(quarantine.stats.invalidated>=2);
   console.log(
     'PASS range stream: every observation once, timestamps, provenance, rounding, correction/epoch invalidation, age and size bounds',
   );

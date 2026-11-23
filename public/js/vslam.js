@@ -27,6 +27,7 @@ import {
   throttleForSpeed,
   maxSpeed,
   DEFAULT_VEHICLE,
+  footprintClearanceRisk,
 } from './navigation.js';
 import {
   TOF8X8_PITCH_DOWN,
@@ -146,6 +147,7 @@ export class MonocularIMUVSLAM {
 
   reset(initialPose = { x: -1.18, y: -1.05, theta: 0.58 }) {
     this._paintColourCache = null;
+    this.mapLost = false;
     this._people = null;
     this.followPerson = null;
     this.pose = {
@@ -373,6 +375,7 @@ export class MonocularIMUVSLAM {
       y: this.pose.y,
       z: this.pose.z,
       theta: this.pose.theta,
+      trusted: this._trustedFootprint(),
       kf,
       lx: dx * c + dy * sn,
       ly: -dx * sn + dy * c,
@@ -1818,7 +1821,7 @@ export class MonocularIMUVSLAM {
     this.rangeFrameId++;
     // Lost: the scan matcher has failed ten times in a row against a map it normally
     // matches. Writing now would paint an offset copy of the room, so pause live insertion
-    // (rays are still recorded; that keyframe gets quarantined). Elapsed time is not evidence
+    // including keyframe insertion. Elapsed time is not evidence
     // that the pose recovered: resume only after matching succeeds or the map is reset.
     let lost = false;
     if (this._hasSurroundScanner() && this._matchFailStreak >= 10) {
@@ -1855,13 +1858,14 @@ export class MonocularIMUVSLAM {
       const lex = (ex - kf.pose.x) * kc + (ey - kf.pose.y) * ks;
       const ley = -(ex - kf.pose.x) * ks + (ey - kf.pose.y) * kc;
       const flags = (hit ? 1 : 0) | (cls[i] << 1) | (src << 4);
-      if (this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags) && !lost) {
+      if (!lost && this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags)) {
         vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, 1);
       }
     }
 
     // 4. Robot body occupies its footprint: ground height + clear obstacle band
-    if (!lost) this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
+    const trustedFootprint = this._trustedFootprint();
+    if (trustedFootprint) this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
     vm.updateDerived();
     this._recomputeExploredBounds();
     this._mapDirtyForRender = true;
@@ -1918,6 +1922,10 @@ export class MonocularIMUVSLAM {
 
   _hasSurroundScanner() {
     return Boolean(this.sensorConfig?.d500Lidar360 && this.lastD500Scan?.length);
+  }
+
+  _trustedFootprint() {
+    return !this.mapLost && (this._lastGoodMatchS === null || (this._hasSurroundScanner() && this.scanMatch.ok));
   }
 
   _applyFootprint(x, y, z, theta) {
@@ -2282,7 +2290,9 @@ export class MonocularIMUVSLAM {
     let done = 0;
     if (job.phase === 0) {
       // Footprints first: they define local ground height for every driven-over column
-      for (const pt of this.vioTrail) vm.setGround(pt.x, pt.y, pt.z ?? 0, 0.5);
+      for (const pt of this.vioTrail) {
+        if (pt.trusted === true && !pt.kf?.unreliable) vm.setGround(pt.x, pt.y, pt.z ?? 0, 0.5);
+      }
       job.phase = 1;
     }
     while (job.phase === 1) {
@@ -2328,6 +2338,7 @@ export class MonocularIMUVSLAM {
     }
     // Finish: the robot body occupied every trail point
     for (const pt of this.vioTrail) {
+      if (pt.trusted !== true || pt.kf?.unreliable) continue;
       const c = Math.cos(pt.theta ?? 0);
       const s = Math.sin(pt.theta ?? 0);
       for (let fx = -0.06; fx <= 0.0601; fx += 0.03) vm.clearFootprint(pt.x + fx * c, pt.y + fx * s);
@@ -2594,6 +2605,12 @@ export class MonocularIMUVSLAM {
     return this.vehicle.footprintRadius + 0.02;
   }
 
+  navigationClearanceCost() {
+    // The front-depth configuration supplies enough height coverage to make this
+    // preference useful. Camera/lidar-only retains its validated baseline policy.
+    return this.driveConfig.lowClearanceCost ?? ((this.sensorConfig.frontTof8x8 || this.rangeStats.depth > 0) ? 2 : 0);
+  }
+
   /**
    * Queues a kinematically feasible path (Hybrid A*: real turning radius, forward/reverse with
    * gear-change cost, footprint clearance) from the current pose to (goalX, goalY).
@@ -2678,6 +2695,9 @@ export class MonocularIMUVSLAM {
       job.field.dist = field.dist.slice();
       job.field.x0 = field.x0;
       job.field.y0 = field.y0;
+      job.riskCost = this.navigationClearanceCost();
+      job.riskGrid = job.riskCost > 0 ? this.voxelMap.clearanceRisk.slice() : null;
+      job.traversalRisk = job.riskGrid ? (x,y,theta) => footprintClearanceRisk(job.field,job.riskGrid,x,y,theta) : null;
       job.start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
       job.revision = this.mapRevision;
       job.target = target;
@@ -2687,6 +2707,9 @@ export class MonocularIMUVSLAM {
         sliceMs: 3,
         out: job.out,
         startDir: 0,
+        riskCost: job.riskCost,
+        traversalRisk: job.traversalRisk,
+        heuristicRisk: job.riskGrid,
         ...(job.precise ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
       });
     }
@@ -2704,6 +2727,9 @@ export class MonocularIMUVSLAM {
         startDir: 0,
         sliceMs: 3,
         stepM: 0.06,
+        riskCost: job.riskCost,
+        traversalRisk: job.traversalRisk,
+        heuristicRisk: job.riskGrid,
         stateResM: 0.03,
         goalTol: 0.03,
         budgetMs: job.budgetMs - job.computeMs,

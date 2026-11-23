@@ -12,7 +12,7 @@ const path=require('node:path');
       for(const [before,after] of [
         ['if (lost) vm.defaultGround = previousGround;',''],
         ['if (!lost && hit && cls[i] === CLS_FLOOR','if (hit && cls[i] === CLS_FLOOR'],
-        ['if (!lost) this._applyFootprint(this.pose.x','this._applyFootprint(this.pose.x'],
+        ['if (trustedFootprint) this._applyFootprint(this.pose.x','this._applyFootprint(this.pose.x'],
       ]){assert(source.includes(before));source=source.replace(before,after);}
       await page.route('**/js/vslam.js',route=>route.fulfill({contentType:'application/javascript',body:source}));
     }

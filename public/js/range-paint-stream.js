@@ -50,8 +50,17 @@ export class RangePaintStream {
       this.stats.overflow++;
     }
   }
+  quarantineLost(slam) {
+    if (!slam.mapLost) return false;
+    this.stats.invalidated += this.frames.length;
+    this.frames = [];
+    // Consume this generation too: recovery must wait for genuinely fresh ranges.
+    this.lastFrame = slam.rangeFrameId;
+    return true;
+  }
   collect(slam, nowMs, sensorTimeMs, epoch) {
     this.synchronize(slam, epoch);
+    if (this.quarantineLost(slam)) return;
     this.trim(nowMs);
     if (!(slam.rangeFrameId > 0) || slam.rangeFrameId === this.lastFrame) return;
     this.lastFrame = slam.rangeFrameId;
@@ -73,6 +82,7 @@ export class RangePaintStream {
   }
   snapshot(slam, nowMs, epoch) {
     this.synchronize(slam, epoch);
+    if (this.quarantineLost(slam)) return [];
     this.trim(nowMs);
     const frames = this.frames
       .splice(0)

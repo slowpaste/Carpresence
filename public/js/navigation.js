@@ -29,6 +29,18 @@ export const DEFAULT_VEHICLE = {
   vMaxFull: DERIVED.noLoadSpeedMs,
 };
 
+/** Mean unobserved clearance at nine body-footprint samples; never collision permission. */
+export function footprintClearanceRisk(field, risk, x, y, theta) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  let sum = 0;
+  for (let f = -1; f <= 1; f++) for (let l = -1; l <= 1; l++) {
+    const dx = f * SPEC.lengthM / 2, dy = l * SPEC.widthM / 2;
+    const cell = field.cellOf(x + dx*c - dy*s, y + dx*s + dy*c);
+    sum += cell < 0 || !Number.isFinite(risk[cell]) ? 1 : Math.max(0, Math.min(1, risk[cell]));
+  }
+  return sum / 9;
+}
+
 /* ------------------------------------------------------------------------------------------ */
 /* Vehicle model helpers                                                                      */
 /* ------------------------------------------------------------------------------------------ */
@@ -236,7 +248,7 @@ class Heap {
 /* Obstacle-aware holonomic heuristic                                                         */
 /* ------------------------------------------------------------------------------------------ */
 
-function* dijkstraFromGoal(field, goalCell, minClear, window, checkpoint) {
+function* dijkstraFromGoal(field, goalCell, minClear, window, checkpoint, riskCost = 0, riskGrid = null) {
   const { dim, res } = field;
   const cost = new Float64Array(dim * dim).fill(Infinity);
   const heap = new Heap(4096);
@@ -247,6 +259,17 @@ function* dijkstraFromGoal(field, goalCell, minClear, window, checkpoint) {
   const nb = DXS.map((dx, i) => dx + DYS[i] * dim);
   const nc = [1, 1, 1, 1, Math.SQRT2, Math.SQRT2, Math.SQRT2, Math.SQRT2];
   const D = field.dist;
+  const riskCache = riskCost > 0 && riskGrid ? new Float32Array(dim * dim).fill(-1) : null;
+  const localRisk = (cell) => {
+    if (riskCache[cell] >= 0) return riskCache[cell];
+    const x = cell % dim, y = Math.floor(cell / dim);
+    let sum = 0;
+    for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
+      const nx=x+dx,ny=y+dy,value=nx<0||ny<0||nx>=dim||ny>=dim?1:riskGrid[ny*dim+nx];
+      sum += Number.isFinite(value) ? Math.max(0,Math.min(1,value)) : 1;
+    }
+    return riskCache[cell] = sum / 9;
+  };
   let visits = 0;
   while (heap.n) {
     if ((++visits & 127) === 0 && !(yield* checkpoint())) return null;
@@ -260,7 +283,8 @@ function* dijkstraFromGoal(field, goalCell, minClear, window, checkpoint) {
       if (nx < window.x0 || ny < window.y0 || nx > window.x1 || ny > window.y1) continue;
       const nk = k + nb[i];
       if (D[nk] < minClear) continue;
-      const nd = ck + nc[i] * res;
+      const risk = riskCache ? (localRisk(k) + localRisk(nk)) / 2 : 0;
+      const nd = ck + nc[i] * res * (1 + riskCost * (Number.isFinite(risk) ? Math.max(0,Math.min(1,risk)) : 1));
       if (nd < cost[nk]) {
         cost[nk] = nd;
         heap.push(nd, nk);
@@ -306,6 +330,7 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const steerCost = opts.steerCost ?? 0.015;
   const steerChangeCost = opts.steerChangeCost ?? 0.03;
   const proxCost = opts.proxCost ?? 1.2;
+  const riskCost = Number.isFinite(opts.riskCost) && opts.riskCost > 0 ? opts.riskCost : 0;
   const goalTol = opts.goalTol ?? 0.05;
   const maxExp = opts.maxExpansions ?? 30000;
   const budgetMs = opts.budgetMs ?? 90;          // total active compute; cooperative callers also cap each slice
@@ -350,7 +375,10 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
     x1: Math.min(dim - 2, Math.max(sgx, ggx) + pad),
     y1: Math.min(dim - 2, Math.max(sgy, ggy) + pad),
   };
-  const hField = yield* dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win, checkpoint);
+  // A local risk average approximates the pose-dependent footprint cost for guidance.
+  // Like the existing weighted heuristic, this does not promise an optimal route;
+  // every actual primitive still uses its full footprint risk and collision samples.
+  const hField = yield* dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win, checkpoint, riskCost, opts.heuristicRisk);
   if (!hField) {
     if (opts.out) Object.assign(opts.out, { timedOut: true, expansions: 0, computeMs: elapsed(), exhausted: null });
     return null;
@@ -446,6 +474,10 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
         if (!Number.isFinite(hv) && Math.hypot(x - goal.x, y - goal.y) > goalTol) continue;
 
         let step = ds * (dir < 0 ? reverseCost : 1);
+        if (riskCost > 0 && opts.traversalRisk) {
+          const risk = opts.traversalRisk(x, y, th);
+          step *= 1 + riskCost * (Number.isFinite(risk) ? Math.max(0, Math.min(1, risk)) : 1);
+        }
         if (ND[cur] !== 0 && ND[cur] !== dir) step += gearCost;
         step += steerCost * (Math.abs(k) / kMax) * ds / 0.08;
         if (ND[cur] === dir) step += steerChangeCost * (Math.abs(k - NS[cur]) / kMax);

@@ -295,6 +295,10 @@ JS with a fake phone, verifies packet accounting, unique cloud publication, corr
 handling and deliberate overload. A 100-packet perimeter burst mapped one and explicitly
 counted 99 overwritten packets. It does not prove lossless hardware delivery or phone performance.
 
+Latest mapping/recovery changes and synthetic validation are in
+[observed clearance and trusted traversal](clearance-confidence.md), including source-side
+paint queue quarantine and trust-aware footprint reconstruction.
+
 ## Experimental floor inference
 
 `tests/ground_flow_bench.cjs` compares existing 160x120 KLT feature tracks to the motion predicted

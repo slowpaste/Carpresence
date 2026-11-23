@@ -184,6 +184,9 @@ async function run() {
   sim.rng = SyntheticSCX30World.seededRandomFor(noiseSeeds.simulation);
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  const lowClearanceCost = Number(params.get('lowClearanceCost'));
+  if (params.has('lowClearanceCost') && Number.isFinite(lowClearanceCost) && lowClearanceCost >= 0)
+    vslam.driveConfig.lowClearanceCost = lowClearanceCost;
   let depthInput = null;
   if (params.get('depthTrace') === '1') {
     const collect = vslam._collectRays.bind(vslam);
@@ -659,6 +662,7 @@ async function run() {
   const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   result.legacyStationary = params.get('legacyStationary') === '1';
   result.noiseSeeds = noiseSeeds;
+  result.lowClearanceCost = vslam.navigationClearanceCost();
   result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : 'measured-speed-contact-control';
   result.frontRangeGuard = vslam.driveConfig.frontRangeGuard !== false;
   result.speedCurve = speedCurve?.summary() ?? null;
