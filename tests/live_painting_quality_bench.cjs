@@ -2,6 +2,7 @@
 // Renderer truth is held only by the scorer. Neither client receives it or future map data.
 const { chromium } = require('playwright');
 const fs = require('node:fs');
+const path = require('node:path');
 const assert = require('node:assert/strict');
 (async () => {
   const browser = await chromium.launch({
@@ -11,6 +12,7 @@ const assert = require('node:assert/strict');
   });
   try {
     const page = await browser.newPage();
+    await page.route('**/__test_surface_score.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'surface-score.mjs'),'utf8')}));
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
@@ -20,6 +22,8 @@ const assert = require('node:assert/strict');
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
+      const { TriangleScene } = await import('/js/ray-scene.js');
+      const { nearestSurface } = await import('/__test_surface_score.mjs');
       const { RangePaintStream } = await import('/js/range-paint-stream.js');
       const { LiveColourFeed } = await import('/js/live-colour.js');
       const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
@@ -33,6 +37,8 @@ const assert = require('node:assert/strict');
         sim = new SyntheticSCX30World(),
         slam = new MonocularIMUVSLAM();
       sim.sensorGeometry = 'mesh';
+      const scoreScene=new TriangleScene([{...sim.batchFloor,kind:'floor'},{...sim.batchRug,kind:'floor'},
+        {...sim.batchRoom,kind:'wall'},{...sim.batchRocks,kind:'rock'}]);
       slam.sensorConfig.nx1Camera = cameraVO;
       slam.sensorConfig.frontTof8x8 = !lidarOnly;
       slam.sensorConfig.tof400c3x = !lidarOnly;
@@ -163,7 +169,7 @@ const assert = require('node:assert/strict');
             add(anchor, lx, ly, z, r, g, b, w);
             const res=capture.points.res;
             const key=((anchor*2048+Math.round(lx/res)+1024)*2048+Math.round(ly/res)+1024)*256+Math.round(z/res)+128;
-            observationReferences.set(key,currentReference);
+            observationReferences.set(key,{ref:currentReference,raw:[lx,ly,z],rgb:[r,g,b]});
           };
           const feed = new LiveColourFeed({
             clear: () => capture.clear(),
@@ -233,14 +239,42 @@ const assert = require('node:assert/strict');
           const key = `phase${Math.round(phases[phase] * 1000)}ms`;
           void capture.renderStamp; // Reconcile the final map even without a screenshot render.
           const retained = {points:capture.points.n,scored:0,consistent:0,offscreen:0,unknown:0};
+          const diagnosis={badFront:0,badBehind:0,badRawAlready:0,badNewFromAverage:0,byHeight:{},examples:[]};
+          const surface={points:0,within1cm:0,within2cm:0,within4cm:0,byKind:{},viewFailuresWithin1cm:0,
+            colourSamples:0,referenceOccluded:0,referenceOffscreen:0,referenceUnknown:0,colourByKind:{}},surfaceErrors=[],surfaceColours=[];
           const retainedDepth=[],retainedColour=[],poses=capture._anchorPoses(),acc=capture.points;
           // Score the actual weighted, retained points in their most recent observation view.
           // View selection uses observation history, never whichever truth view scores best.
           for (const [cell,i] of acc.index) {
-            const ref=observationReferences.get(cell),ap=poses[acc.anchor[i]],w=acc.w[i];
+            const observation=observationReferences.get(cell),ref=observation?.ref,ap=poses[acc.anchor[i]],w=acc.w[i];
             if(!ref||!ap||!w){retained.unknown++;continue;}
             const lx=acc.lx[i]/w,ly=acc.ly[i]/w;
             const p=[ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w];
+            const nearest=nearestSurface(scoreScene,p);
+            surface.points++;surfaceErrors.push(nearest.distance);
+            surface.within1cm+=Number(nearest.distance<=.01);
+            surface.within2cm+=Number(nearest.distance<=.02);
+            surface.within4cm+=Number(nearest.distance<=.04);
+            surface.byKind[nearest.kind]=(surface.byKind[nearest.kind]||0)+1;
+            // Compare RGB where the point lands on the actual surface, not at the
+            // pixel obtained by projecting its possibly noisy height through the floor.
+            const q=nearest.point,qd=q.map((v,k)=>v-ref.camera.C[k]),qlen=Math.hypot(...qd),qz=dot(qd,ref.camera.fwd);
+            const quv=distortToPixel(dot(qd,ref.camera.right)/qz,dot(qd,ref.camera.down)/qz,K);
+            const qu=Math.round(quv[0]),qv=Math.round(quv[1]);
+            if(qz<=0||qu<1||qv<1||qu>=W-1||qv>=H-1)surface.referenceOffscreen++;
+            else {
+              const hit=scoreScene.trace(ref.camera.C,qd.map(v=>v/qlen),qlen+.01,.001);
+              if(!hit)surface.referenceUnknown++;
+              else if(Math.abs(hit.distance-qlen)>.002)surface.referenceOccluded++;
+              else {
+                const qi=(qv*W+qu)*4;
+                surface.colourSamples++;
+                const colourError=(Math.abs(acc.r[i]/w-ref.rgb[qi])+Math.abs(acc.g[i]/w-ref.rgb[qi+1])+Math.abs(acc.b[i]/w-ref.rgb[qi+2]))/3;
+                surfaceColours.push(colourError);
+                const group=surface.colourByKind[nearest.kind]??={samples:0,sum:0};
+                group.samples++;group.sum+=colourError;
+              }
+            }
             const d=p.map((v,k)=>v-ref.camera.C[k]),z=dot(d,ref.camera.fwd);
             const uv=distortToPixel(dot(d,ref.camera.right)/z,dot(d,ref.camera.down)/z,K);
             const u=Math.round(uv[0]),v=Math.round(uv[1]);
@@ -252,11 +286,29 @@ const assert = require('node:assert/strict');
             if(error<=.04+.02*z){
               retained.consistent++;
               retainedColour.push((Math.abs(acc.r[i]/w-ref.rgb[j])+Math.abs(acc.g[i]/w-ref.rgb[j+1])+Math.abs(acc.b[i]/w-ref.rgb[j+2]))/3);
+            } else {
+              surface.viewFailuresWithin1cm+=Number(nearest.distance<=.01);
+              diagnosis[z<depth?'badFront':'badBehind']++;
+              const raw=[ap.x+observation.raw[0]*ap.c-observation.raw[1]*ap.s,
+                ap.y+observation.raw[0]*ap.s+observation.raw[1]*ap.c,observation.raw[2]];
+              const rd=raw.map((v,k)=>v-ref.camera.C[k]),rz=dot(rd,ref.camera.fwd);
+              const ruv=distortToPixel(dot(rd,ref.camera.right)/rz,dot(rd,ref.camera.down)/rz,K);
+              const ru=Math.round(ruv[0]),rv=Math.round(ruv[1]),ri=(rv*W+ru)*4;
+              const rawDepth=(ref.labels[ri+1]*256+ref.labels[ri+2])/1000,rawError=Math.abs(rz-rawDepth);
+              diagnosis[rawError<=.04+.02*rz?'badNewFromAverage':'badRawAlready']++;
+              const band=p[2]<.025?'floor':p[2]<.17?'obstacle-band':'high';
+              diagnosis.byHeight[band]=(diagnosis.byHeight[band]||0)+1;
+              if(diagnosis.examples.length<12)diagnosis.examples.push({point:p,raw,camera:ref.camera.C,
+                errorCm:100*error,rawErrorCm:100*rawError,surfaceErrorCm:100*nearest.distance,surfaceKind:nearest.kind,depthM:depth,rawDepthM:rawDepth,uv,rawUV:ruv,label});
             }
           }
           retained.depthConsistency=retained.scored?retained.consistent/retained.scored:null;
           retained.depthMedianCm=100*percentile(retainedDepth,.5);
           retained.colourMAE=average(retainedColour);
+          surface.medianCm=surfaceErrors.length?100*percentile(surfaceErrors,.5):null;
+          surface.p95Cm=surfaceErrors.length?100*percentile(surfaceErrors,.95):null;
+          surface.colourMAE=surfaceColours.length?average(surfaceColours):null;
+          for(const group of Object.values(surface.colourByKind)){group.mae=group.sum/group.samples;delete group.sum;}
           (results[key] ??= {})[mode] = {
             accepted,
             visible,
@@ -266,6 +318,8 @@ const assert = require('node:assert/strict');
             retiredCells: capture.stats.retiredHits || 0,
             clearedSurfaceCells: replica.voxelMap.clearedSurfaces.size,
             retained,
+            diagnosis,
+            surface,
             depthMedianCm: 100 * percentile(depthErrors, 0.5),
             colourMAE: average(colourErrors),
             colourP95: percentile(colourErrors, 0.95),
@@ -303,6 +357,7 @@ const assert = require('node:assert/strict');
       return {
         truthVersion: SIM_TRUTH_VERSION,
         scoringVersion: 'pixel-centres-v3',
+        retainedScoringVersion: 'latest-observation-plus-nearest-surface-v1',
         cameraModelVersion: CAMERA_MODEL_VERSION,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
@@ -338,6 +393,14 @@ const assert = require('node:assert/strict');
     }
     const maximumCells = Math.max(...Object.values(result.results).map((p) => p.stream.finalColouredCells));
     for (const phase of Object.values(result.results)) {
+      for (const mode of ['legacy','stream']) {
+        const s=phase[mode].surface;
+        assert.equal(s.points,phase[mode].retained.points,'surface scorer must account for every retained point');
+        assert.equal(s.colourSamples+s.referenceOccluded+s.referenceOffscreen+s.referenceUnknown,s.points,'surface RGB exclusions must be explicit');
+        if(s.points)assert(Number.isFinite(s.medianCm)&&Number.isFinite(s.p95Cm),'nonempty surface references need finite distances');
+        else assert.equal(s.medianCm,null,'an empty legacy negative control has no measured accuracy');
+        if(mode==='stream')assert(s.colourSamples>100,'current publication needs useful RGB support');
+      }
       assert(phase.stream.replicaVoxels>100,'paint review must include the received measured map');
       assert.equal(phase.stream.replicaVoxels,result.source.map.lastVoxels,'all phases must retain the complete latest map snapshot');
       if(phase.stream.display) assert.equal(phase.stream.display.missingGeometryPixels,0,'painting must retain the complete depth silhouette');

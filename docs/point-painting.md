@@ -673,8 +673,9 @@ as if they measured the same samples.
 
 About 97% of cells remain in both configurations. An initial exact-cell-only variant removed
 roughly a third of the lidar colours, including many within the scorer's geometry tolerance;
-the current neighboring-surface check addresses that excessive removal. The actual retained
-all-range cloud still has substantial geometry/color error and needs further work; improved
+the current neighboring-surface check addresses that excessive removal. The retained all-range
+cloud still has view-depth/color discrepancies that need investigation; the following surface
+diagnostic separates physical surface error from grazing-view depth discrepancy. Improved
 incoming-observation scores alone do not establish satisfactory painting.
 
 Current map messages peak at 70,784 bytes for lidar and 84,724 with all range sensors, versus
@@ -691,3 +692,48 @@ unresolved. Maximum desktop command call is 8.3 ms and mean SLAM work 0.62 ms. T
 does not establish phone performance. The colour/geometry renderer and isolated phone range
 pipeline also pass (28 lidar, 15 depth and 51 perimeter frames mapped without ordinary loss;
 the deliberate 100-frame burst maps the latest frame and counts 99 overwrites explicitly).
+
+## Separating surface geometry from grazing-view paint error
+
+The latest-observation depth test remains useful for projection/visibility, but its failure
+rate is not the fraction of points far from a real surface. In the prospective all-range
+phase-0 replay, 467 of 468 retained view-depth failures are already present in the latest raw
+return; only one is introduced by averaging within a colour cell. Of those failures, 423 are
+near floor height and 439 lie within 1 cm of an actual mesh surface. A point 5 mm above a floor,
+seen from a 7 cm high camera a metre away, can differ from its camera ray's floor intersection
+by over 7 cm. Flattening everything or replacing colour averaging based on this percentage
+would target the wrong problem.
+
+`tests/surface-score.mjs` independently computes the closest point on finite scene triangles,
+using the simulator BVH only to prune distant boxes. This scorer is served solely by a
+Playwright route; it is not a production module and never supplies SLAM or the painter with
+truth. Analytic tests cover triangle faces, edges, vertices, repeated/collinear vertices,
+rigid transforms, multiple BVH leaves, empty scenes and the grazing-floor example. The actual
+weighted cloud is scored at the same three publication phases as before. Every retained point
+must be accounted for. Empty legacy-publication negative controls report null surface accuracy,
+not perfect accuracy; the current stream must retain useful RGB support.
+
+Both geometry measures remain in the output under retainedScoringVersion
+`latest-observation-plus-nearest-surface-v1`. Surface RGB compares the accumulated colour with
+the ordinary camera image at the closest actual surface location in its latest observation
+view. An independent scene ray tests visibility of that location; occluded, offscreen and
+missing references are counted separately. This corrects the location of the colour reference,
+not the production point. Nearest-surface distance does not by itself prove correct placement
+along a surface, and nearest image-pixel RGB still contains ordinary rendering/sampling error.
+
+Current phase-0 diagnostics (identical production code/route; these are new measurements,
+not algorithm improvements):
+
+| Configuration | Retained points | Median / p95 surface distance | Within 2 cm / 4 cm | Surface RGB MAE |
+| --- | --- | --- | --- | --- |
+| Current camera/lidar | 1,254 | 1.30 / 3.60 cm | 991 / 1,228 | 2.05/255 |
+| Prospective front/perimeter + camera/lidar | 4,435 | 0.60 / 2.54 cm | 4,086 / 4,401 | 6.50/255 |
+
+The prospective cloud improves physical surface-distance coverage but remains worse in colour.
+Its visible-surface RGB breakdown is 11.57/255 for 1,608 floor samples, 3.09 for 2,285 wall
+samples and 5.15 for 254 rock samples; 222 surface references are occluded, 57 offscreen and
+nine unknown. This directs the next production investigation toward depth/height uncertainty
+in floor colour projection and boundaries, rather than indiscriminately deleting ToF points
+or changing accumulation. Hardware calibration, dynamic scenes, navigation contacts and user
+preference remain unresolved. Run `node tests/surface_score_test.cjs`, then the existing
+`tests/live_painting_quality_bench.cjs` with `--camera-vo` and repeat with `--lidar-only`.

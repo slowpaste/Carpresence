@@ -239,3 +239,16 @@ multi-frame surface evidence without sacrificing useful colour coverage; evaluat
 lighting, timing/pose disturbances and moving objects. Actual phone runtime/build/calibration
 and user review of the resulting map remain necessary.
 These gaps prevent declaring the full objective achieved.
+## Retained-paint diagnosis checkpoint
+
+The replay now retains its camera-ray depth check and adds independent finite-triangle
+surface distance plus RGB at the actual surface location. This separates grazing-view floor
+height sensitivity from points far from geometry. In the prospective all-range phase-0 cloud,
+439 of 468 camera-depth failures lie within 1 cm of a surface; 467 were already present in the
+latest raw return. Its median surface error is 0.60 cm versus 1.30 cm for current camera/lidar,
+but floor RGB MAE is 11.57/255 versus 3.09 for walls. The next production target is uncertainty
+in measured-floor color projection/boundaries, not blanket ToF deletion or accumulator changes.
+These are new diagnostic measurements, not a production accuracy gain. Both sensor replays
+and analytic scorer controls pass; full details, exclusions and limitations are in the final
+surface-diagnosis section of point-painting.md. Existing navigation/hardware/preference gaps
+remain open.
