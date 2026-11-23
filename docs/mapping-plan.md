@@ -347,3 +347,18 @@ See midpoint-validation.md for artifacts and limitations. Next investigate encod
 visual/range localization and low-obstacle observation for the currently fitted sensors,
 then broaden environment/noise/timing tests and real-phone/preference evidence. The overall
 objective remains unachieved.
+
+
+Broader noise validation contradicts treating the baseline front-depth success as robust:
+new seeds reach 9/11 and 10/11, with the low-rock failure returning; one seed also loses
+tracking on home. Held-out routes with another seed and 150 ms image delay pass 6/6. Depth
+traces show the rock's visible shallow edge staying below the obstacle-height threshold.
+Investigate supported local depth shape/coverage and floor-noise controls before lowering
+that threshold. The real vehicle source currently times out, so continue synthetic work
+without claiming hardware validation.
+
+A distinct painting fix aligns renderer colour lookup to the map's actual 5x5x4 cm addresses,
+including stored-height rounding and rolling-origin cache invalidation. Independent pixel
+controls reproduce the old height-layer leak and pass after correction; map geometry and
+ordinary painting scores remain unchanged. Noise generalization, current camera/lidar-only
+capability, real phone costs/calibration and user preference remain open acceptance items.

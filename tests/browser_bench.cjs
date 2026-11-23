@@ -21,7 +21,7 @@ const { randomUUID } = require('node:crypto');
       if (m.type === 'bench_progress') {
         if (scopedProgress && m.data?.runId !== runId) return;
         if (m.data?.task) {
-          const { planTrace, traj, estimatorTrace, ...task } = m.data.task;
+          const { planTrace, traj, estimatorTrace, depthTrace, ...task } = m.data.task;
           console.log(
             'PROGRESS',
             JSON.stringify({ task, tracePlans: planTrace?.length, trajectorySamples: traj?.length,

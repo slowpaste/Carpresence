@@ -47,6 +47,10 @@ import {
   HEIGHT_LUT_RGB,
   HEIGHT_LUT_CSS,
   heightIndex,
+  surfaceCell,
+  Z_MIN,
+  Z_RES,
+  Z_DIM,
 } from './mapping.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, TOF_SENSORS, proximityWarning, yawOffset } from './truck-shape.js';
 
@@ -141,6 +145,7 @@ export class MonocularIMUVSLAM {
   }
 
   reset(initialPose = { x: -1.18, y: -1.05, theta: 0.58 }) {
+    this._paintColourCache = null;
     this._people = null;
     this.followPerson = null;
     this.pose = {
@@ -3978,19 +3983,25 @@ export class MonocularIMUVSLAM {
     const camColour = Boolean(layers.camColour && this.colorCloud);
     let colouredDrawn = 0;
     let colours = null;
-    const colourKey = (x, y, z) => `${Math.floor(x / GRID_RES_M)},${Math.floor(y / GRID_RES_M)},${Math.floor(z / GRID_RES_M)}`;
+    const colourKey = (x, y, z) => surfaceCell(vm, x, y, z);
     if (camColour) {
       const stamp = this.colorCloud.renderStamp, cache = this._paintColourCache;
-      if (typeof stamp === 'string' && cache?.source === this.colorCloud && cache.stamp === stamp) colours = cache.colours;
+      if (typeof stamp === 'string' && cache?.source === this.colorCloud && cache.stamp === stamp &&
+          cache.map === vm && cache.originX === vm.originX && cache.originY === vm.originY) colours = cache.colours;
       else {
         colours = new Map();
-        const centre = v => (Math.floor(v / GRID_RES_M) + .5) * GRID_RES_M;
         this.colorCloud.forEachColoured(-1e9,-1e9,1e9,1e9,(x,y,z,r,g,b,isFloor)=>{
           if(isFloor)return;
-          const key=colourKey(x,y,z),distance=(x-centre(x))**2+(y-centre(y))**2+(z-centre(z))**2;
+          const key=colourKey(x,y,z);
+          if(key<0)return;
+          const col=Math.floor(key/Z_DIM),layer=key%Z_DIM;
+          const cx=vm.originX-vm.half+(col%vm.dim+.5)*vm.res;
+          const cy=vm.originY-vm.half+(Math.floor(col/vm.dim)+.5)*vm.res;
+          const cz=Z_MIN+(layer+.5)*Z_RES;
+          const distance=(x-cx)**2+(y-cy)**2+(z-cz)**2;
           if(!colours.has(key)||distance<colours.get(key).distance)colours.set(key,{r,g,b,distance});
         });
-        this._paintColourCache = {source:this.colorCloud,stamp,colours};
+        this._paintColourCache = {source:this.colorCloud,stamp,colours,map:vm,originX:vm.originX,originY:vm.originY};
       }
       // Sizes a little over the cell pitch so neighbours overlap (no stripes between rows)
       this.colorCloud.forEachColoured(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, r, g, b, isFloor) => {
@@ -4006,11 +4017,13 @@ export class MonocularIMUVSLAM {
     const hi = this.heightRange.hi;
     const lut = HEIGHT_LUT_RGB;
     let drawn = 0;
-    vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, l, isFloor) => {
+    vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, l, isFloor, cell) => {
       // Floor returns are already represented by the ground layer; drawing them adds speckle
       if (isFloor) return;
       const k = heightIndex(z, lo, hi) * 3;
-      const colour = colours?.get(colourKey(x, y, z));
+      // A refined height can round to the top boundary of its stored layer.
+      // The map's explicit address still identifies the occupied voxel correctly.
+      const colour = colours?.get(cell ?? colourKey(x, y, z));
       // In camera mode, unpainted geometry remains visible without posing as
       // camera colour or competing with it using the unrelated height palette.
       const r=colour?.r ?? (camColour ? 120 : lut[k]);

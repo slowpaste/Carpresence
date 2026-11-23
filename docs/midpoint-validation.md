@@ -185,3 +185,70 @@ remains 9/11 and zero counted contacts, with the same low-object loss and a 15.9
 corner endpoint. These failures remain acceptance gaps; the prospective sensor is not silently
 assumed to be fitted. Browser regression checks cover actual cockpit click/cancel/E-STOP,
 cooperative planning, phone range publication and both loss-write controls.
+
+
+## Noise generalization and depth diagnosis
+
+`navbench.html?seed=<uint32>` now selects independent deterministic simulation/IMU and range
+noise streams and records both seeds in results. With no seed parameter it preserves the
+original streams (42069 / 987654321). A seed fixes sensor randomness, not browser scheduling
+or every wall-clock planner outcome. `depthTrace=1` optionally records the calibrated depth
+endpoints and local ground before classification, raw zone readings, guard count and actual
+pose separately. These are scorer diagnostics and are never supplied to navigation. The
+runner suppresses large trace arrays from progress logs while preserving them in JSON.
+
+| Prospective front, phone inputs | Goals | Counted contacts | Remaining failures |
+| --- | --- | --- | --- |
+| Baseline seed, furniture | 11/11 | 0 | None in that run |
+| Seed 1, furniture | 9/11 | 0 | between-rocks and home stop on localization loss |
+| Seed 2, furniture | 10/11 | 0 | between-rocks stops on localization loss |
+| Seed 3, held-out, camera delay 150 ms | 6/6 | 0 | None in that run |
+
+Artifacts are navigation-front-seed1.json, navigation-front-seed2.json and
+navigation-front-seed3-delay150.json. They supersede any inference that the single clean
+baseline established robust front-depth navigation. The held-out delayed-image result has
+mean final error 2.5 cm and +2.6 cm minimum conservative clearance; the two main-suite failures
+have negative conservative clearance even though counted contacts are zero.
+
+`navigation-front-seed1-depth.json` reproduces the failing three-goal sequence with diagnostics.
+At 4.1-4.7 seconds, observed points near rock-7 are mostly 5-23 mm above world floor; locally
+learned ground is around 0-12 mm and their height above that ground is at most about 16 mm.
+They do not meet the 25 mm obstacle-band threshold, so the band-only fresh guard cannot protect
+this shallow visible edge consistently. This does not justify lowering a global threshold:
+real floor roughness/noise and traversable terrain need independent controls first. Next
+investigate supported local surface slope/discontinuity evidence and observation coverage,
+keeping inferred floor painting disabled. The device source at 192.168.88.153:8080 timed out
+on read-only status/page requests; no real-device validation was possible in this pass.
+
+## Exact paint addresses
+
+The orbit renderer used 5 cm bins for all colour lookup axes while VoxelMap has 5 cm XY cells
+and 4 cm vertical layers offset by Z_MIN. Consequently one painted point could colour an
+adjacent height layer, or fail to colour its own layer across an unrelated 5 cm boundary.
+Colour lookup now uses the map's actual integer surface address, and nearest-sample selection
+uses the correct anisotropic cell centre. Voxel traversal supplies the stored address too:
+quantized sub-voxel height can round to its upper boundary without moving the stored voxel.
+The colour cache also invalidates when the rolling map origin changes.
+
+`paint_voxel_address_browser.cjs` first failed on the original adjacent-height leakage. It now
+passes separate adjacent-layer, same-layer/different-5cm-bin, rounded-boundary, real stored-
+address and rolling-cache controls. Existing geometry silhouette, anchor/cache and map
+publication controls pass. The ordinary prospective-front painting replay retains exactly the
+same 4,430 coloured points and 0.65/2.62 cm surface median/p95 error, with zero missing silhouette
+pixels. This is a rendered colour-association correction, not a change in measured geometry,
+source RGB accuracy, or proof of user preference. The updated screenshot was inspected.
+
+
+The independent `front_depth_classification_browser.cjs` replay uses the exact recorded body
+rotation/height and original mesh to identify rock-7 returns, keeping those identities out of
+navigation. It confirms eleven rock returns across four depth frames at 4.13-4.73 s, with true
+sample heights 8-24 mm. All eleven are below the guard's 25 mm threshold after estimated-ground
+subtraction. The sensor sees the shallow edge rather than the taller part of the rock. This
+strengthens the case for surface-shape/coverage evidence rather than simply trusting a larger
+floor-height estimate; changing ground updates alone cannot reveal the unseen top.
+
+One current-hardware option to investigate is navigation cost for unobserved low clearance:
+a horizontal lidar free ray is not proof that the lower vehicle band is clear. Prefer measured
+or previously traversed corridors without fabricating occupied geometry or relaxing clearance.
+This requires explicit volume-coverage and localization-quality controls, not an oracle route.
+The exact-address paint cache is also cleared on map reset so it does not retain the prior map.

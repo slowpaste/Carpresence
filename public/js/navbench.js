@@ -16,13 +16,14 @@
  * collision-free length, direction changes, min clearance, and final stopping error.
  *
  * URL params: premap=0|1, noise=0|1, crawl=0|1, tasks=comma list of task ids, timeout (s/task),
- *             trace=1 (per-task truth/estimator samples), inputs=phone, maxAutoYawRate (rad/s)
+ *             trace=1 (per-task truth/estimator samples), inputs=phone, maxAutoYawRate (rad/s),
+ *             seed=uint32 (IMU/range noise), depthTrace=1 (pre-classification depth diagnostics)
  */
 
 import { SyntheticSCX30World, VEHICLE_RADIUS } from './sim-world.js';
 import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { ESP32C6Emulator, encodeControlPacket } from './protocol.js';
-import { MAPPING_ROUTE, gauss, gtCollisionClearance, perturbScans, realisticD500, rand } from './bench-common.js';
+import { MAPPING_ROUTE, gauss, gtCollisionClearance, perturbScans, realisticD500, rand, reseed } from './bench-common.js';
 import { MotionHistory, prepareD500 } from './lidar-prep.js';
 import { SpeedCurve } from './speed-curve.js';
 
@@ -170,9 +171,39 @@ const yieldToEventLoop = () => new Promise((r) => setTimeout(r, 0));
 async function run() {
   progressWs = new WebSocket(`ws://${location.host}/ws?role=operator`);
   progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
+  const noiseSeeds = { simulation: 42069, range: 987654321 };
+  if (params.has('seed')) {
+    const seed = Number(params.get('seed'));
+    if (!Number.isSafeInteger(seed) || seed < 0 || seed > 0xffffffff)
+      throw Error('seed must be an unsigned 32-bit integer');
+    noiseSeeds.simulation = seed;
+    noiseSeeds.range = (seed ^ 0x9e3779b9) >>> 0;
+  }
+  reseed(noiseSeeds.range);
   const sim = new SyntheticSCX30World();
+  sim.rng = SyntheticSCX30World.seededRandomFor(noiseSeeds.simulation);
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  let depthInput = null;
+  if (params.get('depthTrace') === '1') {
+    const collect = vslam._collectRays.bind(vslam);
+    vslam._collectRays = (...args) => {
+      const n = collect(...args);
+      if (args[0]?.length) {
+        const p = vslam.pose, c = Math.cos(p.theta), s = Math.sin(p.theta), points = [];
+        for (let i=0;i<n;i++) {
+          const o=i*8, ray=vslam._rays;
+          if (ray[o+7] !== 2 || !ray[o+6]) continue;
+          const x=p.x+ray[o+3]*c-ray[o+4]*s, y=p.y+ray[o+3]*s+ray[o+4]*c, z=p.z+ray[o+5];
+          const col=vslam.voxelMap.worldToCol(x,y);
+          const g=col>=0&&Number.isFinite(vslam.voxelMap.groundZ[col])?vslam.voxelMap.groundZ[col]:p.z;
+          points.push({x,y,z,ground:g,aboveGround:z-g});
+        }
+        depthInput = { pose:{...p}, points };
+      }
+      return n;
+    };
+  }
   if (params.get('legacyRangeGuard') === '1') vslam.driveConfig.frontRangeGuard = false;
   if(params.get('legacyReference')==='1')vslam.vehicle.referenceOffsetM=0;
   const yawRate = Number(params.get('maxAutoYawRate'));
@@ -265,6 +296,11 @@ async function run() {
     );
     if (speedCurve) speedCurve.update(DT, snap.escPwmUs, vslam.drainScanFixes());
     motionHistory.push(t, step.imu?.gyro?.z ?? step.vehicle.omega, vslam.pose.v);
+    if (params.get('depthTrace') === '1' && tofZones && vslam.sensorConfig.frontTof8x8) {
+      step.depthDiagnostic = { ...depthInput, actual:{...step.vehicle,R:step.vehicle.R?.slice()},
+        raw:tofZones.map(z=>[z.row,z.col,z.distM]), guardCount:vslam._frontRangeHits.size,
+        mapLost:vslam.mapLost };
+    }
     procMs += performance.now() - p0;
     frames++;
     t += DT;
@@ -410,7 +446,7 @@ async function run() {
         if (c >= 0 && vslam.logOdds[c] < -0.18) seen++;
       }
     }
-    const result = { explore: { durS: dur, coverage: +(seen / Math.max(1, reach)).toFixed(3), drivenM: +driven.toFixed(1), collisions,
+    const result = { noiseSeeds, explore: { durS: dur, coverage: +(seen / Math.max(1, reach)).toFixed(3), drivenM: +driven.toFixed(1), collisions,
       stallCount: stalls.length, stallS: +stalls.reduce((a, b) => a + b.dur, 0).toFixed(1), inactiveS: +inactiveS.toFixed(1),
       states, exploreSteps: vslam._exploreStep, navStats: vslam.navStats && { plans: vslam.navStats.plans, failures: vslam.navStats.failures, fallbacks: vslam.navStats.fallbacks, reasons: vslam.navStats.replanReasons },
       collLog, stalls: stalls.slice(0, 25), lastState: lastCmd && lastCmd.maneuverState } };
@@ -489,6 +525,7 @@ async function run() {
     const states = {};
     const traj = [];
     const estimatorTrace = [];
+    const depthTrace = [];
     let px = sim.vehicle.x;
     let py = sim.vehicle.y;
 
@@ -502,6 +539,7 @@ async function run() {
         vslam.lastCmdThrottle = 0;
       }
       const step = frame(cmd.active ? cmd : { steering: 0, throttle: 0 });
+      if (step.depthDiagnostic) depthTrace.push({t:+(t-t0).toFixed(3),...step.depthDiagnostic});
       const v = step.vehicle;
       driven += Math.hypot(v.x - px, v.y - py);
       px = v.x;
@@ -591,6 +629,7 @@ async function run() {
       states,
       traj: traj.length ? traj : undefined,
       estimatorTrace: estimatorTrace.length ? estimatorTrace : undefined,
+      depthTrace: depthTrace.length ? depthTrace : undefined,
       planTrace: planTrace.length ? planTrace : undefined,
     });
     vslam._setNavPlan = setPlan;
@@ -619,6 +658,7 @@ async function run() {
   };
   const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   result.legacyStationary = params.get('legacyStationary') === '1';
+  result.noiseSeeds = noiseSeeds;
   result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : 'measured-speed-contact-control';
   result.frontRangeGuard = vslam.driveConfig.frontRangeGuard !== false;
   result.speedCurve = speedCurve?.summary() ?? null;

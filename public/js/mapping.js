@@ -426,7 +426,7 @@ export class VoxelMap {
           const q = this.lo[base + l];
           if (q <= OCC_Q) continue;
           const z = Z_MIN + (l + this.frac[base + l] / 255) * Z_RES;
-          cb(wx, wy, z, q / LO_Q, z < g + BAND_LO);
+          cb(wx, wy, z, q / LO_Q, z < g + BAND_LO, base + l);
         }
       }
     }
