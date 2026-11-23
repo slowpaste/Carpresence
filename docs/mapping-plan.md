@@ -57,12 +57,26 @@ has been fixed and has a silhouette-preservation regression test.
   reference preserves visible floor exactly in all four paths. The simple rule still has
   false positives; a stricter multi-frame candidate accepts no rendered tracks, so it has
   zero useful coverage. Neither candidate is ready to enable in the live painter.
+- Navigation now distinguishes arrival, arrival at an adjusted target, rejection and stopping
+  short. Targets that move to fit the vehicle have separate map markers and a status message.
+  The two-correction unconditional success has been removed. Stationary plans align the wheels
+  before driving; final corrections use a finer state lattice and shorter tracking lookahead.
+- Actual cockpit pointer tests cover selecting and replacing goals while moving, cancellation,
+  panning, E-STOP persistence, obstacle/horizon rejection and state replication to an operator.
+  Navigation math/planner checks also pass under Node, including a short lateral correction.
+- Latest realistic mesh-sensor suite: current lidar/perimeter 11/11, 3.2 cm average error;
+  VL53L7CX with the corrected 60-degree FoV 10/11, 4.9 cm average error. Both report no physics
+  collisions. The remaining L7CX failure is a corner exit that now correctly stops short.
+- Planar pose/loop fitting uses D500 returns, while ToF returns continue to map 3D geometry.
+  Latest estimated-pose paint consistency is 93.2%, with 1.47 cm pose RMSE and RGB MAE 4.25/255.
 
 ## Remaining work
 
 Improve edge/occlusion rejection and multi-frame surface evidence without losing useful colour
 coverage. Evaluate floor inference across held-out geometry, weak texture, moving objects,
-lighting and pose/timing disturbances. Test actual cockpit clicks and unsafe target selection;
-inspect final-stop semantics (the controller currently accepts arrival after two correction
-attempts even if still short). Measure representative phone cost and verify the Android build.
+lighting and pose/timing disturbances. Fix the L7CX corner-exit correction and test additional
+held-out routes, moving obstacles, map changes and lost localization. The regular cockpit still
+samples simulated ranges faster than the realistic benchmark; align their sensor cadence and
+geometry before treating interactive demonstrations as hardware-equivalent. Measure
+representative phone cost and verify the Android build.
 These gaps prevent declaring the full objective achieved.

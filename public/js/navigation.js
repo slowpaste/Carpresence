@@ -355,8 +355,11 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     NX[n] = x; NY[n] = y; NT[n] = th; NG[n] = gC; NP[n] = parent; ND[n] = dir; NS[n] = k; NL[n] = len;
     return n++;
   };
+  const stateRes = Math.max(0.01, Math.min(res, opts.stateResM ?? res));
+  const stateDim = Math.ceil(dim * res / stateRes);
   const keyOf = (x, y, th, dir) => {
-    const c = field.cellOf(x, y);
+    const c = stateRes === res ? field.cellOf(x, y) :
+      Math.floor((y - field.y0) / stateRes) * stateDim + Math.floor((x - field.x0) / stateRes);
     let b = Math.round((th / (2 * Math.PI)) * TH_BINS) % TH_BINS;
     if (b < 0) b += TH_BINS;
     return (c * TH_BINS + b) * 2 + (dir > 0 ? 1 : 0);

@@ -309,6 +309,7 @@ function clearMap() {
 }
 
 function onCommand(msg) {
+  if (st.opPacket?.estop && ['goto', 'explore', 'follow'].includes(msg.cmd)) return;
   switch (msg.cmd) {
     case 'follow':
       if (follower.active) { follower.stop(vslam); log('follow stopped'); } else { vslam.clearGoal(); follower.start(performance.now() / 1000); log('follow: looking for legs ahead'); }

@@ -15,6 +15,7 @@ import {
   formatPacketHex,
 } from './protocol.js';
 import { SyntheticSCX30World } from './sim-world.js';
+import { SPEC } from './vehicle-spec.js';
 import { ICON, setIconButton } from './icons.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
@@ -511,13 +512,13 @@ Object.assign(window.__SCX30_APP__, { capture, liveColour });
 const simShare = new SimShare({
   onCommand: (msg) => {
     if (state.mode !== 'sim') return;
+    if (state.estop && ['goto', 'explore', 'follow'].includes(msg.cmd)) return;
     if (msg.cmd === 'goto' && Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
-      if (state.estop) toggleEstop(false);
       vslam.autoExplore = false;
       vslam.planPathTo(msg.x, msg.y);
     } else if (msg.cmd === 'explore') {
       if (vslam.autoExplore) vslam.clearGoal();
-      else { if (state.estop) toggleEstop(false); vslam.startAutoExplore(); }
+      else vslam.startAutoExplore();
     } else if (msg.cmd === 'clearGoal') vslam.clearGoal();
     else if (msg.cmd === 'config' && typeof msg.crawl === 'boolean') setCrawlMode(msg.crawl);
   },
@@ -627,7 +628,7 @@ btnResetCalib.addEventListener('click', (e) => {
   sliderTofYaw.value = '0';
   sliderTofPitch.value = '0';
   sliderTofOffset.value = '0';
-  sliderTofFov.value = '45';
+  sliderTofFov.value = String(SPEC.tof8FovDeg);
   syncTofCalibrationFromSliders();
   capture.clear(); liveColour.reset();
   if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: true } });
@@ -638,9 +639,9 @@ btnTrimRight.addEventListener('click', () => adjustTrim(5));
 
 // Action bar
 btnAutoExplore.addEventListener('click', () => {
+  if (state.estop) { flashMapMessage('Release E-STOP before driving'); return; }
   follower.stop(vslam);
   if (remoteBrain()) {
-    if (state.estop && !vslam.autoExplore) toggleEstop(false);
     sendBrain({ cmd: 'explore' });
     return;
   }
@@ -648,7 +649,6 @@ btnAutoExplore.addEventListener('click', () => {
     vslam.clearGoal();
     return;
   }
-  if (state.estop) toggleEstop(false);
   vslam.startAutoExplore();
 });
 btnClearGoal.addEventListener('click', () => { follower.stop(vslam); if (remoteBrain()) sendBrain({ cmd: 'clearGoal' }); else vslam.clearGoal(); });
@@ -657,7 +657,7 @@ const follower = new LegFollower();
 const peopleTracker = new PeopleTracker(); // people's legs in the lidar: kept out of the map, avoided (people.js)
 const btnFollow = $('btn-follow');
 btnFollow.addEventListener('click', () => {
-  if (state.estop) toggleEstop(false);
+  if (state.estop) { flashMapMessage('Release E-STOP before driving'); return; }
   if (remoteBrain()) { sendBrain({ cmd: 'follow' }); return; }
   if (follower.active) follower.stop(vslam);
   else { vslam.clearGoal(); follower.start(performance.now() / 1000); }
@@ -892,8 +892,9 @@ mapCanvas.addEventListener('pointerup', (e) => {
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
-  const worldPt = vslam.canvasToWorld(cx, cy, mapCanvas.width, mapCanvas.height);
-  if (state.estop) toggleEstop(false);
+  if (state.estop) { flashMapMessage('Release E-STOP before driving'); return; }
+  const worldPt = vslam.pickNavigationGoal(cx, cy, mapCanvas.width, mapCanvas.height);
+  if (!worldPt) { flashMapMessage('Choose clear ground on the map'); return; }
   follower.stop(vslam);
   if (remoteBrain()) {
     sendBrain({ cmd: 'goto', x: worldPt.x, y: worldPt.y });
@@ -1130,7 +1131,7 @@ function drawKltOverlay(ctx, vx, vy, vw, vh, pitchRad, rollRad) {
 }
 
 /**
- * Draws the projected ST VL53L5CX 8x8 (64-zone) Multizone ToF LiDAR grid
+ * Draws the projected ST VL53L7CX 8x8 (64-zone) Multizone ToF LiDAR grid
  * onto the Bluefox NX1 camera feed using the current extrinsic calibration.
  */
 function drawToF8x8Overlay(ctx, vx, vy, vw, vh) {
@@ -1186,12 +1187,18 @@ function updatePwmBar(fillEl, textEl, us, minUs, maxUs) {
 }
 
 const MANEUVER_LABELS = {
+  PRESTEER: ['Aligning wheels', '#38bdf8'],
   COLLISION_REVERSE: ['Bump · backing off', '#f43f5e'],
   REVERSE: ['Reversing (planned)', '#f59e0b'],
   CUSP: ['Changing direction', '#f59e0b'],
   SETTLE: ['Stopping', '#38bdf8'],
   BLOCKED: ['No path yet', '#f43f5e'],
 };
+
+function flashMapMessage(message) {
+  mapStats.dataset.flash = message;
+  mapStats.dataset.flashUntil = String(performance.now() + 2500);
+}
 
 function updateSidebar(vslamMetrics, imuSample) {
   const deg = ((vslamMetrics.pose.theta * 180) / Math.PI).toFixed(1);
@@ -1222,13 +1229,19 @@ function updateSidebar(vslamMetrics, imuSample) {
     const label = MANEUVER_LABELS[vslam.maneuverState];
     valAutonomy.textContent = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
     valAutonomy.style.color = label ? label[1] : '';
-    subAutonomy.textContent = `${dist.toFixed(2)} m to goal`;
+    const adjusted = vslam.navTarget && Math.hypot(vslam.navTarget.x - vslam.goal.x, vslam.navTarget.y - vslam.goal.y);
+    subAutonomy.textContent = adjusted > 0.02 ? `target moved ${(adjusted * 100).toFixed(0)} cm to fit vehicle` : `${dist.toFixed(2)} m to goal`;
   } else if (vslam.collisionDetected) {
     valAutonomy.textContent = 'Collision';
     valAutonomy.style.color = '#f43f5e';
     subAutonomy.textContent = `bump marked on map (${vslam.collisionCount})`;
+  } else if (vslam.navigationResult === 'stopped-short' || vslam.navigationResult === 'rejected') {
+    valAutonomy.textContent = vslam.navigationResult === 'stopped-short' ? 'Stopped short' : 'Target rejected';
+    valAutonomy.style.color = '#f59e0b';
+    const target = vslam.navTarget || vslam.goal;
+    subAutonomy.textContent = target ? `${Math.hypot(target.x - vslam.pose.x, target.y - vslam.pose.y).toFixed(2)} m remaining · choose a new goal` : 'choose a new goal';
   } else if (vslam.goalReached) {
-    valAutonomy.textContent = 'Arrived';
+    valAutonomy.textContent = vslam.navigationResult === 'arrived-adjusted' ? 'Reached nearest clear point' : 'Arrived';
     valAutonomy.style.color = '#10b981';
     subAutonomy.textContent = 'click map to drive';
   } else {

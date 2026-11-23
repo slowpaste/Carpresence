@@ -412,6 +412,7 @@ async function run() {
     let dirChanges = 0;
     let lastDir = 0;
     let arrivedT = null;
+    let stoppedT = null;
     let maxCmdPlanMs = 0;
     const states = {};
     const traj = [];
@@ -457,7 +458,8 @@ async function run() {
       if (params.get('trace') === '1' && frames % 30 === 0) {
         traj.push([+(t - t0).toFixed(1), +v.x.toFixed(2), +v.y.toFixed(2), +(v.theta * 180 / Math.PI).toFixed(0), +v.v.toFixed(2), cmd.maneuverState || '-']);
       }
-      if (!vslam.autonomyActive && arrivedT === null) arrivedT = t - t0;
+      if (!vslam.autonomyActive && stoppedT === null) stoppedT = t - t0;
+      if (!vslam.autonomyActive && vslam.goalReached && arrivedT === null) arrivedT = t - t0;
       if (frames % 60 === 0) await yieldToEventLoop();
       if (frames % HB_FRAMES === 0) {
         progress({ hb: task.id, t: +(t - t0).toFixed(1), wallS: +((performance.now() - w1) / 1000).toFixed(1),
@@ -465,7 +467,7 @@ async function run() {
           lastPlanMs: vslam.navStats ? +vslam.navStats.lastPlanMs.toFixed(1) : null });
         await yieldToEventLoop();
       }
-      if (arrivedT !== null && t - t0 > arrivedT + 1.0) break; // settle 1 s after arrival
+      if (stoppedT !== null && t - t0 > stoppedT + 1.0) break;
     }
     const v = sim.vehicle;
     const finalErr = Math.hypot(v.x - gx, v.y - gy);
@@ -477,7 +479,10 @@ async function run() {
       slamErrStartCm,
       plans: vslam.navStats ? vslam.navStats.plans : null,
       ok: arrivedT !== null && finalErr <= SUCCESS_RADIUS,
-      timeS: +(arrivedT ?? TASK_TIMEOUT).toFixed(1),
+      navigationResult: vslam.navigationResult || null,
+      targetAdjustmentCm: vslam.navTarget ? +(Math.hypot(vslam.navTarget.x - gx, vslam.navTarget.y - gy) * 100).toFixed(1) : null,
+      targetErrorCm: vslam.navTarget ? +(Math.hypot(vslam.pose.x - vslam.navTarget.x, vslam.pose.y - vslam.navTarget.y) * 100).toFixed(1) : null,
+      timeS: +(stoppedT ?? TASK_TIMEOUT).toFixed(1),
       finalErrCm: +(finalErr * 100).toFixed(1),
       ctrlErrCm: +(ctrlErr * 100).toFixed(1),
       slamErrCm: +(slamErr * 100).toFixed(1),

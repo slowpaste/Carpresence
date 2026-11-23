@@ -300,6 +300,8 @@ export class MonocularIMUVSLAM {
 
     // Autonomy, Collision & Reverse Maneuver state
     this.goal = null;
+    this.navTarget = null;
+    this.navigationResult = null;
     this.plannedPath = [];
     this.lookaheadPt = null;
     this.autonomyActive = false;
@@ -327,7 +329,7 @@ export class MonocularIMUVSLAM {
         yawDeg: 0.0,
         pitchDeg: 0.0,
         offsetMm: 0.0, // height trim of the 8x8 mount (mm)
-        fovDeg: 45.0,
+        fovDeg: SPEC.tof8FovDeg,
       };
     }
     this.projectedTofZones = [];
@@ -1253,7 +1255,7 @@ export class MonocularIMUVSLAM {
   }
 
   /**
-   * Projects the 8x8 VL53L5CX ToF zones into the Bluefox NX1 camera frame using the
+   * Projects the 8x8 VL53L7CX ToF zones into the Bluefox NX1 camera frame using the
    * user's extrinsic calibration parameters (yawDeg, pitchDeg, offsetMm, fovDeg).
    */
   projectToFZones(tofZones, vehiclePitch = 0, vehicleRoll = 0) {
@@ -1462,7 +1464,7 @@ export class MonocularIMUVSLAM {
       }
     }
 
-    // VL53L5CX 8x8 multizone (calibrated extrinsics, 3D fan)
+    // VL53L7CX 8x8 multizone (calibrated extrinsics, 3D fan)
     this._tofRayIndex = -1;
     if (this.tofAssistEnabled && tofZones?.length) {
       this._tofRayIndex = n;
@@ -1651,7 +1653,9 @@ export class MonocularIMUVSLAM {
       // the plane, far points land on other surfaces (sofa skirt, table legs vs. top) than the
       // ones the map was built from at level, and pull the match.
       const offPlane = buf[o + 7] === SRC_D500 && Math.abs(zRel - D500_MOUNT_Z) > (this.mapConfig.matchPlaneTolM ?? 0.04);
-      if (cls[i] === CLS_BAND && buf[o + 7] !== SRC_CAM && !offPlane && nm < MAX_RAYS) {
+      // The planar matcher needs one consistent scan height. Front depth returns see low
+      // surfaces outside that plane; keep them in the 3D/navigation map, not the pose fit.
+      if (cls[i] === CLS_BAND && buf[o + 7] === SRC_D500 && !offPlane && nm < MAX_RAYS) {
         mp[2 * nm] = buf[o + 3];
         mp[2 * nm + 1] = buf[o + 4];
         nm++;
@@ -1983,7 +1987,7 @@ export class MonocularIMUVSLAM {
       const flags = r[o + 6];
       if (!(flags & 1)) continue;
       if (!((1 << ((flags >> 1) & 7)) & classMask)) continue;
-      if (((flags >> 4) & 7) === SRC_CAM) continue;
+      if (((flags >> 4) & 7) !== SRC_D500) continue;
       if (2 * k + 1 >= out.length) break;
       out[2 * k] = kf.pose.x + r[o + 3] * c - r[o + 4] * s;
       out[2 * k + 1] = kf.pose.y + r[o + 3] * s + r[o + 4] * c;
@@ -2571,6 +2575,11 @@ export class MonocularIMUVSLAM {
    * to the grid A* polyline if no feasible path is found.
    */
   planPathTo(goalX, goalY, { reason = 'new goal', budgetMs = 90 } = {}) {
+    if (!Number.isFinite(goalX) || !Number.isFinite(goalY)) {
+      this.clearGoal();
+      this._navStop('rejected');
+      return [];
+    }
     const minX = this.gridOriginX - MAP_HALF_M + 0.20;
     const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
     const minY = this.gridOriginY - MAP_HALF_M + 0.20;
@@ -2580,6 +2589,7 @@ export class MonocularIMUVSLAM {
     const isNewGoal = !this.goal || Math.hypot(this.goal.x - gx, this.goal.y - gy) > 1e-6;
     this.goal = { x: gx, y: gy };
     this.goalReached = false;
+    this.navigationResult = null;
     this.autonomyActive = true;
     if (isNewGoal) {
       this._navArriveTries = 0;
@@ -2592,7 +2602,12 @@ export class MonocularIMUVSLAM {
     const field = this._refreshNavField();
     const rReq = this._navRequiredClearance();
     // A goal inside an obstacle (or too close to a wall for the chassis) moves to the nearest spot that fits
-    const target = nearestFeasible(field, this.goal, rReq + 0.005, 0.6) || this.goal;
+    const target = nearestFeasible(field, this.goal, rReq + 0.005, 0.6);
+    if (!target) {
+      this.navTarget = null;
+      this._navStop('rejected');
+      return [];
+    }
     this.navTarget = target;
     const v = this.pose.v || 0;
     const out = {};
@@ -2601,6 +2616,7 @@ export class MonocularIMUVSLAM {
       startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
       budgetMs,
       out,
+      ...(reason === 'final correction' ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
     });
     const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
     this.navStats.plans++;
@@ -2678,7 +2694,9 @@ export class MonocularIMUVSLAM {
       flat.push({ x: last.x, y: last.y, dir: seg.dir });
     }
     this.plannedPath = flat;
-    this.maneuverState = plan.segments[0].dir > 0 ? 'FORWARD' : 'REVERSE';
+    // Short corrections can finish before the steering servo reaches the planned angle.
+    // When stationary, turn the wheels before engaging the new plan's first gear.
+    this.maneuverState = Math.abs(this.pose.v || 0) < 0.025 ? 'PRESTEER' : plan.segments[0].dir > 0 ? 'FORWARD' : 'REVERSE';
   }
 
   /** True if the remaining path (next ~1.2 m) still clears the footprint on the latest map. */
@@ -2833,6 +2851,9 @@ export class MonocularIMUVSLAM {
   clearGoal() {
     this.followSpeed = null;
     this.goal = null;
+    this.navTarget = null;
+    this.navPlan = null;
+    this.navigationResult = null;
     this.plannedPath = [];
     this.lookaheadPt = null;
     this.autonomyActive = false;
@@ -3163,11 +3184,26 @@ export class MonocularIMUVSLAM {
     }
     this.autonomyActive = false;
     this.goalReached = true;
+    this.navigationResult = this.navTarget && Math.hypot(this.navTarget.x - this.goal.x, this.navTarget.y - this.goal.y) > 0.02
+      ? 'arrived-adjusted' : 'arrived';
     this.lookaheadPt = null;
     this.maneuverState = 'FORWARD';
     this.lastCmdThrottle = 0;
     this.lastCmdSteering = 0;
     return { active: false, steering: 0, throttle: 0, goalReached: true, maneuverState: 'ARRIVED' };
+  }
+
+  _navStop(result) {
+    this.autonomyActive = false;
+    this.goalReached = false;
+    this.navigationResult = result;
+    this.navPlan = null;
+    this.plannedPath = [];
+    this.lookaheadPt = null;
+    this.lastCmdThrottle = 0;
+    this.lastCmdSteering = 0;
+    this.maneuverState = result === 'stopped-short' ? 'STOPPED_SHORT' : 'REJECTED';
+    return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
   /**
@@ -3228,6 +3264,14 @@ export class MonocularIMUVSLAM {
 
     let seg = this.navPlan.segments[this.navSeg];
     const dir = seg.dir;
+    if (this.maneuverState === 'PRESTEER') {
+      const preSteer = steeringForCurvature(seg.pts[Math.min(2, seg.pts.length - 1)].k, veh);
+      this._navTimer += dt;
+      if (speed < 0.02 && this._navTimer > 3 * veh.steerTauS && Math.abs(this._steerEst - preSteer) < 0.1) {
+        this.maneuverState = dir > 0 ? 'FORWARD' : 'REVERSE';
+        this._navTimer = 0;
+      } else return this._navCmd(preSteer, 0, 'PRESTEER');
+    }
 
     // 3. Latency-compensated pose: where the truck will be when this command takes effect
     const tau = veh.steerTauS + veh.latencyS;
@@ -3285,7 +3329,11 @@ export class MonocularIMUVSLAM {
         const err = Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y);
         const tgt = this.navTarget || this.goal;
         const errTarget = Math.hypot(tgt.x - this.pose.x, tgt.y - this.pose.y);
-        if (Math.min(err, errTarget) <= 0.05 || this._navArriveTries >= 2) return this._navArrive();
+        if (Math.min(err, errTarget) <= 0.05) return this._navArrive();
+        if (this._navArriveTries >= 2) {
+          if (this.autoExplore) { this._pickNextExploreWaypoint(); return this._navHold(0); }
+          return this._navStop('stopped-short');
+        }
         // Stopped short / overshot by more than 5 cm: plan a short correction
         this._navArriveTries++;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'final correction' });
@@ -3295,7 +3343,7 @@ export class MonocularIMUVSLAM {
     }
 
     // 6. Pure pursuit (works for both gears: arc tangent to the body x-axis through the target)
-    const Ld = clamp(0.10 + 0.6 * speed, 0.10, 0.26);
+    const Ld = this._navArriveTries > 0 ? clamp(0.06 + 0.3 * speed, 0.06, 0.12) : clamp(0.10 + 0.6 * speed, 0.10, 0.26);
     let tx = null;
     let ty = null;
     for (let i = bestI; i < pts.length; i++) {
@@ -3612,13 +3660,22 @@ export class MonocularIMUVSLAM {
     }
     if (this.goal) {
       const gp = toPx(this.goal.x, this.goal.y);
-      ctx.strokeStyle = this.goalReached ? '#22c55e' : '#38bdf8';
+      const adjusted = this.navTarget && Math.hypot(this.navTarget.x - this.goal.x, this.navTarget.y - this.goal.y) > 0.02;
+      ctx.strokeStyle = this.navigationResult === 'stopped-short' ? '#f59e0b' : adjusted ? '#94a3b8' : this.goalReached ? '#22c55e' : '#38bdf8';
       ctx.lineWidth = 2;
       ctx.beginPath();
       ctx.arc(gp.px, gp.py, 7, 0, Math.PI * 2);
       ctx.moveTo(gp.px - 11, gp.py); ctx.lineTo(gp.px + 11, gp.py);
       ctx.moveTo(gp.px, gp.py - 11); ctx.lineTo(gp.px, gp.py + 11);
       ctx.stroke();
+      if (adjusted) {
+        const tp = toPx(this.navTarget.x, this.navTarget.y);
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath(); ctx.moveTo(gp.px, gp.py); ctx.lineTo(tp.px, tp.py); ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.strokeStyle = this.goalReached ? '#22c55e' : '#f59e0b';
+        ctx.beginPath(); ctx.arc(tp.px, tp.py, 7, 0, Math.PI * 2); ctx.stroke();
+      }
     }
 
     if (this.lastCollisionPoint && this.collisionBannerTimer > 0) {
@@ -3918,7 +3975,12 @@ export class MonocularIMUVSLAM {
       line3(this.plannedPath.map((p) => [p.x, p.y, this.pose.z + 0.02]), '#38bdf8', 2.2, [5, 4]);
     }
     if (this.goal) {
-      line3([[this.goal.x, this.goal.y, 0], [this.goal.x, this.goal.y, 0.25]], this.goalReached ? '#22c55e' : '#38bdf8', 2);
+      const adjusted = this.navTarget && Math.hypot(this.navTarget.x - this.goal.x, this.navTarget.y - this.goal.y) > 0.02;
+      line3([[this.goal.x, this.goal.y, 0], [this.goal.x, this.goal.y, 0.25]], this.navigationResult === 'stopped-short' ? '#f59e0b' : adjusted ? '#94a3b8' : this.goalReached ? '#22c55e' : '#38bdf8', 2);
+      if (adjusted) {
+        line3([[this.goal.x, this.goal.y, 0.01], [this.navTarget.x, this.navTarget.y, 0.01]], '#94a3b8', 1.5, [3, 3]);
+        line3([[this.navTarget.x, this.navTarget.y, 0], [this.navTarget.x, this.navTarget.y, 0.25]], this.goalReached ? '#22c55e' : '#f59e0b', 2);
+      }
     }
 
     // Lag prediction ghost (see the 2D map)
@@ -4023,9 +4085,33 @@ export class MonocularIMUVSLAM {
     ctx.restore();
   }
 
-  /**
-   * Converts a canvas pixel to world (x, y). In 3D the view ray is intersected with the z = 0 floor.
-   */
+  /** Navigation picking uses measured obstacles independently of display colours/layers. */
+  pickNavigationGoal(canvasX, canvasY, width, height) {
+    if (![canvasX, canvasY, width, height].every(Number.isFinite) || width <= 0 || height <= 0) return null;
+    if (canvasX < 0 || canvasY < 0 || canvasX >= width || canvasY >= height) return null;
+    const goal = this.canvasToWorld(canvasX, canvasY, width, height);
+    if (!this.mapView.is3D) return goal;
+    const cam = this._get3DCameraParams(width, height);
+    const u = (canvasX - width * 0.5) / cam.focalPx;
+    const w = -(canvasY - height * 0.5) / cam.focalPx;
+    const denom = cam.sinP - w * cam.cosP;
+    if (denom <= 1e-4) return null; // Sky/horizon must not become the map centre.
+    const ry = w * cam.dist / denom, depth = cam.dist + ry * cam.cosP, rx = u * depth;
+    const x = cam.cx + rx * cam.cosY - ry * cam.sinY, y = cam.cy + rx * cam.sinY + ry * cam.cosY;
+    if (Math.abs(x - goal.x) > 1e-4 || Math.abs(y - goal.y) > 1e-4) return null; // Outside the map.
+    let occluded = false;
+    this.voxelMap.forEachOccupied(this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M,
+      this.gridOriginX + MAP_HALF_M, this.gridOriginY + MAP_HALF_M, (vx, vy, vz, l, isFloor) => {
+        if (isFloor || occluded) return;
+        const p = this._project3D(vx, vy, vz, cam);
+        if (!p || p.depth >= depth - 0.025) return;
+        const radius = Math.max(2, Math.min(9, GRID_RES_M * 0.95 * p.scale) / 2) + 2;
+        if (Math.abs(p.px - canvasX) <= radius && Math.abs(p.py - canvasY) <= radius) occluded = true;
+      });
+    return occluded ? null : goal;
+  }
+
+  /** Converts pixels to the z=0 plane; camera pan/zoom uses this even over an obstacle. */
   canvasToWorld(canvasX, canvasY, width, height) {
     let wx;
     let wy;

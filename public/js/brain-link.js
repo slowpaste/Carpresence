@@ -24,6 +24,8 @@ export function brainStateSnapshot(vslam, extra = {}) {
     attitude: { pitch: r3(vslam.attitude.pitch), roll: r3(vslam.attitude.roll) },
     goal: vslam.goal ? { x: r3(vslam.goal.x), y: r3(vslam.goal.y) } : null,
     goalReached: Boolean(vslam.goalReached),
+    navTarget: vslam.navTarget ? { x: r3(vslam.navTarget.x), y: r3(vslam.navTarget.y) } : null,
+    navigationResult: vslam.navigationResult || null,
     autonomyActive: Boolean(vslam.autonomyActive),
     autoExplore: Boolean(vslam.autoExplore),
     maneuverState: vslam.maneuverState,
@@ -162,6 +164,8 @@ export function applyBrainState(vslam, s) {
   vslam.attitude.roll = s.attitude.roll;
   vslam.goal = s.goal;
   vslam.goalReached = s.goalReached;
+  vslam.navTarget = s.navTarget || null;
+  vslam.navigationResult = s.navigationResult || null;
   vslam.autonomyActive = s.autonomyActive;
   vslam.autoExplore = s.autoExplore;
   vslam.maneuverState = s.maneuverState;

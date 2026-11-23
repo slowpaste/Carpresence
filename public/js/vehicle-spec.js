@@ -1,6 +1,6 @@
 /**
  * The truck as built: Axial SCX30 + GOUPRC 1621 5000KV brushless + GP-M32 ESC + Bluefox NX1 +
- * LDROBOT D500 + VL53L5CX 8x8 + 4× TOF400C + XIAO ESP32-C6. Pure data + derived quantities,
+ * LDROBOT D500 + VL53L7CX 8x8 + 4× TOF400C + XIAO ESP32-C6. Pure data + derived quantities,
  * no DOM. Used by the MuJoCo model (sim-physics.js), the renderer and kinematic fallback
  * (sim-world.js) and the planner's vehicle model (navigation.js).
  *
@@ -47,6 +47,7 @@ export const SPEC = {
   /* ---- Mounted hardware --------------------------------------------------------------- */
   phone: { massKg: 0.106, sizeM: [0.0125, 0.049, 0.100] }, // [pub] Bluefox NX1: 100 × 49 × 12.5 mm, 106 g
   cameraHfovDeg: 54,        // [est] NX1 main camera across its short side (the phone lies along the truck)
+  tof8FovDeg: 60,          // VL53L7CX square FoV used by the firmware; live packets override it
   cameraAspect: 1.6,        // operator video frame (640 × 400)
   d500: { massKg: 0.045, sizeM: [0.054, 0.046, 0.035] },   // [pub] LDROBOT D500 / STL-19P: 54 × 46.3 × 35 mm, 45 g
 };
@@ -161,7 +162,7 @@ export const COMPONENTS = [
   { name: '2S LiPo',                      kg: 0.012, c: [0.000, 0, 0.036], s: [0.040, 0.020, 0.012] }, // [est] 160–300 mAh
   { name: 'XIAO ESP32-C6 + wiring',       kg: 0.006, c: [-0.050, 0, 0.050], s: [0.021, 0.018, 0.008] }, // [est]
   { name: '4× TOF400C (VL53L1X)',         kg: 0.006, c: [0.000, 0, 0.040], s: [0.150, 0.060, 0.010] }, // [est] one per side
-  { name: 'VL53L5CX 8x8 breakout',        kg: 0.003, c: LAYOUT.tof8x8, s: [0.004, 0.020, 0.015] }, // [est]
+  { name: 'VL53L7CX 8x8 breakout',        kg: 0.003, c: LAYOUT.tof8x8, s: [0.004, 0.020, 0.015] }, // [est]
   { name: 'hood mirror + bracket',        kg: 0.002, c: LAYOUT.mirror, s: [0.014, 0.016, 0.010] }, // [est]
   // Phone flat on the roof: 100 mm long (x), 49 mm wide (y), 12.5 mm thick (z)
   { name: 'Bluefox NX1', kg: SPEC.phone.massKg, c: LAYOUT.phoneCentre, s: [SPEC.phone.sizeM[2], SPEC.phone.sizeM[1], SPEC.phone.sizeM[0]] },

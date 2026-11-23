@@ -55,6 +55,41 @@ positive control to 99.4%. Estimated poses with realistic timing pass 91.8%, wit
 RMSE and mean RGB absolute error 4.49/255 on depth-consistent samples. These are controlled
 simulator measurements, not proof of phone/hardware performance or user preference.
 
+Latest run with the shared VL53L7CX 60-degree FoV and D500-only planar pose/loop fitting:
+93.2% estimated-pose depth consistency, 1.47 cm SLAM pose RMSE and RGB MAE 4.25/255. It accepts
+17,068 samples into 7,686 coloured cells. The matched realistic-sensor exact-pose diagnostic
+scores 99.0% consistency and RGB MAE 1.57/255. Both retain all ToF geometry in the 3D map;
+front depth points are excluded only from the planar localization fit, which needs a consistent
+scan height. Neither result validates inferred floor painting.
+
+## Click-to-drive validation
+
+Navigation now reports `arrived`, `arrived-adjusted`, `stopped-short` or `rejected`. Exhausting
+two final corrections does not imply arrival. An occupied requested point may move to a nearby
+point where the footprint fits (up to the existing 60 cm search limit); the cockpit displays both
+markers and the displacement, including in the phone-driven replica. If no such point exists,
+the command stops and reports rejection. A 3D click through an occupied voxel or above the
+horizon is rejected instead of being projected onto distant floor. Picking is independent of
+camera-colour display settings. E-STOP remains latched until its release control is used.
+
+Stationary plans turn the wheels before engaging a gear. Final corrections use 4 cm primitives,
+a 2 cm state lattice/tolerance and a shorter tracking lookahead. Browser tests exercise the
+actual pointer handler, replacing a goal while moving, cancellation, dragging, E-STOP, invalid
+targets, geometry picking, outcome replication and reset behavior:
+
+```sh
+node tests/navigation_browser.cjs http://127.0.0.1:18081/
+node tests/browser_bench.cjs 'http://127.0.0.1:18081/navbench.html?physics=1&lidarReal=1&geometry=mesh&sensors=d500,tof4&laps=1&timeout=75' runs/navigation-current.json
+```
+
+The latest full current-hardware suite reaches 11/11 with honest arrival semantics, 3.2 cm
+average requested-goal error and no reported physics contacts. The equivalent VL53L7CX run
+(`sensors=d500,tof4,tof8`, shared 60-degree FoV) reaches 10/11, 4.9 cm average error: the remaining
+corner exit correctly reports stopping short. These are fixed synthetic routes with the existing
+15 cm requested-goal success gate, not evidence for arbitrary scenes or physical deployment.
+Analytic circle-clearance scores can disagree with the mesh/physics contact model. Held-out
+routes, dynamic obstacles, loss of localization and device tests remain necessary.
+
 ## Experimental floor inference
 
 `tests/ground_flow_bench.cjs` compares existing 160x120 KLT feature tracks to the motion predicted

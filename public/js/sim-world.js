@@ -1011,7 +1011,7 @@ export class SyntheticSCX30World {
       'GP-M32 30A ESC': [0.10, 0.10, 0.12],
       '2S LiPo': [0.85, 0.65, 0.15],
       'XIAO ESP32-C6 + wiring': [0.08, 0.58, 0.52],
-      'VL53L5CX 8x8 breakout': [0.55, 0.15, 0.55],
+      'VL53L7CX 8x8 breakout': [0.55, 0.15, 0.55],
       'phone cradle (printed)': [0.25, 0.25, 0.28],
       'lidar standoff (printed)': [0.25, 0.25, 0.28],
       'Bluefox NX1': [0.12, 0.16, 0.24],
@@ -1693,8 +1693,8 @@ export class SyntheticSCX30World {
   }
 
   /**
-   * Simulates an ST VL53L5CX 8x8 (64-zone) Multizone Time-of-Flight LiDAR sensor
-   * mounted 15mm below the Bluefox NX1 rear camera lens (45° x 45° square FOV).
+   * Simulates an ST VL53L7CX 8x8 (64-zone) Multizone Time-of-Flight LiDAR sensor
+   * mounted 15mm below the Bluefox NX1 rear camera lens (60° x 60° square FOV).
    */
   _traceSensorMesh(origin,direction,maximum,minimum=.03) {
     if(!this._sensorScene)this._sensorScene=new TriangleScene([
@@ -1715,7 +1715,7 @@ export class SyntheticSCX30World {
     const cosP = Math.cos(pitchDown);
     const sinP = Math.sin(pitchDown);
 
-    const fovRad = (45 * Math.PI) / 180;
+    const fovRad = (SPEC.tof8FovDeg * Math.PI) / 180;
     const maxRange = 2.40;
     const zones = [];
 

@@ -83,4 +83,12 @@ s = { x: -2.2, y: -2.2, theta: Math.PI * 1.25 }; g = { x: -1.2, y: -1.0 };
 plan = planHybridAStar(field, s, g);
 validate('nose in corner', plan, s, g); print(`      ${Date.now() - t0} ms`);
 
+s = { x: -1.0, y: 1.0, theta: 0 }; g = { x: -0.88, y: 1.055 };
+plan = planHybridAStar(field, s, g, { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 });
+validate('short lateral correction with fine state resolution', plan, s, g);
+if (plan) {
+  const last = plan.segments[plan.segments.length - 1].pts.at(-1);
+  check('fine correction ends within 2 cm', Math.hypot(last.x - g.x, last.y - g.y) <= 0.02);
+}
+
 print(fails ? `${fails} FAILED` : 'ALL PASS');
