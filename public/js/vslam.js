@@ -4076,6 +4076,11 @@ export class MonocularIMUVSLAM {
       }
     }
 
+    // The floor layer is a navigation hint. Its estimated height must not hide
+    // measured returns that lie slightly below it. Keep its pixels as a backdrop,
+    // then let measured points/voxels establish their own depth ordering.
+    zbuf.fill(1e9); // Free-floor backdrop is not measured occluding geometry.
+
     // Camera colours annotate measured geometry. A painted sample must never suppress a whole
     // vertical obstacle column: colour evidence is indexed in XYZ, at the map's voxel resolution.
     const camColour = Boolean(layers.camColour && this.colorCloud);

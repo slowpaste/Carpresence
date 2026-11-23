@@ -6,6 +6,9 @@ GPU trainer, model service or second machine is required. Select Camera beside t
 Unpainted measured geometry stays blue-grey in camera mode; height colours remain available
 with Camera off. Both views preserve the measured obstacle geometry.
 
+The estimated floor backdrop no longer hides measured colors slightly below it. Matched
+rendering evidence and coverage-aware color experiments are in [paint visibility](paint-visibility.md).
+
 Only D500 and physical ToF return positions receive colour. Camera-derived obstacle estimates and
 unmeasured floor are excluded. Unknown camera-space depth is rejected. A floating camera picture
 is an optional visual reference, disabled by default; it is not mapped geometry.

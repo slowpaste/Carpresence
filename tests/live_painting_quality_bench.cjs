@@ -4,7 +4,34 @@ const { chromium } = require('playwright');
 const fs = require('node:fs');
 const path = require('node:path');
 const assert = require('node:assert/strict');
+const {createHash}=require('node:crypto');
+const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'../public/js'))
+  .filter(p=>/\.(m?js)$/.test(p)).sort().map(p=>[p,createHash('sha256')
+    .update(fs.readFileSync(path.join(__dirname,'../public/js',p))).digest('hex')]));
 (async () => {
+  const flags=new Set(['--camera-vo','--lidar-only','--front-only','--screenshots','--keep-cleared-paint',
+    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--legacy-floor-backdrop']);
+  for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg),
+    'unknown painting benchmark flag: '+arg);
+  const sourceBefore=sourceSnapshot();
+  const testSourceSnapshot=()=>Object.fromEntries(['live_painting_quality_bench.cjs','surface-score.mjs','measured-floor.mjs','paint-confidence.mjs','render-paint-audit.mjs']
+    .map(p=>[p,createHash('sha256').update(fs.readFileSync(path.join(__dirname,p))).digest('hex')]));
+  const testSourceBefore=testSourceSnapshot();
+  const originalCaptureSource=fs.readFileSync(path.join(__dirname,'../public/js/splat-capture.js'),'utf8');
+  const sampleConstant=originalCaptureSource.match(/const SAMPLE_W = (\d+);/);
+  assert(sampleConstant,'sample-width control must locate the actual production constant');
+  const widthArg=process.argv.find(a=>a.startsWith('--sample-width='));
+  const sampleWidth=widthArg?Number(widthArg.split('=')[1]):Number(sampleConstant[1]);
+  assert([160,240,320,480].includes(sampleWidth),'sample width must be 160, 240, 320 or 480');
+  const confidence=process.argv.includes('--image-confidence');
+  const captureSource=originalCaptureSource.replace(sampleConstant[0],`const SAMPLE_W = ${sampleWidth};`);
+  const legacyFloor=process.argv.includes('--legacy-floor-backdrop');
+  let renderSource=fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8');
+  if(legacyFloor){
+    const marker='zbuf.fill(1e9); // Free-floor backdrop is not measured occluding geometry.';
+    assert(renderSource.includes(marker),'legacy floor control must intercept the actual depth reset');
+    renderSource=renderSource.replace(marker,'// Legacy free-floor occlusion control.');
+  }
   const browser = await chromium.launch({
     channel: 'chrome',
     headless: true,
@@ -12,6 +39,10 @@ const assert = require('node:assert/strict');
   });
   try {
     const page = await browser.newPage();
+    await page.route('**/js/splat-capture.js',route=>route.fulfill({contentType:'application/javascript',body:captureSource}));
+    if(legacyFloor)await page.route('**/js/vslam.js',route=>route.fulfill({contentType:'application/javascript',body:renderSource}));
+    await page.route('**/__test_render_paint_audit.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'render-paint-audit.mjs'),'utf8')}));
+    await page.route('**/__test_paint_confidence.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'paint-confidence.mjs'),'utf8').replace("'../public/js/paint-depth.js'","'/js/paint-depth.js'")}));
     await page.route('**/__test_surface_score.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'surface-score.mjs'),'utf8')}));
     await page.route('**/__test_measured_floor.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'measured-floor.mjs'),'utf8')}));
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
@@ -25,13 +56,15 @@ const assert = require('node:assert/strict');
     const heldout = process.argv.includes('--heldout');
     const legacyStationary = process.argv.includes('--legacy-stationary');
     const legacyReference = process.argv.includes('--legacy-reference');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference }) => {
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { TriangleScene } = await import('/js/ray-scene.js');
       const { nearestSurface } = await import('/__test_surface_score.mjs');
       const { installMeasuredFloorProjection } = await import('/__test_measured_floor.mjs');
+      const { installImageColourConfidence } = await import('/__test_paint_confidence.mjs');
+      const { auditRenderedPaint } = await import('/__test_render_paint_audit.mjs');
       const { PaintDepth } = await import('/js/paint-depth.js');
       const { RangePaintStream } = await import('/js/range-paint-stream.js');
       const { LiveColourFeed } = await import('/js/live-colour.js');
@@ -175,6 +208,7 @@ const assert = require('node:assert/strict');
             colourErrors = [],
             times = [];
           if(smoothFloor)installMeasuredFloorProjection(capture,{PaintDepth,distortToPixel});
+          if(confidence)installImageColourConfidence(capture,{distortToPixel});
           // Explicit ablation of retirement only; inference, source map and scorer stay identical.
           if (keepCleared) Object.defineProperty(capture,'_paintMap',{get:()=>null,set:()=>{}});
           const observationReferences = new Map();
@@ -261,6 +295,10 @@ const assert = require('node:assert/strict');
           const diagnosis={badFront:0,badBehind:0,badRawAlready:0,badNewFromAverage:0,byHeight:{},examples:[]};
           const surface={points:0,within1cm:0,within2cm:0,within4cm:0,byKind:{},viewFailuresWithin1cm:0,
             colourSamples:0,referenceOccluded:0,referenceOffscreen:0,referenceUnknown:0,colourByKind:{}},surfaceErrors=[],surfaceColours=[];
+          const displayedSurface={points:0,within4cm:0,colourSamples:0,colourByKind:{}};
+          const displayedColours=[],latestColours=[];
+          const eligibleScores=new Map();
+          const displayablePoints=capture._worldPoints(.4).length/6;
           const retainedDepth=[],retainedColour=[],poses=capture._anchorPoses(),acc=capture.points;
           // Score the actual weighted, retained points in their most recent observation view.
           // View selection uses observation history, never whichever truth view scores best.
@@ -270,11 +308,17 @@ const assert = require('node:assert/strict');
             const lx=acc.lx[i]/w,ly=acc.ly[i]/w;
             const p=[ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w];
             const nearest=nearestSurface(scoreScene,p);
+            const pointScore={colourMAE:null};
+            const pointKey=p.map(Math.fround).join(',');
+            // The renderer stores float32 positions and draws coincident points in
+            // accumulator order. Strict depth comparison keeps the first eligible one.
+            if(w>=.4&&!eligibleScores.has(pointKey))eligibleScores.set(pointKey,pointScore);
             surface.points++;surfaceErrors.push(nearest.distance);
             surface.within1cm+=Number(nearest.distance<=.01);
             surface.within2cm+=Number(nearest.distance<=.02);
             surface.within4cm+=Number(nearest.distance<=.04);
             surface.byKind[nearest.kind]=(surface.byKind[nearest.kind]||0)+1;
+            if(w>=.4){displayedSurface.points++;displayedSurface.within4cm+=Number(nearest.distance<=.04);}
             // Compare RGB where the point lands on the actual surface, not at the
             // pixel obtained by projecting its possibly noisy height through the floor.
             const q=nearest.point,qd=q.map((v,k)=>v-ref.camera.C[k]),qlen=Math.hypot(...qd),qz=dot(qd,ref.camera.fwd);
@@ -289,9 +333,17 @@ const assert = require('node:assert/strict');
                 const qi=(qv*W+qu)*4;
                 surface.colourSamples++;
                 const colourError=(Math.abs(acc.r[i]/w-ref.rgb[qi])+Math.abs(acc.g[i]/w-ref.rgb[qi+1])+Math.abs(acc.b[i]/w-ref.rgb[qi+2]))/3;
+                pointScore.colourMAE=colourError;
+                const latestError=observation.rgb.reduce((sum,c,k)=>sum+Math.abs(c-ref.rgb[qi+k]),0)/3;
                 surfaceColours.push(colourError);
-                const group=surface.colourByKind[nearest.kind]??={samples:0,sum:0};
-                group.samples++;group.sum+=colourError;
+                latestColours.push(latestError);
+                const group=surface.colourByKind[nearest.kind]??={samples:0,sum:0,latestSum:0};
+                group.samples++;group.sum+=colourError;group.latestSum+=latestError;
+                if(w>=.4){
+                  displayedSurface.colourSamples++;displayedColours.push(colourError);
+                  const shown=displayedSurface.colourByKind[nearest.kind]??={samples:0,sum:0};
+                  shown.samples++;shown.sum+=colourError;
+                }
               }
             }
             const d=p.map((v,k)=>v-ref.camera.C[k]),z=dot(d,ref.camera.fwd);
@@ -327,7 +379,12 @@ const assert = require('node:assert/strict');
           surface.medianCm=surfaceErrors.length?100*percentile(surfaceErrors,.5):null;
           surface.p95Cm=surfaceErrors.length?100*percentile(surfaceErrors,.95):null;
           surface.colourMAE=surfaceColours.length?average(surfaceColours):null;
-          for(const group of Object.values(surface.colourByKind)){group.mae=group.sum/group.samples;delete group.sum;}
+          surface.latestColourMAE=latestColours.length?average(latestColours):null;
+          for(const group of Object.values(surface.colourByKind)){
+            group.mae=group.sum/group.samples;group.latestMAE=group.latestSum/group.samples;delete group.sum;delete group.latestSum;
+          }
+          displayedSurface.colourMAE=displayedColours.length?average(displayedColours):null;
+          for(const group of Object.values(displayedSurface.colourByKind)){group.mae=group.sum/group.samples;delete group.sum;}
           // Include unpainted occupied geometry: scoring only retained colours can
           // hide the displaced grey voxels that still clutter the actual map view.
           // Score displayed voxel centres (including XY quantization), not RGB points.
@@ -351,6 +408,8 @@ const assert = require('node:assert/strict');
             offscreen,
             depthConsistency: accepted ? visible / Math.max(1, accepted - offscreen) : null,
             finalColouredCells: capture.points.n,
+            displayablePoints,
+            displayedSurface,
             retiredCells: capture.stats.retiredHits || 0,
             denoisedHits: capture.stats.denoisedHits || 0,
             clearedSurfaceCells: replica.voxelMap.clearedSurfaces.size,
@@ -386,6 +445,22 @@ const assert = require('node:assert/strict');
               shots[camColour?'painted':'height']=map.toDataURL('image/png');
               display[camColour?'painted':'height']={samples:renderTimes.length,medianMs:percentile(renderTimes,.5),
                 meanMs:average(renderTimes),p95Ms:percentile(renderTimes,.95)};
+              const audit=auditRenderedPaint(replica,()=>replica._render3DOrbitMap(context,1000,750,{layers:{camColour,scan:false}}));
+              const byKind={},colourByKind={},visibleErrors=[];
+              let within4cm=0,referenceExcluded=0;
+              for(const p of audit.positions){
+                const nearest=nearestSurface(scoreScene,p),kind=nearest.kind;
+                byKind[kind]=(byKind[kind]||0)+1;within4cm+=Number(nearest.distance<=.04);
+                const score=eligibleScores.get(p.join(','));
+                if(!score)throw Error('visible point missing from the eligible RGB cohort');
+                if(score.colourMAE===null){referenceExcluded++;continue;}
+                visibleErrors.push(score.colourMAE);
+                const group=colourByKind[kind]??={samples:0,sum:0};group.samples++;group.sum+=score.colourMAE;
+              }
+              for(const group of Object.values(colourByKind)){group.mae=group.sum/group.samples;delete group.sum;}
+              display[camColour?'painted':'height'].directPaint={pixels:audit.pixels,points:audit.points,byKind,
+                within4cm,colourSamples:visibleErrors.length,referenceExcluded,
+                colourMAE:visibleErrors.length?average(visibleErrors):null,colourByKind};
               if(!camColour) heightDepth=replica._splat.zbuf.slice();
               else display.missingGeometryPixels=heightDepth.reduce((n,z,i)=>n+Number(z<1e8&&replica._splat.zbuf[i]>z+.001),0);
             }
@@ -396,6 +471,7 @@ const assert = require('node:assert/strict');
         truthVersion: SIM_TRUTH_VERSION,
         scoringVersion: 'pixel-centres-v3',
         retainedScoringVersion: 'latest-observation-plus-nearest-surface-v1',
+        displayedScoringVersion: 'weight-0.4-and-final-point-pixels-v1',
         cameraModelVersion: CAMERA_MODEL_VERSION,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
@@ -420,12 +496,25 @@ const assert = require('node:assert/strict');
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference});
+    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence});
+    result.sampleWidth=sampleWidth;
+    result.imageConfidence=confidence;
+    result.legacyFloorBackdrop=legacyFloor;
+    const sourceAfter=sourceSnapshot();
+    const changed=[...new Set([...Object.keys(sourceBefore),...Object.keys(sourceAfter)])]
+      .filter(p=>sourceBefore[p]!==sourceAfter[p]);
+    const testSourceAfter=testSourceSnapshot();
+    changed.push(...Object.keys(testSourceBefore).filter(p=>testSourceBefore[p]!==testSourceAfter[p]).map(p=>'tests/'+p));
+    result.localSource={sha256:sourceBefore,changedDuringRun:changed,
+      captureModuleSha256:createHash('sha256').update(captureSource).digest('hex'),
+      renderModuleSha256:createHash('sha256').update(renderSource).digest('hex'),testSha256:testSourceBefore};
+    result.validBaseline=changed.length===0;
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
+    assert.equal(changed.length,0,'source changed while painting benchmark was running');
     if (cameraVO) {
       assert(result.source.visual.frames > 200, 'camera-enabled paint scoring needs real tracked observations');
       assert(result.source.motionDecisions.accepted > 100, 'confidence filtering must retain useful visual motion');
@@ -439,6 +528,9 @@ const assert = require('node:assert/strict');
     for (const phase of Object.values(result.results)) {
       for (const mode of ['legacy','stream']) {
         const s=phase[mode].surface;
+        const displayed=phase[mode].displayedSurface;
+        assert.equal(displayed.points,phase[mode].displayablePoints,'score the actual paint display threshold');
+        assert(displayed.points<=s.points&&displayed.colourSamples<=s.colourSamples,'displayed support must be a subset of retained samples');
         assert.equal(s.points,phase[mode].retained.points,'surface scorer must account for every retained point');
         assert.equal(s.colourSamples+s.referenceOccluded+s.referenceOffscreen+s.referenceUnknown,s.points,'surface RGB exclusions must be explicit');
         if(s.points)assert(Number.isFinite(s.medianCm)&&Number.isFinite(s.p95Cm),'nonempty surface references need finite distances');
@@ -452,7 +544,13 @@ const assert = require('node:assert/strict');
       }
       assert(phase.stream.replicaVoxels>100,'paint review must include the received measured map');
       assert.equal(phase.stream.replicaVoxels,result.source.map.lastVoxels,'all phases must retain the complete latest map snapshot');
-      if(phase.stream.display) assert.equal(phase.stream.display.missingGeometryPixels,0,'painting must retain the complete depth silhouette');
+      if(phase.stream.display) {
+        assert.equal(phase.stream.display.missingGeometryPixels,0,'painting must retain the complete measured-depth silhouette');
+        assert.equal(phase.stream.display.height.directPaint.pixels,0,'height-only view cannot attribute pixels to camera paint');
+        const paint=phase.stream.display.painted.directPaint;
+        assert(paint.pixels>0&&paint.points>0&&paint.points<=phase.stream.displayablePoints,
+          'final painted-pixel attribution needs real displayed samples');
+      }
       assert(phase.stream.accepted > 1000, 'must paint useful data at every publication phase');
       assert(
         phase.stream.finalColouredCells >= maximumCells * 0.95,
