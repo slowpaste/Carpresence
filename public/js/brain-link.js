@@ -4,7 +4,7 @@
  * of its state instead of running their own SLAM.
  *
  *   brain → operators   {type:'brain_state', data}    ~10 Hz: pose, attitude, plan, autonomy state
- *                       binary 'MAP1' message           ~1 Hz: 2D grids, voxels, trail, keyframes, loops
+ *                       binary 'MAP1'/'MAP2' message    ~1 Hz: grids, voxels, trail, keyframes, loops, cleared surfaces
  *   operators → brain   {type:'brain_cmd', cmd, ...}    goto / explore / clearGoal / reset / stitch / config
  *
  * Both sides import this file, so the packing and unpacking stay in step.
@@ -12,8 +12,10 @@
 
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { SPEC, DERIVED } from './vehicle-spec.js';
+import { Z_DIM, surfaceCell } from './mapping.js';
 
 export const MAP_MAGIC = 0x3150414d; // 'MAP1' little-endian
+export const MAP_MAGIC_V2 = 0x3250414d; // 'MAP2': MAP1 body + cleared-surface count and voxel addresses
 
 const r3 = (v) => Math.round(v * 1000) / 1000;
 
@@ -74,13 +76,14 @@ export function encodeBrainMap(vslam) {
   const kfs = vslam.keyframes.filter((k) => !k.pruned);
   const loops = vslam.loopClosures.filter((lc) => lc.a && lc.b);
 
-  const bytes = 68 + w * h * 5 + nVox * 8 + trail.length * 12 + kfs.length * 8 + loops.length * 24;
+  const cleared = [...(vslam.voxelMap.clearedSurfaces || [])];
+  const bytes = 68 + w * h * 5 + nVox * 8 + trail.length * 12 + kfs.length * 8 + loops.length * 24 + (cleared.length ? 4 + cleared.length * 4 : 0);
   const buf = new ArrayBuffer(bytes + 8);
   const dv = new DataView(buf);
   let o = 0;
   const u32 = (v) => { dv.setUint32(o, v, true); o += 4; };
   const f32 = (v) => { dv.setFloat32(o, v, true); o += 4; };
-  u32(MAP_MAGIC);
+  u32(cleared.length ? MAP_MAGIC_V2 : MAP_MAGIC);
   u32(vslam.voxelMap.version >>> 0);
   f32(vslam.gridOriginX); f32(vslam.gridOriginY);
   u32(gx0); u32(gy0); u32(w); u32(h);
@@ -121,16 +124,20 @@ export function encodeBrainMap(vslam) {
     f32(lc.a.pose.x); f32(lc.a.pose.y); f32(lc.a.z || 0);
     f32(lc.b.pose.x); f32(lc.b.pose.y); f32(lc.b.z || 0);
   }
+  if (cleared.length) { u32(cleared.length); for (const cell of cleared) u32(cell); }
   return buf.slice(0, o);
 }
 
 export function isBrainMap(buf) {
-  return buf.byteLength >= 4 && new DataView(buf).getUint32(0, true) === MAP_MAGIC;
+  return buf.byteLength >= 4 && [MAP_MAGIC, MAP_MAGIC_V2].includes(new DataView(buf).getUint32(0, true));
 }
 
 /** Stand-in for VoxelMap on the cockpit: what the 2D/3D renderers read (voxels, ground heights). */
 class VoxelReplica {
   constructor() {
+    this.dim = GRID_DIM; this.res = GRID_RES_M; this.half = MAP_HALF_M;
+    this.originX = 0; this.originY = 0; this.clearedSurfaces = new Set();
+    this.occupiedSurfaceCells = new Set();
     this.version = 0; this.vox = new Int16Array(0); this.q = new Uint8Array(0); this.g = new Uint8Array(0); this.n = 0;
     this.groundZ = new Float32Array(GRID_DIM * GRID_DIM).fill(NaN);
     this.defaultGround = 0;
@@ -200,7 +207,17 @@ export function applyBrainMap(vslam, buf) {
   const cols=dv.getUint32(24,true),rows=dv.getUint32(28,true);
   const expectedBytes=68+cols*rows*5+dv.getUint32(48,true)*8+dv.getUint32(52,true)*12+
     dv.getUint32(56,true)*8+dv.getUint32(60,true)*24;
-  if(startX+cols>GRID_DIM||startY+rows>GRID_DIM||expectedBytes!==buf.byteLength ||
+  const v2 = dv.getUint32(0,true) === MAP_MAGIC_V2;
+  let clearedCount = 0;
+  if (v2) {
+    if (expectedBytes + 4 > buf.byteLength) throw Error('Truncated cleared-surface map');
+    clearedCount = dv.getUint32(expectedBytes,true);
+    if (expectedBytes + 4 + clearedCount * 4 !== buf.byteLength) throw Error('Invalid cleared-surface count');
+    for (let i=0;i<clearedCount;i++) {
+      if (dv.getUint32(expectedBytes+4+i*4,true) >= GRID_DIM*GRID_DIM*Z_DIM) throw Error('Invalid cleared-surface address');
+    }
+  }
+  if(startX+cols>GRID_DIM||startY+rows>GRID_DIM||(!v2 && expectedBytes!==buf.byteLength) ||
       ![8,12,32,36,40,44,64].every(offset=>Number.isFinite(dv.getFloat32(offset,true)))) {
     throw Error('Invalid brain map dimensions or payload');
   }
@@ -214,6 +231,8 @@ export function applyBrainMap(vslam, buf) {
   vslam.exploredBounds = { minX: f32(), maxX: f32(), minY: f32(), maxY: f32() };
   const nVox = u32(), nTrail = u32(), nKf = u32(), nLoop = u32();
   const vm = vslam.voxelMap;
+  vm.originX = vslam.gridOriginX; vm.originY = vslam.gridOriginY;
+  vm.clearedSurfaces = new Set(Array.from({length:clearedCount},(_,i)=>dv.getUint32(expectedBytes+4+i*4,true)));
   vm.defaultGround = f32();
   vslam.logOdds.fill(0);
   vslam.maxHeightGrid.fill(0);
@@ -231,12 +250,14 @@ export function applyBrainMap(vslam, buf) {
     }
   }
   vm.vox = new Int16Array(nVox * 3); vm.q = new Uint8Array(nVox); vm.g = new Uint8Array(nVox); vm.n = nVox;
+  vm.occupiedSurfaceCells = new Set();
   for (let i = 0; i < nVox; i++) {
     vm.vox[i * 3] = dv.getInt16(o, true);
     vm.vox[i * 3 + 1] = dv.getInt16(o + 2, true);
     vm.vox[i * 3 + 2] = dv.getInt16(o + 4, true);
     vm.q[i] = dv.getUint8(o + 6);
     vm.g[i] = dv.getUint8(o + 7);
+    vm.occupiedSurfaceCells.add(surfaceCell(vm,vm.vox[i*3]/1000,vm.vox[i*3+1]/1000,vm.vox[i*3+2]/1000));
     o += 8;
   }
   vm.version = version;

@@ -15,7 +15,8 @@ const assert = require('node:assert/strict');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
     const screenshots = process.argv.includes('--screenshots');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots }) => {
+    const keepCleared = process.argv.includes('--keep-cleared-paint');
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots, keepCleared }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -149,6 +150,9 @@ const assert = require('node:assert/strict');
             depthErrors = [],
             colourErrors = [],
             times = [];
+          // Explicit ablation of retirement only; inference, source map and scorer stay identical.
+          if (keepCleared) Object.defineProperty(capture,'_paintMap',{get:()=>null,set:()=>{}});
+          const observationReferences = new Map();
           let accepted = 0,
             visible = 0,
             offscreen = 0,
@@ -157,6 +161,9 @@ const assert = require('node:assert/strict');
           capture.points.add = (anchor, lx, ly, z, r, g, b, w) => {
             added.push({ anchor, lx, ly, z, r, g, b });
             add(anchor, lx, ly, z, r, g, b, w);
+            const res=capture.points.res;
+            const key=((anchor*2048+Math.round(lx/res)+1024)*2048+Math.round(ly/res)+1024)*256+Math.round(z/res)+128;
+            observationReferences.set(key,currentReference);
           };
           const feed = new LiveColourFeed({
             clear: () => capture.clear(),
@@ -224,12 +231,41 @@ const assert = require('node:assert/strict');
             feed.tick(t, replica);
           }
           const key = `phase${Math.round(phases[phase] * 1000)}ms`;
+          void capture.renderStamp; // Reconcile the final map even without a screenshot render.
+          const retained = {points:capture.points.n,scored:0,consistent:0,offscreen:0,unknown:0};
+          const retainedDepth=[],retainedColour=[],poses=capture._anchorPoses(),acc=capture.points;
+          // Score the actual weighted, retained points in their most recent observation view.
+          // View selection uses observation history, never whichever truth view scores best.
+          for (const [cell,i] of acc.index) {
+            const ref=observationReferences.get(cell),ap=poses[acc.anchor[i]],w=acc.w[i];
+            if(!ref||!ap||!w){retained.unknown++;continue;}
+            const lx=acc.lx[i]/w,ly=acc.ly[i]/w;
+            const p=[ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w];
+            const d=p.map((v,k)=>v-ref.camera.C[k]),z=dot(d,ref.camera.fwd);
+            const uv=distortToPixel(dot(d,ref.camera.right)/z,dot(d,ref.camera.down)/z,K);
+            const u=Math.round(uv[0]),v=Math.round(uv[1]);
+            if(z<=0||u<1||v<1||u>=W-1||v>=H-1){retained.offscreen++;continue;}
+            const j=(v*W+u)*4,label=ref.labels[j];
+            if(label>5&&label<250){retained.unknown++;continue;}
+            const depth=(ref.labels[j+1]*256+ref.labels[j+2])/1000,error=Math.abs(z-depth);
+            retained.scored++;retainedDepth.push(error);
+            if(error<=.04+.02*z){
+              retained.consistent++;
+              retainedColour.push((Math.abs(acc.r[i]/w-ref.rgb[j])+Math.abs(acc.g[i]/w-ref.rgb[j+1])+Math.abs(acc.b[i]/w-ref.rgb[j+2]))/3);
+            }
+          }
+          retained.depthConsistency=retained.scored?retained.consistent/retained.scored:null;
+          retained.depthMedianCm=100*percentile(retainedDepth,.5);
+          retained.colourMAE=average(retainedColour);
           (results[key] ??= {})[mode] = {
             accepted,
             visible,
             offscreen,
             depthConsistency: accepted ? visible / Math.max(1, accepted - offscreen) : null,
             finalColouredCells: capture.points.n,
+            retiredCells: capture.stats.retiredHits || 0,
+            clearedSurfaceCells: replica.voxelMap.clearedSurfaces.size,
+            retained,
             depthMedianCm: 100 * percentile(depthErrors, 0.5),
             colourMAE: average(colourErrors),
             colourP95: percentile(colourErrors, 0.95),
@@ -270,6 +306,7 @@ const assert = require('node:assert/strict');
         cameraModelVersion: CAMERA_MODEL_VERSION,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
+        keepCleared,
         sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',
         durationSeconds: DURATION,
         source: {
@@ -285,9 +322,9 @@ const assert = require('node:assert/strict');
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, screenshots});
+    }, {cameraVO, lidarOnly, screenshots, keepCleared});
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}${keepCleared ? '-keep-cleared' : ''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));

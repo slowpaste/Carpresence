@@ -27,6 +27,28 @@ const Q_MIN = -32;  // -2.0
 const Q_MAX = 56;   // +3.5
 export const OCC_Q = 7; // voxel counts as occupied above +0.44 log-odds
 
+/** Shared local/replica address for explicit, height-specific cleared-surface evidence. */
+export function surfaceCell(map, x, y, z) {
+  const gx = Math.floor((x - map.originX + map.half) / map.res);
+  const gy = Math.floor((y - map.originY + map.half) / map.res);
+  const gz = Math.floor((z - Z_MIN) / Z_RES);
+  return gx < 0 || gy < 0 || gx >= map.dim || gy >= map.dim || gz < 0 || gz >= Z_DIM
+    ? -1 : (gy * map.dim + gx) * Z_DIM + gz;
+}
+
+/** Preserve paint near a surviving measured surface, allowing one cell of registration error. */
+export function surfaceWasCleared(map, x, y, z) {
+  const cell = surfaceCell(map,x,y,z);
+  if (!map.clearedSurfaces?.has(cell)) return false;
+  const col = Math.floor(cell/Z_DIM), gx = col%map.dim, gy = Math.floor(col/map.dim), gz = cell%Z_DIM;
+  for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) for (let dz=-1;dz<=1;dz++) {
+    if(gx+dx<0||gy+dy<0||gx+dx>=map.dim||gy+dy>=map.dim||gz+dz<0||gz+dz>=Z_DIM)continue;
+    const near=((gy+dy)*map.dim+gx+dx)*Z_DIM+gz+dz;
+    if (map.lo ? map.lo[near]>OCC_Q : map.occupiedSurfaceCells?.has(near)) return false;
+  }
+  return true;
+}
+
 export class VoxelMap {
   constructor(gridDim, resM) {
     this.dim = gridDim;
@@ -55,9 +77,11 @@ export class VoxelMap {
     this._dirtyList = new Int32Array(nCol);
     this._dirtyCount = 0;
     this.version = 0;
+    this.clearedSurfaces = new Set();
   }
 
   clear() {
+    this.clearedSurfaces.clear();
     this.lo.fill(0);
     this.hits.fill(0);
     this.frac.fill(0);
@@ -307,6 +331,10 @@ export class VoxelMap {
     let occCount = 0;
     for (let l = 0; l < Z_DIM; l++) {
       const q = this.lo[base + l];
+      // A prior measured endpoint, now contradicted by several free-space rays.
+      // Unknown cells and free rays at other heights cannot retire its paint.
+      if (q <= -12 && this.hits[base + l] > 0) this.clearedSurfaces.add(base + l);
+      else this.clearedSurfaces.delete(base + l);
       if (q === 0) continue;
       const zc = Z_MIN + (l + 0.5) * Z_RES;
       if (q > OCC_Q) {
@@ -334,6 +362,13 @@ export class VoxelMap {
   /** Shifts all layers by whole cells (sliding window). Positive shift moves the window +x/+y. */
   shift(shiftCellsX, shiftCellsY) {
     const dim = this.dim;
+    const cleared = new Set();
+    for (const cell of this.clearedSurfaces) {
+      const col = Math.floor(cell / Z_DIM), z = cell % Z_DIM;
+      const x = col % dim - shiftCellsX, y = Math.floor(col / dim) - shiftCellsY;
+      if (x >= 0 && y >= 0 && x < dim && y < dim) cleared.add((y * dim + x) * Z_DIM + z);
+    }
+    this.clearedSurfaces = cleared;
     const shiftArr = (arr, stride, fillVal) => {
       const next = new arr.constructor(arr.length);
       if (fillVal !== 0) next.fill(fillVal);

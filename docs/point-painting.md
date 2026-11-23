@@ -626,3 +626,68 @@ search failures; deterministic browser controls separately verify rejected/unrea
 skipping, bounded exhaustion, braking, startup timeout, world-coordinate cooldown and cancel/
 manual replacement. Existing real cockpit click/cancel/E-STOP checks also pass. Contact and
 stall behavior remain unresolved; no physical-device performance is established.
+
+## Retiring paint on cleared surfaces
+
+Paint previously outlived the occupied geometry indefinitely. The voxel map now records cells
+that held measured endpoints and subsequently accumulated free-space log odds of -0.75 or
+lower (quantized -12). Paint is retired only when its current, corrected anchor position falls
+in such a cell and no occupied voxel survives in its 3x3x3 neighborhood. This allows one cell
+of registration error (5 cm XY, 4 cm Z). Unknown space, a single contradictory scan and rays at
+unrelated heights do not retire paint. A higher lidar beam cannot erase a low ToF sample.
+The neighboring-cell allowance can retain a ghost close to surviving geometry; it is a bounded
+uncertainty allowance, not complete dynamic-scene reconstruction.
+
+Retired accumulator entries are compacted and removed from the cell index. New geometry at the
+same position starts fresh colour evidence instead of inheriting an old object's RGB. Cached
+world points and colour lookup invalidate with the accumulator version. Reconciliation happens
+after paint insertion and on rendering/export, so delayed JPEGs cannot immediately resurrect
+paint in still-cleared cells. This does not change occupancy or navigation clearance.
+
+Cleared-cell addresses follow rolling-grid shifts and are reset with the map. MAP2 retains the
+68-byte MAP1 header/body layout and appends a little-endian uint32 count followed by uint32
+voxel addresses `(gy*GRID_DIM+gx)*Z_DIM+gz`. The magic is MAP2; maps without cleared cells still
+use MAP1. New decoders accept both, rebuild occupied-neighbor membership, and validate the exact
+payload length and every cleared-cell address before changing storage. Update the phone and
+cockpit assets together: old readers do not recognize MAP2. A full snapshot avoids depending on
+delivery of a transient deletion event. No additional mapping process is introduced.
+
+`tests/paint_retirement_browser.cjs` covers real 3D ray carving, local/replica parity, preserved
+low/unknown/adjacent surfaces, new-object colour, corrected anchors, rolling shift/reset,
+malformed/truncated MAP2 and actual camera projection followed by a delayed stale return.
+The existing MAP1 publication, cockpit painting and HTTP/protocol/relay checks pass; gjs remains
+unavailable. Camera/lidar and prospective all-range replays use matched estimated trajectories,
+ordinary images, three publication phases and scorer-only truth. `--keep-cleared-paint` disables
+retirement only as an explicit diagnostic control and writes a separate `-keep-cleared.json`.
+
+The replay now also scores the FINAL weighted retained points in their latest observation
+view, selected by observation history rather than best truth agreement. Earlier depth/RGB
+scores measured incoming individual observations; they did not verify accumulated points.
+Offscreen and unknown-reference counts are separate. These two metrics must not be compared
+as if they measured the same samples.
+
+| Configuration | Retained cells, control -> cleanup | Retained depth consistency | Retained RGB MAE, control -> cleanup |
+| --- | --- | --- | --- |
+| Current camera/lidar | 1,287-1,290 -> 1,254-1,257 | 98.05-98.15% -> 98.41-98.51% | 1.91-2.03 -> 1.84-1.96/255 |
+| Prospective front/perimeter + camera/lidar | 4,565-4,572 -> 4,428-4,435 | 87.29-87.33% -> 89.27-89.31% | 8.04-8.11 -> 7.97-8.04/255 |
+
+About 97% of cells remain in both configurations. An initial exact-cell-only variant removed
+roughly a third of the lidar colours, including many within the scorer's geometry tolerance;
+the current neighboring-surface check addresses that excessive removal. The actual retained
+all-range cloud still has substantial geometry/color error and needs further work; improved
+incoming-observation scores alone do not establish satisfactory painting.
+
+Current map messages peak at 70,784 bytes for lidar and 84,724 with all range sensors, versus
+68,900/81,832 before cleared-cell transport. Desktop mean encoding remains about 0.6-0.7 ms;
+paint-update p95 is about 1.5-1.7 ms in these replays. Matched frozen screenshots lose zero
+pixels of the measured depth silhouette. Short rendering samples still include height-first
+outliers and do not establish a speed advantage. Physical phone/network costs and user preference
+remain unverified. Commands and outputs are the existing live-paint-quality-camera-vo[-lidar-only]
+replay artifacts, with `--screenshots` for image pairs and `--keep-cleared-paint` for controls.
+
+The current camera/lidar furniture click-drive repeat still reaches 11/11 goals, 10/11 without
+contact, with mean true final error 3.5 cm. Two low-obstacle contacts total 0.37 s; these remain
+unresolved. Maximum desktop command call is 8.3 ms and mean SLAM work 0.62 ms. This timing sample
+does not establish phone performance. The colour/geometry renderer and isolated phone range
+pipeline also pass (28 lidar, 15 depth and 51 perimeter frames mapped without ordinary loss;
+the deliberate 100-frame burst maps the latest frame and counts 99 overwrites explicitly).

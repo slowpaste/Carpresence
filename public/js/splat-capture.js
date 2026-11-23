@@ -29,6 +29,7 @@
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { cameraCal, forFrame, cornerIntrinsics, cameraPose, distortToPixel, hasDistortion, undistortImage, CAMERA_MODEL_VERSION } from './camera-model.js';
 import { PaintDepth, sampleColour } from './paint-depth.js';
+import { surfaceWasCleared } from './mapping.js';
 
 const POINT_RES_M = 0.02;
 const SAMPLE_W = 240;           // frames are sampled for colour at this width (aspect kept)
@@ -96,6 +97,24 @@ class Accum {
   }
 
   clear() { this.version++; this.index.clear(); this.n = 0; this.w.fill(0); this.lx.fill(0); this.ly.fill(0); this.z.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); }
+
+  retain(keep) {
+    let n = 0;
+    const arrays = [this.lx,this.ly,this.z,this.r,this.g,this.b,this.w,this.anchor];
+    for (const [key,i] of this.index) {
+      if (!keep(i)) { this.index.delete(key); continue; }
+      if (n !== i) {
+        for (const arr of arrays) arr[n] = arr[i];
+        this.index.set(key,n);
+      }
+      n++;
+    }
+    if (n === this.n) return 0;
+    const removed = this.n - n;
+    for (const arr of arrays) arr.fill(0,n,this.n);
+    this.n = n; this.version++;
+    return removed;
+  }
 }
 
 export class SplatCapture {
@@ -142,6 +161,9 @@ export class SplatCapture {
     this._anchorOf = new Map();
     this._lastKey = null;
     this._cand = null;
+    this._paintMap = null;
+    this._pruneKey = null;
+    this._pruneMap = null;
   }
 
   start() { this.recording = true; this._lastKey = null; this._cand = null; }
@@ -181,6 +203,7 @@ export class SplatCapture {
       if (this._kfArr) this.clear();
       this._kfArr = vslam.keyframes;
     }
+    this._paintMap = vslam.voxelMap;
     if (this._pendingAt !== undefined && t - this._pendingAt > 0.25) {
       this._pending.length = 0; this._pendingSources.length = 0;
     }
@@ -241,6 +264,8 @@ export class SplatCapture {
     this._pendingSources.length = 0;
 
     // No camera projection onto inferred floor: only measured range returns receive colour.
+    // Reconcile after insertion too: a delayed JPEG may refer to a surface already cleared.
+    void this.renderStamp;
 
     if (this.recording) this._keyframeTick(frame, fw, fh, vslam, kfObj, a, t, sharp);
     if (this.dir && t - this._lastMetaT > this.opts.metaEveryS) {
@@ -360,7 +385,22 @@ export class SplatCapture {
   /** Changes only when colour evidence, anchor membership or a corrected pose changes. */
   get renderStamp() {
     const poses = this._anchorPoses();
-    return `${this.generation}:${this.points.version}:` + poses.map(p => p ? `${p.x},${p.y},${p.theta}` : '-').join(';');
+    const anchors = poses.map(p => p ? `${p.x},${p.y},${p.theta}` : '-').join(';');
+    const map = this._paintMap;
+    const pruneKey = `${this.generation}:${this.points.version}:${map?.version}:${map?.originX}:${map?.originY}:${anchors}`;
+    if ((this._pruneMap !== map || this._pruneKey !== pruneKey) && map?.clearedSurfaces?.size) {
+      const acc = this.points;
+      const removed = acc.retain(i => {
+        const ap = poses[acc.anchor[i]], w = acc.w[i];
+        if (!ap || !w) return true;
+        const lx = acc.lx[i]/w, ly = acc.ly[i]/w;
+        return !surfaceWasCleared(map,ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w);
+      });
+      this.stats.retiredHits = (this.stats.retiredHits || 0) + removed;
+    }
+    this._pruneKey = `${this.generation}:${this.points.version}:${map?.version}:${map?.originX}:${map?.originY}:${anchors}`;
+    this._pruneMap = map;
+    return `${this.generation}:${this.points.version}:` + anchors;
   }
 
   _worldPoints(minW) {
