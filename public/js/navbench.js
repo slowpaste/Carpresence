@@ -184,6 +184,7 @@ async function run() {
   sim.rng = SyntheticSCX30World.seededRandomFor(noiseSeeds.simulation);
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  if (params.has('terrainRecovery')) vslam.driveConfig.terrainRecovery = params.get('terrainRecovery') !== '0';
   const lowClearanceCost = Number(params.get('lowClearanceCost'));
   if (params.has('lowClearanceCost') && Number.isFinite(lowClearanceCost) && lowClearanceCost >= 0)
     vslam.driveConfig.lowClearanceCost = lowClearanceCost;
@@ -519,6 +520,8 @@ async function run() {
     let contactS = 0;
     let wasColliding = false;
     let minClear = Infinity;
+    let maxBodyRoll = 0, maxBodyPitch = 0;
+    const terrainBefore = vslam.terrainRecoveries;
     let minAt = null;
     let dirChanges = 0;
     let lastDir = 0;
@@ -544,6 +547,8 @@ async function run() {
       const step = frame(cmd.active ? cmd : { steering: 0, throttle: 0 });
       if (step.depthDiagnostic) depthTrace.push({t:+(t-t0).toFixed(3),...step.depthDiagnostic});
       const v = step.vehicle;
+      maxBodyRoll = Math.max(maxBodyRoll, Math.abs(v.roll || 0));
+      maxBodyPitch = Math.max(maxBodyPitch, Math.abs(v.pitch || 0));
       driven += Math.hypot(v.x - px, v.y - py);
       px = v.x;
       py = v.y;
@@ -619,6 +624,9 @@ async function run() {
       collisions,
       contactS: +contactS.toFixed(2),
       minClearCm: +(minClear * 100).toFixed(1),
+      maxBodyRollDeg: +(maxBodyRoll * 180 / Math.PI).toFixed(1),
+      maxBodyPitchDeg: +(maxBodyPitch * 180 / Math.PI).toFixed(1),
+      terrainRecoveries: vslam.terrainRecoveries - terrainBefore,
       minAt,
       blocks: (vslam.navStats.blocks || []).slice(-6),
       drivenM: +driven.toFixed(2),
@@ -663,6 +671,7 @@ async function run() {
   result.legacyStationary = params.get('legacyStationary') === '1';
   result.noiseSeeds = noiseSeeds;
   result.lowClearanceCost = vslam.navigationClearanceCost();
+  result.terrainRecovery = vslam.driveConfig.terrainRecovery !== false;
   result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : 'measured-speed-contact-control';
   result.frontRangeGuard = vslam.driveConfig.frontRangeGuard !== false;
   result.speedCurve = speedCurve?.summary() ?? null;

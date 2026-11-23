@@ -267,6 +267,12 @@ export class MonocularIMUVSLAM {
 
     // Autonomy, Collision & Reverse Maneuver state
     this._frontRangeHits = new Map();
+    this._terrainHazards = [];
+    this._terrainEvidenceS = 0;
+    this._terrainLevelS = 0;
+    this._terrainArmed = true;
+    this._terrainLastImuT = -Infinity;
+    this.terrainRecoveries = 0;
     this._navRangeChanged = false;
     this.goal = null;
     this.navTarget = null;
@@ -400,6 +406,11 @@ export class MonocularIMUVSLAM {
    */
   levelFromImu(imu) {
     this._frontRangeHits.clear();
+    this._terrainHazards = [];
+    this._terrainEvidenceS = 0;
+    this._terrainLevelS = 0;
+    this._terrainArmed = true;
+    this._terrainLastImuT = -Infinity;
     this._navRangeChanged = false;
     this.lastVisualMotion = null;
     this.prevGray = null;
@@ -2218,6 +2229,7 @@ export class MonocularIMUVSLAM {
     this.pose.y = np.y;
     this.pose.theta = np.theta;
     this._frontRangeHits.clear();
+    this._terrainHazards = [];
     this._navRangeChanged = false;
     this._lastMatchPose = { x: np.x, y: np.y };
     this._refreshTrail();
@@ -2592,6 +2604,13 @@ export class MonocularIMUVSLAM {
       if (this._clockS - p.t > .8) { this._frontRangeHits.delete(key); continue; }
       if (this.driveConfig.frontRangeGuard === false) continue;
       const { gx, gy, inBounds } = this._worldToGrid(p.x, p.y);
+      if (inBounds) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
+    }
+    // IMU contact evidence identifies unsafe terrain, not a measured 3D surface.
+    // Keep it out of occupancy/paint and bound its lifetime in this map frame.
+    this._terrainHazards = this._terrainHazards.filter(p => this._clockS - p.t <= 30);
+    for (const p of this._terrainHazards) {
+      const {gx, gy, inBounds} = this._worldToGrid(p.x, p.y);
       if (inBounds) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
     }
     // Note: filtering out "low" cells by mapped height (to drive over 2-3 cm mounds) was tried and
@@ -3100,6 +3119,9 @@ export class MonocularIMUVSLAM {
    * and plans intelligent clearance-based or long-distance reverse recovery maneuvers.
    */
   _checkCollisionAndStall(dt, imuSample, groundTruth) {
+    const wasActive = this.autonomyActive;
+    const terrainHit = this._checkTerrainTilt(dt, imuSample);
+    if (wasActive && !this.autonomyActive && this.navigationResult === 'terrain-unsafe') return;
     if (this.collisionBannerTimer > 0) {
       this.collisionBannerTimer = Math.max(0, this.collisionBannerTimer - dt);
       if (this.collisionBannerTimer === 0) {
@@ -3140,7 +3162,7 @@ export class MonocularIMUVSLAM {
       this._stallTimer = 0;
     }
 
-    if ((simHit || stalled) && this.maneuverState !== 'COLLISION_REVERSE') {
+    if ((simHit || stalled || terrainHit) && this.maneuverState !== 'COLLISION_REVERSE') {
       this.collisionDetected = true;
       this.collisionBannerTimer = 1.6;
       this.collisionCount++;
@@ -3163,11 +3185,17 @@ export class MonocularIMUVSLAM {
       for (let i = 0; i < nArc; i++) {
         const a = heading - halfArc + (2 * halfArc * i) / (nArc - 1);
         const centre = Math.abs(i - (nArc - 1) / 2) <= 1;
-        this._addLogOdds(this.pose.x + rStamp * Math.cos(a), this.pose.y + rStamp * Math.sin(a), (centre ? 1.6 : 1.1) * (1 + 0.3 * nRepeat));
+        const x = this.pose.x + rStamp * Math.cos(a), y = this.pose.y + rStamp * Math.sin(a);
+        if (terrainHit) this._terrainHazards.push({x, y, t: this._clockS});
+        else this._addLogOdds(x, y, (centre ? 1.6 : 1.1) * (1 + 0.3 * nRepeat));
+      }
+      if (terrainHit) {
+        this._terrainHazards = this._terrainHazards.slice(-128);
+        this._navRangeChanged = true;
       }
       const obsX = this.pose.x + rStamp * Math.cos(heading);
       const obsY = this.pose.y + rStamp * Math.sin(heading);
-      this.lastCollisionPoint = { x: obsX, y: obsY, t: typeof performance !== 'undefined' ? performance.now() : 0 };
+      this.lastCollisionPoint = { x: obsX, y: obsY, terrain: terrainHit, t: typeof performance !== 'undefined' ? performance.now() : 0 };
 
       if (this.autonomyActive && this.goal) {
         this._waypointCollisions++;
@@ -3187,6 +3215,49 @@ export class MonocularIMUVSLAM {
         this._recoverTravel = 0;
       }
     }
+  }
+
+  /** React to rising body tilt before a low, unobserved obstacle tips the vehicle. */
+  _terrainUnsafe() {
+    return this.driveConfig.terrainRecovery !== false && this.sensorConfig.nx1Imu &&
+      (Math.abs(this.attitude.roll) > .52 || Math.abs(this.attitude.pitch) > .61);
+  }
+
+  _checkTerrainTilt(dt, imu) {
+    const enabled = this.driveConfig.terrainRecovery !== false && this.sensorConfig.nx1Imu;
+    const valid = [imu?.gyro?.x, imu?.gyro?.y, imu?.gyro?.z,
+      imu?.accel?.x, imu?.accel?.y, imu?.accel?.z].every(Number.isFinite);
+    if (!enabled || !valid || !this.autonomyActive || !this.goal) {
+      this._terrainEvidenceS = 0;
+      return false;
+    }
+    if (Number.isFinite(imu.t)) {
+      if (imu.t <= this._terrainLastImuT) return false;
+      if (imu.t - this._terrainLastImuT > .1) this._terrainEvidenceS = 0;
+      this._terrainLastImuT = imu.t;
+    }
+    const {pitch, roll} = this.attitude;
+    if (!Number.isFinite(pitch) || !Number.isFinite(roll)) return false;
+    if (this._terrainUnsafe()) {
+      this._navStop('terrain-unsafe');
+      return false;
+    }
+    const omega = imu.gyro.z - this.pose.bOmega;
+    const pitchRate = -imu.gyro.y * Math.cos(roll) + omega * Math.sin(roll);
+    const rollRate = imu.gyro.x - (imu.gyro.y * Math.sin(roll) + omega * Math.cos(roll)) * Math.tan(pitch);
+    const rising = (angle, rate, low, projected) => Math.abs(angle) > low && angle * rate > 0 &&
+      Math.abs(angle + .12 * rate) > projected;
+    const candidate = Math.abs(roll) > .21 || Math.abs(pitch) > .28 ||
+      rising(roll, rollRate, .07, .18) || rising(pitch, pitchRate, .10, .24);
+    this._terrainLevelS = Math.abs(roll) < .07 && Math.abs(pitch) < .10 ? this._terrainLevelS + dt : 0;
+    if (this._terrainLevelS >= .25) this._terrainArmed = true;
+    this._terrainEvidenceS = candidate ? this._terrainEvidenceS + dt : 0;
+    if (!this._terrainArmed || this.maneuverState === 'COLLISION_REVERSE' ||
+        Math.abs(this.lastCmdThrottle) <= .05 || this._terrainEvidenceS < .03) return false;
+    this._terrainArmed = false;
+    this._terrainEvidenceS = 0;
+    this.terrainRecoveries++;
+    return true;
   }
 
   _navCmd(steering, throttle, state, extra = {}) {
@@ -3227,7 +3298,7 @@ export class MonocularIMUVSLAM {
   }
 
   _navStop(result) {
-    if (['recovery-interrupted', 'recovery-failed', 'localization-lost'].includes(result)) this.autoExplore = false;
+    if (['recovery-interrupted', 'recovery-failed', 'localization-lost', 'terrain-unsafe'].includes(result)) this.autoExplore = false;
     this._navSearch = null;
     this._navRetryBig = false;
     this.autonomyActive = false;
@@ -3248,7 +3319,7 @@ export class MonocularIMUVSLAM {
       return this._navHold(0);
     }
     this._explorePending = false;
-    this.maneuverState = result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
+    this.maneuverState = result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
@@ -3276,6 +3347,7 @@ export class MonocularIMUVSLAM {
     // Recovery and pending searches also depend on the map-frame pose. Stop the goal
     // before either can issue motion after tracking loss; reacquisition needs a new goal.
     if (this.mapLost) return this._navStop('localization-lost');
+    if (this._terrainUnsafe()) return this._navStop('terrain-unsafe');
     const v = this.pose.v || 0;
     const speed = Math.abs(v);
 

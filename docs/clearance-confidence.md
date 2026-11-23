@@ -47,6 +47,9 @@ obstacles or reconstruct the entire live lateral footprint.
 
 ## Synthetic evidence
 
+This matrix predates the [IMU terrain retreat](terrain-recovery.md). That subsequent change
+addresses the camera/lidar rollover without changing the clearance-cost default.
+
 All physical navigation rows below use MuJoCo, the furniture-aware room, noisy mesh ranges,
 rolling lidar, firmware emulation and `inputs=phone`: an ESC SpeedCurve prior learned from
 scan fixes, IMU and selected range packets. Simulator speed/contact are not SLAM inputs.

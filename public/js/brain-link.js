@@ -33,7 +33,7 @@ export function brainStateSnapshot(vslam, extra = {}) {
     maneuverState: vslam.maneuverState,
     collisionDetected: Boolean(vslam.collisionDetected),
     collisionCount: vslam.collisionCount || 0,
-    lastCollisionPoint: vslam.lastCollisionPoint ? { x: r3(vslam.lastCollisionPoint.x), y: r3(vslam.lastCollisionPoint.y) } : null,
+    lastCollisionPoint: vslam.lastCollisionPoint ? { x: r3(vslam.lastCollisionPoint.x), y: r3(vslam.lastCollisionPoint.y), ...(vslam.lastCollisionPoint.terrain ? {terrain:true} : {}) } : null,
     plannedPath: (vslam.plannedPath || []).map((p) => ({ x: r3(p.x), y: r3(p.y), ...(p.dir !== undefined ? { dir: p.dir } : {}) })),
     lastCmdSteering: r3(vslam.lastCmdSteering || 0),
     lastCmdThrottle: r3(vslam.lastCmdThrottle || 0),

@@ -1244,10 +1244,14 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.style.color = label ? label[1] : '';
     const adjusted = vslam.navTarget && Math.hypot(vslam.navTarget.x - vslam.goal.x, vslam.navTarget.y - vslam.goal.y);
     subAutonomy.textContent = adjusted > 0.02 ? `target moved ${(adjusted * 100).toFixed(0)} cm to fit vehicle` : `${dist.toFixed(2)} m to goal`;
+  } else if (vslam.navigationResult === 'terrain-unsafe') {
+    valAutonomy.textContent = 'Vehicle tilted — stopped';
+    valAutonomy.style.color = '#f59e0b';
+    subAutonomy.textContent = 'check vehicle before choosing a new goal';
   } else if (vslam.collisionDetected) {
-    valAutonomy.textContent = 'Collision';
+    valAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'Uneven terrain' : 'Collision';
     valAutonomy.style.color = '#f43f5e';
-    subAutonomy.textContent = `bump marked on map (${vslam.collisionCount})`;
+    subAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'route temporarily avoided' : `bump marked on map (${vslam.collisionCount})`;
   } else if (['stopped-short', 'rejected', 'unreachable', 'exploration-exhausted', 'recovery-interrupted', 'recovery-failed', 'localization-lost'].includes(vslam.navigationResult)) {
     valAutonomy.textContent = vslam.navigationResult === 'localization-lost' ? 'Tracking lost — stopped' : vslam.navigationResult === 'recovery-failed' ? 'Recovery failed — stopped' : vslam.navigationResult === 'recovery-interrupted' ? 'Pose changed during recovery' : vslam.navigationResult === 'exploration-exhausted' ? 'No exploration targets available' : vslam.navigationResult === 'stopped-short' ? 'Stopped short' : vslam.navigationResult === 'unreachable' ? 'No feasible path' : 'Target rejected';
     valAutonomy.style.color = '#f59e0b';
