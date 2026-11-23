@@ -71,3 +71,28 @@ actual phone performance and user preference remain separate acceptance items.
 Renderer cache invalidation, height-specific retirement, loop continuity, packed/fallback cell
 identity, the test-only independent color-weight variant and single-cockpit painting checks
 pass after this change.
+
+## Memory after retiring old surfaces
+
+Unused capacity could also remain during an active session. In a mixed packed/fallback-key
+fixture, retiring 198,984 of 200,000 observations leaves 1,016 valid points. Previously those
+survivors still owned 15,753,024 bytes of typed buffers/cache after rebuilding the world cache.
+The accumulator now shrinks when occupancy falls to one quarter of capacity, keeping at least
+4,096 slots and at least twice the survivor count before power-of-two rounding. This provides
+headroom for new observations without repeatedly resizing near the threshold.
+
+The same fixture now owns 270,144 bytes after retirement. Every surviving float32 XYZ/RGB
+value matches the pre-resize result exactly. Adding 6,000 distinct observations then grows to
+8,192 slots with all old survivors intact; no-op retention keeps the same buffers. Retiring
+all points returns to the initial capacity. Only already-unused storage is reclaimed; the
+retirement predicate and measured-surface evidence are unchanged.
+
+```sh
+node tests/paint_retirement_memory_test.cjs
+```
+
+The test records source/test hashes and exact owned-buffer sizes. These are allocation
+measurements, not process RSS or phone timing. Existing real free-ray/height-specific
+retirement, packed/fallback keys, reset/repaint and color-weight controls pass. Active capture
+history remains uncapped when all its observations remain valid; there is no new point-dropping
+budget or long-session memory qualification.

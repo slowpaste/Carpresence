@@ -58,8 +58,8 @@ class Accum {
   }
 
   _grow(cap, preserve = true) {
-    const f64 = (old) => { const a = new Float64Array(cap); if (preserve && old) a.set(old); return a; };
-    const i32 = (old) => { const a = new Int32Array(cap); if (preserve && old) a.set(old); return a; };
+    const f64 = (old) => { const a = new Float64Array(cap); if (preserve && old) a.set(old.subarray(0, Math.min(this.n, cap))); return a; };
+    const i32 = (old) => { const a = new Int32Array(cap); if (preserve && old) a.set(old.subarray(0, Math.min(this.n, cap))); return a; };
     this.lx = f64(this.lx); this.ly = f64(this.ly); this.z = f64(this.z);
     this.r = f64(this.r); this.g = f64(this.g); this.b = f64(this.b); this.w = f64(this.w);
     this.anchor = i32(this.anchor);
@@ -125,8 +125,12 @@ class Accum {
     }
     if (n === this.n) return 0;
     const removed = this.n - n;
-    for (const arr of arrays) arr.fill(0,n,this.n);
     this.n = n; this.version++;
+    if (this.cap > 4096 && n <= this.cap / 4) {
+      // Retire only unused capacity, retaining headroom to avoid resize churn.
+      const cap = Math.max(4096, 2 ** Math.ceil(Math.log2(Math.max(1, n * 2))));
+      this._grow(cap);
+    } else for (const arr of arrays) arr.fill(0,n,n+removed);
     return removed;
   }
 }
