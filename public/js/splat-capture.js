@@ -197,6 +197,13 @@ export class SplatCapture {
    * t: seconds (any clock, monotonic). scanFresh: vslam.lastScanWorld holds this tick's returns.
    */
   update(frame, vslam, { t, scanFresh = true, frameId = null, frameAgeMs = 0 } = {}) {
+    if (vslam?.mapLost) {
+      this._pending.length = 0;
+      this._pendingSources.length = 0;
+      this._pendingAt = undefined;
+      this.stats.lostFrames = (this.stats.lostFrames || 0) + 1;
+      return;
+    }
     if (!frame || !vslam?.keyframes?.length) return;
     if (this._kfArr !== vslam.keyframes) {
       // Map cleared / SLAM reset: what was anchored to the old keyframes has nothing to sit on

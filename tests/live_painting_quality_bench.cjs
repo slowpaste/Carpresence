@@ -13,17 +13,22 @@ const assert = require('node:assert/strict');
   try {
     const page = await browser.newPage();
     await page.route('**/__test_surface_score.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'surface-score.mjs'),'utf8')}));
+    await page.route('**/__test_measured_floor.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'measured-floor.mjs'),'utf8')}));
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
     const screenshots = process.argv.includes('--screenshots');
     const keepCleared = process.argv.includes('--keep-cleared-paint');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots, keepCleared }) => {
+    const smoothFloor = process.argv.includes('--smooth-measured-floor');
+    const heldout = process.argv.includes('--heldout');
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { TriangleScene } = await import('/js/ray-scene.js');
       const { nearestSurface } = await import('/__test_surface_score.mjs');
+      const { installMeasuredFloorProjection } = await import('/__test_measured_floor.mjs');
+      const { PaintDepth } = await import('/js/paint-depth.js');
       const { RangePaintStream } = await import('/js/range-paint-stream.js');
       const { LiveColourFeed } = await import('/js/live-colour.js');
       const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
@@ -56,7 +61,7 @@ const assert = require('node:assert/strict');
       trackingImage.width = W; trackingImage.height = H;
       const trackingContext = trackingImage.getContext('2d'), cameraQueue = [];
       let latestTracking = null;
-      const events = [], mapEncodeTimes = [], mapSizes = [];
+      const events = [], mapEncodeTimes = [], mapSizes = [], poseTrace = [];
       let lastMapVoxels=0;
       const references = new Map(),
         K = {fx:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),fy:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),
@@ -68,7 +73,8 @@ const assert = require('node:assert/strict');
         wp = 0,
         poseError2 = 0,
         samples = 0;
-      const { MAPPING_ROUTE: route } = await import('/js/bench-common.js');
+      const { MAPPING_ROUTE } = await import('/js/bench-common.js');
+      const route = heldout ? [[-.8,-.5],[.8,-.2],[.8,1.25],[-.8,1.25],[-1.2,-1.05]] : MAPPING_ROUTE;
       let randomState = 12345,
         lastFrameArrival = 0,
         lastMapArrival = 0;
@@ -106,6 +112,11 @@ const assert = require('node:assert/strict');
         for (const stream of streams) stream.collect(slam, t * 1000, 1000000 + t * 1000, 'map');
         poseError2 += (slam.pose.x - v.x) ** 2 + (slam.pose.y - v.y) ** 2;
         samples++;
+        if(i%30===0)poseTrace.push({t,truth:{x:v.x,y:v.y,theta:v.theta,z:v.z},estimated:{...slam.pose},
+          errorCm:100*Math.hypot(slam.pose.x-v.x,slam.pose.y-v.y),
+          headingErrorDeg:Math.atan2(Math.sin(slam.pose.theta-v.theta),Math.cos(slam.pose.theta-v.theta))*180/Math.PI,
+          pitchErrorDeg:(slam.attitude.pitch-v.pitch)*180/Math.PI,rollErrorDeg:(slam.attitude.roll-v.roll)*180/Math.PI,
+          mapLost:Boolean(slam.mapLost),match:{...slam.scanMatch},visual:slam.lastVisualMotion?{...slam.lastVisualMotion}:null});
         if (t + 1e-8 >= nextCamera) {
           nextCamera += 0.1;
           sim.renderOnboardCamera(ic, W, H);
@@ -156,6 +167,7 @@ const assert = require('node:assert/strict');
             depthErrors = [],
             colourErrors = [],
             times = [];
+          if(smoothFloor)installMeasuredFloorProjection(capture,{PaintDepth,distortToPixel});
           // Explicit ablation of retirement only; inference, source map and scorer stay identical.
           if (keepCleared) Object.defineProperty(capture,'_paintMap',{get:()=>null,set:()=>{}});
           const observationReferences = new Map();
@@ -316,6 +328,7 @@ const assert = require('node:assert/strict');
             depthConsistency: accepted ? visible / Math.max(1, accepted - offscreen) : null,
             finalColouredCells: capture.points.n,
             retiredCells: capture.stats.retiredHits || 0,
+            denoisedHits: capture.stats.denoisedHits || 0,
             clearedSurfaceCells: replica.voxelMap.clearedSurfaces.size,
             retained,
             diagnosis,
@@ -361,6 +374,8 @@ const assert = require('node:assert/strict');
         cameraModelVersion: CAMERA_MODEL_VERSION,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
+        smoothFloor,
+        heldout,
         keepCleared,
         sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',
         durationSeconds: DURATION,
@@ -368,6 +383,7 @@ const assert = require('node:assert/strict');
           range: sensors.stats,
           mapped: slam.rangeStats,
           poseRmseCm: 100 * Math.sqrt(poseError2 / samples),
+          poseTrace,
           frames: frameId,
           visual: { ...slam.visualFrames.stats },
           motionDecisions: { ...slam.visualMotionCounts },
@@ -377,9 +393,9 @@ const assert = require('node:assert/strict');
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, screenshots, keepCleared});
+    }, {cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout});
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}${keepCleared ? '-keep-cleared' : ''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));

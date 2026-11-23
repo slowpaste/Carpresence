@@ -56,7 +56,7 @@ export class LiveColourFeed {
     this.frames.length = 0;
   }
 
-  /** The brain reported a fall: the queued frames include the tip. */
+  /** Discard queued exposures/ranges after a fall or reported tracking loss. */
   onRollover() {
     this.stats.dropped += this.frames.length;
     this.reset();
@@ -87,7 +87,9 @@ export class LiveColourFeed {
       }
       this._revision = d.mapRevision;
     }
-    if (d.rollover) {
+    // Discard queued exposures/ranges when SLAM itself has stopped trusting insertion.
+    // Existing trusted colours remain; resumption needs a fresh pose/image history.
+    if (d.rollover || d.mapLost) {
       if (!this.paused) {
         this.paused = true;
         this.onRollover();
@@ -97,7 +99,7 @@ export class LiveColourFeed {
     if (this.paused) {
       this.paused = false;
       this.reset();
-    } // set down again, maybe elsewhere
+    } // Fresh history after recovery; the old poses may no longer align.
     const a = d.attitude || {};
     const sensorMs = Number.isFinite(d.sensorTimeMs) ? d.sensorTimeMs : null;
     const last = this.hist[this.hist.length - 1];

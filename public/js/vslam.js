@@ -325,6 +325,7 @@ export class MonocularIMUVSLAM {
     this._rebuildJob = null;
     this._matchFailStreak = 0;
     this._lostSince = null;
+    this.mapLost = false;
     if (!this.mapConfig) this.mapConfig = {};
     this._navRetryBig = false;
     this._navSearch = null;

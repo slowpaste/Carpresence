@@ -252,3 +252,11 @@ These are new diagnostic measurements, not a production accuracy gain. Both sens
 and analytic scorer controls pass; full details, exclusions and limitations are in the final
 surface-diagnosis section of point-painting.md. Existing navigation/hardware/preference gaps
 remain open.
+
+The measured-floor colour-projection experiment improves the original route slightly but
+regresses on a separate trajectory with 16 cm source pose error; it remains test-only. A
+production fix now prevents local/remote painting during declared map tracking loss and
+quarantines queued exposures/ranges until fresh history is available. That flag does not catch
+the new route's drift. Per-second traces show zero estimated speed with continuing true/visual
+motion, so motion classification and scan-match scheduling are the next investigation. See
+point-painting.md for the failed experiment, exact metrics and loss-guard regression controls.

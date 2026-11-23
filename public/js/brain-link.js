@@ -42,6 +42,7 @@ export function brainStateSnapshot(vslam, extra = {}) {
     keyframeCount: vslam.keyframes.length,
     loopClosureCount: vslam.loopClosures.length,
     mapRevision: vslam.mapRevision || 0,
+    mapLost: Boolean(vslam.mapLost),
     cameraStats: { ...vslam.visualFrames.stats },
     visualMotion: vslam.lastVisualMotion ? { ...vslam.lastVisualMotion,
       ageMs: Math.max(0, Math.round((vslam._clockS-vslam.lastVisualMotion.atS)*1000)) } : null,
@@ -181,6 +182,7 @@ export function applyBrainState(vslam, s) {
   vslam.navTarget = s.navTarget || null;
   vslam.navigationResult = s.navigationResult || null;
   vslam.mapRevision = s.mapRevision || 0;
+  vslam.mapLost = Boolean(s.mapLost);
   vslam.autonomyActive = s.autonomyActive;
   vslam.autoExplore = s.autoExplore;
   vslam.maneuverState = s.maneuverState;

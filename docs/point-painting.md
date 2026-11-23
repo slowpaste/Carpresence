@@ -737,3 +737,45 @@ in floor colour projection and boundaries, rather than indiscriminately deleting
 or changing accumulation. Hardware calibration, dynamic scenes, navigation contacts and user
 preference remain unresolved. Run `node tests/surface_score_test.cjs`, then the existing
 `tests/live_painting_quality_bench.cjs` with `--camera-vo` and repeat with `--lidar-only`.
+
+## Floor-projection experiment and tracking-loss paint guard
+
+The measured-floor experiment is deliberately test-only: tests/measured-floor.mjs fits nearby
+near-ground ToF returns, requires non-collinear support and low residuals, and bounds the
+candidate set. It does not generate floor points. An initial variant moved paint heights and
+slightly reduced surface accuracy, so it was rejected. The retained experiment changes only
+the height used for camera colour lookup, accumulating the original XYZ measurements. Raw
+navigation inputs remain untouched. Its projected depth buffer is separate from the normal
+one, so unrefined samples retain their ordinary visibility test. Analytic floor/rug/sparse/
+collinear/non-ToF controls and a browser check of unchanged raw/stored measurements pass.
+These do not prove that all low objects or boundaries can be safely smoothed.
+
+The initial prospective-sensor route improves floor surface RGB MAE from 11.57-11.87 to
+11.19-11.31/255. The separate `--heldout` trajectory regresses: 42.78-42.96 becomes
+43.07-43.26/255, with source pose RMSE 16.06 cm and median surface error about 3.7 cm. Both
+versions consume identical estimated source poses. This is a failed generalization result,
+not evidence to enable smoothing. The module and its interception hook are served only by
+Playwright routes; production imports no floor fitter. `--smooth-measured-floor` and `--heldout`
+write distinct replay JSON files. The replay now records per-second truth/estimated pose,
+attitude errors, scan-match and visual-motion diagnostics for investigation.
+
+The held-out route is an additional kinematic paint/pose stress trajectory, not the validated
+physical click-drive suite. Its 30 trace checkpoints report mapLost=false despite the drift.
+Between about 8 and 14 s, estimated speed is repeatedly zero while visual motion estimates are
+around 2-3 cm/s and true position continues moving; scan matching is not attempted at those
+checkpoints. This requires a separate motion/localization investigation. The new guard below
+does not fix undetected drift or this held-out result.
+
+The investigation did expose a concrete loss-handling bug: when map insertion is paused for
+declared tracking loss, lastScanWorld can still contain those untrusted returns and the painter
+previously accepted them. brain_state now carries mapLost and replicas apply it. Local capture
+discards pending returns and skips images while the flag is set. LiveColourFeed drops queued
+images, ranges and pose history, ignores frames during the pause, and resumes from fresh
+history after recovery. Established colours remain. A map reset clears the loss flag. No
+additional mapping process or user action is required.
+
+`tests/paint_loss_browser.cjs` verifies actual local camera painting, loss-state transport,
+pending-return discard, preserved trustworthy colour, blocked delayed frames, fresh recovery
+and reset. Existing cockpit painting, isolated phone range publication and real click/cancel/
+E-STOP browser checks pass. This guards against declared loss only; a better detector for
+slow/unmodelled movement and drift remains necessary. Floor fitting remains disabled.
