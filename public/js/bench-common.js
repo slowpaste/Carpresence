@@ -4,6 +4,15 @@
  */
 
 import { ARENA_HALF_SIZE, ANNEX_NORTH_Y, DOORWAY_X_MIN, DOORWAY_X_MAX, VEHICLE_RADIUS } from './sim-world.js';
+import { roomBoxClearance } from './sim-room.js';
+
+// Scripted survey route: waypoints avoid the book stack, box and sofa footprint.
+// This is test driving only, not information supplied to navigation or SLAM.
+export const MAPPING_ROUTE = [
+  [-0.6, -1.44], [0.45, -1.5], [0.9, -1.43], [1.43, -1.2], [1.43, 0.2], [1.5, 1.5], [0.4, 1.55],
+  [-0.95, 1.5], [-0.95, 2.6], [-1.4, 3.6], [-0.9, 4.15], [0.3, 4.15], [1.5, 4.1],
+  [1.5, 2.6], [0.3, 2.5], [-0.95, 2.45], [-0.95, 1.45], [-1.72, 1.2], [-1.72, -0.6], [-1.2, -1.25],
+];
 
 // Deterministic gaussian noise for sensor perturbation (identical across code versions)
 let seed = 987654321;
@@ -38,11 +47,7 @@ export function gtSurfaceDistance(sim, x, y) {
   for (const o of sim.obstacles) {
     d = Math.min(d, Math.max(0, Math.hypot(x - o.x, y - o.y) - o.radius * 0.92));
   }
-  if (sim.preset === 'living_room') {
-    const dx = Math.max(1.58 - x, 0, x - 1.96);
-    const dy = Math.max(-0.88 - y, 0, y - 0.68);
-    d = Math.min(d, Math.hypot(dx, dy));
-  }
+  for (const b of sim.groundRoomSolids || []) d = Math.min(d, Math.max(0, roomBoxClearance(b, x, y)));
   return d;
 }
 
@@ -64,6 +69,7 @@ export function gtCollisionClearance(sim, x, y) {
   };
   d = Math.min(d, box(-S - 1, DOORWAY_X_MIN + r), box(DOORWAY_X_MAX - r, S + 1));
   for (const o of sim.obstacles) d = Math.min(d, Math.hypot(x - o.x, y - o.y) - o.radius - r);
+  for (const b of sim.groundRoomSolids || []) d = Math.min(d, roomBoxClearance(b, x, y, r));
   return d;
 }
 

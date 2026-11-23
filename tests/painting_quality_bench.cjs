@@ -58,16 +58,7 @@ const fs = require('node:fs');
           samples = 0,
           poseError2 = 0,
           wp = 0;
-        const route = [
-          [-0.6, -1.55],
-          [0.9, -1.6],
-          [1.55, -1.2],
-          [1.55, 0.2],
-          [1.5, 1.5],
-          [0.4, 1.55],
-          [-0.95, 1.5],
-          [-0.95, 2.6],
-        ];
+        const { MAPPING_ROUTE: route } = await import('/js/bench-common.js');
         const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
         const DT = realSensors ? 1 / 30 : 0.05,
           history = new MotionHistory(),

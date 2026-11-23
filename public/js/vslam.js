@@ -294,6 +294,8 @@ export class MonocularIMUVSLAM {
     this.lastPerimeterToF = null;
     this.lastD500Scan = null;
     this.rangeFrameId = 0;
+    this.mapRevision = 0;
+    this.rangeStats = { frames: 0, lidar: 0, depth: 0, perimeter: 0 };
     this._replanTimer = 0;
     this._exploreStep = 0;
 
@@ -1558,23 +1560,20 @@ export class MonocularIMUVSLAM {
     const projZones = this.projectToFZones(tofZones, vehiclePitch, vehicleRoll);
 
     this._rangeTimer += dt;
-    const haveSensors = (d500Scan?.length || perimeterToF || tofZones?.length || this.sensorConfig?.nx1Camera);
-    // A lidar turn comes once: one that arrives between two mapping steps is held for the next one
-    // instead of being lost (it used to be, often several in a row when the lidar's rate and the
-    // frame rate fell into step); several in one step: the newest. Used at once when the last
-    // turn was mapped at least a step ago, so the real D500's 10 Hz turns are never delayed.
-    this._scanTimer = (this._scanTimer ?? Infinity) + dt;
-    if (d500Scan?.length) this._pendingD500 = d500Scan;
-    const scanDue = this._pendingD500 && this._scanTimer >= RANGE_PERIOD_S;
-    if (!haveSensors || (this._rangeTimer < RANGE_PERIOD_S && !scanDue)) return;
-    d500Scan = this._pendingD500 && (scanDue || this._rangeTimer >= RANGE_PERIOD_S) ? this._pendingD500 : null;
-    if (d500Scan) { this._pendingD500 = null; this._scanTimer = 0; }
+    const freshRange = Boolean(d500Scan?.length || perimeterToF || tofZones?.length);
+    // Producers supply only fresh range frames. Consume each at this tick's pose, even
+    // between camera-mapping steps; delaying or dropping it loses depth or changes its pose.
+    // Only speculative camera rays retain the mapping-rate limit.
+    if (!freshRange && (!this.sensorConfig?.nx1Camera || this._rangeTimer < RANGE_PERIOD_S)) return;
     this._d500Partial = Boolean(d500Scan?.partial);
-    const tickDt = this._rangeTimer;
     this._rangeTimer = 0;
 
     const n = this._collectRays(tofZones, perimeterToF, d500Scan);
     if (n === 0) return;
+    this.rangeStats.frames++;
+    this.rangeStats.lidar += Number(Boolean(d500Scan?.length));
+    this.rangeStats.depth += Number(Boolean(tofZones?.length));
+    this.rangeStats.perimeter += Number(Boolean(perimeterToF));
     const vm = this.voxelMap;
     // Columns with no ground evidence are assumed level with the vehicle (local planarity)
     vm.defaultGround = this.pose.z;
@@ -2118,6 +2117,7 @@ export class MonocularIMUVSLAM {
     const lastOld = { ...last.pose };
     const rel = relativePose(lastOld, this.pose);
     optimizePoseGraph(nodes, this.poseEdges, { iterations: 3, cgIters: 150 });
+    this.mapRevision++;
     const np = composePose(last.pose, rel);
     this.pose.x = np.x;
     this.pose.y = np.y;
@@ -3147,6 +3147,18 @@ export class MonocularIMUVSLAM {
         const err = Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y);
         const tgt = this.navTarget || this.goal;
         const errTarget = Math.hypot(tgt.x - this.pose.x, tgt.y - this.pose.y);
+        // Fresh scans can clear an initially obstructed click while we approach its
+        // adjusted destination. Reconsider it while stopped, using the same footprint
+        // margin and bounded correction budget. Never drive straight through the gap.
+        if (err > 0.05 && this._navArriveTries < 4 && Math.hypot(tgt.x - this.goal.x, tgt.y - this.goal.y) > 0.03) {
+          const field = this._refreshNavField();
+          const closer = nearestFeasible(field, this.goal, this._navRequiredClearance() + 0.005, 0.6);
+          if (closer && Math.hypot(closer.x - this.goal.x, closer.y - this.goal.y) + 0.03 < Math.hypot(tgt.x - this.goal.x, tgt.y - this.goal.y)) {
+            this._navArriveTries++;
+            this.planPathTo(this.goal.x, this.goal.y, { reason: 'goal clearance improved' });
+            return this._navHold();
+          }
+        }
         if (Math.min(err, errTarget) <= 0.05) return this._navArrive();
         // A parking correction may improve heading while temporarily increasing position
         // error. Detect actual lack of motion, rather than forbidding that necessary turn.

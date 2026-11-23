@@ -18,9 +18,9 @@
  */
 
 import { SyntheticSCX30World, VEHICLE_RADIUS } from './sim-world.js';
-import { MonocularIMUVSLAM } from './vslam.js';
+import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { ESP32C6Emulator, encodeControlPacket } from './protocol.js';
-import { gauss, gtCollisionClearance, perturbScans, realisticD500, rand } from './bench-common.js';
+import { MAPPING_ROUTE, gauss, gtCollisionClearance, perturbScans, realisticD500, rand } from './bench-common.js';
 import { MotionHistory, prepareD500 } from './lidar-prep.js';
 
 const params = new URLSearchParams(location.search);
@@ -40,12 +40,7 @@ const HB_FRAMES = parseInt(params.get('hb') || '300', 10);
 const out = document.getElementById('out');
 const log = (s) => { out.textContent += `${s}\n`; };
 
-const MAP_LAP = [
-  [-0.6, -1.55], [0.9, -1.6], [1.55, -1.2], [1.55, 0.2], [1.5, 1.5], [0.4, 1.55],
-  [-0.95, 1.5], [-0.95, 2.6], [-1.4, 3.6], [-0.9, 4.15], [0.3, 4.15], [1.5, 4.1],
-  [1.5, 2.6], [0.3, 2.5], [-0.95, 2.45], [-0.95, 1.45], [-1.72, 1.2], [-1.72, -0.6],
-  [-1.2, -1.25],
-];
+const MAP_LAP = MAPPING_ROUTE;
 
 // Independent tasks: after the mapping lap the truck is placed at `start` [x, y, headingDeg]
 // (simulator and SLAM pose together, like a re-localised robot), then sent to `goal`.
@@ -62,6 +57,13 @@ const TASKS = [
   { id: 'precise-ne', start: [-1.25, 1.45, 0], goal: [1.45, 1.6], note: 'precise stop near the NE corner by rock-6' },
   { id: 'home', start: [1.45, 1.6, -90], goal: [-1.18, -1.05], note: 'return to the start' },
 ];
+
+// Preserve the original suite (including its unreachable book-overlapping click).
+// This version separately exercises reachable destinations around the real furniture.
+const FURNITURE_TASKS = TASKS.map(task => ({ ...task,
+  ...(task.id === 'south-corridor' ? { goal: [0.9, -1.4] } : {}),
+  ...(task.id === 'behind-narrow' ? { start: [0.9, -1.4, 0] } : {}),
+}));
 
 // Routes held out from the original controller tuning, in the same room geometry.
 const HELDOUT_TASKS = [
@@ -165,10 +167,10 @@ async function run() {
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
   // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
-  if ((new URLSearchParams(location.search)).get('physics') !== '0') await sim.initPhysics();
+  if (params.get('physics') !== '0' && !await sim.initPhysics()) throw Error('MuJoCo initialization failed');
   sim.reset();
   vslam.sensorConfig.nx1Camera = false;
-  // Sensor set the benchmark's baselines were measured with (sensors=d500,tof4 for the truck as fitted now)
+  // Select explicitly: the user's currently described hardware is camera plus d500 only.
   const sensors = (new URLSearchParams(location.search).get('sensors') || 'd500,tof4,tof8').split(',');
   vslam.sensorConfig.d500Lidar360 = sensors.includes('d500');
   vslam.sensorConfig.tof400c3x = sensors.includes('tof4');
@@ -248,7 +250,8 @@ async function run() {
       let a = Math.atan2(gy - v.y, gx - v.x) - v.theta;
       while (a > Math.PI) a -= 2 * Math.PI;
       while (a < -Math.PI) a += 2 * Math.PI;
-      frame({ steering: Math.max(-1, Math.min(1, -a * 1.8)), throttle: (Math.abs(a) > 1.2 ? 0.75 : 1.0) * LAP_THROTTLE });
+      const mappedStep = frame({ steering: Math.max(-1, Math.min(1, -a * 1.8)), throttle: (Math.abs(a) > 1.2 ? 0.75 : 1.0) * LAP_THROTTLE });
+      if (mappedStep.vehicle.collision) phase.mapLapContactS = (phase.mapLapContactS || 0) + DT;
       // Yield regularly: headless Firefox's slow-script watchdog otherwise freezes the page
       if (frames % 60 === 0) await yieldToEventLoop();
       if (params.get('lapTrace') === '1' && frames % 480 === 0) {
@@ -263,6 +266,9 @@ async function run() {
     }
     for (let i = 0; i < 60; i++) frame({ steering: 0, throttle: 0 });
     mapLapSeconds = +(t - t0).toFixed(1);
+    phase.mapLapComplete = wp === route.length;
+    phase.mapLapWaypoints = [wp, route.length];
+    phase.mapLapContactS = +(phase.mapLapContactS || 0).toFixed(2);
   }
   phase.mapLapWallMs = Math.round(performance.now() - wall0);
   phase.slamErrAfterLapCm = +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1);
@@ -382,7 +388,7 @@ async function run() {
   // Phase 2: goal chain
   const only = params.get('tasks') ? params.get('tasks').split(',') : null;
   const results = [];
-  const taskSuite = params.get('suite') === 'heldout' ? HELDOUT_TASKS : TASKS;
+  const taskSuite = params.get('suite') === 'heldout' ? HELDOUT_TASKS : params.get('suite') === 'furniture' ? FURNITURE_TASKS : TASKS;
   for (const task of taskSuite) {
     if (only && !only.includes(task.id)) continue;
     const [gx, gy] = task.goal;
@@ -494,10 +500,18 @@ async function run() {
     results.push({
       id: task.id,
       startClearCm,
+      requestedGoalClearCm: +(gtCollisionClearance(sim, gx, gy) * 100).toFixed(1),
+      goalFixtureWarning: gtCollisionClearance(sim, gx, gy) < 0 ? 'requested footprint overlaps collision proxy' : undefined,
       slamErrStartCm,
       plans: vslam.navStats ? vslam.navStats.plans : null,
       failedPlans: vslam.navStats?.failures || 0,
       lastPlanFailure: vslam.navStats?.lastFailure || null,
+      failureMap: params.get('trace') === '1' && (vslam.navigationResult === 'unreachable' || vslam.navigationResult === 'stopped-short') ? {
+        dim: GRID_DIM, res: GRID_RES_M,
+        origin: [vslam.gridOriginX - MAP_HALF_M, vslam.gridOriginY - MAP_HALF_M],
+        occupied: Array.from(vslam.logOdds.keys()).filter(i => vslam.logOdds[i] > 0.75),
+        pose: { ...vslam.pose }, target: { ...vslam.navTarget }, vehicle: { ...vslam.vehicle },
+      } : undefined,
       ok: startClearCm >= 0 && arrivedT !== null && finalErr <= SUCCESS_RADIUS,
       fixtureWarning: startClearCm < 0 ? 'start overlaps analytic collision model' : undefined,
       navigationResult: vslam.navigationResult || null,
@@ -535,6 +549,7 @@ async function run() {
   const summary = {
     tasks: n,
     success: okRuns.length,
+    contactFreeArrivals: okRuns.filter(r => r.collisions === 0).length,
     successRate: +(okRuns.length / Math.max(1, n)).toFixed(2),
     totalTimeS: +sum((r) => r.timeS).toFixed(1),
     collisions: sum((r) => r.collisions),
@@ -547,7 +562,7 @@ async function run() {
     maxCmdMs: Math.max(...results.map((r) => r.maxCmdMs)),
     meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
   };
-  const result = { phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
+  const result = { fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   log(JSON.stringify(result, null, 2));
   window.__BENCH_RESULT__ = result;
   const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);

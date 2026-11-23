@@ -20,6 +20,7 @@ import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
 import { validTofZones, prepareTof8, validTofCalibration } from './tof8x8.js';
 import { AssistDriver } from './assist.js';
 import { LAYOUT } from './vehicle-spec.js';
+import { RangePaintStream } from './range-paint-stream.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
@@ -55,6 +56,7 @@ const log = (msg) => {
 };
 
 const vslam = new MonocularIMUVSLAM();
+const rangePaint = new RangePaintStream();
 vslam.reset({ x: 0, y: 0, theta: 0 });
 
 // ESC pulse → speed, learned from the lidar and kept across restarts. It is the speed prior for
@@ -108,7 +110,13 @@ const st = {
   phoneRollover: 'OK',    // the phone guard: OK | FALLEN | WAIT_ACK
   phoneTripped: false,    // it tripped during this pause (so OK again means a driver acknowledged)
   rollover: null,         // while paused: {sinceMs}
+  rangeInput: { received: {lidar:0,depth:0,perimeter:0}, overwritten: {lidar:0,depth:0,perimeter:0}, rejected: {lidar:0,depth:0,perimeter:0} },
 };
+
+function receivedRange(source, pending) {
+  st.rangeInput.received[source]++;
+  if (pending) st.rangeInput.overwritten[source]++;
+}
 
 function send(obj) {
   if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(typeof obj === 'string' || obj instanceof ArrayBuffer ? obj : JSON.stringify(obj));
@@ -132,6 +140,7 @@ function connect() {
     switch (msg.type) {
       case 'imu': onImu(msg.data); break;
       case 'ble_telemetry':
+        receivedRange('perimeter', st.tofFresh);
         st.telemetry = msg.data; st.telemetryMs = performance.now();
         st.tofRaw = tofFromTelemetry(msg.data);
         st.tofFresh = true;
@@ -140,16 +149,18 @@ function connect() {
       case 'lidar': {
         const scan = lidarToScan(msg);
         if (scan) {
+          receivedRange('lidar', st.lidarFresh);
           // Typical point count per turn, to spot revolutions cut short by lost batches
           st.lidarTypical = st.lidarTypical ? st.lidarTypical * 0.95 + scan.count * 0.05 : scan.count;
           st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1;
-        }
+        } else { st.rangeInput.received.lidar++; st.rangeInput.rejected.lidar++; }
         break;
       }
       case 'tof8x8': {
         const data = msg.data;
         const key = `${data?.xiaoMs}:${data?.seq}`;
         if (key === st.tof8Key) break;
+        receivedRange('depth', st.tof8Fresh);
         st.tof8Key = key;
         st.tof8Zones = validTofZones(data);
         st.tof8Data = data;
@@ -299,8 +310,11 @@ function rolloverStep(now, imu) {
 }
 
 function clearMap() {
+  rangePaint.clear();
   st.mapFrame = crypto.randomUUID();
   vslam.reset({ x: 0, y: 0, theta: 0 });
+  st.lidarFresh = st.tofFresh = st.tof8Fresh = false;
+  st.rangeInput = { received: {lidar:0,depth:0,perimeter:0}, overwritten: {lidar:0,depth:0,perimeter:0}, rejected: {lidar:0,depth:0,perimeter:0} };
   peopleTracker.reset();
   vslam.vehicle.speedCurve = speedCurve;
   applyMotion(vslam.vehicle);
@@ -385,14 +399,17 @@ function tick() {
       (perimeterToF = perimeterToF || {})[k] = { relAngle: m.yawRad, distM: d, hit: true };
     }
   }
+  if (st.tofFresh && !perimeterToF) st.rangeInput.rejected.perimeter++;
   st.tofFresh = false;
   vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
   const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
+  if (st.tof8Fresh && !tofZones?.length) st.rangeInput.rejected.depth++;
   st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
   let d500 = null;
   if (st.lidarFresh) {
     const prep = prepareD500(st.lidarScan, motionHist, { tScan: st.lidarScan.t, typicalCount: st.lidarTypical || 0 });
+    if (!prep.rays.length) st.rangeInput.rejected.lidar++;
     d500 = prep;
     const L = st.lidarStats || (st.lidarStats = { n: 0, weak: 0, ghost: 0, stray: 0, partial: 0, lagMs: 0 });
     // People's legs: flagged (not mapped as walls), and temporary obstacles for the planner
@@ -404,6 +421,7 @@ function tick() {
   st.lidarFresh = false;
   const t0 = performance.now();
   vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
+  rangePaint.collect(vslam, now, imu.t > 0 ? imu.t * 1000 : null, st.mapFrame);
   if (follower.active) {
     const was = follower.state;
     follower.step(vslam, sensors?.d500Scan || null, now / 1000);
@@ -471,6 +489,10 @@ function publish(now) {
         t: Date.now(),                 // phone clock: lets the cockpit age the pose for lag prediction
         sensorTimeMs: st.lastImu?.t > 0 ? st.lastImu.t * 1000 : null,
         mapFrame: st.mapFrame,
+        paintScans: rangePaint.snapshot(vslam, performance.now(), st.mapFrame),
+        paintStreamStats: { ...rangePaint.stats },
+        rangeStats: { ...vslam.rangeStats },
+        rangeInputStats: { received:{...st.rangeInput.received}, overwritten:{...st.rangeInput.overwritten}, rejected:{...st.rangeInput.rejected} },
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
         assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },

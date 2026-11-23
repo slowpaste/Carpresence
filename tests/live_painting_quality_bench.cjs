@@ -1,0 +1,250 @@
+// A/B the old latest-cloud publication and timestamped range stream on identical source data.
+// Renderer truth is held only by the scorer. Neither client receives it or future map data.
+const { chromium } = require('playwright');
+const fs = require('node:fs');
+const assert = require('node:assert/strict');
+(async () => {
+  const browser = await chromium.launch({
+    channel: 'chrome',
+    headless: true,
+    args: ['--use-angle=swiftshader', '--enable-unsafe-swiftshader'],
+  });
+  try {
+    const page = await browser.newPage();
+    await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
+    const result = await page.evaluate(async () => {
+      const { SyntheticSCX30World } = await import('/js/sim-world.js');
+      const { MonocularIMUVSLAM } = await import('/js/vslam.js');
+      const { SimSensorStream } = await import('/js/sim-sensors.js');
+      const { RangePaintStream } = await import('/js/range-paint-stream.js');
+      const { LiveColourFeed } = await import('/js/live-colour.js');
+      const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
+      const { brainStateSnapshot, encodeBrainMap, applyBrainMap, applyBrainState } = await import('/js/brain-link.js');
+      const { setCameraCalOverride, simCameraCal, distortToPixel } = await import('/js/camera-model.js');
+      setCameraCalOverride(simCameraCal());
+      const W = 320,
+        H = 200,
+        DT = 1 / 30,
+        DURATION = 30,
+        sim = new SyntheticSCX30World(),
+        slam = new MonocularIMUVSLAM();
+      sim.sensorGeometry = 'mesh';
+      slam.sensorConfig.nx1Camera = false;
+      slam.sensorConfig.frontTof8x8 = true;
+      slam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
+      const sensors = new SimSensorStream(sim),
+        phases = [0, 1 / 30, 2 / 30],
+        streams = phases.map(() => new RangePaintStream());
+      const image = document.createElement('canvas'),
+        truth = document.createElement('canvas');
+      image.width = truth.width = W;
+      image.height = truth.height = H;
+      const ic = image.getContext('2d', { willReadFrequently: true }),
+        tc = truth.getContext('2d', { willReadFrequently: true });
+      const events = [],
+        references = new Map(),
+        K = cameraIntrinsics(W, H),
+        nextStates = phases.slice();
+      let nextCamera = 0,
+        nextMap = 0,
+        frameId = 0,
+        wp = 0,
+        poseError2 = 0,
+        samples = 0;
+      const { MAPPING_ROUTE: route } = await import('/js/bench-common.js');
+      let randomState = 12345,
+        lastFrameArrival = 0,
+        lastMapArrival = 0;
+      const lastStateArrivals = phases.map(() => 0);
+      const rand = () => {
+        randomState = (1664525 * randomState + 1013904223) >>> 0;
+        return randomState / 4294967296;
+      };
+      for (let i = 0; i < Math.round(DURATION / DT); i++) {
+        const t = i * DT,
+          v = sim.vehicle,
+          [gx, gy] = route[Math.min(wp, route.length - 1)];
+        if (Math.hypot(gx - v.x, gy - v.y) < 0.18 && wp < route.length - 1) wp++;
+        const turn = Math.atan2(
+          Math.sin(Math.atan2(gy - v.y, gx - v.x) - v.theta),
+          Math.cos(Math.atan2(gy - v.y, gx - v.x) - v.theta),
+        );
+        const step = sim.step(1500 + 0.65 * 225, 1500 + Math.max(-1, Math.min(1, -turn * 1.8)) * 350, DT, {
+          crawlMode: true,
+        });
+        const data = sensors.sample(t, slam.sensorConfig);
+        slam.processFrame(image, step.imu, { v: step.vehicle.v * 1.12, omega: step.vehicle.omega }, DT, data);
+        sensors.observe(t, step.imu.gyro.z, slam.pose.v);
+        for (const stream of streams) stream.collect(slam, t * 1000, 1000000 + t * 1000, 'map');
+        poseError2 += (slam.pose.x - v.x) ** 2 + (slam.pose.y - v.y) ** 2;
+        samples++;
+        if (t + 1e-8 >= nextCamera) {
+          nextCamera += 0.1;
+          sim.renderOnboardCamera(ic, W, H);
+          const rgb = ic.getImageData(0, 0, W, H).data;
+          const camera = cameraPose(v, { pitch: v.pitch, roll: v.roll }),
+            stamp = { seq: frameId, sensorMs: 1000000 + t * 1000, exposure: true };
+          sim.renderOnboardCamera(tc, W, H, { groundTruth: true });
+          const labels = tc.getImageData(0, 0, W, H).data;
+          references.set(frameId, { rgb, labels, camera });
+          lastFrameArrival = Math.max(
+            lastFrameArrival + 1,
+            t * 1000 + 80 + rand() * 120 + (frameId % 37 === 0 ? 150 : 0),
+          );
+          events.push({ at: lastFrameArrival, kind: 'frame', id: frameId++, stamp });
+        }
+        for (let phase = 0; phase < phases.length; phase++)
+          if (t + 1e-8 >= nextStates[phase]) {
+            nextStates[phase] += 0.1;
+            const state = brainStateSnapshot(slam, {
+              sensorTimeMs: 1000000 + t * 1000,
+              mapFrame: 'map',
+              paintScans: streams[phase].snapshot(slam, t * 1000, 'map'),
+            });
+            lastStateArrivals[phase] = Math.max(lastStateArrivals[phase] + 1, t * 1000 + 140 + rand() * 160);
+            events.push({ at: lastStateArrivals[phase], kind: 'state', phase, data: state });
+          }
+        if (t + 1e-8 >= nextMap) {
+          nextMap += 1;
+          lastMapArrival = Math.max(lastMapArrival + 1, t * 1000 + 180 + rand() * 160);
+          events.push({ at: lastMapArrival, kind: 'map', data: encodeBrainMap(slam) });
+        }
+        if (i % 90 === 0) await new Promise((r) => setTimeout(r, 0));
+      }
+      events.sort((a, b) => a.at - b.at);
+      const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0),
+        average = (a) => a.reduce((s, x) => s + x, 0) / Math.max(1, a.length);
+      const percentile = (a, q) =>
+        a.slice().sort((a, b) => a - b)[Math.min(a.length - 1, Math.floor(a.length * q))] || 0;
+      const results = {};
+      for (let phase = 0; phase < phases.length; phase++)
+        for (const mode of ['legacy', 'stream']) {
+          const capture = new SplatCapture(),
+            replica = new MonocularIMUVSLAM(),
+            added = [],
+            depthErrors = [],
+            colourErrors = [],
+            times = [];
+          let accepted = 0,
+            visible = 0,
+            offscreen = 0,
+            currentReference = null;
+          const add = capture.points.add.bind(capture.points);
+          capture.points.add = (anchor, lx, ly, z, r, g, b, w) => {
+            added.push({ anchor, lx, ly, z, r, g, b });
+            add(anchor, lx, ly, z, r, g, b, w);
+          };
+          const feed = new LiveColourFeed({
+            clear: () => capture.clear(),
+            update: (frame, s, options) => {
+              currentReference = references.get(Number(String(options.frameId).split(':')[0]));
+              added.length = 0;
+              const start = performance.now();
+              capture.update(frame, s, options);
+              times.push(performance.now() - start);
+              for (const e of added) {
+                accepted++;
+                const a = capture._anchors[e.anchor].pose,
+                  c = Math.cos(a.theta),
+                  ss = Math.sin(a.theta);
+                const p = [a.x + e.lx * c - e.ly * ss, a.y + e.lx * ss + e.ly * c, e.z],
+                  ref = currentReference,
+                  d = p.map((x, k) => x - ref.camera.C[k]),
+                  z = dot(d, ref.camera.fwd);
+                const uv = distortToPixel(dot(d, ref.camera.right) / z, dot(d, ref.camera.down) / z, K),
+                  u = Math.round(uv[0]),
+                  v = Math.round(uv[1]);
+                if (z <= 0 || u < 1 || u >= W - 1 || v < 1 || v >= H - 1) {
+                  offscreen++;
+                  continue;
+                }
+                const index = (v * W + u) * 4,
+                  label = ref.labels[index],
+                  depth = (ref.labels[index + 1] * 256 + ref.labels[index + 2]) / 1000;
+                if (label > 5 && label < 250) continue;
+                const error = Math.abs(z - depth);
+                depthErrors.push(error);
+                if (error <= 0.04 + 0.02 * z) {
+                  visible++;
+                  colourErrors.push(
+                    (Math.abs(e.r - ref.rgb[index]) +
+                      Math.abs(e.g - ref.rgb[index + 1]) +
+                      Math.abs(e.b - ref.rgb[index + 2])) /
+                      3,
+                  );
+                }
+              }
+            },
+          });
+          const frame = document.createElement('canvas');
+          frame.width = W;
+          frame.height = H;
+          const fc = frame.getContext('2d');
+          let event = 0;
+          for (let t = 0; t <= DURATION * 1000 + 2500; t += 10) {
+            while (event < events.length && events[event].at <= t) {
+              const e = events[event++];
+              if (e.kind === 'state') {
+                if (e.phase !== phase) continue;
+                const state = { ...e.data };
+                if (mode === 'legacy') delete state.paintScans;
+                applyBrainState(replica, state);
+                feed.onState(e.at, state);
+              } else if (e.kind === 'map') applyBrainMap(replica, e.data);
+              else {
+                fc.putImageData(new ImageData(references.get(e.id).rgb, W, H), 0, 0);
+                feed.onFrame(e.at, frame, e.stamp);
+              }
+            }
+            feed.tick(t, replica);
+          }
+          const key = `phase${Math.round(phases[phase] * 1000)}ms`;
+          (results[key] ??= {})[mode] = {
+            accepted,
+            visible,
+            offscreen,
+            depthConsistency: accepted ? visible / Math.max(1, accepted - offscreen) : null,
+            finalColouredCells: capture.points.n,
+            depthMedianCm: 100 * percentile(depthErrors, 0.5),
+            colourMAE: average(colourErrors),
+            colourP95: percentile(colourErrors, 0.95),
+            paintMeanMs: average(times),
+            paintP95Ms: percentile(times, 0.95),
+            feed: { ...feed.stats },
+          };
+        }
+      return {
+        note: 'Both modes replay identical range-SLAM poses, ordinary images, timestamped state and map events. Truth is scorer-only; camera VO is disabled.',
+        durationSeconds: DURATION,
+        source: {
+          range: sensors.stats,
+          mapped: slam.rangeStats,
+          poseRmseCm: 100 * Math.sqrt(poseError2 / samples),
+          frames: frameId,
+        },
+        results,
+      };
+    });
+    fs.mkdirSync('runs', { recursive: true });
+    fs.writeFileSync('runs/live-paint-quality.json', JSON.stringify(result, null, 2));
+    const maximumCells = Math.max(...Object.values(result.results).map((p) => p.stream.finalColouredCells));
+    for (const phase of Object.values(result.results)) {
+      assert(phase.stream.accepted > 1000, 'must paint useful data at every publication phase');
+      assert(
+        phase.stream.finalColouredCells >= maximumCells * 0.95,
+        'publication phase must not collapse colour coverage',
+      );
+      if (phase.legacy.accepted > 1000)
+        assert(
+          phase.stream.depthConsistency >= phase.legacy.depthConsistency - 0.005,
+          'coverage recovery must not materially reduce consistency',
+        );
+    }
+    console.log(JSON.stringify(result, null, 2));
+  } finally {
+    await browser.close();
+  }
+})().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});

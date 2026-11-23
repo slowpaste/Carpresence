@@ -86,6 +86,8 @@ function buildXml(world, hf) {
     `<geom name="${n}" class="static" type="box" pos="${f(x)} ${f(y)} ${f(wallH / 2)}" size="${f(hx)} ${f(hy)} ${f(wallH / 2)}"/>`).join('\n    ');
   const rockXml = world.obstacles.map((o) =>
     `<geom name="${o.id}" class="static" type="ellipsoid" pos="${f(o.x)} ${f(o.y)} 0" size="${f(o.radius * 0.9)} ${f(o.radius * 0.9)} ${f(o.height * 0.95)}"/>`).join('\n    ');
+  const roomXml = (world.roomSolids || []).map((b) =>
+    `<geom name="room-${b.id}" class="static" type="box" pos="${f((b.x0+b.x1)/2)} ${f((b.y0+b.y1)/2)} ${f((b.z0+b.z1)/2)}" size="${f((b.x1-b.x0)/2)} ${f((b.y1-b.y0)/2)} ${f((b.z1-b.z0)/2)}"/>`).join('\n    ');
 
   const R = T.wheelRadiusM;
   const L = T.halfWheelbaseM;
@@ -164,6 +166,7 @@ function buildXml(world, hf) {
     ${globalThis.__physFlatFloor ? '<geom name="terrain" class="static" type="plane" size="0 0 1"/>' : `<geom name="terrain" class="static" type="hfield" hfield="terrain" pos="${f(hf.cx)} ${f(hf.cy)} 0"/>`}
     ${wallXml}
     ${rockXml}
+    ${roomXml}
     <body name="chassis" pos="0 0 0.02">
       <freejoint name="root"/>
       <inertial pos="${f(cx)} ${f(cy)} ${f(cz)}" mass="${f(T.sprungMassKg)}" diaginertia="${f(ix)} ${f(iy)} ${f(iz)}"/>
@@ -271,6 +274,10 @@ export class VehiclePhysics {
     }
     for (const n of ['wall-w', 'wall-e', 'wall-s', 'wall-n', 'part-w', 'part-e']) {
       const g = id(OBJ_GEOM, n);
+      if (g >= 0) this.geomKind[g] = 1;
+    }
+    for (const b of world.roomSolids || []) {
+      const g = id(OBJ_GEOM, `room-${b.id}`);
       if (g >= 0) this.geomKind[g] = 1;
     }
     this.lastContact = { wall: false, rock: false, belly: false, wheelsDown: 4 };

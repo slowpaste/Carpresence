@@ -10,13 +10,15 @@ is an optional visual reference, disabled by default; it is not mapped geometry.
 
 Painting is capped at 10 Hz on 240-pixel-wide images. Colours use bilinear samples, sparse depth
 occlusion tests and bounded observation weights. Repeated/stale images and queued range returns
-older than 250 ms are skipped. The cockpit matches a delayed camera frame to a nearby published
-scan instead of mixing all scans received during the delay. Updated phone builds stamp JPEGs with
+older than 250 ms are skipped. The phone publishes bounded, sequenced measured clouds between
+state messages; the cockpit assigns each once to a camera exposure within 75 ms, rather than
+mixing the entire delay buffer or replaying the latest cloud. Updated phone builds stamp JPEGs with
 camera exposure time on the IMU's sensor clock; published poses use that same clock. Frames are
 interpolated at exposure time, without depending on client clock synchronization or packet delay.
 Old unstamped streams retain approximate arrival-time alignment. Calibrate the camera and mounts.
 
-Phone map resets and reported loop corrections discard old world-anchored colours. A map-frame
+Phone map resets and pose-graph revisions discard old world-anchored colours, including manual
+optimization without a new loop-closure count. A map-frame
 identifier also invalidates colours across reconnects/restarts. Simulator
 colours follow the local SLAM keyframes. Capture folder/zip exports remain available for offline
 experiments, containing measured points and posed camera frames.
@@ -55,12 +57,24 @@ positive control to 99.4%. Estimated poses with realistic timing pass 91.8%, wit
 RMSE and mean RGB absolute error 4.49/255 on depth-consistent samples. These are controlled
 simulator measurements, not proof of phone/hardware performance or user preference.
 
-Latest run with the shared VL53L7CX 60-degree FoV and D500-only planar pose/loop fitting:
+Before the room-collision/survey-route correction, the direct-source run with shared VL53L7CX 60-degree FoV and D500-only planar pose/loop fitting:
 93.2% estimated-pose depth consistency, 1.47 cm SLAM pose RMSE and RGB MAE 4.25/255. It accepts
 17,068 samples into 7,686 coloured cells. The matched realistic-sensor exact-pose diagnostic
 scores 99.0% consistency and RGB MAE 1.57/255. Both retain all ToF geometry in the 3D map;
 front depth points are excluded only from the planar localization fit, which needs a consistent
 scan height. Neither result validates inferred floor painting.
+
+`tests/live_painting_quality_bench.cjs` replays the same 30-second source through both legacy
+and sequenced phone publication, at three publication phases (0/33/67 ms) with independent
+image/state jitter. Source geometry, images and range-SLAM poses are identical; semantic/depth
+truth is scorer-only. Camera VO is disabled. With lidar, perimeter and front depth enabled,
+the corrected-room survey route retains 4,908–4,912 coloured cells across phases, versus
+4,880/4,872/0 in the
+legacy path. The poor legacy phase loses lidar clouds when newer perimeter clouds replace
+them before publication; this is not a lidar-only result. New-path depth consistency is
+94.66–94.67%, RGB MAE 3.94–3.96/255 on depth-consistent samples, and source pose RMSE 1.10 cm.
+It fixes timing-dependent coverage collapse without materially changing accuracy. This differs
+from the longer direct-source benchmark above and is not evidence of solved depth accuracy.
 
 ## Click-to-drive validation
 
@@ -101,19 +115,42 @@ repeated lack of both movement and rotation stops earlier. The isolated firmware
 diagnostic passes all four forward/reverse turn combinations (1.7–2.1 cm final error). It uses
 exact poses to isolate control and must not be claimed as live localization accuracy.
 
-Latest realistic mesh-sensor results are **11/11 lidar/perimeter configuration** (4.3 cm mean requested-goal
-error) and **11/11 VL53L7CX** (4.6 cm). Six held-out routes in the same room score **5/6**; the
-annex reverse stops short at 6.5 cm estimated target error, 11.1 cm actual requested-goal error.
-All report zero physics contacts. The held-out failure remains a real gap even though its
-actual distance happens to be inside the benchmark's 15 cm radius. Use `suite=heldout` to run it.
+The `room-solids-v2` simulator shares 18 furniture/trim cuboids between rendering, mesh ranges,
+MuJoCo, and a conservative kinematic/collision-scoring proxy. The box, books and sofa previously
+had no physics contacts. Rocks and detailed doorframes retain approximate rock/wall proxies. Direct
+contact/range checks are in `tests/room_collision_browser.cjs`. The revised 20-waypoint survey
+completes with zero contacts; incomplete surveys are explicitly invalid premapping baselines.
 
-The user's currently described camera-plus-flat-lidar hardware must be separated from those
-ToF-equipped configurations. The lidar-only range-localization run (`sensors=d500`) reaches
-11/11 but reports **two physics contacts, 0.74 s total**, including low-obstacle interaction.
-This is not collision-free click-to-drive. These route benches disable camera VO to isolate
-range localization; camera/range freshness and end-to-end visual obstacle handling still need
-validation. Low objects below a planar scan cannot be assumed absent just because the scan
-passes over them. The optional measured-depth sensor materially changes that evidence.
+Current results (`suite=furniture`, one survey lap, mesh geometry, realistic sensors):
+
+| Sensors | Arrivals | Physics contacts | Mean requested-goal error |
+| --- | --- | --- | --- |
+| Lidar only | 11/11 | 2 (0.38 s) | 4.3 cm |
+| Lidar + front VL53L7CX | 10/11 | 0 | 30.5 cm, including failure |
+| Lidar + front VL53L7CX + perimeter | 11/11 | 0 | 3.4 cm |
+
+The front-only configuration fails home as unreachable about 3 m away, with synchronous
+planner retries reaching 126 ms in the traced repeat. `trace=1` preserves failed endpoint
+occupancy fields as well as the planned arcs/trajectory for reproduction. Its six held-out routes pass 6/6 with no contacts, mean error
+2.7 cm. The three-sensor held-out run also passes 6/6, mean error 3.8 cm. These results do not
+establish full camera-plus-range navigation: camera VO is disabled in these route benches.
+
+The original task suite is retained. Its south click overlaps the book stack (requested
+footprint clearance -7 cm); a separate run stops at an explicitly adjusted target, 13.9 cm
+from the click, with no contacts. `suite=furniture` moves only that goal and the subsequent
+book-overlapping start to free space. The requested-goal success gate stays 15 cm; arrival
+and contact-free arrival counts are separate. This is a different fixture/world version
+from older results, not an improvement claim based on moving the test's goalposts.
+
+At an adjusted destination the controller now checks fresh clearance while stopped. If a
+new footprint-feasible point improves requested-goal distance by over 3 cm, it plans another
+steering-constrained correction within the existing four-attempt budget. Persistent obstacles
+still produce an explicit adjusted arrival. This does not remove the book-stack adjustment.
+
+The user's currently described camera-plus-flat-lidar hardware must be separated from
+ToF-equipped configurations. Its low-obstacle contacts remain unresolved. Low objects below
+a planar scan cannot be assumed absent because the beam passes above them. The optional
+measured-depth sensor changes the evidence but does not yet make every route reliable.
 
 ## Interactive sensor delivery
 
@@ -127,11 +164,20 @@ measurement briefly for display without mapping it again, then expire. Walking l
 range-only models; mesh sensing preserves their returns, but they are not complete visual or
 physical actors. Camera rendering still follows the display cadence.
 
+Fresh measured range frames now bypass the speculative camera-mapping rate limiter. A
+two-second controlled test delivers/maps 20 lidar, 10 depth and 40 perimeter frames. The
+phone preserves measured clouds between 10 Hz state messages, bounded to 12 frames, 2,048
+points and 250 ms. Map corrections/epochs invalidate queued world coordinates. Input slots
+still deliberately keep the newest packet if delivery outruns the phone tick; per-source
+received/overwritten/rejected counters expose this loss. These counters and mapping counts
+reset per map; paint-stream counters are cumulative over the page lifetime.
+
 Checks: `tests/sim_sensors_test.cjs`, `tests/sim_sensors_browser.cjs`,
-`tests/navigation_browser.cjs`, `tests/js/navigation_test.js` and
-`tests/parking_control_bench.cjs`. Timed delivery alone does not prove every source is ingested:
-depth/perimeter observations between scheduled map steps and observations between phone state
-publications still need ingestion/painting accounting. Full phone performance is unverified.
+`tests/range_paint_stream_test.cjs`, `tests/range_pipeline_browser.cjs` and
+`tests/phone_range_pipeline.cjs`. The latter starts an isolated relay and real brain WebView
+JS with a fake phone, verifies packet accounting, unique cloud publication, correction/reset
+handling and deliberate overload. A 100-packet perimeter burst mapped one and explicitly
+counted 99 overwritten packets. It does not prove lossless hardware delivery or phone performance.
 
 ## Experimental floor inference
 

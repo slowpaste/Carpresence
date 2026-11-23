@@ -16,7 +16,7 @@ const assert = require('node:assert/strict');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { ClearanceField, steeringForCurvature } = await import('/js/navigation.js');
       const { brainStateSnapshot, applyBrainState } = await import('/js/brain-link.js');
-      const finish = (poseX, targetX) => {
+      const finish = (poseX, targetX, field = null, tries = 4) => {
         const s = new MonocularIMUVSLAM();
         s.goal = { x: 0.6, y: 0 };
         s.navTarget = { x: targetX, y: 0 };
@@ -25,7 +25,8 @@ const assert = require('node:assert/strict');
         s.pose.theta = 0;
         s.pose.v = 0;
         s.autonomyActive = true;
-        s._navArriveTries = 4;
+        s._navArriveTries = tries;
+        if (field) s._refreshNavField = () => field;
         s._setNavPlan({ segments: [{ dir: 1, pts: [{ x: poseX, y: 0, th: 0, k: 0 }], length: 0 }] });
         s.maneuverState = 'SETTLE';
         s._navTimer = 0.3;
@@ -38,6 +39,8 @@ const assert = require('node:assert/strict');
           outcome: s.navigationResult,
           replica: replica.navigationResult,
           target: replica.navTarget,
+          active: s.autonomyActive,
+          reconsidered: s.navStats.replanReasons['goal clearance improved'] || 0,
         };
       };
       const s = new MonocularIMUVSLAM();
@@ -119,6 +122,13 @@ const assert = require('node:assert/strict');
         short: finish(0.4, 0.6),
         arrived: finish(0.58, 0.6),
         adjusted: finish(0.28, 0.3),
+        clearedClick: finish(
+          0.28,
+          0.3,
+          new ClearanceField(60, 0.05).build(() => false, -1, -1),
+          0,
+        ),
+        blockedClick: finish(0.28, 0.3, { at: (x) => (x <= 0.300001 ? 1 : 0), res: 0.05 }, 0),
         wall,
         wallPainted,
         floor,
@@ -144,6 +154,13 @@ const assert = require('node:assert/strict');
     assert.equal(fixture.arrived.outcome, 'arrived');
     assert.equal(fixture.adjusted.outcome, 'arrived-adjusted');
     assert.deepEqual(fixture.adjusted.target, { x: 0.3, y: 0 });
+    assert.equal(fixture.clearedClick.reconsidered, 1);
+    assert.equal(fixture.clearedClick.reached, false);
+    assert.equal(fixture.clearedClick.active, true);
+    assert.equal(fixture.clearedClick.cmd.throttle, 0);
+    assert.deepEqual(fixture.clearedClick.target, { x: 0.6, y: 0 });
+    assert.equal(fixture.blockedClick.reconsidered, 0);
+    assert.equal(fixture.blockedClick.outcome, 'arrived-adjusted');
     assert.equal(fixture.wall, null);
     assert.equal(fixture.wallPainted, null);
     assert.equal(fixture.sky, null);

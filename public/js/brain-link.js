@@ -39,6 +39,7 @@ export function brainStateSnapshot(vslam, extra = {}) {
     odomScale: r3(vslam.odomScale || 1),
     keyframeCount: vslam.keyframes.length,
     loopClosureCount: vslam.loopClosures.length,
+    mapRevision: vslam.mapRevision || 0,
     voxel3DCount: vslam.voxel3DCount || 0,
     heightRange: { lo: r3(vslam.heightRange.lo), hi: r3(vslam.heightRange.hi) },
     lastScanWorld: Array.from(vslam.lastScanWorld || [], r3),
@@ -166,6 +167,7 @@ export function applyBrainState(vslam, s) {
   vslam.goalReached = s.goalReached;
   vslam.navTarget = s.navTarget || null;
   vslam.navigationResult = s.navigationResult || null;
+  vslam.mapRevision = s.mapRevision || 0;
   vslam.autonomyActive = s.autonomyActive;
   vslam.autoExplore = s.autoExplore;
   vslam.maneuverState = s.maneuverState;

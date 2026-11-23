@@ -43,17 +43,29 @@ has been fixed and has a silhouette-preservation regression test.
 
 ## Verified progress
 
-- Lidar-only (`sensors=d500`) reaches 11/11 original goals but reports two physics contacts
-  totalling 0.74 s. Reaching a goal is therefore not collision-free navigation with the user's
-  currently described camera/lidar hardware. Low objects below the scan plane remain a gap.
-- Latest original 11-goal realistic mesh-sensor suites: lidar/perimeter configuration 11/11,
-  4.3 cm mean requested-goal error; VL53L7CX at 60 degrees 11/11, 4.6 cm mean error.
-  No physics contacts are reported. These retain the existing 15 cm success gate and
-  distinguish arrival at an adjusted target from the requested click.
-- Six held-out routes in the same room score 5/6, with no reported physics contacts.
-  Annex reverse stops short (6.5 cm estimated target error, 11.1 cm actual requested-goal
-  error). One initial test start overlapped a rock; it was corrected before claiming
-  held-out evidence, and invalid starts are now flagged rather than counted as successes.
+- Eighteen simulator furniture/trim cuboids now share rendering, mesh ranges, MuJoCo and kinematic collisions.
+  Books, cardboard box, sofa, trim and door previously appeared in camera/range data but not
+  physics contacts. Direct range/contact tests cover books, box and sofa; all 18 shapes agree.
+  Rock meshes and detailed doorframes still differ from the simplified rock/wall physics proxies.
+- The survey route now avoids furniture and completes all 20 waypoints with zero contacts.
+  Bench results report survey completion, actual physics availability and fixture version.
+  The first corrected-world run stalled against the sofa and is invalid as a premapped baseline;
+  its apparently good route scores were not used. Original route fixtures remain available;
+  `suite=furniture` moves one book-overlapping goal and one book-overlapping start to free space.
+- Current `room-solids-v2` lidar-only reaches 11/11 furniture-aware destinations, mean error
+  4.3 cm, but reports two low-obstacle contacts totalling 0.38 s. Goal arrival is not safety.
+- Lidar plus front VL53L7CX without perimeter sensors reaches 10/11 furniture-aware goals,
+  with no contacts. Home reports unreachable about 3 m from the goal, with repeated planner
+  failures and up to 126 ms command work on the desktop test host. The failure repeats with
+  trace enabled; the saved result includes its occupied-cell map for planner reproduction.
+  Six held-out routes in
+  the same room pass 6/6, no contacts, mean error 2.7 cm. This configuration remains incomplete.
+- Lidar/front-depth/perimeter reaches 11/11 furniture-aware goals (3.4 cm mean error) and 6/6
+  held-out goals (3.8 cm), no physics contacts. Negative conservative circle-clearance scores
+  can still disagree with the rigid-body geometry. All these route suites disable camera VO.
+- The original book-overlapping click is scored separately: requested footprint clearance is
+  -7 cm; navigation reports adjusted arrival 13.9 cm away, with no contacts. This is not
+  evidence that the footprint can occupy the requested point. The 15 cm gate is unchanged.
 - The point-robot fallback and its unused grid planner were removed. Failed searches clear
   old plans, retry while stopped and terminate as unreachable. Planner tests cover a
   quantized tight start, bounded escape, a solid dividing wall and steering-arc continuity.
@@ -73,6 +85,14 @@ has been fixed and has a silhouette-preservation regression test.
   tests. A full Android build and hardware timing/calibration still need device evidence.
 - Measured paint depth consistency is 93.2%, with 1.47 cm pose RMSE and RGB MAE 4.25/255;
   the matched exact-pose diagnostic scores 99.0%. Geometry/cache regressions pass.
+- Paired live-publication replay on the corrected survey route retains 4,908–4,912 coloured
+  cells at all three state phases versus legacy 4,880/4,872/0, with 94.66–94.67% depth
+  consistency and RGB MAE 3.94–3.96/255. Source pose RMSE is 1.10 cm. This uses all three
+  sensor types, so it cannot establish current lidar-only quality. The same-source A/B
+  establishes timing robustness, not a general accuracy gain from changing the route.
+  Fresh range ingestion, bounded sequenced publication, exposure matching and map-revision
+  invalidation have controlled browser and isolated relay/WebView regressions. Input
+  overwrite/rejection counters expose deliberate latest-packet loss under overload.
 - Floor inference has independent semantic/depth and floor-only RGB scoring. The RGB reference
   preserves visible floor exactly in all four paths. The simple flow rule has false positives;
   the stricter multi-frame candidate accepts no rendered tracks (zero useful coverage).
@@ -80,15 +100,15 @@ has been fixed and has a silhouette-preservation regression test.
 
 ## Remaining work
 
-Fix the held-out annex reverse and broaden dynamic, lost-localization and map-change cases.
+Fix front-depth-only home planning failures and long synchronous retry work. Broaden dynamic,
+lost-localization and map-change cases; improve the remaining rock/collision proxy mismatch.
 Resolve lidar-only low-obstacle contacts using validated camera/ground evidence or measured
 depth; do not treat goal arrival as sufficient safety evidence.
 The user described current hardware as camera plus flat lidar: report lidar-only evidence
 separately from configurations with perimeter/front ToF. The route bench currently disables
 camera VO to isolate range localization; it is not full camera-plus-range validation.
-Audit per-source range ingestion between mapping steps: timed delivery alone does not prove
-that every depth/perimeter frame reaches the map. Also audit the phone's 10 Hz state publishing
-so short range observations are not lost before painting. Improve edge/occlusion rejection and
+Measure actual-phone ingestion/overwrite rates; controlled source accounting does not establish
+lossless physical delivery. Improve edge/occlusion rejection and
 multi-frame surface evidence without sacrificing useful colour coverage; evaluate weak texture,
 lighting, timing/pose disturbances and moving objects. Camera-frame freshness and actual phone
 runtime/build/calibration remain necessary, as does user review of the resulting map.

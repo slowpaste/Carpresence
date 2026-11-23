@@ -15,6 +15,7 @@
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
 import { TriangleScene } from './ray-scene.js';
+import { roomSolids, groundRoomSolids, roomBoxClearance } from './sim-room.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
 export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y = +4.6m
@@ -697,6 +698,8 @@ export class SyntheticSCX30World {
     ];
 
     this.dims = { arenaHalf: ARENA_HALF_SIZE, annexNorthY: ANNEX_NORTH_Y, doorXMin: DOORWAY_X_MIN, doorXMax: DOORWAY_X_MAX };
+    this.roomSolids = roomSolids(this.dims);
+    this.groundRoomSolids = groundRoomSolids(this.roomSolids);
     this.physics = null;
     this._initWebGL2();
     this.reset();
@@ -952,35 +955,8 @@ export class SyntheticSCX30World {
     // West Wall (-X = -2.0, extending to ANNEX_NORTH_Y)
     roomB.addQuad([-S, -S, 0], [-S, NY, 0], [-S, NY, wallH], [-S, -S, wallH], 6, 1, [0.88, 0.87, 0.84]);
 
-    // White Wood Baseboards
-    const bbH = 0.09, bbT = 0.025;
-    roomB.addBox(-S, DOORWAY_X_MIN, S - bbT - 0.03, S + 0.05, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(DOORWAY_X_MAX, S, S - bbT - 0.03, S + 0.05, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(-S, S, NY - bbT, NY, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(-S, S, -S, -S + bbT, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(S - bbT, S, -S, NY, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(-S, -S + bbT, -S, NY, 0, bbH, [0.96, 0.96, 0.95]);
-
-    // Sunlit Window on Partition Wall right of doorway (+Y = 2.0, x in [-0.15, 1.35])
-    roomB.addBox(-0.15, 1.35, S - 0.055, S - 0.02, 0.38, 1.18, [0.88, 0.94, 1.0]);
-    roomB.addBox(-0.19, 1.39, S - 0.065, S - 0.03, 0.35, 0.39, [0.95, 0.95, 0.94]); // Window sill
-    roomB.addBox(0.58, 0.62, S - 0.06, S - 0.02, 0.38, 1.18, [0.92, 0.92, 0.90]); // Center mullion
-
-    // Wooden Interior Door on West Wall (-X)
-    roomB.addBox(-S + 0.01, -S + 0.04, 0.65, 1.45, 0.0, 1.22, [0.54, 0.36, 0.22]);
-    // Brass Door Handle
-    roomB.addBox(-S + 0.04, -S + 0.08, 0.72, 0.76, 0.56, 0.60, [0.88, 0.72, 0.32]);
-
-    // Living Room Sofa along East Wall (outside obstacle path, adds authentic room scale)
-    roomB.addBox(1.58, 1.96, -0.85, 0.65, 0.06, 0.34, [0.28, 0.34, 0.42]); // Seat cushion
-    roomB.addBox(1.82, 1.98, -0.85, 0.65, 0.34, 0.68, [0.25, 0.30, 0.38]); // Backrest
-    roomB.addBox(1.56, 1.98, -0.92, -0.80, 0.06, 0.46, [0.24, 0.29, 0.36]); // Right armrest
-    roomB.addBox(1.56, 1.98, 0.60, 0.72, 0.06, 0.46, [0.24, 0.29, 0.36]);   // Left armrest
-
-    // Hobby Cardboard Box & Stacked Books along South Wall
-    roomB.addBox(-0.85, -0.42, -1.94, -1.58, 0.0, 0.28, [0.74, 0.56, 0.38]); // Cardboard box
-    roomB.addBox(0.65, 1.02, -1.92, -1.64, 0.0, 0.07, [0.72, 0.18, 0.18]);   // Red book
-    roomB.addBox(0.68, 0.99, -1.90, -1.66, 0.07, 0.13, [0.16, 0.42, 0.64]);  // Blue book
+    // The same cuboids also build the physics world and collision-scoring proxy.
+    for (const b of this.roomSolids) roomB.addBox(b.x0, b.x1, b.y0, b.y1, b.z0, b.z1, b.colour);
 
     this.batchRoom = this._uploadMeshBatch(gl, roomB, {
       texture: this.texWall,
@@ -1214,6 +1190,25 @@ export class SyntheticSCX30World {
         const ny = dist > 1e-5 ? dy / dist : 0;
         nextX = obs.x + nx * minDist;
         nextY = obs.y + ny * minDist;
+      }
+    }
+
+    for (const b of this.groundRoomSolids) {
+      if (roomBoxClearance(b, nextX, nextY, VEHICLE_RADIUS) >= 0) continue;
+      collided = true;
+      const qx = clamp(nextX, b.x0, b.x1), qy = clamp(nextY, b.y0, b.y1);
+      const dx = nextX - qx, dy = nextY - qy, distance = Math.hypot(dx, dy);
+      if (distance > 1e-9) {
+        nextX = qx + dx / distance * VEHICLE_RADIUS;
+        nextY = qy + dy / distance * VEHICLE_RADIUS;
+      } else {
+        const sides = [
+          [nextX - b.x0, b.x0 - VEHICLE_RADIUS, nextY],
+          [b.x1 - nextX, b.x1 + VEHICLE_RADIUS, nextY],
+          [nextY - b.y0, nextX, b.y0 - VEHICLE_RADIUS],
+          [b.y1 - nextY, nextX, b.y1 + VEHICLE_RADIUS],
+        ].sort((a, b) => a[0] - b[0]);
+        nextX = sides[0][1]; nextY = sides[0][2];
       }
     }
 

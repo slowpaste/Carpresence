@@ -1,0 +1,54 @@
+const assert = require('node:assert/strict');
+const { pathToFileURL } = require('node:url');
+const path = require('node:path');
+(async () => {
+  const { RangePaintStream } = await import(
+    pathToFileURL(path.resolve(__dirname, '../public/js/range-paint-stream.js'))
+  );
+  const slam = { keyframes: [], loopClosures: [], mapRevision: 0, rangeFrameId: 0, lastScanWorld: [] };
+  const stream = new RangePaintStream();
+  for (let i = 1; i <= 4; i++) {
+    slam.rangeFrameId = i;
+    slam.lastScanWorld = [0.123456, 0, 0.1, 2, i % 3, 1, 0, 0.1, 2, 3];
+    stream.collect(slam, i * 25, 1000 + i * 25, 'a');
+    stream.collect(slam, i * 25, 1000 + i * 25, 'a');
+  }
+  const frames = stream.snapshot(slam, 110, 'a');
+  assert.equal(frames.length, 4, 'same stationary geometry still has four unique observations');
+  assert.deepEqual(
+    frames.map((f) => f.sensorTimeMs),
+    [1025, 1050, 1075, 1100],
+  );
+  assert(
+    frames.every((f) => f.points.length === 5 && f.points[0] === 0.123),
+    'only measured sources, quantized once',
+  );
+  assert.equal(new Set(frames.map((f) => f.seq)).size, 4);
+  assert.equal(stream.snapshot(slam, 120, 'a').length, 0, 'publishing cannot replay old data');
+  slam.rangeFrameId++;
+  stream.collect(slam, 130, 1130, 'a');
+  slam.mapRevision++;
+  assert.equal(stream.snapshot(slam, 140, 'a').length, 0, 'map optimization invalidates queued world coordinates');
+  stream.collect(slam, 150, 1150, 'a');
+  assert.equal(stream.frames.length, 0, 'discard pre-correction current cloud too');
+  slam.rangeFrameId++;
+  stream.collect(slam, 160, 1160, 'a');
+  assert.equal(stream.snapshot(slam, 170, 'a').length, 1);
+  slam.rangeFrameId++;
+  stream.collect(slam, 180, 1180, 'a');
+  assert.equal(stream.snapshot(slam, 500, 'a').length, 0, 'old observations expire');
+  const bounded = new RangePaintStream({ maxFrames: 2, maxPoints: 2 });
+  for (let i = 1; i <= 5; i++) {
+    slam.rangeFrameId = i;
+    bounded.collect(slam, 500 + i, 1500 + i, 'a');
+  }
+  assert.equal(bounded.frames.length, 2);
+  assert.equal(bounded.stats.overflow, 3);
+  assert.equal(bounded.snapshot(slam, 510, 'b').length, 0, 'map epoch change discards old data');
+  console.log(
+    'PASS range stream: every observation once, timestamps, provenance, rounding, correction/epoch invalidation, age and size bounds',
+  );
+})().catch((e) => {
+  console.error(e);
+  process.exitCode = 1;
+});
