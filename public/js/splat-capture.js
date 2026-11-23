@@ -419,7 +419,9 @@ export class SplatCapture {
       const w=acc.w[i],ap=poses[acc.anchor[i]];
       if(w<minW||!ap)continue;
       const lx=acc.lx[i]/w,ly=acc.ly[i]/w;
-      points.set([ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w,acc.r[i]/w,acc.g[i]/w,acc.b[i]/w],n);
+      // Avoid a temporary six-element array for every measured point.
+      points[n]=ap.x+lx*ap.c-ly*ap.s; points[n+1]=ap.y+lx*ap.s+ly*ap.c;
+      points[n+2]=acc.z[i]/w; points[n+3]=acc.r[i]/w; points[n+4]=acc.g[i]/w; points[n+5]=acc.b[i]/w;
       n+=6;
     }
     this._worldCache = {key,points:points.subarray(0,n)};
