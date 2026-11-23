@@ -3,7 +3,7 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
-Latest implementation and matched synthetic results: [color-cache cost](paint-cache.md), [paint visibility](paint-visibility.md),
+Latest implementation and matched synthetic results: [delayed/sparse camera navigation](navigation-delay.md), [color-cache cost](paint-cache.md), [paint visibility](paint-visibility.md),
 [IMU terrain retreat](terrain-recovery.md) and [observed clearance and trusted traversal](clearance-confidence.md). The new terrain
 response addresses a camera/lidar rollover in the tested room. Broader low-object observation,
 localization, physical validation and user preference remain open.
