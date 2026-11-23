@@ -18,7 +18,7 @@
 
 import { loadOpenCv, Charuco, calibrateLens, boardPose, mountFromBoardPose } from './calibrate-core.js';
 import { renderView, randomBoardPose, mountBoardPose } from './calibrate-synth.js';
-import { cameraCal, saveCameraCal, clearCameraCal, CAL_KEY } from './camera-model.js';
+import { cameraCal, saveCameraCal, clearCameraCal, normalizeCameraCal, CAL_KEY } from './camera-model.js';
 import { LAYOUT } from './vehicle-spec.js';
 
 const $ = (id) => document.getElementById(id);
@@ -316,6 +316,7 @@ function finishMount(lens) {
     mountCheck: { screenTiltDeg: +$('m-tilt').value || 0, distanceToScreenM: +dist.toFixed(3) },
   };
   saveCameraCal(state.result);
+  state.phoneCalStatus = null;
   setStep('result');
 }
 
@@ -349,7 +350,15 @@ $('res-download').onclick = () => {
   a.download = 'camera-calibration.json';
   a.click();
 };
-$('res-forget').onclick = () => { clearCameraCal(); state.result = null; showResult(); };
+$('res-forget').onclick = () => { clearCameraCal(); state.result = null; state.phoneCalStatus = null; showResult(); };
+$('res-apply-phone').onclick = () => {
+  const cal = normalizeCameraCal(state.result || store.get(CAL_KEY));
+  if (!cal || !state.brainAt || !state.phoneCalibration || state.ws?.readyState !== WebSocket.OPEN || performance.now()-state.brainAt > 2000) {
+    state.status = 'A saved calibration and connected phone are required.'; return;
+  }
+  state.ws.send(JSON.stringify({ type:'brain_cmd', cmd:'cameraCalibration', cal }));
+  state.status = state.phoneCalStatus = 'Applying calibration to the phone…';
+};
 
 // --- Sources -----------------------------------------------------------------------------------
 // Simulated camera: a lens with some barrel distortion, mounted a little crooked
@@ -391,10 +400,22 @@ function startLive() {
   let decoding = false;
   const connect = () => {
     const ws = new WebSocket(`${proto}//${location.host}/ws?role=operator`);
+    state.ws = ws;
     ws.binaryType = 'arraybuffer';
     ws.onopen = () => { $('src').textContent = 'camera: waiting for frames…'; };
     ws.onclose = () => { $('src').textContent = 'camera: disconnected, retrying…'; setTimeout(connect, 1500); };
     ws.onmessage = (e) => {
+      if (typeof e.data === 'string') {
+        let msg; try { msg = JSON.parse(e.data); } catch { return; }
+        if (msg.type === 'brain_state') {
+          state.brainAt = performance.now();
+          state.phoneCalibration = normalizeCameraCal(msg.data?.cameraCalibration);
+        }
+        if (msg.type === 'brain_event' && msg.event === 'cameraCalibration') {
+          state.status = state.phoneCalStatus = msg.ok ? (msg.persisted ? 'Phone calibration saved. Map cleared.' : 'Phone calibration applied for this session. Map cleared.') : 'Phone rejected the calibration.';
+        }
+        return;
+      }
       if (!(e.data instanceof ArrayBuffer) || decoding) return;
       const b = new Uint8Array(e.data, 0, Math.min(2, e.data.byteLength));
       if (b[0] !== 0xff || b[1] !== 0xd8) return; // JPEG frames only (not the brain's map)
@@ -413,6 +434,14 @@ function startLive() {
 
 // --- Status + start ------------------------------------------------------------------------------
 setInterval(() => {
+  const targetCal = normalizeCameraCal(state.result || store.get(CAL_KEY));
+  const phoneReady = state.brainAt && state.ws?.readyState === WebSocket.OPEN && performance.now()-state.brainAt <= 2000;
+  const sameCal = targetCal && JSON.stringify(targetCal) === JSON.stringify(state.phoneCalibration);
+  $('res-apply-phone').disabled = SYNTH || !phoneReady || !state.phoneCalibration || !targetCal || sameCal;
+  $('res-phone-status').textContent = SYNTH ? 'Synthetic results stay in this browser.' :
+    !targetCal ? 'Finish calibration before applying.' : !phoneReady ? 'Connect the phone to apply this calibration.' :
+    !state.phoneCalibration ? 'Update the phone app before applying calibration.' :
+    sameCal ? (state.phoneCalStatus || 'The phone already uses this calibration.') : (state.phoneCalStatus || 'Ready to apply to the phone.');
   const warn = state.step !== 'screen' && state.lens && state.frameW && (state.frameW !== state.lens.w || state.frameH !== state.lens.h)
     ? `\nThe stream is ${state.frameW} × ${state.frameH} but the lens was solved at ${state.lens.w} × ${state.lens.h}.` : '';
   $('status').textContent = (state.cv ? '' : 'Loading OpenCV…\n') + state.status + warn +
@@ -420,12 +449,13 @@ setInterval(() => {
 }, 200);
 
 setStep(state.pxPerMm ? 'lens' : 'screen');
+if (!SYNTH) startLive(); // Saved calibrations can be applied while the board detector loads.
 loadOpenCv().then((cv) => {
   state.cv = cv;
   state.board = new Charuco(cv);
   drawBoard();
   setStep(state.step);
-  if (SYNTH) startSynth(); else startLive();
+  if (SYNTH) startSynth();
   if (AUTO) runAuto();
 }).catch((err) => { state.status = `${err.message}`; });
 

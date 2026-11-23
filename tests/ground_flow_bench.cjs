@@ -104,6 +104,8 @@ const assert = require('node:assert/strict');
           const tracks = slam._trackAndDetectFeatures();
           // All inference happens before obtaining the independent semantic/depth render.
           const floorEvidence = evidence.update(slam.features, camera);
+          m.evidenceDecisions ||= {};
+          for (const [key, value] of Object.entries(evidence.stats)) m.evidenceDecisions[key] = (m.evidenceDecisions[key] || 0) + value;
           const singleEvidence = [];
           if (previous)
             for (const f of tracks) {

@@ -30,13 +30,57 @@ integrated yaw, missing/stale images and clock/enable resets. `tests/phone_camer
 uses real stamped/ordinary JPEGs, an isolated relay and the production brain page. Repeated JPEGs
 run KLT once while IMU prediction continues; exposure timing, stale rejection and reset pass.
 
-The rendered 20-second `tests/camera_cadence_bench.cjs` has a 15 Hz camera, 50–66 ms delay,
-drops and a one-second outage. At 30 Hz control, the prior repeated-image behavior processes
-268 unique observations as 598 images; the corrected path processes exactly 268. Velocity RMSE
-is 3.01 versus 2.66 cm/s, pose RMSE 1.11 versus 1.13 cm (essentially unchanged), and mean SLAM
-work is 1.58 versus 1.05 ms on the desktop host. A 60 Hz sensitivity run processes 269 unique
-observations once and scores 0.99 cm pose RMSE. It is not a matched 30/60 Hz trajectory or
-actual-phone performance evidence. These tests enable camera VO and use only lidar for range.
+Visual odometry, measured-point colours and the ToF image overlay now share the same
+calibrated lens/mount model. Independent horizontal/vertical resizing, lens distortion,
+mount yaw/pitch/roll and body tilt are applied consistently. Estimated pitch/roll are sampled
+at each exposure, with a one-tick gyro prediction for the newest estimate. Changing calibration
+reseeds visual tracks; the range/attitude filter update order is preserved.
+
+`tests/vo_projection_browser.cjs` projects known points using independent rotation matrices
+and lens equations. It checks ground recovery, pixel projection, ideal translation versus
+tilt-only motion, ToF overlay and calibration changes. Errors are below 1e-5 m / 1e-6 pixels;
+these are geometric controls, not image-tracker or physical-calibration accuracy claims.
+
+The 20-second `tests/camera_cadence_bench.cjs` has a 15 Hz camera, 50–66 ms delay, dropped
+frames and a one-second outage. All 30 Hz rows follow the same controlled trajectory with
+lidar as the only range source; the fixed projection is a benchmark-only prior implementation.
+
+| Observation / projection | Pose RMSE | Velocity RMSE |
+| --- | --- | --- |
+| Repeated images, fixed projection | 1.08 cm | 2.90 cm/s |
+| Fresh images, fixed projection | 1.03 cm | 2.51 cm/s |
+| Fresh images, shared calibration and estimated tilt | 1.04 cm | 2.39 cm/s |
+| Shared calibration, known tilt (diagnostic only) | 1.12 cm | 1.95 cm/s |
+
+These results include the fractional-template KLT fix. Previously the old patch was rounded
+while the new patch used the fractional feature position, accumulating drift. The independent
+known-image-translation test (`tests/tracker_subpixel_browser.cjs`) reduced mean endpoint error
+from 3.26/3.33 pixels to 0.058/0.046 pixels after 11 fractional translations, with at least 39
+long-lived tracks per moving case. Stationary images retain zero error. Template and gradient
+patches now share the fractional centre and use three reusable 25-element arrays.
+
+Fresh runs process the 268 unique images once, versus 598 repeated-image updates. The shared
+model improves velocity relative to the fixed fresh control in this sequence, while pose RMSE
+is slightly higher. Before the tracker fix, shared-model velocity RMSE was 2.87 cm/s; it is now
+2.39 cm/s. Known tilt helps velocity but not pose; it is never a production input. Estimated
+attitude, non-flat ground, tracking outliers and confidence still need work. A 60 Hz sensitivity
+case processes 269 images once and scores 0.93 cm pose / 1.80 cm/s velocity RMSE. It is not a
+matched 30/60 Hz trajectory comparison or actual-phone performance evidence.
+
+## Applying camera calibration
+
+Solve the camera calibration at `/calibrate.html`, then choose **Apply to phone**. The phone
+stops driving, clears the map and saves the lens/mount values. Live cockpits use the calibration
+published by that phone rather than an unrelated browser-local value. Simulator mode retains
+its own calibration. Copy/JSON export remain available. Applying a previously saved result
+does not require reloading the board detector; synthetic calibration mode cannot apply to a phone.
+
+`tests/phone_camera_calibration.cjs` uses the real Apply button, separate browser storage,
+a fake phone and an isolated relay to verify acknowledgement, immediate neutral, map reset,
+phone persistence/restart, invalid-data rejection and live painting synchronization.
+`tests/camera_calibration_test.cjs` checks bounded numeric transport and invalid saved-data
+fallback. No physical device was reconfigured; camera/mount measurements still need hardware
+validation. A saved calibration is not proof that those measurements are accurate.
 
 Phone map resets and pose-graph revisions discard old world-anchored colours, including manual
 optimization without a new loop-closure count. A map-frame
@@ -158,12 +202,13 @@ braking/search timing changes the trajectory and subsequent measurements; this i
 that the original mapping bottleneck has been resolved.
 
 A separate camera-enabled lidar/IMU run (`camera=1&cameraHz=15&cameraDelay=50`) reaches 11/11,
-mean requested-goal error 2.6 cm, with two low-obstacle contacts totalling 0.35 s (10/11
-contact-free arrivals). Its survey completes without contacts. It observes 4,696 camera frames
-once and skips 14,070 repeated-image ticks, reseeding after each test teleport. This extends
+mean requested-goal error 2.8 cm, with two low-obstacle contacts totalling 0.38 s (10/11
+contact-free arrivals). Its survey completes without contacts. It observes 4,683 camera frames
+once and skips 14,025 repeated-image ticks, reseeding after each test teleport. This extends
 the range-only baseline to ordinary rendered images; it does not solve low-obstacle safety.
-VO still uses fixed downsample intrinsics and a simplified ground projection, separate from
-the calibrated painting projection. Calibration/aspect and attitude consistency remain to fix.
+VO now shares calibrated projection and exposure-time attitude with painting. The velocity
+regression in the paired replay remains explicit; geometry consistency alone does not establish
+reliable visual floor/obstacle evidence.
 
 Interactive Hybrid A* and its Dijkstra heuristic now yield at approximately 3 ms intervals.
 The truck brakes before searching and holds zero throttle throughout. Paused ticks do not
@@ -319,3 +364,20 @@ phone, persisted there and applied after clearing the map. Reset restores automa
 Set the actual mount position in `vehicle-spec.js`. The physical driver, board orientation and
 calibration still need bench verification; Android and firmware SDKs are unavailable here.
 
+
+### Fractional tracking and floor evidence diagnostic
+
+After the fractional-template fix, the same rendered floor-flow routes score single-pair
+precision 91.2% forward, 90.4% past the low rock and 96.2% sideways. Tracked-floor recall is
+10.2%, 19.7% and 7.7%; floor-reference RGB errors are 7.0, 9.8 and 4.8/255 respectively.
+Forward improves but the other precision scores regress; this is not a uniformly better
+floor classifier. Multi-frame evidence still accepts no tracks. Rejection counters now show
+that 520/408/757 candidates fail the floor residual check, while only four low-rock candidates
+reach and fail the parallax test. Turning-only candidates stop at the baseline gate. This
+locates the remaining problem before any painting is enabled; thresholds are unchanged.
+
+The complete post-fix camera-enabled lidar/IMU navigation suite reaches 11/11 goals, but mean
+final error increases from 2.8 to 5.7 cm and contact-free arrivals fall from 10/11 to 9/11.
+Four low-obstacle contacts total 0.68 s versus the prior 0.38 s; the survey remains contact-free.
+`runs/navigation-subpixel-vo-lidar.json` records the regression. The correctly sampled tracker
+is a foundation for fixing visual fusion, not evidence that navigation is ready for release.

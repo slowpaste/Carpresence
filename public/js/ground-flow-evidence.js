@@ -11,22 +11,38 @@ export class GroundFlowEvidence {
   }
 
   update(features, camera) {
+    const stats = this.stats = {
+      observations: features.length, shortHistory: 0, ray: 0, range: 0,
+      baseline: 0, residual: 0, parallax: 0, height: 0, accepted: 0,
+    };
     const current = new Map(),
       accepted = [];
     for (const f of features) {
       const observations = [...(this.history.get(f.id) || []), { u: f.x, v: f.y, camera }].slice(-12);
       current.set(f.id, observations);
-      if (observations.length < 4) continue;
+      if (observations.length < 4) {
+        stats.shortHistory++;
+        continue;
+      }
       const first = observations[0],
         [x, y] = pixelToNormalised(first.u, first.v, this.K);
       const ray = first.camera.fwd.map((a, i) => a + x * first.camera.right[i] + y * first.camera.down[i]);
-      if (ray[2] >= -0.03) continue;
+      if (ray[2] >= -0.03) {
+        stats.ray++;
+        continue;
+      }
       const groundT = -first.camera.C[2] / ray[2];
-      if (groundT < 0.08 || groundT > 1.4) continue;
+      if (groundT < 0.08 || groundT > 1.4) {
+        stats.range++;
+        continue;
+      }
       const baseline = Math.max(
         ...observations.map((o) => Math.hypot(...o.camera.C.map((a, i) => a - first.camera.C[i]))),
       );
-      if (baseline < 0.08) continue; // Turning in place supplies no depth evidence.
+      if (baseline < 0.08) {
+        stats.baseline++;
+        continue;
+      } // Turning in place supplies no depth evidence.
       const error = (height) => {
         const t = (height - first.camera.C[2]) / ray[2];
         if (t <= 0) return { rms: Infinity, max: Infinity };
@@ -45,10 +61,16 @@ export class GroundFlowEvidence {
         return { rms: Math.sqrt(sum / (observations.length - 1)), max, point };
       };
       const floor = error(0);
-      if (!Number.isFinite(floor.rms) || floor.rms > 0.35 || floor.max > 0.65) continue;
+      if (!Number.isFinite(floor.rms) || floor.rms > 0.35 || floor.max > 0.65) {
+        stats.residual++;
+        continue;
+      }
       // Require that a surface 2 cm above/below the plane would be observably different.
       // Consistent rotation or tiny distant parallax cannot certify a floor surface.
-      if (!(error(0.02).rms > 1 && error(-0.02).rms > 1)) continue;
+      if (!(error(0.02).rms > 1 && error(-0.02).rms > 1)) {
+        stats.parallax++;
+        continue;
+      }
       let bestHeight = 0,
         bestError = floor.rms;
       for (let h = -0.04; h <= 0.12; h += 0.004) {
@@ -58,7 +80,11 @@ export class GroundFlowEvidence {
           bestHeight = h;
         }
       }
-      if (Math.abs(bestHeight) > 0.0081) continue;
+      if (Math.abs(bestHeight) > 0.0081) {
+        stats.height++;
+        continue;
+      }
+      stats.accepted++;
       accepted.push({ id: f.id, x: f.x, y: f.y, point: floor.point, residual: floor.rms });
     }
     this.history = current; // Lost tracks cannot transfer confidence to a new feature.

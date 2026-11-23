@@ -1,8 +1,8 @@
 /**
  * The driving camera: intrinsics (pinhole + OpenCV radial/tangential distortion) and where it is
- * mounted on the truck. Shared by splat-capture.js (colours, datasets) and calibrate.html.
+ * mounted on the truck. Shared by visual odometry, colours/datasets and calibrate.html.
  *
- * Source of the numbers, first that exists:
+ * Active simulator/phone streams can set a runtime override. Otherwise, first that exists:
  *   1. a calibration saved by calibrate.html in this browser (localStorage CAL_KEY);
  *   2. CAMERA_CAL in vehicle-spec.js (paste calibrate.html's result there to make it the default);
  *   3. the estimates in vehicle-spec.js (SPEC.cameraHfovDeg, LAYOUT.camera), no distortion.
@@ -37,7 +37,26 @@ function defaultCal() {
 }
 
 function valid(c) {
-  return c && c.K && Number.isFinite(c.K.fx) && c.w > 0 && c.h > 0 && c.mount && Number.isFinite(c.mount.z);
+  return normalizeCameraCal(c) !== null;
+}
+
+/** Bounded, plain calibration for phone transport/persistence; reject malformed measurements. */
+export function normalizeCameraCal(c) {
+  if (!c || !Number.isInteger(c.w) || !Number.isInteger(c.h) || c.w < 16 || c.h < 16 || c.w > 16384 || c.h > 16384) return null;
+  const k = c.K, m = c.mount;
+  if (!k || !m || !['fx','fy','cx','cy'].every(key => Number.isFinite(k[key]))) return null;
+  if (k.fx <= 1 || k.fy <= 1 || k.fx > 50*c.w || k.fy > 50*c.h ||
+      k.cx < -.5*c.w || k.cx > 1.5*c.w || k.cy < -.5*c.h || k.cy > 1.5*c.h) return null;
+  const dist = { k1:0,k2:0,k3:0,p1:0,p2:0, ...c.dist };
+  if (!['k1','k2','k3','p1','p2'].every(key => Number.isFinite(dist[key]) && Math.abs(dist[key]) <= 2)) return null;
+  const mount = { x:LAYOUT.camera[0],y:LAYOUT.camera[1],pitchUpRad:0,rollRad:0,yawRad:0,...m };
+  if (!['x','y','z','pitchUpRad','rollRad','yawRad'].every(key => Number.isFinite(mount[key]))) return null;
+  if (Math.abs(mount.x) > .5 || Math.abs(mount.y) > .5 || mount.z < .015 || mount.z > 1 ||
+      ['pitchUpRad','rollRad','yawRad'].some(key => Math.abs(mount[key]) > Math.PI)) return null;
+  return { source: typeof c.source === 'string' ? c.source.slice(0,120) : 'camera calibration',
+    w:c.w,h:c.h,K:{fx:k.fx,fy:k.fy,cx:k.cx,cy:k.cy},
+    dist:{k1:dist.k1,k2:dist.k2,k3:dist.k3,p1:dist.p1,p2:dist.p2},
+    mount:{x:mount.x,y:mount.y,z:mount.z,pitchUpRad:mount.pitchUpRad,rollRad:mount.rollRad,yawRad:mount.yawRad} };
 }
 
 let cached = null;
@@ -51,8 +70,7 @@ export function cameraCal() {
   } catch { c = null; }
   if (!valid(c) && valid(CAMERA_CAL)) c = { ...CAMERA_CAL, source: `CAMERA_CAL in vehicle-spec.js (${CAMERA_CAL.source || 'calibrate.html'})` };
   if (!valid(c)) c = defaultCal();
-  c.dist = { k1: 0, k2: 0, p1: 0, p2: 0, k3: 0, ...(c.dist || {}) };
-  c.mount = { pitchUpRad: 0, rollRad: 0, yawRad: 0, ...c.mount };
+  c = { ...c, ...normalizeCameraCal(c) };
   cached = c;
   return c;
 }
@@ -87,6 +105,34 @@ export function mountAxes(m) {
   const Rx = [[1, 0, 0], [0, cr, -sr], [0, sr, cr]];
   const R = mul3(mul3(Rz, P), Rx);
   return { fwd: [R[0][0], R[1][0], R[2][0]], left: [R[0][1], R[1][1], R[2][1]], up: [R[0][2], R[1][2], R[2][2]] };
+}
+
+/**
+ * Body point/direction → world, the way vslam levels its rays (roll about +x, then nose-up pitch
+ * about +y, then yaw), origin at the pose (ground contact, pose.z).
+ */
+function bodyToWorld(bx, by, bz, theta, pitch, roll) {
+  const cr = Math.cos(roll), sr = Math.sin(roll), cp = Math.cos(pitch), sp = Math.sin(pitch);
+  const y1 = by * cr - bz * sr;
+  const z1 = by * sr + bz * cr;
+  const x2 = bx * cp - z1 * sp;
+  const z2 = bx * sp + z1 * cp;
+  const ct = Math.cos(theta), st = Math.sin(theta);
+  return [x2 * ct - y1 * st, x2 * st + y1 * ct, z2];
+}
+
+/**
+ * Camera pose in the world for a vehicle pose {x, y, z, theta} and attitude {pitch, roll}:
+ * centre C and the camera axes in world coordinates (OpenCV: x right, y down, z forward).
+ */
+export function cameraPose(pose, attitude, mount = cameraCal().mount) {
+  const th = pose.theta, p = attitude?.pitch || 0, r = attitude?.roll || 0;
+  const o = bodyToWorld(mount.x, mount.y, mount.z, th, p, r);
+  const ax = mountAxes(mount);
+  const fwd = bodyToWorld(ax.fwd[0], ax.fwd[1], ax.fwd[2], th, p, r);
+  const right = bodyToWorld(-ax.left[0], -ax.left[1], -ax.left[2], th, p, r);
+  const down = bodyToWorld(-ax.up[0], -ax.up[1], -ax.up[2], th, p, r);
+  return { C: [pose.x + o[0], pose.y + o[1], (pose.z || 0) + o[2]], right, down, fwd };
 }
 
 /** Inverse of mountAxes: yaw / pitchUp / roll from the camera axes in the body frame. */

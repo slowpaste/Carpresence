@@ -27,7 +27,7 @@
  */
 
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { cameraCal, forFrame, mountAxes, distortToPixel, hasDistortion, undistortImage } from './camera-model.js';
+import { cameraCal, forFrame, cameraPose, distortToPixel, hasDistortion, undistortImage } from './camera-model.js';
 import { PaintDepth, sampleColour } from './paint-depth.js';
 
 const POINT_RES_M = 0.02;
@@ -42,33 +42,8 @@ export function cameraIntrinsics(w, h, cal = cameraCal()) {
   return forFrame(cal, w, h);
 }
 
-/**
- * Body point/direction → world, the way vslam levels its rays (roll about +x, then nose-up pitch
- * about +y, then yaw), origin at the pose (ground contact, pose.z).
- */
-function bodyToWorld(bx, by, bz, theta, pitch, roll) {
-  const cr = Math.cos(roll), sr = Math.sin(roll), cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const y1 = by * cr - bz * sr;
-  const z1 = by * sr + bz * cr;
-  const x2 = bx * cp - z1 * sp;
-  const z2 = bx * sp + z1 * cp;
-  const ct = Math.cos(theta), st = Math.sin(theta);
-  return [x2 * ct - y1 * st, x2 * st + y1 * ct, z2];
-}
-
-/**
- * Camera pose in the world for a vehicle pose {x, y, z, theta} and attitude {pitch, roll}:
- * centre C and the camera axes in world coordinates (OpenCV: x right, y down, z forward).
- */
-export function cameraPose(pose, attitude, mount = cameraCal().mount) {
-  const th = pose.theta, p = attitude?.pitch || 0, r = attitude?.roll || 0;
-  const o = bodyToWorld(mount.x, mount.y, mount.z, th, p, r);
-  const ax = mountAxes(mount);
-  const fwd = bodyToWorld(ax.fwd[0], ax.fwd[1], ax.fwd[2], th, p, r);
-  const right = bodyToWorld(-ax.left[0], -ax.left[1], -ax.left[2], th, p, r);
-  const down = bodyToWorld(-ax.up[0], -ax.up[1], -ax.up[2], th, p, r);
-  return { C: [pose.x + o[0], pose.y + o[1], (pose.z || 0) + o[2]], right, down, fwd };
-}
+// Preserve the capture API; geometry is also used by visual odometry.
+export { cameraPose } from './camera-model.js';
 
 /** Growable store of colour sums keyed by (anchor, local cell). */
 class Accum {

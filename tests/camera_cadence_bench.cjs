@@ -1,4 +1,4 @@
-// Ordinary camera/range/IMU input only. True poses are used exclusively for scoring.
+// Normal runs receive ordinary camera/range/IMU input. Oracle tilt is explicitly diagnostic.
 // Legacy replay deliberately presents each decoded image as a new image on every control tick.
 const { chromium } = require('playwright');
 const fs = require('node:fs');
@@ -13,17 +13,22 @@ const assert = require('node:assert/strict');
     const page = await browser.newPage();
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
     const result = await page.evaluate(async () => {
-      const { SyntheticSCX30World } = await import('/js/sim-world.js');
+      const { SyntheticSCX30World, CAM_HEIGHT, CAM_PITCH_DOWN, CAM_OFFSET_Y, CAM_FOV_H_DEG } = await import(
+        '/js/sim-world.js'
+      );
+      const { LAYOUT } = await import('/js/vehicle-spec.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { MAPPING_ROUTE } = await import('/js/bench-common.js');
       const { setCameraCalOverride, simCameraCal } = await import('/js/camera-model.js');
       setCameraCalOverride(simCameraCal());
       const results = [];
-      for (const [mode, hz] of [
-        ['legacy', 30],
-        ['fresh', 30],
-        ['fresh', 60],
+      for (const [mode, hz, projection] of [
+        ['legacy', 30, 'fixed'],
+        ['fresh', 30, 'fixed'],
+        ['fresh', 30, 'calibrated'],
+        ['fresh', 30, 'calibrated-oracle-tilt'],
+        ['fresh', 60, 'calibrated'],
       ]) {
         const sim = new SyntheticSCX30World(),
           s = new MonocularIMUVSLAM(),
@@ -33,6 +38,34 @@ const assert = require('node:assert/strict');
         s.sensorConfig.frontTof8x8 = false;
         s.sensorConfig.tof400c3x = false;
         s.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
+        if (projection === 'calibrated-oracle-tilt') {
+          // Scorer-only diagnostic: isolate attitude-estimation error. Never a production input.
+          const take = s.visualFrames.take.bind(s.visualFrames);
+          s.visualFrames.take = (...args) => {
+            args[6] = { pitch: sim.vehicle.pitch, roll: sim.vehicle.roll };
+            return take(...args);
+          };
+        }
+        if (projection === 'fixed') {
+          // Previous fixed-pinhole projection, retained only as a paired benchmark control.
+          s.fx = s.w / 2 / Math.tan((CAM_FOV_H_DEG * Math.PI) / 360);
+          s.fy = s.fx;
+          s.cx = s.w / 2;
+          s.cy = s.h / 2;
+          s._projectPixelToGround = (u, v) => {
+            const x = (u - s.cx) / s.fx,
+              y = (v - s.cy) / s.fy,
+              c = Math.cos(CAM_PITCH_DOWN),
+              ss = Math.sin(CAM_PITCH_DOWN);
+            const up = -ss - y * c,
+              forward = c - y * ss;
+            if (up >= -0.045) return null;
+            const t = CAM_HEIGHT / -up,
+              fwd = t * forward,
+              left = -t * x;
+            return fwd < 0.08 || fwd > 2.6 ? null : { fwd: LAYOUT.camera[0] + fwd, left: CAM_OFFSET_Y + left };
+          };
+        }
         const source = document.createElement('canvas'),
           image = document.createElement('canvas');
         source.width = image.width = 320;
@@ -104,6 +137,7 @@ const assert = require('node:assert/strict');
         times.sort((a, b) => a - b);
         results.push({
           mode,
+          projection,
           controlHz: hz,
           cameraHz: 15,
           uniqueObservedImages: seen.size,
@@ -119,7 +153,7 @@ const assert = require('node:assert/strict');
         sim.gl?.getExtension('WEBGL_lose_context')?.loseContext();
       }
       return {
-        note: '15 Hz rendered camera; 50–66 ms delay, dropped frames and a one-second outage. Same 30 Hz trajectory for the paired modes; 60 Hz is a cadence sensitivity check. Camera VO is enabled; lidar only for measured range.',
+        note: '15 Hz rendered camera; 50–66 ms delay, dropped frames and a one-second outage. Same 30 Hz trajectory for paired modes; 60 Hz is a cadence sensitivity check. Camera VO is enabled; lidar only for measured range. Oracle tilt injects known attitude for diagnosis only, never production.',
         results,
       };
     });

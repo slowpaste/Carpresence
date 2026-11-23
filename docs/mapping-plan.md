@@ -79,15 +79,31 @@ has been fixed and has a silhouette-preservation regression test.
   its buffers on control-only ticks. Prediction/range/control continue; stale/gapped streams
   reseed. Phone resets discard old images and in-flight decodes from the old map epoch.
   Pure timing and isolated fake-phone/real-JPEG/WebView tests pass.
-- A 20-second camera/range replay at 15 Hz camera and 30 Hz control processes 268 observations
-  once rather than 598 times. Velocity RMSE is 2.66 versus 3.01 cm/s; pose RMSE is essentially
-  unchanged (1.13 versus 1.11 cm). Mean desktop SLAM time falls from 1.58 to 1.05 ms. A 60 Hz
-  cadence sensitivity case also processes each image once. This includes delay, drops and
-  a one-second outage; it is not physical-phone performance evidence.
-- Camera-enabled lidar/IMU navigation with 15 Hz images and 50 ms delay reaches 11/11
-  furniture-aware goals, mean error 2.6 cm. Two low-obstacle contacts total 0.35 s, leaving
-  only 10/11 contact-free arrivals. Survey completes with no contacts. The camera sees 4,696
-  unique observations with 14,070 duplicate ticks skipped, and reseeds after test teleports.
+- VO, painting and ToF image overlays now share calibrated intrinsics, distortion, mount
+  rotation and body tilt. Exposure-time pitch/roll interpolation and calibration reseeding
+  have independent ideal-geometry tests (1e-5 m / 1e-6 pixel tolerances), including ideal
+  translation versus tilt-only motion. This does not validate real tracking or calibration.
+- A real Apply-to-phone control now stops driving, clears the map, persists calibration and
+  publishes authoritative phone calibration to live cockpits. Isolated tests with separate
+  phone/operator storage verify acknowledgement, invalid rejection, restart and synchronization.
+- KLT now samples old templates and gradients at the same fractional centre as the target.
+  Independent known-image translations reduce accumulated mean error from 3.26/3.33 pixels
+  to 0.058/0.046 pixels over 11 steps, with stationary zero-error and >=39 moving survivors.
+  A paired 20-second camera/range replay processes 268 images once versus 598 repeated updates.
+  Fresh fixed projection scores 1.03 cm pose / 2.51 cm/s velocity RMSE; shared projection with
+  estimated tilt scores 1.04 cm / 2.39 cm/s (previously 1.10 / 2.87 before the tracker fix).
+  Known-tilt diagnosis scores 1.12 cm / 1.95 cm/s and is never a production input. This does
+  not prove floor inference: multi-frame coverage remains zero, with rejection counters now
+  locating most mature, observable candidates at the residual gate. Single-pair precision
+  changes to 91.2/90.4/96.2% for forward/low-rock/sideways, still below the floor-paint target.
+- Camera-enabled calibrated lidar/IMU navigation with 15 Hz images and 50 ms delay, after
+  the fractional tracker fix, reaches 11/11 goals with 5.7 cm mean final error, but only 9/11
+  contact-free arrivals. Four contacts total 0.68 s (south corridor and between rocks). This
+  regresses from the pre-fix run's 2.8 cm / 10/11 contact-free / 0.38 s and must not be presented
+  as a driving improvement. Survey completes 20/20 without contact but ends 4 cm from truth.
+  The current run processes 4,708 camera frames once; max desktop control is 9.3 ms. Better
+  tracker geometry alone does not establish better fusion: visual confidence and obstacle
+  sensing remain unresolved. See runs/navigation-subpixel-vo-lidar.json.
 - The original book-overlapping click is scored separately: requested footprint clearance is
   -7 cm; navigation reports adjusted arrival 13.9 cm away, with no contacts. This is not
   evidence that the footprint can occupy the requested point. The 15 cm gate is unchanged.
@@ -133,8 +149,9 @@ depth; do not treat goal arrival as sufficient safety evidence.
 The user described current hardware as camera plus flat lidar: report camera/lidar evidence
 separately from configurations with perimeter/front ToF. Default route benches disable VO
 to isolate range localization; the camera-enabled run is separate and still has contacts.
-Unify VO intrinsics/aspect and ground/attitude projection with the calibrated painting model;
-the current VO projection remains simplified. Interactive simulated camera rendering still
+Improve visual measurement confidence and estimated attitude/ground-plane accuracy; the
+calibrated model has exact-geometry controls but a rendered velocity regression remains.
+Interactive simulated camera rendering still
 follows display cadence; independent cadence/nav benches exercise 15 Hz observations.
 Measure actual-phone ingestion/overwrite rates; controlled source accounting does not establish
 lossless physical delivery. Improve edge/occlusion rejection and

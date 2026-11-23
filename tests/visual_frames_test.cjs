@@ -52,6 +52,26 @@ const path = require('node:path');
     frames.take(true, true, { t: 1.04, gyro: { z: 0 } }, 1 / 60, 0, { id: 0, timeMs: 1040, clock: 'sensor', ageMs: 0 })
       .reset,
   );
+  const delayed = new VisualFrames(),
+    samples = [];
+  for (let i = 0; i <= 10; i++) {
+    const t = 10 + i * 0.02,
+      available = i === 5 || i === 10;
+    const f = delayed.take(
+      available,
+      true,
+      { t, gyro: { z: 0 } },
+      0.02,
+      0,
+      available ? { id: i, clock: 'sensor', timeMs: (t - 0.05) * 1000, ageMs: 50 } : null,
+      { pitch: i * 0.01, roll: -i * 0.004 },
+    );
+    if (f.fresh) samples.push(f);
+  }
+  assert(Math.abs(samples[0].attitude.pitch - 0.025) < 1e-10);
+  assert(Math.abs(samples[1].previousAttitude.pitch - 0.025) < 1e-10);
+  assert(Math.abs(samples[1].attitude.pitch - 0.075) < 1e-10);
+  assert(Math.abs(samples[1].attitude.roll + 0.03) < 1e-10);
   console.log(
     'PASS visual observations: 15 Hz on 60 Hz control, duplicate suppression, exposure intervals, integrated yaw, stale/missing frames and reseeding',
   );

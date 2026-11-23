@@ -10,19 +10,29 @@ export class VisualFrames {
     this.previous = null;
     this.processMotion = new MotionHistory(1);
     this.sensorMotion = new MotionHistory(1);
+    this.processAttitude = [];
+    this.sensorAttitude = [];
     this.stats = { frames: 0, repeated: 0, missing: 0, stale: 0, reseeded: 0, intervalMs: 0 };
   }
-  take(available, enabled, imu, dt, bias, metadata = null) {
+  take(available, enabled, imu, dt, bias, metadata = null, attitude = null) {
     this.time += dt;
     const omega = (imu?.gyro?.z || 0) - bias;
     this.processMotion.push(this.time, omega, 0);
     if (Number.isFinite(imu?.t)) {
       if (this.sensorMotion.latest !== null && imu.t < this.sensorMotion.latest - 0.1) {
         this.sensorMotion.s.length = 0;
+        this.sensorAttitude.length = 0;
         this.previous = null;
       }
       this.sensorMotion.push(imu.t, omega, 0);
     }
+    const remember = (history, t) => {
+      if (!Number.isFinite(t) || (history.length && t <= history[history.length - 1].t)) return;
+      history.push({ t, pitch: attitude?.pitch || 0, roll: attitude?.roll || 0 });
+      while (history.length > 2 && t - history[0].t > 1) history.shift();
+    };
+    remember(this.processAttitude, this.time);
+    remember(this.sensorAttitude, imu?.t);
     if (!enabled) {
       this.previous = null;
       return { fresh: false, reset: true };
@@ -51,10 +61,31 @@ export class VisualFrames {
       history.s.length && previous && previous.at >= history.s[0].t - 0.005 && at <= history.latest + 0.01;
     const reset = !previous || previous.clock !== clock || interval < 0.005 || interval > 0.25 || !covered;
     const yaw = reset ? 0 : history.relPose(at, previous.at).th;
-    this.previous = { id, clock, time, at };
+    const attitudes = clock === 'sensor' ? this.sensorAttitude : this.processAttitude;
+    let sample = attitudes[0] || { pitch: 0, roll: 0 };
+    for (let i = 1; i < attitudes.length; i++) {
+      const a = attitudes[i - 1],
+        b = attitudes[i];
+      if (b.t < at) {
+        sample = b;
+        continue;
+      }
+      const f = Math.max(0, Math.min(1, (at - a.t) / (b.t - a.t)));
+      sample = { pitch: a.pitch + (b.pitch - a.pitch) * f, roll: a.roll + (b.roll - a.roll) * f };
+      break;
+    }
+    const sampledAttitude = { pitch: sample.pitch, roll: sample.roll };
+    this.previous = { id, clock, time, at, attitude: sampledAttitude };
     this.stats.frames++;
     this.stats.reseeded += Number(reset);
     this.stats.intervalMs = reset ? 0 : interval * 1000;
-    return { fresh: true, reset, dt: reset ? 0 : interval, yaw };
+    return {
+      fresh: true,
+      reset,
+      dt: reset ? 0 : interval,
+      yaw,
+      attitude: sampledAttitude,
+      previousAttitude: reset ? null : previous.attitude,
+    };
   }
 }

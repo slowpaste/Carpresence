@@ -22,6 +22,7 @@ import { AssistDriver } from './assist.js';
 import { LAYOUT } from './vehicle-spec.js';
 import { RangePaintStream } from './range-paint-stream.js';
 import { readFrameStamp } from './frame-stamp.js';
+import { cameraCal, normalizeCameraCal, saveCameraCal, setCameraCalOverride } from './camera-model.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
@@ -347,6 +348,17 @@ function onCommand(msg) {
       log(vslam.autoExplore ? 'exploring' : 'explore stopped');
       break;
     case 'clearGoal': follower.stop(vslam); vslam.clearGoal(); break;
+    case 'cameraCalibration': {
+      const cal = normalizeCameraCal(msg.cal);
+      if (!cal) { send({ type:'brain_event', event:'cameraCalibration', ok:false }); break; }
+      let persisted = true;
+      try { saveCameraCal(cal); } catch { persisted = false; }
+      setCameraCalOverride(cal);
+      sendControl(0, 0); st.drive = null; st.driving = false;
+      clearMap();
+      send({ type:'brain_event', event:'cameraCalibration', ok:true, persisted });
+      break;
+    }
     case 'tofCalibration': {
       if (!validTofCalibration(msg.cal)) break;
       const { yawDeg, pitchDeg, offsetMm, fovDeg } = msg.cal;
@@ -513,6 +525,7 @@ function publish(now) {
         tof: st.tofRaw && now - (st.telemetryMs || -1e9) < 600 ? st.tofRaw : null, // perimeter ToF readings (m)
         tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
         tofCalibration: vslam.tofCalibration,
+        cameraCalibration: normalizeCameraCal(cameraCal()),
         follow: follower.showing ? follower.summary() : null,
         people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),
         rollover: st.rollover ? {

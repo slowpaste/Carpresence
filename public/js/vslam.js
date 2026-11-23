@@ -15,6 +15,7 @@
 import { clamp } from './protocol.js';
 import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import { VisualFrames } from './visual-frames.js';
+import { cameraCal, forFrame, cameraPose, pixelToNormalised, distortToPixel } from './camera-model.js';
 import {
   ClearanceField,
   planHybridAStarSteps,
@@ -26,10 +27,6 @@ import {
   DEFAULT_VEHICLE,
 } from './navigation.js';
 import {
-  CAM_FOV_H_DEG,
-  CAM_HEIGHT,
-  CAM_PITCH_DOWN,
-  CAM_OFFSET_Y,
   TOF8X8_PITCH_DOWN,
   TOF8X8_MOUNT_Z,
   TOF400C_MOUNT_Z,
@@ -120,11 +117,7 @@ export class MonocularIMUVSLAM {
   constructor() {
     this.w = VSLAM_IMG_W;
     this.h = VSLAM_IMG_H;
-    const fovRad = (CAM_FOV_H_DEG * Math.PI) / 180;
-    this.fx = (this.w * 0.5) / Math.tan(fovRad * 0.5);
-    this.fy = this.fx;
-    this.cx = this.w * 0.5;
-    this.cy = this.h * 0.5;
+    this._syncCameraModel();
 
     // Offscreen downsampler canvas
     this._scratchCanvas = document.createElement('canvas');
@@ -170,6 +163,8 @@ export class MonocularIMUVSLAM {
     this.features = [];
     this.visualFrames = new VisualFrames();
     this._cameraFresh = false;
+    this._imageCamera = null;
+    this._lastImageCameraCal = null;
     this.nextFeatureId = 1;
     this.trackedCount = 0;
     this.inlierFlowCount = 0;
@@ -389,6 +384,7 @@ export class MonocularIMUVSLAM {
     this.prevGray = null;
     this.visualFrames.previous = null;
     this._cameraFresh = false;
+    this._imageCamera = null;
     this.features = [];
     this.trackedCount = 0;
     this.inlierFlowCount = 0;
@@ -415,10 +411,28 @@ export class MonocularIMUVSLAM {
 
     // 1. Downsample source frame & run KLT optical flow if Bluefox NX1 Camera is enabled
     let tracked = [];
+    // Predict this tick's tilt without changing the attitude/range filter's update order.
+    // The sampler retains/interpolates these estimates at camera exposure time.
+    const pitch = this.attitude.pitch, roll = this.attitude.roll;
+    const gx = this.sensorConfig.nx1Imu ? (imuSample?.gyro?.x || 0) : 0;
+    const gy = this.sensorConfig.nx1Imu ? (imuSample?.gyro?.y || 0) : 0;
+    const gz = this.sensorConfig.nx1Imu ? (imuSample?.gyro?.z || 0)-this.pose.bOmega : 0;
+    const predictedAttitude = {
+      pitch: pitch+(-gy*Math.cos(roll)+gz*Math.sin(roll))*dtClamped,
+      roll: roll+(gx-(gy*Math.sin(roll)+gz*Math.cos(roll))*Math.tan(pitch))*dtClamped,
+    };
     const visual = this.visualFrames.take(Boolean(sourceEl), this.sensorConfig.nx1Camera,
       this.sensorConfig.nx1Imu ? imuSample : { t: imuSample?.t, gyro: { z: 0 } }, dtClamped,
-      this.sensorConfig.nx1Imu ? this.pose.bOmega : 0, cameraFrame);
+      this.sensorConfig.nx1Imu ? this.pose.bOmega : 0, cameraFrame, predictedAttitude);
     this._cameraFresh = visual.fresh;
+    if (visual.fresh) {
+      this._syncCameraModel();
+      if (this._lastImageCameraCal !== this._cameraCal && !visual.reset) {
+        visual.reset = true; this.visualFrames.stats.reseeded++;
+      }
+      this._lastImageCameraCal = this._cameraCal;
+      this._imageCamera = this._cameraAt(visual.attitude);
+    }
     if (visual.reset) { this.prevGray = null; this.features = []; }
     if (visual.fresh) {
       this._scratchCtx.drawImage(sourceEl, 0, 0, this.w, this.h);
@@ -562,22 +576,24 @@ export class MonocularIMUVSLAM {
 
     if (this.prevGray) {
       const winR = 2; // 5x5 patch
+      const template = this._kltTemplate ||= new Float32Array(25);
+      const templateX = this._kltTemplateX ||= new Float32Array(25);
+      const templateY = this._kltTemplateY ||= new Float32Array(25);
       for (const feat of this.features) {
         const px = feat.x;
         const py = feat.y;
         if (px < 5 || px > this.w - 6 || py < 5 || py > this.h - 6) continue;
 
-        const ix0 = Math.round(px);
-        const iy0 = Math.round(py);
-
         // Compute 2x2 structure tensor G over 5x5 window in prev frame
-        let sxx = 0, sxy = 0, syy = 0;
+        // Use the same fractional centre for template and target. Rounding only
+        // the old template pins slow tracks to pixel centres and accumulates drift.
+        let sxx = 0, sxy = 0, syy = 0, patch = 0;
         for (let wy = -winR; wy <= winR; wy++) {
-          const row = (iy0 + wy) * this.w;
           for (let wx = -winR; wx <= winR; wx++) {
-            const idx = row + ix0 + wx;
-            const gx = this.prevIx[idx];
-            const gy = this.prevIy[idx];
+            const gx = this._sampleBilinear(this.prevIx, px + wx, py + wy);
+            const gy = this._sampleBilinear(this.prevIy, px + wx, py + wy);
+            template[patch] = this._sampleBilinear(this.prevGray, px + wx, py + wy);
+            templateX[patch] = gx; templateY[patch] = gy; patch++;
             sxx += gx * gx;
             sxy += gx * gy;
             syy += gy * gy;
@@ -604,13 +620,13 @@ export class MonocularIMUVSLAM {
 
           let bx = 0, by = 0;
           residual = 0;
+          patch = 0;
           for (let wy = -winR; wy <= winR; wy++) {
-            const pyIdx = (iy0 + wy) * this.w + ix0;
             for (let wx = -winR; wx <= winR; wx++) {
-              const pIdx = pyIdx + wx;
-              const diff = this.prevGray[pIdx] - this._sampleBilinear(this.currGray, nx + wx, ny + wy);
-              const gx = this.prevIx[pIdx];
-              const gy = this.prevIy[pIdx];
+              const diff = template[patch] - this._sampleBilinear(this.currGray, nx + wx, ny + wy);
+              const gx = templateX[patch];
+              const gy = templateY[patch];
+              patch++;
               bx += diff * gx;
               by += diff * gy;
               residual += Math.abs(diff);
@@ -766,47 +782,41 @@ export class MonocularIMUVSLAM {
     return trackedPairs;
   }
 
-  /**
-   * Projects image pixel (u, v) to ground-plane metric coords (fwd, left) in the vehicle frame.
-   * Returns null if ray points above horizon or too far (> 2.8m).
-   */
-  _projectPixelToGround(u, v) {
-    const xc = (u - this.cx) / this.fx;
-    const yc = (v - this.cy) / this.fy;
-    const cosP = Math.cos(CAM_PITCH_DOWN);
-    const sinP = Math.sin(CAM_PITCH_DOWN);
-
-    const rayFwd = cosP - yc * sinP;
-    const rayUp = -sinP - yc * cosP;
-    const rayLeft = -xc;
-
-    if (rayUp >= -0.045) return null; // Above or too close to horizon
-    const t = CAM_HEIGHT / -rayUp;
-    const fwd = t * rayFwd;
-    const left = t * rayLeft;
-    if (fwd < 0.08 || fwd > 2.6) return null;
-    // Vehicle frame: the lens sits ahead of the origin and off to one side of the sideways phone
-    return { fwd: LAYOUT.camera[0] + fwd, left: CAM_OFFSET_Y + left };
+  _syncCameraModel() {
+    const cal = cameraCal();
+    if (cal === this._cameraCal) return false;
+    this._cameraCal = cal;
+    this._imageCamera = null;
+    this._cameraK = forFrame(cal, this.w, this.h);
+    const { fx, fy, cx, cy } = this._cameraK;
+    Object.assign(this, { fx, fy, cx, cy });
+    return true;
   }
 
-  /**
-   * Predicts pixel (u, v) from a vehicle-frame 3D point (fwd, left, upRelativeGround).
-   */
-  _projectLocal3DToPixel(fwdV, leftV, worldZ) {
-    const fwd = fwdV - LAYOUT.camera[0];
-    const left = leftV - CAM_OFFSET_Y;
-    const dz = worldZ - CAM_HEIGHT;
-    const cosP = Math.cos(CAM_PITCH_DOWN);
-    const sinP = Math.sin(CAM_PITCH_DOWN);
-    const zc = fwd * cosP - dz * sinP;
+  _cameraAt(attitude) {
+    return cameraPose({ x: 0, y: 0, z: 0, theta: 0 }, attitude, this._cameraCal.mount);
+  }
+
+  /** Pixel to a proposed local ground plane, in the levelled vehicle frame (yaw excluded). */
+  _projectPixelToGround(u, v, camera = this._imageCamera || this._cameraAt(this.attitude)) {
+    const [x, y] = pixelToNormalised(u, v, this._cameraK);
+    const ray = camera.fwd.map((a, i) => a + x * camera.right[i] + y * camera.down[i]);
+    if (ray[2] >= -0.045) return null;
+    const t = -camera.C[2] / ray[2];
+    if (t <= 0) return null;
+    const fwd = camera.C[0] + t * ray[0], left = camera.C[1] + t * ray[1];
+    if (fwd < 0.08 || Math.hypot(fwd-camera.C[0], left-camera.C[1]) > 2.6) return null;
+    return { fwd, left };
+  }
+
+  /** A levelled vehicle-frame point to the calibrated image, including lens distortion. */
+  _projectLocal3DToPixel(fwd, left, z, camera = this._imageCamera || this._cameraAt(this.attitude)) {
+    const d = [fwd-camera.C[0], left-camera.C[1], z-camera.C[2]];
+    const dot = a => a.reduce((sum, v, i) => sum+v*d[i], 0);
+    const zc = dot(camera.fwd);
     if (zc <= 0.05) return null;
-    const xc = -left;
-    const yc = -fwd * sinP - dz * cosP;
-    return {
-      u: this.cx + this.fx * (xc / zc),
-      v: this.cy + this.fy * (yc / zc),
-      zc,
-    };
+    const [u,v] = distortToPixel(dot(camera.right)/zc, dot(camera.down)/zc, this._cameraK);
+    return { u, v, zc };
   }
 
   /**
@@ -929,10 +939,12 @@ export class MonocularIMUVSLAM {
     // 2. Compute Visual Odometry velocity estimate from ground-plane KLT pairs
     const vEstimates = [];
     const omegaEstimates = [];
+    const previousCamera = this._cameraAt(visual?.previousAttitude || this.attitude);
+    const currentCamera = this._cameraAt(visual?.attitude || this.attitude);
 
     for (const f of trackedPairs) {
-      const g0 = this._projectPixelToGround(f.prevX, f.prevY);
-      const g1 = this._projectPixelToGround(f.x, f.y);
+      const g0 = this._projectPixelToGround(f.prevX, f.prevY, previousCamera);
+      const g1 = this._projectPixelToGround(f.x, f.y, currentCamera);
       if (!g0 || !g1) continue;
 
       // Ground point relative motion after compensating for IMU yaw rotation
@@ -950,7 +962,7 @@ export class MonocularIMUVSLAM {
 
       // Near floor only: with the phone tilted up, most floor features are far away, where a few
       // degrees of body pitch (bumps) move the projected point by many centimetres
-      const near = g1.fwd - LAYOUT.camera[0] < (this.mapConfig.voMaxRangeM ?? 1.0);
+      const near = g1.fwd - currentCamera.C[0] < (this.mapConfig.voMaxRangeM ?? 1.0);
       if (near && latErr < 0.045 && Math.abs(vSample) < 1.8) {
         vEstimates.push(vSample);
       }
@@ -1235,6 +1247,7 @@ export class MonocularIMUVSLAM {
    * user's extrinsic calibration parameters (yawDeg, pitchDeg, offsetMm, fovDeg).
    */
   projectToFZones(tofZones, vehiclePitch = 0, vehicleRoll = 0) {
+    this._syncCameraModel();
     if (!tofZones || tofZones.length === 0) {
       if (this._clockS - this._tofOverlayAt > 0.3) this.projectedTofZones = [];
       return [];
@@ -1252,7 +1265,7 @@ export class MonocularIMUVSLAM {
     // 8x8 mount (hood, angled down) and camera (front lens at one end of the sideways phone)
     const c8 = Math.cos(TOF8X8_PITCH_DOWN), s8 = Math.sin(TOF8X8_PITCH_DOWN);
     const o8 = [LAYOUT.tof8x8[0], 0, TOF8X8_MOUNT_Z + cal.offsetMm / 1000];
-    const cC = Math.cos(CAM_PITCH_DOWN), sC = Math.sin(CAM_PITCH_DOWN);
+    const bodyCamera = this._cameraAt({ pitch: 0, roll: 0 });
     const sinVP = Math.sin(vehiclePitch);
     const cosT = Math.cos(this.pose.theta);
     const sinT = Math.sin(this.pose.theta);
@@ -1282,16 +1295,10 @@ export class MonocularIMUVSLAM {
       const up = o8[2] - rz2 * s8 - ry2 * c8;
 
       // Vehicle frame → camera optical frame (x right, y down, z forward)
-      const df = fwd - LAYOUT.camera[0];
-      const dl = left - CAM_OFFSET_Y;
-      const du = up - CAM_HEIGHT;
-      const cxCam = -dl;
-      const cyCam = -df * sC - du * cC;
-      const czCam = Math.max(0.05, df * cC - du * sC);
-
-      // Project onto normalized camera image [0..1]
-      const uPx = this.cx + this.fx * (cxCam / czCam);
-      const vPx = this.cy + this.fy * (cyCam / czCam);
+      const imagePoint = this._projectLocal3DToPixel(fwd, left, up, bodyCamera);
+      // Keep off-camera zones for geometry/diagnostics without clamping them into the image.
+      const uPx = imagePoint?.u ?? -2*this.w;
+      const vPx = imagePoint?.v ?? -2*this.h;
       const cellWPx = (this.fx * cellAngularRad) / this.w;
       const cellHPx = (this.fy * cellAngularRad) / this.h;
 
@@ -1498,7 +1505,7 @@ export class MonocularIMUVSLAM {
       const isNeutralStone = r >= b && r < b * 1.28 && Math.abs(r - g) < 18;
       return lum > 26 && lum < 112 && isNeutralStone;
     };
-    const camX = LAYOUT.camera[0];
+    const [camX, camY, camZ] = (this._imageCamera || this._cameraAt(this.attitude)).C;
     for (let c = 0; c < numCols; c++) {
       const u = Math.round(12 + (c / (numCols - 1)) * (this.w - 24));
       let horizonHits = 0;
@@ -1518,12 +1525,12 @@ export class MonocularIMUVSLAM {
         }
       }
       if (contact) {
-        push(camX, CAM_OFFSET_Y, CAM_HEIGHT, contact.fwd + 0.05, contact.left, 0.06, true, SRC_CAM);
+        push(camX, camY, camZ, contact.fwd + 0.05, contact.left, 0.06, true, SRC_CAM);
       } else {
         const g = this._projectPixelToGround(u, 78);
         if (g) {
-          const s = 1.0 / Math.max(0.2, Math.hypot(g.fwd - camX, g.left - CAM_OFFSET_Y));
-          push(camX, CAM_OFFSET_Y, CAM_HEIGHT, camX + (g.fwd - camX) * s * 0.9, CAM_OFFSET_Y + (g.left - CAM_OFFSET_Y) * s * 0.9, 0.0, false, SRC_CAM);
+          const s = 1.0 / Math.max(0.2, Math.hypot(g.fwd - camX, g.left - camY));
+          push(camX, camY, camZ, camX + (g.fwd - camX) * s * 0.9, camY + (g.left - camY) * s * 0.9, 0.0, false, SRC_CAM);
         }
       }
     }

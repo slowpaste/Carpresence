@@ -27,7 +27,7 @@ import { tofFromSim, tofFromTelemetry } from './proximity.js';
 import { Honker } from './honk.js';
 import { SplatCapture } from './splat-capture.js';
 import { readFrameStamp } from './frame-stamp.js';
-import { setCameraCalOverride, simCameraCal } from './camera-model.js';
+import { setCameraCalOverride, simCameraCal, normalizeCameraCal } from './camera-model.js';
 import { wireCaptureUi } from './capture-ui.js';
 import { SimShare } from './sim-share.js';
 import { LiveColourFeed } from './live-colour.js';
@@ -501,7 +501,7 @@ setInterval(() => {
   if (calMode === state.mode) return;
   calMode = state.mode;
   // ?simcam=1 (tests): live frames that come from a simulator acting as the truck
-  setCameraCalOverride(state.mode === 'sim' || new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : null);
+  setCameraCalOverride(state.mode === 'sim' || new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : (state.phoneCameraCalibration || null));
 }, 250);
 const captureUi = wireCaptureUi({
   capture,
@@ -992,6 +992,14 @@ function connectLiveRelay() {
         return;
       }
       if (msg.type === 'brain_state' && msg.data) {
+        const camera = normalizeCameraCal(msg.data.cameraCalibration);
+        const cameraKey = camera ? JSON.stringify(camera) : null;
+        if (cameraKey && cameraKey !== state.phoneCameraCalKey) {
+          state.phoneCameraCalKey = cameraKey; state.phoneCameraCalibration = camera;
+          if (state.mode === 'live' && new URLSearchParams(location.search).get('simcam') !== '1') {
+            setCameraCalOverride(camera); capture.clear(); liveColour.reset();
+          }
+        }
         const cal = msg.data.tofCalibration;
         const calKey = JSON.stringify(cal);
         if (cal && calKey !== state.phoneTofCalKey && ['yawDeg','pitchDeg','offsetMm','fovDeg'].every(k => Number.isFinite(cal[k]))) {
