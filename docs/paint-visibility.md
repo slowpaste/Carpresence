@@ -72,6 +72,29 @@ points; it is served only through Playwright interception. Latest-observation RG
 also show that replacing temporal accumulation wholesale is not justified: latest versus
 accumulated ordinary errors are 6.65 / 6.68, and held-out errors 8.56 / 8.38.
 
+### Separate image confidence for RGB only
+
+A further test-only variant keeps image-variation confidence out of geometric support and
+maintains a separate bounded color weight. It preserves all 3,740 / 4,594 eligible points and
+2,199 / 2,361 final visible points on ordinary / held-out phase-zero replays. Ordinary retained
+RGB MAE changes 6.682 to 6.594 and visible MAE 9.804 to 9.694. Held-out retained MAE barely changes
+8.384 to 8.380, while visible MAE worsens 9.623 to 9.643 and visible floor MAE 13.322 to 13.382.
+All three publication phases preserve eligible counts and geometry median/p95 scores. The
+held-out result does not justify production complexity; the variant remains disabled.
+
+`tests/colour-only-confidence.cjs` injects the candidate only through the benchmark's capture
+module route. The scorer wrapper forwards optional accumulator arguments and records actual
+confidence observations / mean quality. Assertions require over 1,000 observations and mean
+quality below 0.95 in stream runs, preventing a silently inactive experiment. An initial wrapper
+dropped the optional argument and produced exact baseline scores; those preliminary runs were
+replaced and are not evidence for the variant. Final ordinary / held-out phase-zero runs receive
+17,553 / 14,415 confidence observations, mean quality 0.924 / 0.884. Production hashes match the
+controls and no source changes occur during either final replay. Numeric controls also exercise
+independent RGB weighting, geometric support, bounded history, compaction and reset.
+
+Reproduce with `--colour-only-confidence` on each front-only replay command below; it is mutually
+exclusive with `--image-confidence`. Output names end in `-colour-only-confidence.json`.
+
 ## Verification and reproduction
 
 The floor regression first fails on the old renderer: a point hidden by a floor hint 1 cm

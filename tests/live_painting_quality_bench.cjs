@@ -10,11 +10,11 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     .update(fs.readFileSync(path.join(__dirname,'../public/js',p))).digest('hex')]));
 (async () => {
   const flags=new Set(['--camera-vo','--lidar-only','--front-only','--screenshots','--keep-cleared-paint',
-    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--legacy-floor-backdrop']);
+    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop']);
   for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg),
     'unknown painting benchmark flag: '+arg);
   const sourceBefore=sourceSnapshot();
-  const testSourceSnapshot=()=>Object.fromEntries(['live_painting_quality_bench.cjs','surface-score.mjs','measured-floor.mjs','paint-confidence.mjs','render-paint-audit.mjs']
+  const testSourceSnapshot=()=>Object.fromEntries(['live_painting_quality_bench.cjs','surface-score.mjs','measured-floor.mjs','paint-confidence.mjs','render-paint-audit.mjs','colour-only-confidence.cjs']
     .map(p=>[p,createHash('sha256').update(fs.readFileSync(path.join(__dirname,p))).digest('hex')]));
   const testSourceBefore=testSourceSnapshot();
   const originalCaptureSource=fs.readFileSync(path.join(__dirname,'../public/js/splat-capture.js'),'utf8');
@@ -24,7 +24,10 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
   const sampleWidth=widthArg?Number(widthArg.split('=')[1]):Number(sampleConstant[1]);
   assert([160,240,320,480].includes(sampleWidth),'sample width must be 160, 240, 320 or 480');
   const confidence=process.argv.includes('--image-confidence');
-  const captureSource=originalCaptureSource.replace(sampleConstant[0],`const SAMPLE_W = ${sampleWidth};`);
+  const colourOnly=process.argv.includes('--colour-only-confidence');
+  assert(!(confidence&&colourOnly),'choose one confidence weighting mode');
+  let captureSource=originalCaptureSource.replace(sampleConstant[0],`const SAMPLE_W = ${sampleWidth};`);
+  if(colourOnly)captureSource=require('./colour-only-confidence.cjs')(captureSource);
   const legacyFloor=process.argv.includes('--legacy-floor-backdrop');
   let renderSource=fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8');
   if(legacyFloor){
@@ -217,9 +220,11 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
             offscreen = 0,
             currentReference = null;
           const add = capture.points.add.bind(capture.points);
-          capture.points.add = (anchor, lx, ly, z, r, g, b, w) => {
+          let confidenceObservations=0,qualitySum=0;
+          capture.points.add = (anchor, lx, ly, z, r, g, b, w, ...extra) => {
+            if(extra.length){confidenceObservations++;qualitySum+=extra[0];}
             added.push({ anchor, lx, ly, z, r, g, b });
-            add(anchor, lx, ly, z, r, g, b, w);
+            add(anchor, lx, ly, z, r, g, b, w, ...extra);
             const res=capture.points.res;
             const key=((anchor*2048+Math.round(lx/res)+1024)*2048+Math.round(ly/res)+1024)*256+Math.round(z/res)+128;
             observationReferences.set(key,{ref:currentReference,raw:[lx,ly,z],rgb:[r,g,b]});
@@ -411,6 +416,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
             displayablePoints,
             displayedSurface,
             retiredCells: capture.stats.retiredHits || 0,
+            confidenceObservations,meanImageQuality:confidenceObservations?qualitySum/confidenceObservations:null,
             denoisedHits: capture.stats.denoisedHits || 0,
             clearedSurfaceCells: replica.voxelMap.clearedSurfaces.size,
             retained,
@@ -499,6 +505,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence});
     result.sampleWidth=sampleWidth;
     result.imageConfidence=confidence;
+    result.colourOnlyConfidence=colourOnly;
     result.legacyFloorBackdrop=legacyFloor;
     const sourceAfter=sourceSnapshot();
     const changed=[...new Set([...Object.keys(sourceBefore),...Object.keys(sourceAfter)])]
@@ -510,7 +517,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       renderModuleSha256:createHash('sha256').update(renderSource).digest('hex'),testSha256:testSourceBefore};
     result.validBaseline=changed.length===0;
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
@@ -536,6 +543,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         if(s.points)assert(Number.isFinite(s.medianCm)&&Number.isFinite(s.p95Cm),'nonempty surface references need finite distances');
         else assert.equal(s.medianCm,null,'an empty legacy negative control has no measured accuracy');
         if(mode==='stream')assert(s.colourSamples>100,'current publication needs useful RGB support');
+        if(colourOnly&&mode==='stream'){assert(phase[mode].confidenceObservations>1000,'confidence must reach the actual accumulator');assert(phase[mode].meanImageQuality<.95,'experiment must exercise uncertain image samples');}
         const g=phase[mode].occupiedGeometry;
         assert(g.points>100&&Number.isFinite(g.medianCm)&&Number.isFinite(g.p95Cm),
           'complete occupied-map geometry needs nonempty finite scoring');
