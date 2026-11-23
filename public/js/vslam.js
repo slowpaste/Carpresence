@@ -16,6 +16,7 @@ import { clamp } from './protocol.js';
 import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import { VisualFrames } from './visual-frames.js';
 import { visualVelocity } from './visual-velocity.js';
+import { advanceMidpoint } from './vehicle-kinematics.js';
 import { cameraCal, forFrame, cameraPose, pixelToNormalised, distortToPixel } from './camera-model.js';
 import {
   ClearanceField,
@@ -199,6 +200,7 @@ export class MonocularIMUVSLAM {
     this.lastScanWorld = [];
     this.scanMatch = { attempted: false, ok: false, score: 0, inlierFrac: 0, corrCm: 0 };
     this._lastMatchPose = null;
+    this._lastGoodMatchS = null;
     this._rangeTimer = RANGE_PERIOD_S;
     this.odomScale = 1.0;
     this._odomAcc = { pred: 0, true: 0 };
@@ -904,10 +906,9 @@ export class MonocularIMUVSLAM {
       ? 0.72 * (this.pose.v + accelX * dt * 0.35) + 0.28 * vPrior
       : 0.82 * this.pose.v + 0.18 * vPrior;
     const dTheta = omegaImu * dt;
-    const midTheta = this.pose.theta + 0.5 * dTheta;
 
-    this.pose.x += vPred * Math.cos(midTheta) * dt;
-    this.pose.y += vPred * Math.sin(midTheta) * dt;
+    const predicted=advanceMidpoint(this.pose.x,this.pose.y,this.pose.theta,vPred*dt,dTheta,this.vehicle.referenceOffsetM);
+    this.pose.x=predicted[0];this.pose.y=predicted[1];
     this.pose.theta = wrapAngle(this.pose.theta + dTheta);
     this.pose.v = vPred;
 
@@ -978,14 +979,17 @@ export class MonocularIMUVSLAM {
       const imageYaw = useImu ? (visual?.yaw ?? dTheta) : omegaVisualOnly * visualDt;
       const cosD = Math.cos(imageYaw);
       const sinD = Math.sin(imageYaw);
-      // Point in prev frame rotated into curr frame if stationary:
-      // g1_rot = R(-dTheta) * g0 - [v*dt, 0]
+      // Rotate into the current frame, then remove the midpoint's yaw lever-arm
+      // displacement before solving longitudinal travel along the curved motion.
       const g0RotFwd = g0.fwd * cosD + g0.left * sinD;
       const g0RotLeft = -g0.fwd * sinD + g0.left * cosD;
 
-      const vSample = (g0RotFwd - g1.fwd) / visualDt;
-      // Lateral residual should be near 0 for true ground points
-      const latErr = Math.abs(g0RotLeft - g1.left);
+      const offset=this.vehicle.referenceOffsetM;
+      const sinc=Math.abs(imageYaw)<1e-8?1:sinD/imageYaw;
+      if(Math.abs(sinc)<.1)continue; // Longitudinal motion is unobservable near a half-turn.
+      const vSample = (g0RotFwd - g1.fwd-offset*(1-cosD)) / (visualDt*sinc);
+      const expectedLeft=offset*sinD+(Math.abs(imageYaw)<1e-8?0:vSample*visualDt*(cosD-1)/imageYaw);
+      const latErr = Math.abs(g0RotLeft - g1.left-expectedLeft);
 
       // Near floor only: with the phone tilted up, most floor features are far away, where a few
       // degrees of body pitch (bumps) move the projected point by many centimetres
@@ -1680,6 +1684,7 @@ export class MonocularIMUVSLAM {
 
     // 2. Scan-to-map matching against the likelihood field of the current map
     const moving =
+      this.mapLost || // Continue trying to reacquire while a tracking-loss stop holds still.
       this._hasRecentVisualMotion() ||
       Math.abs(this.pose.v) > 0.015 ||
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
@@ -1703,6 +1708,7 @@ export class MonocularIMUVSLAM {
         const ok = m && m.score > 0.30 && m.inlierFrac > 0.45;
         this.scanMatch.ok = Boolean(ok);
         this._matchFailStreak = ok ? 0 : this._matchFailStreak + 1;
+        if (ok) this._lastGoodMatchS = this._clockS;
         const kfm = this.keyframes[this.keyframes.length - 1];
         kfm.matchTries++;
         if (ok) kfm.matchOk++;
@@ -1773,6 +1779,20 @@ export class MonocularIMUVSLAM {
         }
       }
     }
+    // A full lidar frame with too little usable geometry is not a successful
+    // localization update. Count it once, after matching was established, rather
+    // than leaving an old `ok` flag active while dead reckoning keeps moving.
+    // ToF-only ticks and intentionally partial revolutions are not failed matches.
+    if (moving && d500Scan?.length && !this._d500Partial && !this.scanMatch.attempted) {
+      this.scanMatch.ok = false;
+      this.scanMatch.score = 0;
+      this.scanMatch.inlierFrac = 0;
+      if (this._lastGoodMatchS !== null) {
+        this._matchFailStreak++;
+        const kfm = this.keyframes[this.keyframes.length - 1];
+        kfm.matchTries++;
+      }
+    }
     if (!this._lastMatchPose || !this.scanMatch.ok) {
       this._lastMatchPose = { x: this.pose.x, y: this.pose.y };
       if (this._scanFixes?.length && this._scanFixes[this._scanFixes.length - 1].good) this._pushScanFix({ t: this._clockS, good: false });
@@ -1786,14 +1806,14 @@ export class MonocularIMUVSLAM {
     const ks = Math.sin(kf.pose.theta);
     this.lastScanWorld.length = 0;
     this.rangeFrameId++;
-    // Lost: the scan matcher has failed ~10 times in a row (0.5 s) against a map it normally
+    // Lost: the scan matcher has failed ten times in a row against a map it normally
     // matches. Writing now would paint an offset copy of the room, so pause live insertion
-    // (rays are still recorded; that keyframe gets quarantined). After 4 s assume the map, not
-    // the pose, is what changed and resume.
+    // (rays are still recorded; that keyframe gets quarantined). Elapsed time is not evidence
+    // that the pose recovered: resume only after matching succeeds or the map is reset.
     let lost = false;
     if (this._hasSurroundScanner() && this._matchFailStreak >= 10) {
       if (this._lostSince === null) this._lostSince = this._clockS;
-      lost = this._clockS - this._lostSince < 4;
+      lost = true;
     } else {
       this._lostSince = null;
     }
@@ -2570,7 +2590,8 @@ export class MonocularIMUVSLAM {
     this.goalReached = false;
     this.navigationResult = null;
     this.autonomyActive = true;
-    if (isNewGoal) {
+    if (isNewGoal || reason === 'new goal') {
+      this._waypointCollisions = 0;
       this._navArriveTries = 0;
       this._navLastStopPose = null;
       this._navNoMotionTries = 0;
@@ -3096,6 +3117,10 @@ export class MonocularIMUVSLAM {
 
       if (this.autonomyActive && this.goal) {
         this._waypointCollisions++;
+        if (!this.autoExplore && this._waypointCollisions >= 3) {
+          this._navStop('recovery-failed');
+          return;
+        }
         if (this.autoExplore && this._waypointCollisions >= 3) {
           this._navStop('unreachable');
         }
@@ -3104,7 +3129,8 @@ export class MonocularIMUVSLAM {
         this.maneuverDir = -dir;
         this.maneuverTimer = 1.6;
         this.maneuverSteer = 0;
-        this._recoverAnchor = { x: this.pose.x, y: this.pose.y };
+        this._recoverAnchor = { x: this.pose.x, y: this.pose.y, theta:this.pose.theta };
+        this._recoverTravel = 0;
       }
     }
   }
@@ -3147,6 +3173,7 @@ export class MonocularIMUVSLAM {
   }
 
   _navStop(result) {
+    if (['recovery-interrupted', 'recovery-failed', 'localization-lost'].includes(result)) this.autoExplore = false;
     this._navSearch = null;
     this._navRetryBig = false;
     this.autonomyActive = false;
@@ -3167,7 +3194,7 @@ export class MonocularIMUVSLAM {
       return this._navHold(0);
     }
     this._explorePending = false;
-    this.maneuverState = result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
+    this.maneuverState = result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
@@ -3192,6 +3219,9 @@ export class MonocularIMUVSLAM {
       this.lastCmdSteering = 0;
       return { active: false, steering: 0, throttle: 0, maneuverState: 'IDLE' };
     }
+    // Recovery and pending searches also depend on the map-frame pose. Stop the goal
+    // before either can issue motion after tracking loss; reacquisition needs a new goal.
+    if (this.mapLost) return this._navStop('localization-lost');
     const v = this.pose.v || 0;
     const speed = Math.abs(v);
 
@@ -3205,8 +3235,13 @@ export class MonocularIMUVSLAM {
     // 1. Bump recovery: back straight off the contact, then replan from the new pose
     if (this.maneuverState === 'COLLISION_REVERSE') {
       this.maneuverTimer -= dt;
-      const backed = this._recoverAnchor ? Math.hypot(this.pose.x - this._recoverAnchor.x, this.pose.y - this._recoverAnchor.y) : 0;
-      if (this.maneuverTimer <= 0 || backed > 0.12) {
+      this._recoverTravel=(this._recoverTravel||0)+Math.max(0,v*this.maneuverDir)*dt;
+      const a=this._recoverAnchor,heading=a?.theta??this.pose.theta;
+      const backed=a?this.maneuverDir*((this.pose.x-a.x)*Math.cos(heading)+(this.pose.y-a.y)*Math.sin(heading)):0;
+      // A scan correction or sideways shove is not proof that the truck backed off.
+      if(a&&Math.hypot(this.pose.x-a.x,this.pose.y-a.y)>.12&&(backed<=.12||this._recoverTravel<=.08))
+        return this._navStop('recovery-interrupted');
+      if (this.maneuverTimer <= 0 || (backed > 0.12 && this._recoverTravel > 0.08)) {
         this.reverseCooldownTimer = 1.0;
         this._stallTimer = 0;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'collision' });
@@ -3250,10 +3285,9 @@ export class MonocularIMUVSLAM {
     // 3. Latency-compensated pose: where the truck will be when this command takes effect
     const tau = veh.steerTauS + veh.latencyS;
     const kNow = curvatureForSteering(this._steerEst, veh);
-    const thMid = this.pose.theta + 0.5 * v * kNow * tau;
-    const px = this.pose.x + v * Math.cos(thMid) * tau;
-    const py = this.pose.y + v * Math.sin(thMid) * tau;
-    const pth = this.pose.theta + v * kNow * tau;
+    const offset=veh.referenceOffsetM;
+    const [px,py,pth]=advanceMidpoint(this.pose.x,this.pose.y,this.pose.theta,v*tau,v*kNow*tau,offset);
+    const rearX=px-offset*Math.cos(pth),rearY=py-offset*Math.sin(pth);
 
     // 4. Progress along the current segment (monotonic search window)
     const pts = seg.pts;
@@ -3266,8 +3300,9 @@ export class MonocularIMUVSLAM {
     }
     this.navIdx = bestI;
     const cp = pts[bestI];
-    const tanX = Math.cos(cp.th) * dir;
-    const tanY = Math.sin(cp.th) * dir;
+    const tangent=cp.th+Math.atan(offset*cp.k);
+    const tanX = Math.cos(tangent) * dir;
+    const tanY = Math.sin(tangent) * dir;
     const beyond = (px - cp.x) * tanX + (py - cp.y) * tanY; // + if we're past the closest point
     const remaining = seg.length - seg.s[bestI] - beyond;
     const isLast = this.navSeg === this.navPlan.segments.length - 1;
@@ -3340,12 +3375,14 @@ export class MonocularIMUVSLAM {
     const Ld = this._navArriveTries > 0 ? clamp(0.06 + 0.3 * speed, 0.06, 0.12) : clamp(0.10 + 0.6 * speed, 0.10, 0.26);
     let tx = null;
     let ty = null;
+    let targetHeading=null;
     for (let i = bestI; i < pts.length; i++) {
-      if (Math.hypot(pts[i].x - px, pts[i].y - py) >= Ld) { tx = pts[i].x; ty = pts[i].y; break; }
+      if (Math.hypot(pts[i].x - px, pts[i].y - py) >= Ld) { tx = pts[i].x; ty = pts[i].y; targetHeading=pts[i].th; break; }
     }
     if (tx === null) {
       // Beyond the segment end: aim along the end tangent so we arrive straight
       const end = pts[pts.length - 1];
+      targetHeading=end.th;
       if (seg.length < 0.25 || this._navArriveTries > 0) {
         // Extending a 4 cm arc by another 5 cm flattens its steering and misses
         // the parking pose. Follow its actual endpoint before changing gear.
@@ -3360,8 +3397,8 @@ export class MonocularIMUVSLAM {
       }
     }
     this.lookaheadPt = { x: tx, y: ty };
-    const dx = tx - px;
-    const dy = ty - py;
+    const dx = tx-offset*Math.cos(targetHeading)-rearX;
+    const dy = ty-offset*Math.sin(targetHeading)-rearY;
     const xb = Math.cos(pth) * dx + Math.sin(pth) * dy;
     const yb = -Math.sin(pth) * dx + Math.cos(pth) * dy;
     let kappa = (2 * yb) / Math.max(1e-4, xb * xb + yb * yb);
@@ -3369,9 +3406,10 @@ export class MonocularIMUVSLAM {
       // A few-centimetre parking arc changes heading more than image/pose position.
       // Track that heading explicitly; endpoint-only pursuit can cut it almost straight.
       const referenceK = pts[Math.min(bestI + 1, pts.length - 1)].k;
-      const referenceTh = cp.th + referenceK * dir * clamp(beyond, -0.02, 0.02);
+      const referenceTh = cp.th + referenceK * dir * clamp(beyond/Math.hypot(1,offset*referenceK), -0.02, 0.02);
       const headingError = wrapAngle(referenceTh - pth);
-      const lateralError = -(cp.x - px) * Math.sin(referenceTh) + (cp.y - py) * Math.cos(referenceTh);
+      const referenceX=cp.x-offset*Math.cos(cp.th),referenceY=cp.y-offset*Math.sin(cp.th);
+      const lateralError = -(referenceX - rearX) * Math.sin(referenceTh) + (referenceY - rearY) * Math.cos(referenceTh);
       kappa = referenceK + dir * 10 * headingError + 25 * lateralError;
     }
     const steering = steeringForCurvature(kappa, veh);
@@ -3388,17 +3426,25 @@ export class MonocularIMUVSLAM {
       ? Math.min(this.driveConfig?.maxFollowSpeed ?? 0.6, vTop)
       : Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : 0.20, vTop * (dir > 0 ? 1 : 0.75));
     let kAhead = Math.abs(kappa);
-    for (let i = bestI; i < pts.length && seg.s[i] - seg.s[bestI] < 0.25; i += 2) kAhead = Math.max(kAhead, Math.abs(pts[i].k));
+    let plannedTurn = Math.abs(curvatureForSteering(steering, veh));
+    for (let i = bestI; i < pts.length && seg.s[i] - seg.s[bestI] < 0.25; i++) {
+      const curvature = Math.abs(pts[i].k);
+      kAhead = Math.max(kAhead, curvature);
+      plannedTurn = Math.max(plannedTurn, curvature);
+    }
     const vCurv = Math.sqrt(0.5 / Math.max(kAhead, 1e-3));
+    // Keep tight turns slow enough for camera tracking and the 5 Hz front-depth stream.
+    const vYaw = (this.driveConfig?.maxAutoYawRate ?? .65) / Math.max(plannedTurn, 1e-3);
     const vSteer = cruise * (1 - 0.65 * Math.min(1, Math.abs(steering - this._steerEst)));
     const clear = this._navField.at(this.pose.x, this.pose.y);
     const vClear = cruise * clamp((clear - this._navRequiredClearance()) / 0.12, 0.45, 1);
     const coast = speed * (0.18 + veh.latencyS); // distance covered while the ESC/motor spins down
-    const brakeDist = Math.max(0, remaining + (fs ? fs.lead : 0) - coast - (isLast ? 0.005 : 0.0));
+    const stopArcScale=Math.hypot(1,offset*curvatureForSteering(steering,veh));
+    const brakeDist = Math.max(0, remaining/stopArcScale + (fs ? fs.lead : 0) - coast - (isLast ? 0.005 : 0.0));
     const vStop = Math.sqrt(2 * 0.30 * brakeDist);
     const vMin = 0.035;
-    let vRef = Math.min(cruise, vCurv, vSteer, vClear, vStop, fs ? fs.v : Infinity);
-    if (brakeDist > 0.004) vRef = Math.max(vRef, Math.min(vMin, cruise));
+    let vRef = Math.min(cruise, vCurv, vYaw, vSteer, vClear, vStop, fs ? fs.v : Infinity);
+    if (brakeDist > 0.004) vRef = Math.max(vRef, Math.min(vMin, cruise, vYaw));
     else vRef = 0;
 
     // Feed-forward through the inverse throttle curve + PI on the speed estimate

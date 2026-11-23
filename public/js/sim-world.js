@@ -15,6 +15,7 @@
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
 import { TriangleScene } from './ray-scene.js';
+import { advanceMidpoint } from './vehicle-kinematics.js';
 import { roomSolids, groundRoomSolids, roomBoxClearance } from './sim-room.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
@@ -1150,10 +1151,8 @@ export class SyntheticSCX30World {
     const omega = -(this.vehicle.v / WHEELBASE) * Math.tan(this.vehicle.steerAngle);
     this.vehicle.omega = omega;
 
-    const midTheta = this.vehicle.theta + 0.5 * omega * dtClamped;
-    let nextX = this.vehicle.x + this.vehicle.v * Math.cos(midTheta) * dtClamped;
-    let nextY = this.vehicle.y + this.vehicle.v * Math.sin(midTheta) * dtClamped;
-    let nextTheta = this.vehicle.theta + omega * dtClamped;
+    let [nextX,nextY,nextTheta]=advanceMidpoint(this.vehicle.x,this.vehicle.y,this.vehicle.theta,
+      this.vehicle.v*dtClamped,omega*dtClamped);
 
     while (nextTheta > Math.PI) nextTheta -= Math.PI * 2;
     while (nextTheta < -Math.PI) nextTheta += Math.PI * 2;

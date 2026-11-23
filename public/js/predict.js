@@ -12,6 +12,7 @@
  */
 
 import { LAYOUT, SPEC } from './vehicle-spec.js';
+import { advanceMidpoint } from './vehicle-kinematics.js';
 
 export class LagClock {
   constructor() {
@@ -68,9 +69,8 @@ export class LagPredictor {
     const faster = Math.abs(cmd.v) > Math.abs(s.v) && cmd.v * s.v >= 0;
     s.v += (cmd.v - s.v) * (1 - Math.exp(-dt / (faster ? T.up : T.down)));
     s.k += (cmd.k - s.k) * (1 - Math.exp(-dt / T.steer));
-    s.th += s.v * s.k * dt;
-    s.x += s.v * Math.cos(s.th) * dt;
-    s.y += s.v * Math.sin(s.th) * dt;
+    const next=advanceMidpoint(s.x,s.y,s.th,s.v*dt,s.v*s.k*dt);
+    s.x=next[0];s.y=next[1];s.th=next[2];
   }
 
   record(v, k, tMs = performance.now()) {

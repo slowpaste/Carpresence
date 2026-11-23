@@ -9,6 +9,7 @@ const fs=require('node:fs');
     const result=await page.evaluate(async()=>{
       const {SyntheticSCX30World}=await import('/js/sim-world.js');
       const {SPEC}=await import('/js/vehicle-spec.js');
+      const {advanceMidpoint}=await import('/js/vehicle-kinematics.js');
       const sim=new SyntheticSCX30World();
       // Diagnostic fixture only: remove contact and terrain to measure kinematics.
       sim.obstacles=[];sim.terrainBumps=[];sim.roomSolids=[];sim.groundRoomSolids=[];
@@ -27,8 +28,8 @@ const fs=require('node:fs');
           const heading=previous.theta+dth/2,speed=(previous.v+v.v)/2;
           const dx=speed*Math.cos(heading)*dt,dy=speed*Math.sin(heading)*dt;
           rear.x+=dx;rear.y+=dy;
-          center.x+=dx+offset*(Math.cos(v.theta)-Math.cos(previous.theta));
-          center.y+=dy+offset*(Math.sin(v.theta)-Math.sin(previous.theta));
+          const corrected=advanceMidpoint(center.x,center.y,previous.theta,speed*dt,dth,offset);
+          center.x=corrected[0];center.y=corrected[1];
           turn+=dth;contacts+=Number(v.collision);previous={...v};
         }
         rows.push({dir,steering,turnDeg:turn*180/Math.PI,contacts,

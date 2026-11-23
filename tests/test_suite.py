@@ -39,6 +39,7 @@ def test_http_assets():
         ("/js/bench.js", "javascript"),
         ("/js/bench-common.js", "javascript"),
         ("/js/navigation.js", "javascript"),
+        ("/js/vehicle-kinematics.js", "javascript"),
         ("/js/navbench.js", "javascript"),
         ("/navbench.html", "text/html"),
         ("/bench.html", "text/html"),

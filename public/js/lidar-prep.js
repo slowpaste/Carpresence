@@ -19,6 +19,7 @@
  */
 
 import { LAYOUT } from './vehicle-spec.js';
+import { advanceMidpoint, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
 
 export const MIN_INTENSITY = 25;       // D500 intensity 0..255: below this a return is unreliable (tuned on a recorded run: tests/replay_run.py)
 const GHOST_JUMP_M = 0.15;             // neighbours this far apart in range: an edge
@@ -98,7 +99,7 @@ export function filterScan(rays, { minIntensity = MIN_INTENSITY, typicalCount = 
  * yaw from the integrated gyro, distance from the speed, along the heading at each moment.
  */
 export class MotionHistory {
-  constructor(keepS = 2) { this.keepS = keepS; this.s = []; }
+  constructor(keepS = 2, referenceOffsetM = MIDPOINT_OFFSET_M) { this.keepS = keepS; this.referenceOffsetM=referenceOffsetM; this.s = []; }
 
   push(t, omega, v) {
     const s = this.s;
@@ -130,12 +131,12 @@ export class MotionHistory {
     const N = Math.max(1, Math.ceil(span / 0.005));
     const h = span / N;
     let x = 0, y = 0, th = 0, tt = tRef;
+    const next=[0,0,0];
     for (let k = 0; k < N; k++) {
       const r = this._at(tt + (dir * h) / 2);
       const dth = r.w * h * dir, ds = r.v * h * dir;
-      x += ds * Math.cos(th + dth / 2);
-      y += ds * Math.sin(th + dth / 2);
-      th += dth;
+      advanceMidpoint(x,y,th,ds,dth,this.referenceOffsetM,next);
+      [x,y,th]=next;
       tt += dir * h;
     }
     return { x, y, th };

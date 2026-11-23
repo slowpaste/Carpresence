@@ -17,12 +17,15 @@ const assert = require('node:assert/strict');
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
+    const frontOnly = process.argv.includes('--front-only');
+    assert(!(lidarOnly&&frontOnly),'choose current lidar-only or prospective front-only sensors');
     const screenshots = process.argv.includes('--screenshots');
     const keepCleared = process.argv.includes('--keep-cleared-paint');
     const smoothFloor = process.argv.includes('--smooth-measured-floor');
     const heldout = process.argv.includes('--heldout');
     const legacyStationary = process.argv.includes('--legacy-stationary');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary }) => {
+    const legacyReference = process.argv.includes('--legacy-reference');
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -43,16 +46,18 @@ const assert = require('node:assert/strict');
         sim = new SyntheticSCX30World(),
         slam = new MonocularIMUVSLAM();
       sim.sensorGeometry = 'mesh';
+      if(legacyReference)slam.vehicle.referenceOffsetM=0;
       if(legacyStationary)slam._hasRecentVisualMotion=()=>false;
       const scoreScene=new TriangleScene([{...sim.batchFloor,kind:'floor'},{...sim.batchRug,kind:'floor'},
         {...sim.batchRoom,kind:'wall'},{...sim.batchRocks,kind:'rock'}]);
       slam.sensorConfig.nx1Camera = cameraVO;
       slam.sensorConfig.frontTof8x8 = !lidarOnly;
-      slam.sensorConfig.tof400c3x = !lidarOnly;
+      slam.sensorConfig.tof400c3x = !lidarOnly&&!frontOnly;
       slam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
       const sensors = new SimSensorStream(sim),
         phases = [0, 1 / 30, 2 / 30],
         streams = phases.map(() => new RangePaintStream());
+      if(legacyReference)sensors.motion.referenceOffsetM=0;
       const image = document.createElement('canvas'),
         truth = document.createElement('canvas');
       image.width = truth.width = W;
@@ -323,6 +328,23 @@ const assert = require('node:assert/strict');
           surface.p95Cm=surfaceErrors.length?100*percentile(surfaceErrors,.95):null;
           surface.colourMAE=surfaceColours.length?average(surfaceColours):null;
           for(const group of Object.values(surface.colourByKind)){group.mae=group.sum/group.samples;delete group.sum;}
+          // Include unpainted occupied geometry: scoring only retained colours can
+          // hide the displaced grey voxels that still clutter the actual map view.
+          // Score displayed voxel centres (including XY quantization), not RGB points.
+          const occupiedGeometry = {points:0,within4cm:0,beyond10cm:0,beyond20cm:0,examples:[]};
+          const occupiedErrors = [];
+          replica.voxelMap.forEachOccupied(-Infinity,-Infinity,Infinity,Infinity,(x,y,z) => {
+            const point=[x,y,z], nearest=nearestSurface(scoreScene,point), error=nearest.distance;
+            occupiedGeometry.points++; occupiedErrors.push(error);
+            occupiedGeometry.within4cm+=Number(error<=.04);
+            occupiedGeometry.beyond10cm+=Number(error>.10);
+            occupiedGeometry.beyond20cm+=Number(error>.20);
+            if(error>.10&&occupiedGeometry.examples.length<12)
+              occupiedGeometry.examples.push({point,errorCm:100*error,kind:nearest.kind});
+          });
+          occupiedGeometry.medianCm=occupiedErrors.length?100*percentile(occupiedErrors,.5):null;
+          occupiedGeometry.p95Cm=occupiedErrors.length?100*percentile(occupiedErrors,.95):null;
+          occupiedGeometry.maxCm=occupiedErrors.length?100*occupiedErrors.reduce((a,b)=>Math.max(a,b),0):null;
           (results[key] ??= {})[mode] = {
             accepted,
             visible,
@@ -335,6 +357,7 @@ const assert = require('node:assert/strict');
             retained,
             diagnosis,
             surface,
+            occupiedGeometry,
             depthMedianCm: 100 * percentile(depthErrors, 0.5),
             colourMAE: average(colourErrors),
             colourP95: percentile(colourErrors, 0.95),
@@ -379,8 +402,9 @@ const assert = require('node:assert/strict');
         smoothFloor,
         heldout,
         legacyStationary,
+        kinematics: legacyReference ? 'rear-reference-control' : 'wheelbase-midpoint-v1',
         keepCleared,
-        sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',
+        sensors: lidarOnly ? 'lidar-only' : frontOnly ? 'lidar-front' : 'lidar-front-perimeter',
         durationSeconds: DURATION,
         source: {
           range: sensors.stats,
@@ -396,9 +420,9 @@ const assert = require('node:assert/strict');
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary});
+    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference});
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
@@ -410,6 +434,7 @@ const assert = require('node:assert/strict');
       assert.equal(result.source.mapped.depth, 0, 'current hardware must not map prospective front depth');
       assert.equal(result.source.mapped.perimeter, 0, 'current hardware must not map perimeter ranges');
     }
+    if(frontOnly){assert.equal(result.source.mapped.perimeter,0);assert(result.source.mapped.depth>0);}
     const maximumCells = Math.max(...Object.values(result.results).map((p) => p.stream.finalColouredCells));
     for (const phase of Object.values(result.results)) {
       for (const mode of ['legacy','stream']) {
@@ -419,6 +444,11 @@ const assert = require('node:assert/strict');
         if(s.points)assert(Number.isFinite(s.medianCm)&&Number.isFinite(s.p95Cm),'nonempty surface references need finite distances');
         else assert.equal(s.medianCm,null,'an empty legacy negative control has no measured accuracy');
         if(mode==='stream')assert(s.colourSamples>100,'current publication needs useful RGB support');
+        const g=phase[mode].occupiedGeometry;
+        assert(g.points>100&&Number.isFinite(g.medianCm)&&Number.isFinite(g.p95Cm),
+          'complete occupied-map geometry needs nonempty finite scoring');
+        assert(g.within4cm<=g.points&&g.beyond20cm<=g.beyond10cm,
+          'occupied geometry error counts must be consistent');
       }
       assert(phase.stream.replicaVoxels>100,'paint review must include the received measured map');
       assert.equal(phase.stream.replicaVoxels,result.source.map.lastVoxels,'all phases must retain the complete latest map snapshot');

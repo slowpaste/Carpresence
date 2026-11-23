@@ -95,8 +95,8 @@ const assert = require('node:assert/strict');
       parking.reset({ x: 0, y: 0, theta: 0 });
       parking.autonomyActive = true;
       const arcPoint = (distance) => ({
-        x: Math.sin(k * distance) / k,
-        y: (1 - Math.cos(k * distance)) / k,
+        x: Math.sin(k * distance) / k + parking.vehicle.referenceOffsetM * (Math.cos(k * distance) - 1),
+        y: (1 - Math.cos(k * distance)) / k + parking.vehicle.referenceOffsetM * Math.sin(k * distance),
         th: k * distance,
         k,
       });

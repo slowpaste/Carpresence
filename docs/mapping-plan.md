@@ -6,7 +6,8 @@ The phone remains the only live SLAM/navigation process. Simulator truth is for 
 ## Acceptance evidence
 
 - Navigation: run the full existing goal suite through SLAM, planner, firmware emulator and
-  physics, with noisy sensors, both current lidar/perimeter hardware and the replacement 8x8.
+  physics, with noisy sensors, current camera/lidar and prospective camera/lidar/front VL53L7CX.
+  Do not assume perimeter sensors when evaluating the user's described hardware.
   Reach feasible goals within 15 cm, stop without sustained contact, and reject unsafe goals.
   Also exercise actual cockpit click selection, cancellation, E-STOP and changes while moving.
 - Mapping: score surface precision, missing coverage, ghosts, loop correction and pose error
@@ -284,3 +285,40 @@ the rear axle. Measured near-90-degree physical turns miss by 8-9 cm under the c
 versus 1.6-2.4 cm with the known midpoint offset. Next align the shared primitive/connector,
 tracking/latency, VIO and fallback equations before claiming the parking issue is fixed. Keep
 all normal fixtures and clearance/arrival gates; the empty world is an additional diagnostic.
+
+
+## Midpoint integration and hardware-input validation
+
+The production model now aligns the wheelbase-midpoint body origin across planning, tracking,
+VIO, motion-history deskew, display prediction and kinematic fallback. Independent ICR geometry,
+reverse connectors, camera projections and physical empty-flat controls verify the correction.
+Paired lidar-only painting remains nearly unchanged; this is not a demonstrated colour gain.
+Tight-turn speed is limited to 0.65 rad/s planned yaw while straight cruise is unchanged.
+
+The former physical navigation test used measured simulator speed and simulated contact as
+inputs. It is retained as an explicitly labelled diagnostic control. New `inputs=phone` uses
+ESC-pulse SpeedCurve priors learned from scan fixes, IMU and selected range sensors, with no
+contact signal or true pose supplied to SLAM. It still initializes known task start poses,
+uses scripted survey waypoints, and does not reproduce Android/network/phone execution.
+The first full run reaches 9/11 and exposes 1.67 m localization drift after a low-object stall;
+it reports 37 contact-state entries totalling 1.78 s. Previous 11/11 runs therefore do not
+establish encoder-free hardware performance. A tracking-loss stop now cancels autonomous goals,
+searches, exploration and reverse recovery; it cannot claim to avoid the initial unknown rock.
+
+Next work must resolve low-obstacle sensing/avoidance and encoder-free motion through stalls,
+then pass current and prospective-front sensor suites and held-out routes using phone inputs.
+Painting must retain trusted geometry under those disturbances. Detailed results and commands
+are in [midpoint validation](midpoint-validation.md). Hardware runtime/calibration and user
+preference evidence remain open; the objective is not complete.
+
+
+After the loss stop and unusable-full-scan accounting, the phone-input suites reach 9/11
+(current camera/lidar) and 10/11 (prospective front VL53L7CX), with zero counted wall/body
+contacts in each. The low-object goal still stops on localization loss rather than arriving.
+The current corner's adjusted stop is 15.3 cm from the requested goal, outside the unchanged
+15 cm truth gate. Prospective loss is detected at 6.6 s / 12.3 cm pose error instead of letting
+that sequence continue to metre-scale drift. These are incomplete navigation outcomes, not
+completion. All-occupied-geometry scoring on the ordinary prospective painting replay finds
+2,741/2,896 voxels within 4 cm and only one beyond 10 cm; visible scatter includes grid
+quantization. Continue with low-obstacle/encoder-free localization and point presentation,
+using both colour and complete-geometry scores rather than selected painted points alone.

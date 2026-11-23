@@ -13,6 +13,7 @@
 
 import { CRAWL_MAX_DELTA_US, mapThrottleToUs } from './protocol.js';
 import { SPEC, DERIVED } from './vehicle-spec.js';
+import { advanceMidpoint, midpointGoalArc, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
 
 export const DEFAULT_VEHICLE = {
   wheelbase: SPEC.wheelbaseM, // m (SCX30: 99 mm)
@@ -20,7 +21,8 @@ export const DEFAULT_VEHICLE = {
   steerSign: -1,         // +cmd turns right (clockwise) on this truck
   steerTauS: 0.08,       // servo first-order lag
   latencyS: 0.04,        // BLE + firmware tick
-  footprintRadius: 0.11, // m, collision circle about the rear-axle reference point
+  footprintRadius: 0.11, // m, collision circle about the wheelbase midpoint
+  referenceOffsetM: MIDPOINT_OFFSET_M,
   // Speed at a given ESC pulse: v = (pwm − 1500) / 500 · vMax (one ESC/motor; crawl mode only
   // narrows the pulse range). Flat-floor speed at full duty = no-load speed (MuJoCo: 0.998×).
   vMaxCrawl: DERIVED.noLoadSpeedMs,
@@ -292,6 +294,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
 /** Resumable search. Call next() once per control tick; pauses do not consume CPU budget. */
 export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const veh = { ...DEFAULT_VEHICLE, ...(opts.vehicle || {}) };
+  const offset=veh.referenceOffsetM, nextPose=[0,0,0];
   const margin = opts.margin ?? 0.02;
   const comfort = opts.comfort ?? 0.10;          // extra clearance below which a soft cost applies
   const rReq = veh.footprintRadius + margin;
@@ -428,17 +431,10 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
         let th = NT[cur];
         let minC = Infinity;
         let ok = true;
-        const h = (dir * ds) / nSamp;
+        const h = (dir * ds) / (nSamp*Math.hypot(1,offset*k));
         for (let s = 0; s < nSamp; s++) {
-          if (Math.abs(k) < 1e-9) {
-            x += h * Math.cos(th);
-            y += h * Math.sin(th);
-          } else {
-            const th2 = th + k * h;
-            x += (Math.sin(th2) - Math.sin(th)) / k;
-            y -= (Math.cos(th2) - Math.cos(th)) / k;
-            th = th2;
-          }
+          advanceMidpoint(x,y,th,h,k*h,offset,nextPose);
+          [x,y,th]=nextPose;
           const c = field.at(x, y);
           const lenHere = NL[cur] + ((s + 1) * ds) / nSamp;
           const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * Math.max(0, lenHere - escapeGrace)) : rReq;
@@ -492,19 +488,12 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
     let x = NX[a];
     let y = NY[a];
     let th = NT[a];
-    const h = (dir * ds) / nSamp;
+    const h = (dir * ds) / (nSamp*Math.hypot(1,offset*k));
     for (let s = 0; s < nSamp; s++) {
-      if (Math.abs(k) < 1e-9) {
-        x += h * Math.cos(th);
-        y += h * Math.sin(th);
-      } else {
-        const th2 = th + k * h;
-        x += (Math.sin(th2) - Math.sin(th)) / k;
-        y -= (Math.cos(th2) - Math.cos(th)) / k;
-        th = th2;
-      }
+      advanceMidpoint(x,y,th,h,k*h,offset,nextPose);
+      [x,y,th]=nextPose;
       seg.pts.push({ x, y, th, k });
-      seg.length += Math.abs(h);
+      seg.length += ds/nSamp;
     }
   }
   if (!segments.length) {
@@ -519,19 +508,18 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const xb = dx * Math.cos(end.th) + dy * Math.sin(end.th);
   const yb = -dx * Math.sin(end.th) + dy * Math.cos(end.th);
   if (last.dir * xb > 0.005 && chord > 1e-6) {
-    const k = 2 * yb / (chord * chord);
-    const angle = 2 * Math.atan2(last.dir * yb, last.dir * xb);
-    const distance = Math.abs(k) < 1e-8 ? chord : Math.abs(angle / k);
-    const samples = Math.max(1, Math.ceil(distance / 0.02)), extension = [];
+    const arc=midpointGoalArc(xb,yb,last.dir,kMax,offset);
+    const k=arc?.k??Infinity,distance=arc?.distance??0;
+    const bodyDistance=arc?distance*Math.hypot(1,offset*k):0;
+    const samples = arc?Math.max(1, Math.ceil(bodyDistance / 0.02)):1, extension = [];
     if (Math.abs(k) <= kMax + 1e-8) {
       for (let i = 1; i <= samples; i++) {
-        const travel = last.dir * distance * i / samples, th = end.th + k * travel;
-        const x = Math.abs(k) < 1e-8 ? end.x + travel * Math.cos(end.th) : end.x + (Math.sin(th) - Math.sin(end.th)) / k;
-        const y = Math.abs(k) < 1e-8 ? end.y + travel * Math.sin(end.th) : end.y - (Math.cos(th) - Math.cos(end.th)) / k;
+        const travel = last.dir * distance * i / samples;
+        const [x,y,th]=advanceMidpoint(end.x,end.y,end.th,travel,k*travel,offset,nextPose);
         if (field.at(x, y) < rReq) { extension.length = 0; break; }
         extension.push({ x, y, th, k });
       }
-      if (extension.length) { last.pts.push(...extension); last.length += distance; }
+      if (extension.length) { last.pts.push(...extension); last.length += bodyDistance; }
     }
   }
   return { segments, goal: { x: goal.x, y: goal.y }, expansions, cost: NG[found] };

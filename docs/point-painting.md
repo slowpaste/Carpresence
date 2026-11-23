@@ -871,7 +871,10 @@ Over 85-88 degree turns, the former misses by 7.83-8.97 cm; offset-aware integra
 effects/integration not captured by that simple model; this is not a proof of exact Ackermann
 motion or of physical-device calibration. The output is runs/kinematic-reference.json.
 
-The diagnostic and recovery check pass. The shared production model has not yet been changed:
-planner primitive/goal-connector integration, controller reference/latency compensation, VIO
-prediction and kinematic fallback must be aligned consistently, then revalidated with the
-unchanged clearance and navigation gates. This is the next substantial parking/mapping task.
+The shared production model now uses the declared midpoint consistently for planner
+primitives/connectors, controller reference/latency, VIO, scan motion history, display prediction
+and kinematic fallback. Normal MuJoCo dynamics are unchanged. Independent geometry and camera
+projection checks pass, but navigation remains incomplete. The newer phone-input benchmark
+exposes a stall/localization failure hidden by measured simulator speed and contact feedback.
+See [midpoint validation](midpoint-validation.md) for controls, mixed painting results and
+remaining work; earlier navigation numbers must not be read as phone-hardware guarantees.

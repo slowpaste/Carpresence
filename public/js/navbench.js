@@ -3,8 +3,10 @@
  *
  * Runs the *same* control chain as the cockpit: vslam.computeAutonomyCommand → 8-byte BLE packet →
  * ESP32-C6 firmware twin (crawl curve, slew limit) → servo/ESC PWM → SCX30 bicycle model
- * (0.115 m wheelbase, ±0.56 rad steer, steering and speed lag, circle collisions). Navigation
- * uses only the SLAM pose and map; ground truth is used for scoring only.
+ * (99 mm wheelbase, ±0.56 rad steer; MuJoCo by default). `inputs=phone` supplies an ESC-speed
+ * prior and sensor packets only. The legacy diagnostic control supplies measured speed and
+ * physical contact; result metadata distinguishes them. True pose is only used for scoring
+ * and the explicit known-pose initialization of each test task.
  *
  * Phase 1 (premap=1): one scripted mapping lap so goals are planned on a built map.
  * Phase 2: a chain of goal tasks (each starts where the previous ended) covering open runs,
@@ -14,7 +16,7 @@
  * collision-free length, direction changes, min clearance, and final stopping error.
  *
  * URL params: premap=0|1, noise=0|1, crawl=0|1, tasks=comma list of task ids, timeout (s/task),
- *             trace=1 (per-task trajectory samples)
+ *             trace=1 (per-task truth/estimator samples), inputs=phone, maxAutoYawRate (rad/s)
  */
 
 import { SyntheticSCX30World, VEHICLE_RADIUS } from './sim-world.js';
@@ -22,6 +24,7 @@ import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js'
 import { ESP32C6Emulator, encodeControlPacket } from './protocol.js';
 import { MAPPING_ROUTE, gauss, gtCollisionClearance, perturbScans, realisticD500, rand } from './bench-common.js';
 import { MotionHistory, prepareD500 } from './lidar-prep.js';
+import { SpeedCurve } from './speed-curve.js';
 
 const params = new URLSearchParams(location.search);
 const USE_NOISE = params.get('noise') !== '0';
@@ -31,6 +34,7 @@ const MAP_LAPS = parseInt(params.get('laps') || '2', 10); // 2 laps → loop clo
 const CRAWL = params.get('crawl') !== '0';
 const TASK_TIMEOUT = parseFloat(params.get('timeout') || '60');
 const ODOM_SCALE_ERR = parseFloat(params.get('odomScale') || '1.12');
+const PHONE_INPUTS = params.get('inputs') === 'phone';
 const USE_CAMERA = params.get('camera') === '1';
 const CAMERA_HZ = Math.max(1, Math.min(60, Number(params.get('cameraHz')) || 15));
 const CAMERA_DELAY_MS = Math.max(0, Math.min(250, Number(params.get('cameraDelay')) || 0));
@@ -169,6 +173,9 @@ async function run() {
   const sim = new SyntheticSCX30World();
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  if(params.get('legacyReference')==='1')vslam.vehicle.referenceOffsetM=0;
+  const yawRate = Number(params.get('maxAutoYawRate'));
+  if (Number.isFinite(yawRate) && yawRate > 0) vslam.driveConfig.maxAutoYawRate = yawRate;
   if(params.get('legacyStationary')==='1')vslam._hasRecentVisualMotion=()=>false;
   // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
   if (params.get('physics') !== '0' && !await sim.initPhysics()) throw Error('MuJoCo initialization failed');
@@ -180,6 +187,8 @@ async function run() {
   vslam.sensorConfig.tof400c3x = sensors.includes('tof4');
   vslam.sensorConfig.frontTof8x8 = sensors.includes('tof8');
   vslam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
+  const speedCurve = PHONE_INPUTS ? new SpeedCurve() : null;
+  if (speedCurve) vslam.vehicle.speedCurve = speedCurve;
   const esp = new ESP32C6Emulator({ bootArmDelayMs: 0 });
   esp.reset(0);
   let t = 0;
@@ -189,6 +198,7 @@ async function run() {
   let frames = 0;
   const realisticSensors = params.get('lidarReal') === '1';
   const motionHistory = new MotionHistory();
+  if(params.get('legacyReference')==='1')motionHistory.referenceOffsetM=0;
   const poseHistory = [];
   let nextLidar = 0, nextDepth = 0, nextPerimeter = 0;
   let lidarTurns = 0;
@@ -243,11 +253,16 @@ async function run() {
     vslam.processFrame(
       USE_CAMERA && !cameraFrame ? null : cam,
       step.imu,
-      { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
+      PHONE_INPUTS
+        ? { v: speedCurve.speed(snap.escPwmUs), omega: step.imu.gyro.z }
+        : { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
       DT,
-      { ...step.vehicle, tofZones, perimeterToF, d500Scan, d500Partial },
+      // Phone has range/IMU data and ESC telemetry, but no measured speed or contact switch.
+      PHONE_INPUTS ? { tofZones, perimeterToF, d500Scan, d500Partial }
+        : { ...step.vehicle, tofZones, perimeterToF, d500Scan, d500Partial },
       cameraFrame ? { ...cameraFrame, ageMs: step.imu.t * 1000 - cameraFrame.timeMs } : null
     );
+    if (speedCurve) speedCurve.update(DT, snap.escPwmUs, vslam.drainScanFixes());
     motionHistory.push(t, step.imu?.gyro?.z ?? step.vehicle.omega, vslam.pose.v);
     procMs += performance.now() - p0;
     frames++;
@@ -422,6 +437,13 @@ async function run() {
     poseHistory.length = 0; motionHistory.s.length = 0;
     nextLidar = nextDepth = nextPerimeter = t;
     Object.assign(vslam.pose, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0 });
+    // Each task explicitly supplies a known pose. Failure evidence from the previous
+    // location cannot describe this new fixture; ordinary driving never clears it here.
+    vslam._lastMatchPose = null;
+    vslam._lastGoodMatchS = null;
+    vslam._matchFailStreak = 0;
+    vslam._lostSince = null;
+    vslam.mapLost = false;
     progress({ hb: task.id, phase: 'teleport', slamErrBeforeCm: +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1) });
     await yieldToEventLoop();
     for (let i = 0; i < 30; i++) frame({ steering: 0, throttle: 0 });
@@ -463,6 +485,7 @@ async function run() {
     let maxCmdPlanMs = 0;
     const states = {};
     const traj = [];
+    const estimatorTrace = [];
     let px = sim.vehicle.x;
     let py = sim.vehicle.y;
 
@@ -503,6 +526,11 @@ async function run() {
         lastDir = dir;
       }
       if (params.get('trace') === '1' && frames % 30 === 0) {
+        estimatorTrace.push({ t: +(t - t0).toFixed(2), pose: {...vslam.pose},
+          prior: {...vslam.lastControlPrior}, attitude: {...vslam.attitude},
+          actual: {x:v.x,y:v.y,theta:v.theta,v:v.v,pitch:v.pitch,roll:v.roll},
+          mapLost: vslam.mapLost, match: {...vslam.scanMatch},
+          matchFailures: vslam._matchFailStreak, visual: {...vslam.lastVisualMotion} });
         traj.push([+(t - t0).toFixed(1), +v.x.toFixed(2), +v.y.toFixed(2), +(v.theta * 180 / Math.PI).toFixed(0), +v.v.toFixed(2), cmd.maneuverState || '-']);
       }
       if (!vslam.autonomyActive && stoppedT === null) stoppedT = t - t0;
@@ -559,6 +587,7 @@ async function run() {
       driveWallMs: Math.round(performance.now() - w1),
       states,
       traj: traj.length ? traj : undefined,
+      estimatorTrace: estimatorTrace.length ? estimatorTrace : undefined,
       planTrace: planTrace.length ? planTrace : undefined,
     });
     vslam._setNavPlan = setPlan;
@@ -587,6 +616,10 @@ async function run() {
   };
   const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   result.legacyStationary = params.get('legacyStationary') === '1';
+  result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : 'measured-speed-contact-control';
+  result.speedCurve = speedCurve?.summary() ?? null;
+  result.maxAutoYawRate = vslam.driveConfig.maxAutoYawRate ?? .65;
+  result.kinematics = params.get('legacyReference') === '1' ? 'rear-reference-control' : 'wheelbase-midpoint-v1';
   log(JSON.stringify(result, null, 2));
   window.__BENCH_RESULT__ = result;
   const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);

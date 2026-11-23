@@ -60,8 +60,11 @@ function validate(name, plan, start, goal) {
       if (Math.abs(b.k) < 1e-6) {
         maxMotionError = Math.max(maxMotionError, Math.abs(-(b.x-a.x)*Math.sin(a.th)+(b.y-a.y)*Math.cos(a.th)), Math.abs(b.th-a.th));
       } else {
-        maxMotionError = Math.max(maxMotionError, Math.hypot(b.x-a.x-(Math.sin(b.th)-Math.sin(a.th))/b.k,
-          b.y-a.y+(Math.cos(b.th)-Math.cos(a.th))/b.k));
+        const offset=DEFAULT_VEHICLE.referenceOffsetM;
+        const rearDx=b.x-a.x-offset*(Math.cos(b.th)-Math.cos(a.th));
+        const rearDy=b.y-a.y-offset*(Math.sin(b.th)-Math.sin(a.th));
+        maxMotionError = Math.max(maxMotionError, Math.hypot(rearDx-(Math.sin(b.th)-Math.sin(a.th))/b.k,
+          rearDy+(Math.cos(b.th)-Math.cos(a.th))/b.k));
       }
     }
   }

@@ -1248,8 +1248,8 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.textContent = 'Collision';
     valAutonomy.style.color = '#f43f5e';
     subAutonomy.textContent = `bump marked on map (${vslam.collisionCount})`;
-  } else if (['stopped-short', 'rejected', 'unreachable', 'exploration-exhausted'].includes(vslam.navigationResult)) {
-    valAutonomy.textContent = vslam.navigationResult === 'exploration-exhausted' ? 'No exploration targets available' : vslam.navigationResult === 'stopped-short' ? 'Stopped short' : vslam.navigationResult === 'unreachable' ? 'No feasible path' : 'Target rejected';
+  } else if (['stopped-short', 'rejected', 'unreachable', 'exploration-exhausted', 'recovery-interrupted', 'recovery-failed', 'localization-lost'].includes(vslam.navigationResult)) {
+    valAutonomy.textContent = vslam.navigationResult === 'localization-lost' ? 'Tracking lost — stopped' : vslam.navigationResult === 'recovery-failed' ? 'Recovery failed — stopped' : vslam.navigationResult === 'recovery-interrupted' ? 'Pose changed during recovery' : vslam.navigationResult === 'exploration-exhausted' ? 'No exploration targets available' : vslam.navigationResult === 'stopped-short' ? 'Stopped short' : vslam.navigationResult === 'unreachable' ? 'No feasible path' : 'Target rejected';
     valAutonomy.style.color = '#f59e0b';
     const target = vslam.navTarget || vslam.goal;
     subAutonomy.textContent = target ? `${Math.hypot(target.x - vslam.pose.x, target.y - vslam.pose.y).toFixed(2)} m remaining · choose a new goal` : 'choose a new goal';
