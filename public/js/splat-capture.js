@@ -76,6 +76,7 @@ class Accum {
     this.res = resM;
     this.index = new Map();
     this.n = 0;
+    this.version = 0;
     this.cap = 0;
     this._grow(4096);
   }
@@ -97,6 +98,7 @@ class Accum {
     const iz = Math.round(z / res) + 128;
     if (ix < 0 || ix > 2047 || iy < 0 || iy > 2047 || iz < 0 || iz > 255) return;
     const key = ((a * 2048 + ix) * 2048 + iy) * 256 + iz;
+    this.version++;
     let i = this.index.get(key);
     if (i === undefined) {
       if (this.n >= this.cap) this._grow(this.cap * 2);
@@ -118,7 +120,7 @@ class Accum {
     this.r[i] += r * w; this.g[i] += g * w; this.b[i] += b * w; this.w[i] += w;
   }
 
-  clear() { this.index.clear(); this.n = 0; this.w.fill(0); this.lx.fill(0); this.ly.fill(0); this.z.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); }
+  clear() { this.version++; this.index.clear(); this.n = 0; this.w.fill(0); this.lx.fill(0); this.ly.fill(0); this.z.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); }
 }
 
 export class SplatCapture {
@@ -380,24 +382,38 @@ export class SplatCapture {
 
   // ---- Map view --------------------------------------------------------------------------
 
+  /** Changes only when colour evidence, anchor membership or a corrected pose changes. */
+  get renderStamp() {
+    const poses = this._anchorPoses();
+    return `${this.generation}:${this.points.version}:` + poses.map(p => p ? `${p.x},${p.y},${p.theta}` : '-').join(';');
+  }
+
+  _worldPoints(minW) {
+    const key = `${this.renderStamp}:${minW}`;
+    if (this._worldCache?.key === key) return this._worldCache.points;
+    const poses = this._anchorPoses(), acc = this.points, points = new Float32Array(acc.n * 6);
+    let n = 0;
+    for (let i=0;i<acc.n;i++) {
+      const w=acc.w[i],ap=poses[acc.anchor[i]];
+      if(w<minW||!ap)continue;
+      const lx=acc.lx[i]/w,ly=acc.ly[i]/w;
+      points.set([ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w,acc.r[i]/w,acc.g[i]/w,acc.b[i]/w],n);
+      n+=6;
+    }
+    this._worldCache = {key,points:points.subarray(0,n)};
+    return this._worldCache.points;
+  }
+
   /**
    * Calls cb(x, y, z, r, g, b, isFloor) for every coloured cell inside the box (world metres),
    * at its anchor's current pose.
    */
   forEachColoured(x0, y0, x1, y1, cb, { minW = 0.4 } = {}) {
-    const poses = this._anchorPoses();
-    for (const [acc, isFloor] of [[this.points, false]]) {
-      for (let i = 0; i < acc.n; i++) {
-        const w = acc.w[i];
-        if (w < minW) continue;
-        const ap = poses[acc.anchor[i]];
-        if (!ap) continue;
-        const lx = acc.lx[i] / w, ly = acc.ly[i] / w;
-        const x = ap.x + lx * ap.c - ly * ap.s;
-        const y = ap.y + lx * ap.s + ly * ap.c;
-        if (x < x0 || x > x1 || y < y0 || y > y1) continue;
-        cb(x, y, acc.z[i] / w, acc.r[i] / w, acc.g[i] / w, acc.b[i] / w, isFloor);
-      }
+    const points = this._worldPoints(minW);
+    for(let i=0;i<points.length;i+=6){
+      const x=points[i],y=points[i+1];
+      if(x<x0||x>x1||y<y0||y>y1)continue;
+      cb(x,y,points[i+2],points[i+3],points[i+4],points[i+5],false);
     }
   }
 

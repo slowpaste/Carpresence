@@ -20,7 +20,8 @@
 import { SyntheticSCX30World, VEHICLE_RADIUS } from './sim-world.js';
 import { MonocularIMUVSLAM } from './vslam.js';
 import { ESP32C6Emulator, encodeControlPacket } from './protocol.js';
-import { gauss, gtCollisionClearance, perturbScans } from './bench-common.js';
+import { gauss, gtCollisionClearance, perturbScans, realisticD500, rand } from './bench-common.js';
+import { MotionHistory, prepareD500 } from './lidar-prep.js';
 
 const params = new URLSearchParams(location.search);
 const USE_NOISE = params.get('noise') !== '0';
@@ -151,6 +152,7 @@ async function run() {
   progressWs = new WebSocket(`ws://${location.host}/ws?role=operator`);
   progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
   const sim = new SyntheticSCX30World();
+  sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
   // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
   if ((new URLSearchParams(location.search)).get('physics') !== '0') await sim.initPhysics();
@@ -169,6 +171,11 @@ async function run() {
   let procMs = 0;
   let planMs = 0;
   let frames = 0;
+  const realisticSensors = params.get('lidarReal') === '1';
+  const motionHistory = new MotionHistory();
+  const poseHistory = [];
+  let nextLidar = 0, nextDepth = 0, nextPerimeter = 0;
+  let lidarTurns = 0;
   const cam = document.createElement('canvas');
   cam.width = 160;
   cam.height = 100;
@@ -181,18 +188,35 @@ async function run() {
     esp.receivePacket(pkt, nowMs);
     const snap = esp.step(DT * 1000, nowMs);
     const step = sim.step(snap.escPwmUs, snap.servoPwmUs, DT, { crawlMode: CRAWL });
-    const tofZones = sim.sampleToFGrid8x8();
-    const perimeterToF = sim.samplePerimeterToF3();
-    const d500Scan = sim.sampleD500Lidar360(90);
+    const tofZones = !realisticSensors || t >= nextDepth ? sim.sampleToFGrid8x8() : null;
+    if (tofZones) nextDepth += .2; // physical 8x8 stream: 5 Hz
+    const perimeterToF = !realisticSensors || t >= nextPerimeter ? sim.samplePerimeterToF3() : null;
+    if (perimeterToF) nextPerimeter += .05;
+    let d500Scan = null, d500Partial = false;
+    if (realisticSensors) {
+      const V = sim.vehicle;
+      poseHistory.push({t, x:V.x, y:V.y, z:V.z, theta:V.theta, pitch:V.pitch, roll:V.roll, R:V.R?.slice()});
+      while (poseHistory.length > 2 && t - poseHistory[0].t > .5) poseHistory.shift();
+      if (t >= nextLidar) {
+        nextLidar += .1;
+        d500Scan = realisticD500(sim, poseHistory, t, {n:450,rand});
+        lidarTurns++;
+      }
+    } else d500Scan = sim.sampleD500Lidar360(90);
     perturbScans(d500Scan, perimeterToF, tofZones, USE_NOISE);
+    if (realisticSensors && d500Scan) {
+      const prep = prepareD500(d500Scan, motionHistory, {tScan:d500Scan.t,tRef:t,typicalCount:d500Scan.count});
+      d500Scan = prep.rays; d500Partial = prep.partial;
+    }
     const p0 = performance.now();
     vslam.processFrame(
       cam,
       step.imu,
       { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
       DT,
-      { ...step.vehicle, tofZones, perimeterToF, d500Scan }
+      { ...step.vehicle, tofZones, perimeterToF, d500Scan, d500Partial }
     );
+    motionHistory.push(t, step.imu?.gyro?.z ?? step.vehicle.omega, vslam.pose.v);
     procMs += performance.now() - p0;
     frames++;
     t += DT;
@@ -355,6 +379,8 @@ async function run() {
     vslam.clearGoal();
     const [sx, sy, sDeg] = task.start;
     Object.assign(sim.vehicle, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0, omega: 0, steerAngle: 0, collision: false });
+    poseHistory.length = 0; motionHistory.s.length = 0;
+    nextLidar = nextDepth = nextPerimeter = t;
     Object.assign(vslam.pose, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0 });
     progress({ hb: task.id, phase: 'teleport', slamErrBeforeCm: +(Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y) * 100).toFixed(1) });
     await yieldToEventLoop();
@@ -493,7 +519,7 @@ async function run() {
     maxCmdMs: Math.max(...results.map((r) => r.maxCmdMs)),
     meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
   };
-  const result = { phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
+  const result = { phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   log(JSON.stringify(result, null, 2));
   window.__BENCH_RESULT__ = result;
   const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);

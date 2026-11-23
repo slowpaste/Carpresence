@@ -44,6 +44,8 @@ def test_http_assets():
         ("/bench.html", "text/html"),
         ("/uitest.html", "text/html"),
         ("/js/tof8x8.js", "javascript"),
+        ("/js/frame-stamp.js", "javascript"),
+        ("/js/ray-scene.js", "javascript"),
     ]
     for path, expected_ctype in routes:
         url = f"http://{HOST}:{PORT}{path}"

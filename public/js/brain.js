@@ -85,6 +85,7 @@ try {
 const motionHist = new MotionHistory(2);
 
 const st = {
+  mapFrame: crypto.randomUUID(),
   ws: null,
   frame: null,            // latest decoded camera frame (ImageBitmap)
   frameSeq: 0,
@@ -266,7 +267,6 @@ function rolloverStep(now, imu) {
       clearMap();
       vslam.levelFromImu(imu);
       log('fall notice overridden by a driver: map cleared, mapping again');
-      send({ type: 'brain_event', event: 'mapCleared' });
       st.rollover = null;
       st.phoneTripped = false;
       st.lastTick = now;
@@ -292,7 +292,6 @@ function rolloverStep(now, imu) {
   clearMap();
   vslam.levelFromImu(imu);
   log('upright: map cleared, mapping again');
-  send({ type: 'brain_event', event: 'mapCleared' });
   st.rollover = null;
   st.phoneTripped = false;
   st.lastTick = now;
@@ -300,11 +299,13 @@ function rolloverStep(now, imu) {
 }
 
 function clearMap() {
+  st.mapFrame = crypto.randomUUID();
   vslam.reset({ x: 0, y: 0, theta: 0 });
   peopleTracker.reset();
   vslam.vehicle.speedCurve = speedCurve;
   applyMotion(vslam.vehicle);
   st.lastMapMs = 0;
+  send({ type: 'brain_event', event: 'mapCleared' });
 }
 
 function onCommand(msg) {
@@ -331,13 +332,13 @@ function onCommand(msg) {
       vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov;
       try { localStorage.setItem('carpresence.tof8Cal.phone.v1', JSON.stringify(cal)); } catch { /* storage off */ }
       clearMap();
-      send({ type: 'brain_event', event: 'mapCleared' });
       break;
     }
     case 'reset': clearMap(); log('map cleared'); break;
     case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); motion.reset(); saveMotion(); applyMotion(vslam.vehicle); log('learned driving model reset'); break;
     case 'stitch': {
       const r = vslam.stitchMapNow();
+      st.mapFrame = crypto.randomUUID(); // world-anchored colours need fresh observations
       send({ type: 'brain_event', event: 'stitched', stitched: r.stitched, elapsedMs: Math.round(r.elapsedMs) });
       break;
     }
@@ -467,6 +468,8 @@ function publish(now) {
       data: brainStateSnapshot(vslam, {
         perf: P.out, imuHz: P.out.imuHz,
         t: Date.now(),                 // phone clock: lets the cockpit age the pose for lag prediction
+        sensorTimeMs: st.lastImu?.t > 0 ? st.lastImu.t * 1000 : null,
+        mapFrame: st.mapFrame,
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
         assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },

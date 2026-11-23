@@ -3836,22 +3836,33 @@ export class MonocularIMUVSLAM {
       }
     }
 
-    // Camera colours (splat-capture.js): painted floor and coloured range returns replace the
-    // height colouring where the camera has coloured them; the rest keeps its height colour
+    // Camera colours annotate measured geometry. A painted sample must never suppress a whole
+    // vertical obstacle column: colour evidence is indexed in XYZ, at the map's voxel resolution.
     const camColour = Boolean(layers.camColour && this.colorCloud);
     let colouredDrawn = 0;
-    const colouredCols = camColour ? new Set() : null;
-    const colKey = (x, y) => Math.round(x / 0.05) * 100003 + Math.round(y / 0.05);
+    let colours = null;
+    const colourKey = (x, y, z) => `${Math.floor(x / GRID_RES_M)},${Math.floor(y / GRID_RES_M)},${Math.floor(z / GRID_RES_M)}`;
     if (camColour) {
+      const stamp = this.colorCloud.renderStamp, cache = this._paintColourCache;
+      if (typeof stamp === 'string' && cache?.source === this.colorCloud && cache.stamp === stamp) colours = cache.colours;
+      else {
+        colours = new Map();
+        const centre = v => (Math.floor(v / GRID_RES_M) + .5) * GRID_RES_M;
+        this.colorCloud.forEachColoured(-1e9,-1e9,1e9,1e9,(x,y,z,r,g,b,isFloor)=>{
+          if(isFloor)return;
+          const key=colourKey(x,y,z),distance=(x-centre(x))**2+(y-centre(y))**2+(z-centre(z))**2;
+          if(!colours.has(key)||distance<colours.get(key).distance)colours.set(key,{r,g,b,distance});
+        });
+        this._paintColourCache = {source:this.colorCloud,stamp,colours};
+      }
       // Sizes a little over the cell pitch so neighbours overlap (no stripes between rows)
       this.colorCloud.forEachColoured(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, r, g, b, isFloor) => {
         if (isFloor) { if (splat(x, y, z - 0.002, r, g, b, 0.025 * 1.5, 2)) colouredDrawn++; }
         else {
-          colouredCols.add(colKey(x, y));
           if (splat(x, y, z, r, g, b, 0.02 * 1.3, 2)) colouredDrawn++;
         }
       });
-    }
+    } else this._paintColourCache = null;
 
     // Occupied voxels coloured by height
     const lo = this.heightRange.lo;
@@ -3861,15 +3872,18 @@ export class MonocularIMUVSLAM {
     vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, l, isFloor) => {
       // Floor returns are already represented by the ground layer; drawing them adds speckle
       if (isFloor) return;
-      if (colouredCols && colouredCols.has(colKey(x, y))) return;
       const k = heightIndex(z, lo, hi) * 3;
-      if (splat(x, y, z, lut[k], lut[k + 1], lut[k + 2], GRID_RES_M * 0.95, 1.5)) drawn++;
+      const colour = colours?.get(colourKey(x, y, z));
+      if (splat(x, y, z, colour?.r ?? lut[k], colour?.g ?? lut[k + 1], colour?.b ?? lut[k + 2], GRID_RES_M * 0.95, 1.5)) drawn++;
     });
 
     // Live scan returns (white) on top of the cloud
     if (layers.scan && this.lastScanWorld.length) {
       const sw = this.lastScanWorld;
-      for (let i = 0; i < sw.length; i += 5) splat(sw[i], sw[i + 1], sw[i + 2] + 0.004, 255, 255, 255, 0.018, 2);
+      for (let i = 0; i < sw.length; i += 5) {
+        const colour = colours?.get(colourKey(sw[i], sw[i + 1], sw[i + 2]));
+        splat(sw[i], sw[i + 1], sw[i + 2] + 0.004, colour?.r ?? 255, colour?.g ?? 255, colour?.b ?? 255, 0.018, 2);
+      }
     }
 
     sp.ctx.putImageData(sp.img, 0, 0);

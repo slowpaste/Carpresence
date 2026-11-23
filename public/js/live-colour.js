@@ -2,8 +2,9 @@
  * Camera colours (and splat capture) in the cockpit when SLAM runs on the truck: the brain on the
  * phone publishes its pose and latest lidar returns (brain_state, ~10 Hz) and the map (~1 Hz); the
  * phone sends the camera as JPEG frames. Both arrive here unevenly, so each frame is coloured a
- * moment later, with the pose interpolated at the time its brain_state would have arrived
- * (FRAME_POSE_LAG_MS after the frame: the brain processes the frame, then publishes).
+ * moment later. Stamped JPEGs and brain states share the phone's sensor clock, so interpolation
+ * uses exposure time and remains correct when frame/state packets have different network delays.
+ * Old phones/recordings fall back to arrival-time interpolation (FRAME_POSE_LAG_MS).
  *
  * The cockpit's SLAM is a display replica then: its keyframes are rebuilt from every map message,
  * so colours are anchored to the world frame instead (one fixed anchor). They don't follow loop
@@ -32,7 +33,7 @@ export class LiveColourFeed {
     this._pool = [];
     this._lastScanKey = '';
     this._frameId = 0;
-    this.stats = { frames: 0, coloured: 0, scans: 0, dropped: 0, skipped: 0, tipped: 0 };
+    this.stats = { frames: 0, coloured: 0, scans: 0, dropped: 0, skipped: 0, tipped: 0, exposureMatched: 0, unmatched: 0 };
     this.paused = false;
   }
 
@@ -48,26 +49,34 @@ export class LiveColourFeed {
   /** brain_state data as it arrives. */
   onState(nowMs, d) {
     if (!d?.pose) return;
+    if (typeof d.mapFrame === 'string' && d.mapFrame !== this._mapFrame) {
+      this._mapFrame = d.mapFrame; this.capture.clear(); this.reset();
+    }
     if (Number.isFinite(this._loops) && this._loops !== d.loopClosureCount) { this.capture.clear(); this.reset(); }
     this._loops = d.loopClosureCount;
     if (d.rollover) { if (!this.paused) { this.paused = true; this.onRollover(); } return; }
     if (this.paused) { this.paused = false; this.reset(); } // set down again, maybe elsewhere
     const a = d.attitude || {};
+    const sensorMs = Number.isFinite(d.sensorTimeMs) ? d.sensorTimeMs : null;
+    const last = this.hist[this.hist.length - 1];
+    if (last?.sensorMs !== null && sensorMs !== null && last?.sensorMs > sensorMs + 100) {
+      this.capture.clear(); this.reset(); // phone restarted: do not mix sensor clock epochs
+    }
     const prev = this.hist[this.hist.length - 1];
     let th = d.pose.theta;
     if (prev) th = prev.theta + Math.atan2(Math.sin(th - prev.theta), Math.cos(th - prev.theta));
-    this.hist.push({ t: nowMs, x: d.pose.x, y: d.pose.y, z: d.pose.z || 0, theta: th, pitch: a.pitch || 0, roll: a.roll || 0, tilt: Number.isFinite(d.tiltDeg) ? d.tiltDeg : 0 });
+    this.hist.push({ t: nowMs, sensorMs, x: d.pose.x, y: d.pose.y, z: d.pose.z || 0, theta: th, pitch: a.pitch || 0, roll: a.roll || 0, tilt: Number.isFinite(d.tiltDeg) ? d.tiltDeg : 0 });
     if (this.hist.length > HIST_N) this.hist.shift();
     // The same scan repeats in consecutive states until the lidar delivers a new one
     const s = d.lastScanWorld;
     if (Array.isArray(s) && s.length >= 5) {
       const key = `${s.length}:${s[0]}:${s[1]}:${s[s.length - 5]}`;
-      if (key !== this._lastScanKey) { this._lastScanKey = key; this.scans.push({ t: nowMs, points: s }); this.stats.scans++; if (this.scans.length > 24) this.scans.shift(); }
+      if (key !== this._lastScanKey) { this._lastScanKey = key; this.scans.push({ t: nowMs, sensorMs, points: s }); this.stats.scans++; if (this.scans.length > 24) this.scans.shift(); }
     }
   }
 
   /** A decoded camera frame (ImageBitmap) as it arrives; copied, so the caller may close it. */
-  onFrame(nowMs, bmp) {
+  onFrame(nowMs, bmp, stamp = null) {
     if (this.paused) return;
     const w = bmp.width, h = bmp.height;
     if (!w || !h) return;
@@ -75,17 +84,17 @@ export class LiveColourFeed {
     if (!c) c = document.createElement('canvas');
     if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
     c.getContext('2d').drawImage(bmp, 0, 0);
-    this.frames.push({ t: nowMs, id: ++this._frameId, canvas: c });
+    this.frames.push({ t: nowMs, id: stamp ? `${stamp.seq}:${stamp.sensorMs}` : ++this._frameId, stamp, canvas: c });
     this.stats.frames++;
     while (this.frames.length > FRAMES_N) { this._pool.push(this.frames.shift().canvas); this.stats.dropped++; }
   }
 
-  _poseAt(t) {
-    const h = this.hist;
-    if (h.length < 2 || t > h[h.length - 1].t || t < h[0].t) return null; // never extrapolate
+  _poseAt(t, clock = 't') {
+    const h = this.hist.filter(s => Number.isFinite(s[clock]));
+    if (h.length < 2 || t > h[h.length - 1][clock] || t < h[0][clock]) return null; // never extrapolate
     let i = h.length - 1;
-    while (i > 0 && h[i - 1].t > t) i--;
-    const a = h[i - 1], b = h[i], f = (t - a.t) / Math.max(1e-3, b.t - a.t);
+    while (i > 0 && h[i - 1][clock] > t) i--;
+    const a = h[i - 1], b = h[i], f = (t - a[clock]) / Math.max(1e-3, b[clock] - a[clock]);
     const L = (k) => a[k] + (b[k] - a[k]) * f;
     return { x: L('x'), y: L('y'), z: L('z'), theta: L('theta'), pitch: L('pitch'), roll: L('roll') };
   }
@@ -96,9 +105,11 @@ export class LiveColourFeed {
       const f = this.frames.shift();
       // Behind (a slow cockpit frame): only the newest due frame is worth colouring
       if (this.frames.length && nowMs - this.frames[0].t >= DELAY_MS) { this._pool.push(f.canvas); this.stats.skipped++; continue; }
-      const p = this._poseAt(f.t + FRAME_POSE_LAG_MS);
+      const clock = f.stamp?.exposure ? 'sensorMs' : 't';
+      const target = clock === 'sensorMs' ? f.stamp.sensorMs : f.t + FRAME_POSE_LAG_MS;
+      const p = this._poseAt(target, clock);
       // Leaning (tipping, two wheels up) around the frame's time: skip it
-      const tipped = this.hist.some((h) => Math.abs(h.t - f.t - FRAME_POSE_LAG_MS) < 250 && h.tilt > MAX_TILT_DEG);
+      const tipped = this.hist.some((h) => Math.abs(h[clock] - target) < 250 && h.tilt > MAX_TILT_DEG);
       if (tipped) this.stats.tipped++;
       if (p && !tipped && vslam.logOdds) {
         // The replica with this frame's pose, the queued scans and a fixed world anchor
@@ -108,16 +119,16 @@ export class LiveColourFeed {
         v.keyframes = WORLD_ANCHOR;
         let scan = null;
         // Match one nearby scan, not all scans accumulated during the frame delay.
-        const target = f.t + FRAME_POSE_LAG_MS;
-        const nearest = this.scans.reduce((best, s) => !best || Math.abs(s.t - target) < Math.abs(best.t - target) ? s : best, null);
-        if (nearest && Math.abs(nearest.t - target) <= 150) scan = nearest.points;
-        this.scans = this.scans.filter(s => s.t > target + 150);
+        const nearest = this.scans.reduce((best, s) => Number.isFinite(s[clock]) && (!best || Math.abs(s[clock] - target) < Math.abs(best[clock] - target)) ? s : best, null);
+        if (nearest && Math.abs(nearest[clock] - target) <= 150) scan = nearest.points;
+        this.scans = this.scans.filter(s => Number.isFinite(s[clock]) && s[clock] > target + 150);
         v.lastScanWorld = scan || [];
         try {
           this.capture.update(f.canvas, v, { t: f.t / 1000, scanFresh: Boolean(scan), frameId: f.id });
           this.stats.coloured++;
+          if (clock === 'sensorMs') this.stats.exposureMatched++;
         } catch (err) { this.capture.lastError = String(err?.message || err); }
-      }
+      } else this.stats.unmatched++;
       this._pool.push(f.canvas);
     }
   }

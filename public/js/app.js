@@ -24,6 +24,7 @@ import { DrivingAids } from './driving-aids.js';
 import { tofFromSim, tofFromTelemetry } from './proximity.js';
 import { Honker } from './honk.js';
 import { SplatCapture } from './splat-capture.js';
+import { readFrameStamp } from './frame-stamp.js';
 import { setCameraCalOverride, simCameraCal } from './camera-model.js';
 import { wireCaptureUi } from './capture-ui.js';
 import { SimShare } from './sim-share.js';
@@ -968,7 +969,7 @@ function connectLiveRelay() {
         const arrivedMs = performance.now();
         createImageBitmap(new Blob([event.data], { type: 'image/jpeg' }))
           .then((bmp) => {
-            if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp);
+            if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp, readFrameStamp(event.data));
             state.liveImgFallback?.close?.();
             state.liveImgFallback = bmp; state.liveFrameId = (state.liveFrameId || 0) + 1; state.liveFrameMs = arrivedMs;
           })

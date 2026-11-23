@@ -14,6 +14,7 @@
 
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
+import { TriangleScene } from './ray-scene.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
 export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y = +4.6m
@@ -834,12 +835,13 @@ export class SyntheticSCX30World {
   }
 
   _uploadMeshBatch(gl, builder, { texture = null, roughness = 0.6, castShadow = true, cull = true } = {}) {
+    const vertices=new Float32Array(builder.verts),indices=new Uint32Array(builder.indices);
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
 
     const vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(builder.verts), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
 
     const stride = 11 * 4;
     gl.enableVertexAttribArray(0);
@@ -853,12 +855,13 @@ export class SyntheticSCX30World {
 
     const ibo = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(builder.indices), gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
 
     gl.bindVertexArray(null);
     return {
       vao,
       count: builder.indices.length,
+      mesh: {vertices,indices},
       texture,
       roughness,
       castShadow,
@@ -1450,7 +1453,7 @@ export class SyntheticSCX30World {
     return [this.batchCarBody, ...wheelInstances];
   }
 
-  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false, groundTruth = false } = {}) {
+  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false, groundTruth = false, referenceFloorOnly = false } = {}) {
     const gl = this.gl;
     if (!gl) return;
 
@@ -1544,6 +1547,9 @@ export class SyntheticSCX30World {
     const uAlbedoLoc = gl.getUniformLocation(this.mainProg, 'uAlbedoMap');
 
     for (const b of batches) {
+      // Evaluation-only: reveal the real floor texture behind objects, retaining their shadows.
+      // This reference is generated after inference and never supplied to the mapper.
+      if (referenceFloorOnly && b !== this.batchFloor && b !== this.batchRug) continue;
       if (b.cull) gl.enable(gl.CULL_FACE);
       else gl.disable(gl.CULL_FACE);
 
@@ -1567,7 +1573,7 @@ export class SyntheticSCX30World {
   /**
    * Renders the first-person Bluefox NX1 camera view via WebGL2 PBR + Shadows.
    */
-  renderOnboardCamera(ctx, w, h, { groundTruth = false } = {}) {
+  renderOnboardCamera(ctx, w, h, { groundTruth = false, referenceFloorOnly = false } = {}) {
     // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
     // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
     const Rb = this._bodyFrame();
@@ -1581,7 +1587,7 @@ export class SyntheticSCX30World {
       [upX, upY, upZ],
       CAM_FOV_H_DEG,
       w / h,
-      { drawCar: false, groundTruth }
+      { drawCar: false, groundTruth, referenceFloorOnly }
     );
 
     ctx.drawImage(this.glCanvas, 0, 0, w, h);
@@ -1690,6 +1696,14 @@ export class SyntheticSCX30World {
    * Simulates an ST VL53L5CX 8x8 (64-zone) Multizone Time-of-Flight LiDAR sensor
    * mounted 15mm below the Bluefox NX1 rear camera lens (45° x 45° square FOV).
    */
+  _traceSensorMesh(origin,direction,maximum,minimum=.03) {
+    if(!this._sensorScene)this._sensorScene=new TriangleScene([
+      {...this.batchFloor,kind:'floor'},{...this.batchRug,kind:'floor'},
+      {...this.batchRoom,kind:'wall'},{...this.batchRocks,kind:'rock'},
+    ]);
+    return this._sensorScene.trace(origin,direction,maximum,minimum);
+  }
+
   sampleToFGrid8x8() {
     const v = this.vehicle;
     const Rb = this._bodyFrame();
@@ -1724,6 +1738,10 @@ export class SyntheticSCX30World {
         const left = -xc;
 
         const [rdx, rdy, rdz] = this._toWorldDir(Rb, fwd, left, up);
+        if(this.sensorGeometry==='mesh'){
+          const hit=this._traceSensorMesh([tofX,tofY,tofZ],[rdx,rdy,rdz],maxRange,.05);
+          zones.push({row:r,col:c,distM:hit?.distance??maxRange,hitType:hit?.kind??'max'});continue;
+        }
 
         let bestT = maxRange;
         let hitType = 'max';
@@ -1842,6 +1860,12 @@ export class SyntheticSCX30World {
       // Mount point and beam both move with the body
       const [sx, sy, sz] = this._toWorldPt(Rb, sp.lx, sp.ly, TOF400C_MOUNT_Z);
       const [rdx, rdy, rdz] = this._toWorldDir(Rb, Math.cos(sp.relAngle), Math.sin(sp.relAngle), 0);
+      if(this.sensorGeometry==='mesh'){
+        const hit=this._traceSensorMesh([sx,sy,sz],[rdx,rdy,rdz],maxRange);
+        const distance=hit?.distance??maxRange;
+        result[sp.id]={distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:TOF400C_MOUNT_Z,
+          worldZ:sz+distance*rdz,sx,sy,sz,ex:sx+distance*rdx,ey:sy+distance*rdy,relAngle:sp.relAngle};continue;
+      }
 
       let bestT = maxRange;
       let hitType = 'max';
@@ -1939,6 +1963,11 @@ export class SyntheticSCX30World {
       const mountPitch = this.realism ? this.realism.d500MountPitchRad : 0;
       const ca = Math.cos(relAngle);
       const [rdx, rdy, rdz] = this._toWorldDir(Rb, ca * Math.cos(mountPitch), Math.sin(relAngle), ca * Math.sin(mountPitch));
+      if(this.sensorGeometry==='mesh'){
+        const hit=this._traceSensorMesh([sx,sy,sz],[rdx,rdy,rdz],maxRange);
+        const distance=hit?.distance??maxRange;
+        rays.push({relAngle,distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:D500_MOUNT_Z,worldZ:sz+distance*rdz});continue;
+      }
 
       let bestT = maxRange;
       let hitType = 'max';

@@ -178,7 +178,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     }
     fun broadcastVideo(jpeg: ByteArray, sensorNs: Long = 0L) {
         recorder?.frame(jpeg, sensorNs)
-        clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, jpeg) }
+        val stamped = FrameStamp.encode(jpeg, sensorNs, ClockSync.nowMs(), System.currentTimeMillis().toDouble(), frameSeq.incrementAndGet())
+        clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, stamped) }
     }
 
     /** Binary from the brain (its map) goes to operators. */
@@ -189,6 +190,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     fun prune() = clients.removeIf { c -> c.closed.also { if (it) c.shutdown() } }
 
     companion object {
+        private val frameSeq = AtomicInteger(0)
         const val TAG = "Hub"
         const val STALE_CONTROL_MS = 1500L
         const val SLOT_VIDEO = 0
