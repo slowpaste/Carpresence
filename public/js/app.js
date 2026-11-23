@@ -34,6 +34,7 @@ import { LiveColourFeed } from './live-colour.js';
 import { drawMapProjection } from './camera-nav.js';
 import { LegFollower } from './leg-follow.js';
 import { PeopleTracker } from './people.js';
+import { validTofZones } from './tof8x8.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -1020,6 +1021,9 @@ function connectLiveRelay() {
       if (msg.type === 'brain_event' && msg.event === 'rollover') { liveColour.onRollover(); return; }
       if (msg.type === 'brain_event' && msg.event === 'mapCleared') { capture.clear(); liveColour.reset(); return; }
       if (msg.type === 'run_state') { runLog.fromPhone(msg); return; }
+      // The phone's 8x8 frames: project the valid zones into the camera picture with the current
+      // alignment, for the camera overlay (the brain on the phone does the mapping)
+      if (msg.type === 'tof8x8' && msg.data) { vslam.projectToFZones(validTofZones(msg.data), 0, 0); state.liveTof8Ms = performance.now(); return; }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
@@ -1147,6 +1151,9 @@ function drawKltOverlay(ctx, vx, vy, vw, vh, pitchRad, rollRad) {
  * Draws the projected ST VL53L7CX 8x8 (64-zone) Multizone ToF LiDAR grid
  * onto the Bluefox NX1 camera feed using the current extrinsic calibration.
  */
+// Live: draw the 8x8 zones only while its frames keep coming (5 Hz), so a stalled sensor shows nothing
+function liveTof8Fresh(nowMs) { return state.showTofOverlay && nowMs - (state.liveTof8Ms ?? -1e9) < 600; }
+
 function drawToF8x8Overlay(ctx, vx, vy, vw, vh) {
   const zones = vslam.projectedTofZones;
   if (!zones || zones.length === 0) return;
@@ -1636,6 +1643,7 @@ function frameStep(nowMs) {
         cameraCtx.drawImage(frameSource, 0, 0, W, H);
         cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource);
         if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
+        if (liveTof8Fresh(nowMs)) drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
       });
       const rs = vslam.remoteStats || {};
       vslamMetrics = {
@@ -1649,7 +1657,7 @@ function frameStep(nowMs) {
         compassHeadingDeg: null,
       };
     } else if (frameSource && !topCam) {
-      drawShifted(cameraCtx, W, H, shift, () => { cameraCtx.drawImage(frameSource, 0, 0, W, H); cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource); });
+      drawShifted(cameraCtx, W, H, shift, () => { cameraCtx.drawImage(frameSource, 0, 0, W, H); cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource); if (liveTof8Fresh(nowMs)) drawToF8x8Overlay(cameraCtx, 0, 0, W, H); });
       const liveSensors = state.liveLidarFresh ? { d500Scan: state.liveLidarScan } : null;
       state.liveLidarFresh = false;
       vslamMetrics = vslam.processFrame(
