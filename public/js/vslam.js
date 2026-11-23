@@ -14,6 +14,7 @@
 
 import { clamp } from './protocol.js';
 import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
+import { VisualFrames } from './visual-frames.js';
 import {
   ClearanceField,
   planHybridAStarSteps,
@@ -167,6 +168,8 @@ export class MonocularIMUVSLAM {
 
     this.prevGray = null;
     this.features = [];
+    this.visualFrames = new VisualFrames();
+    this._cameraFresh = false;
     this.nextFeatureId = 1;
     this.trackedCount = 0;
     this.inlierFlowCount = 0;
@@ -384,6 +387,8 @@ export class MonocularIMUVSLAM {
    */
   levelFromImu(imu) {
     this.prevGray = null;
+    this.visualFrames.previous = null;
+    this._cameraFresh = false;
     this.features = [];
     this.trackedCount = 0;
     this.inlierFlowCount = 0;
@@ -403,27 +408,30 @@ export class MonocularIMUVSLAM {
     return a;
   }
 
-  processFrame(sourceEl, imuSample, controlPrior, dt, groundTruth = null) {
+  processFrame(sourceEl, imuSample, controlPrior, dt, groundTruth = null, cameraFrame = null) {
     const dtClamped = clamp(dt, 0.005, 0.08);
     this._clockS = (this._clockS || 0) + dtClamped; // processed time (sim or real)
     this.lastControlPrior = controlPrior || { v: 0, omega: 0 };
 
     // 1. Downsample source frame & run KLT optical flow if Bluefox NX1 Camera is enabled
     let tracked = [];
-    if (this.sensorConfig.nx1Camera) {
+    const visual = this.visualFrames.take(Boolean(sourceEl), this.sensorConfig.nx1Camera,
+      this.sensorConfig.nx1Imu ? imuSample : { t: imuSample?.t, gyro: { z: 0 } }, dtClamped,
+      this.sensorConfig.nx1Imu ? this.pose.bOmega : 0, cameraFrame);
+    this._cameraFresh = visual.fresh;
+    if (visual.reset) { this.prevGray = null; this.features = []; }
+    if (visual.fresh) {
       this._scratchCtx.drawImage(sourceEl, 0, 0, this.w, this.h);
       const imgData = this._scratchCtx.getImageData(0, 0, this.w, this.h);
       this._extractGrayAndGradients(imgData.data);
       tracked = this._trackAndDetectFeatures();
     } else {
-      this.features = [];
       this.trackedCount = 0;
       this.inlierFlowCount = 0;
-      this.prevGray = null;
     }
 
     // 2. Visual-Inertial EKF Fusion (respects nx1Camera and nx1Imu toggles)
-    this._updateVIO(tracked, imuSample, this.lastControlPrior, dtClamped);
+    this._updateVIO(tracked, imuSample, this.lastControlPrior, dtClamped, visual);
 
     // 3. Attitude + range-sensor mapping (scan matching, 3D voxel insertion)
     this._updateAttitude(imuSample, dtClamped);
@@ -480,17 +488,19 @@ export class MonocularIMUVSLAM {
     this._checkCollisionAndStall(dtClamped, imuSample, groundTruth);
 
     // Swap frame buffers for next KLT step
-    if (!this.prevGray) {
-      this.prevGray = new Float32Array(this.w * this.h);
+    if (visual.fresh) {
+      if (!this.prevGray) this.prevGray = new Float32Array(this.w * this.h);
+      this.prevGray.set(this.currGray);
+      this.prevIx.set(this.currIx);
+      this.prevIy.set(this.currIy);
     }
-    this.prevGray.set(this.currGray);
-    this.prevIx.set(this.currIx);
-    this.prevIy.set(this.currIy);
 
     return {
       pose: { ...this.pose },
       trackedCount: this.trackedCount,
       inlierFlowCount: this.inlierFlowCount,
+      cameraFresh: visual.fresh,
+      cameraIntervalMs: this.visualFrames.stats.intervalMs,
       keyframeCount: this.keyframes.length,
       loopClosureCount: this.loopClosures.length,
       mapStitchCount: this.mapStitchCount,
@@ -802,9 +812,10 @@ export class MonocularIMUVSLAM {
   /**
    * 6-State Visual-Inertial Extended Kalman Filter update.
    */
-  _updateVIO(trackedPairs, imuSample, controlPrior, dt) {
+  _updateVIO(trackedPairs, imuSample, controlPrior, dt, visual = null) {
     const useImu = Boolean(this.sensorConfig?.nx1Imu);
     const useCam = Boolean(this.sensorConfig?.nx1Camera);
+    const visualDt = visual?.dt > 0 ? visual.dt : dt;
 
     // When IMU is disabled, estimate yaw rate from visual horizontal optical flow or fallback prior
     let omegaVisualOnly = 0;
@@ -812,7 +823,7 @@ export class MonocularIMUVSLAM {
       const omegas = [];
       for (const f of trackedPairs) {
         if (Math.abs(f.dx) < 16) {
-          omegas.push(((f.x - f.prevX) / this.fx) / dt);
+          omegas.push(((f.x - f.prevX) / this.fx) / visualDt);
         }
       }
       if (omegas.length >= 3) {
@@ -848,7 +859,7 @@ export class MonocularIMUVSLAM {
 
     const omegaImu = useImu
       ? (imuSample?.gyro?.z || 0) - this.pose.bOmega
-      : (useCam ? omegaVisualOnly : omegaPrior * 0.85);
+      : (useCam && trackedPairs.length >= 4 ? omegaVisualOnly : omegaPrior * 0.85);
     const accelX = useImu ? (imuSample?.accel?.x || 0) - 9.81 * Math.sin(this.attitude?.pitch || 0) : 0;
 
     // EKF Prediction using IMU (if enabled) + wheel/ESC speed prior
@@ -925,14 +936,15 @@ export class MonocularIMUVSLAM {
       if (!g0 || !g1) continue;
 
       // Ground point relative motion after compensating for IMU yaw rotation
-      const cosD = Math.cos(dTheta);
-      const sinD = Math.sin(dTheta);
+      const imageYaw = useImu ? (visual?.yaw ?? dTheta) : omegaVisualOnly * visualDt;
+      const cosD = Math.cos(imageYaw);
+      const sinD = Math.sin(imageYaw);
       // Point in prev frame rotated into curr frame if stationary:
       // g1_rot = R(-dTheta) * g0 - [v*dt, 0]
       const g0RotFwd = g0.fwd * cosD + g0.left * sinD;
       const g0RotLeft = -g0.fwd * sinD + g0.left * cosD;
 
-      const vSample = (g0RotFwd - g1.fwd) / dt;
+      const vSample = (g0RotFwd - g1.fwd) / visualDt;
       // Lateral residual should be near 0 for true ground points
       const latErr = Math.abs(g0RotLeft - g1.left);
 
@@ -945,7 +957,7 @@ export class MonocularIMUVSLAM {
 
       // Also estimate yaw rate independently from optical flow horizontal shift
       if (Math.abs(f.dx) < 14 && g0.fwd > 0.25) {
-        const omegaSample = ((f.x - f.prevX) / this.fx) / dt;
+        const omegaSample = ((f.x - f.prevX) / this.fx) / visualDt;
         if (Math.abs(omegaSample) < 5.0) {
           omegaEstimates.push(omegaSample);
         }
@@ -1469,7 +1481,7 @@ export class MonocularIMUVSLAM {
     }
 
     // Monocular camera fallback when no forward depth sensor is fitted
-    if (this.sensorConfig?.nx1Camera && !this.sensorConfig?.d500Lidar360 && !this.tofAssistEnabled) {
+    if (this._cameraFresh && !this.sensorConfig?.d500Lidar360 && !this.tofAssistEnabled) {
       this._collectCameraRays(push);
     }
     return n;
@@ -1565,7 +1577,7 @@ export class MonocularIMUVSLAM {
     // Producers supply only fresh range frames. Consume each at this tick's pose, even
     // between camera-mapping steps; delaying or dropping it loses depth or changes its pose.
     // Only speculative camera rays retain the mapping-rate limit.
-    if (!freshRange && (!this.sensorConfig?.nx1Camera || this._rangeTimer < RANGE_PERIOD_S)) return;
+    if (!freshRange && (!this._cameraFresh || this._rangeTimer < RANGE_PERIOD_S)) return;
     this._d500Partial = Boolean(d500Scan?.partial);
     this._rangeTimer = 0;
 

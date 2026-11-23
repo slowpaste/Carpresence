@@ -74,6 +74,20 @@ has been fixed and has a silhouette-preservation regression test.
   call time in an isolated run. Unit checks prove that paused time does not consume compute
   budget and slicing preserves identical paths; browser checks cover cancellation, braking,
   map changes, map revisions and collision recovery. Larger budgets never mean a 300 ms tick.
+- Camera freshness is explicit: stamped exposure identity, legacy/WebRTC frame identities,
+  separate image intervals and integrated yaw. KLT does not process repeated images or replace
+  its buffers on control-only ticks. Prediction/range/control continue; stale/gapped streams
+  reseed. Phone resets discard old images and in-flight decodes from the old map epoch.
+  Pure timing and isolated fake-phone/real-JPEG/WebView tests pass.
+- A 20-second camera/range replay at 15 Hz camera and 30 Hz control processes 268 observations
+  once rather than 598 times. Velocity RMSE is 2.66 versus 3.01 cm/s; pose RMSE is essentially
+  unchanged (1.13 versus 1.11 cm). Mean desktop SLAM time falls from 1.58 to 1.05 ms. A 60 Hz
+  cadence sensitivity case also processes each image once. This includes delay, drops and
+  a one-second outage; it is not physical-phone performance evidence.
+- Camera-enabled lidar/IMU navigation with 15 Hz images and 50 ms delay reaches 11/11
+  furniture-aware goals, mean error 2.6 cm. Two low-obstacle contacts total 0.35 s, leaving
+  only 10/11 contact-free arrivals. Survey completes with no contacts. The camera sees 4,696
+  unique observations with 14,070 duplicate ticks skipped, and reseeds after test teleports.
 - The original book-overlapping click is scored separately: requested footprint clearance is
   -7 cm; navigation reports adjusted arrival 13.9 cm away, with no contacts. This is not
   evidence that the footprint can occupy the requested point. The 15 cm gate is unchanged.
@@ -116,12 +130,15 @@ dynamic and lost-localization cases; improve the remaining rock/collision proxy 
 Validate the cooperative planner and synchronous clearance-field work on the actual phone.
 Resolve lidar-only low-obstacle contacts using validated camera/ground evidence or measured
 depth; do not treat goal arrival as sufficient safety evidence.
-The user described current hardware as camera plus flat lidar: report lidar-only evidence
-separately from configurations with perimeter/front ToF. The route bench currently disables
-camera VO to isolate range localization; it is not full camera-plus-range validation.
+The user described current hardware as camera plus flat lidar: report camera/lidar evidence
+separately from configurations with perimeter/front ToF. Default route benches disable VO
+to isolate range localization; the camera-enabled run is separate and still has contacts.
+Unify VO intrinsics/aspect and ground/attitude projection with the calibrated painting model;
+the current VO projection remains simplified. Interactive simulated camera rendering still
+follows display cadence; independent cadence/nav benches exercise 15 Hz observations.
 Measure actual-phone ingestion/overwrite rates; controlled source accounting does not establish
 lossless physical delivery. Improve edge/occlusion rejection and
 multi-frame surface evidence without sacrificing useful colour coverage; evaluate weak texture,
-lighting, timing/pose disturbances and moving objects. Camera-frame freshness and actual phone
-runtime/build/calibration remain necessary, as does user review of the resulting map.
+lighting, timing/pose disturbances and moving objects. Actual phone runtime/build/calibration
+and user review of the resulting map remain necessary.
 These gaps prevent declaring the full objective achieved.

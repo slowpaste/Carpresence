@@ -1645,7 +1645,13 @@ function frameStep(nowMs) {
         state.liveImu,
         { v: vslam.pose.v, omega: state.liveImu.gyro.z },
         dt,
-        liveSensors
+        liveSensors,
+        {
+          id: frameSource === liveVideo ? `video:${state.videoFrameId ?? liveVideo.currentTime}` : `jpeg:${state.liveFrameId}`,
+          clock: 'arrival',
+          timeMs: frameSource === liveVideo ? (state.videoFrameT ?? nowMs) : (state.liveFrameMs ?? nowMs),
+          ageMs: nowMs - (frameSource === liveVideo ? (state.videoFrameT ?? nowMs) : (state.liveFrameMs ?? nowMs)),
+        }
       );
       if (captureUi.active()) capture.update(frameSource, vslam, { t: nowMs / 1000, scanFresh: Boolean(liveSensors), frameId: frameSource === liveVideo ? state.videoFrameId : state.liveFrameId, frameAgeMs: nowMs - (frameSource === liveVideo ? state.videoFrameT : state.liveFrameMs || 0) });
       if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);

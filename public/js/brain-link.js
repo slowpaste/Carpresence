@@ -40,6 +40,7 @@ export function brainStateSnapshot(vslam, extra = {}) {
     keyframeCount: vslam.keyframes.length,
     loopClosureCount: vslam.loopClosures.length,
     mapRevision: vslam.mapRevision || 0,
+    cameraStats: { ...vslam.visualFrames.stats },
     voxel3DCount: vslam.voxel3DCount || 0,
     heightRange: { lo: r3(vslam.heightRange.lo), hi: r3(vslam.heightRange.hi) },
     lastScanWorld: Array.from(vslam.lastScanWorld || [], r3),

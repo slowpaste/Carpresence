@@ -21,6 +21,7 @@ import { validTofZones, prepareTof8, validTofCalibration } from './tof8x8.js';
 import { AssistDriver } from './assist.js';
 import { LAYOUT } from './vehicle-spec.js';
 import { RangePaintStream } from './range-paint-stream.js';
+import { readFrameStamp } from './frame-stamp.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
@@ -91,7 +92,7 @@ const st = {
   ws: null,
   frame: null,            // latest decoded camera frame (ImageBitmap)
   frameSeq: 0,
-  usedFrameSeq: -1,
+  frameStamp: null,
   imuAcc: null,           // running sums since the last tick
   lastImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 }, compassHeadingRad: null, compassAccuracyDeg: 15 },
   telemetry: null, telemetryMs: 0,
@@ -190,8 +191,13 @@ function connect() {
 function onJpeg(blob) {
   if (st.decoding) return; // still decoding the previous one: skip (latest wins)
   st.decoding = true;
-  createImageBitmap(blob)
-    .then((bmp) => { st.frame?.close?.(); st.frame = bmp; st.frameSeq++; st.frameMs = performance.now(); st.perf.frames++; })
+  const arrived = performance.now();
+  const epoch = st.mapFrame;
+  Promise.all([createImageBitmap(blob), blob.slice(0, 34).arrayBuffer().then(readFrameStamp)])
+    .then(([bmp, stamp]) => {
+      if (epoch !== st.mapFrame) { bmp.close(); return; }
+      st.frame?.close?.(); st.frame = bmp; st.frameStamp = stamp; st.frameSeq++; st.frameMs = arrived; st.perf.frames++;
+    })
     .catch(() => {})
     .finally(() => { st.decoding = false; });
 }
@@ -311,6 +317,7 @@ function rolloverStep(now, imu) {
 
 function clearMap() {
   rangePaint.clear();
+  st.frame?.close?.(); st.frame = null; st.frameStamp = null;
   st.mapFrame = crypto.randomUUID();
   vslam.reset({ x: 0, y: 0, theta: 0 });
   st.lidarFresh = st.tofFresh = st.tof8Fresh = false;
@@ -420,7 +427,12 @@ function tick() {
   const sensors = d500 || perimeterToF || tofZones ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}), ...(tofZones ? { tofZones } : {}) } : null;
   st.lidarFresh = false;
   const t0 = performance.now();
-  vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
+  const stamp = st.frameStamp;
+  const cameraFrame = stamp?.exposure ? {
+    id: `${stamp.seq}:${stamp.sensorMs}`, clock: 'sensor', timeMs: stamp.sensorMs,
+    ageMs: imu.t * 1000 - stamp.sensorMs,
+  } : { id: st.frameSeq, clock: 'arrival', timeMs: st.frameMs, ageMs: now - st.frameMs };
+  vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors, cameraFrame);
   rangePaint.collect(vslam, now, imu.t > 0 ? imu.t * 1000 : null, st.mapFrame);
   if (follower.active) {
     const was = follower.state;

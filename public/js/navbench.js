@@ -31,6 +31,9 @@ const MAP_LAPS = parseInt(params.get('laps') || '2', 10); // 2 laps → loop clo
 const CRAWL = params.get('crawl') !== '0';
 const TASK_TIMEOUT = parseFloat(params.get('timeout') || '60');
 const ODOM_SCALE_ERR = parseFloat(params.get('odomScale') || '1.12');
+const USE_CAMERA = params.get('camera') === '1';
+const CAMERA_HZ = Math.max(1, Math.min(60, Number(params.get('cameraHz')) || 15));
+const CAMERA_DELAY_MS = Math.max(0, Math.min(250, Number(params.get('cameraDelay')) || 0));
 const DT = 1 / 60;
 const SUCCESS_RADIUS = 0.15;
 const TR_FROM = parseFloat(params.get('trFrom') || '-1');
@@ -169,7 +172,7 @@ async function run() {
   // Rigid-body MuJoCo truck unless `physics=0` (kinematic model)
   if (params.get('physics') !== '0' && !await sim.initPhysics()) throw Error('MuJoCo initialization failed');
   sim.reset();
-  vslam.sensorConfig.nx1Camera = false;
+  vslam.sensorConfig.nx1Camera = USE_CAMERA;
   // Select explicitly: the user's currently described hardware is camera plus d500 only.
   const sensors = (new URLSearchParams(location.search).get('sensors') || 'd500,tof4,tof8').split(',');
   vslam.sensorConfig.d500Lidar360 = sensors.includes('d500');
@@ -189,8 +192,13 @@ async function run() {
   let nextLidar = 0, nextDepth = 0, nextPerimeter = 0;
   let lidarTurns = 0;
   const cam = document.createElement('canvas');
-  cam.width = 160;
-  cam.height = 100;
+  cam.width = 320;
+  cam.height = 200;
+  const renderCamera = document.createElement('canvas');
+  renderCamera.width = cam.width; renderCamera.height = cam.height;
+  const cameraCtx = cam.getContext('2d'), renderCtx = renderCamera.getContext('2d', { willReadFrequently: true });
+  const cameraQueue = [];
+  let nextCamera = 0, cameraSequence = 0, cameraFrame = null;
 
   // One simulation frame through the full app chain. `cmd` = {steering, throttle} in -1..1.
   const frame = (cmd) => {
@@ -200,6 +208,16 @@ async function run() {
     esp.receivePacket(pkt, nowMs);
     const snap = esp.step(DT * 1000, nowMs);
     const step = sim.step(snap.escPwmUs, snap.servoPwmUs, DT, { crawlMode: CRAWL });
+    if (USE_CAMERA && t >= nextCamera) {
+      nextCamera += 1 / CAMERA_HZ;
+      sim.renderOnboardCamera(renderCtx, cam.width, cam.height);
+      cameraQueue.push({ at: t + CAMERA_DELAY_MS / 1000, id: ++cameraSequence,
+        timeMs: step.imu.t * 1000, pixels: renderCtx.getImageData(0, 0, cam.width, cam.height) });
+    }
+    while (cameraQueue.length && cameraQueue[0].at <= t) {
+      const ready = cameraQueue.shift(); cameraCtx.putImageData(ready.pixels, 0, 0);
+      cameraFrame = { id: ready.id, clock: 'sensor', timeMs: ready.timeMs };
+    }
     const tofZones = !realisticSensors || t >= nextDepth ? sim.sampleToFGrid8x8() : null;
     if (tofZones) nextDepth += .2; // physical 8x8 stream: 5 Hz
     const perimeterToF = !realisticSensors || t >= nextPerimeter ? sim.samplePerimeterToF3() : null;
@@ -222,11 +240,12 @@ async function run() {
     }
     const p0 = performance.now();
     vslam.processFrame(
-      cam,
+      USE_CAMERA && !cameraFrame ? null : cam,
       step.imu,
       { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
       DT,
-      { ...step.vehicle, tofZones, perimeterToF, d500Scan, d500Partial }
+      { ...step.vehicle, tofZones, perimeterToF, d500Scan, d500Partial },
+      cameraFrame ? { ...cameraFrame, ageMs: step.imu.t * 1000 - cameraFrame.timeMs } : null
     );
     motionHistory.push(t, step.imu?.gyro?.z ?? step.vehicle.omega, vslam.pose.v);
     procMs += performance.now() - p0;
@@ -394,6 +413,7 @@ async function run() {
     const [gx, gy] = task.goal;
     // Teleport (sim + SLAM pose), then let SLAM settle for 0.5 s
     vslam.clearGoal();
+    cameraQueue.length = 0; cameraFrame = null; vslam.visualFrames.previous = null;
     const [sx, sy, sDeg] = task.start;
     Object.assign(sim.vehicle, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0, omega: 0, steerAngle: 0, collision: false });
     poseHistory.length = 0; motionHistory.s.length = 0;
@@ -562,7 +582,7 @@ async function run() {
     maxCmdMs: Math.max(...results.map((r) => r.maxCmdMs)),
     meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
   };
-  const result = { fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
+  const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   log(JSON.stringify(result, null, 2));
   window.__BENCH_RESULT__ = result;
   const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);

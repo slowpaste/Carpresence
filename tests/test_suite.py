@@ -49,6 +49,7 @@ def test_http_assets():
         ("/js/sim-sensors.js", "javascript"),
         ("/js/range-paint-stream.js", "javascript"),
         ("/js/sim-room.js", "javascript"),
+        ("/js/visual-frames.js", "javascript"),
     ]
     for path, expected_ctype in routes:
         url = f"http://{HOST}:{PORT}{path}"

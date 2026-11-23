@@ -17,6 +17,27 @@ camera exposure time on the IMU's sensor clock; published poses use that same cl
 interpolated at exposure time, without depending on client clock synchronization or packet delay.
 Old unstamped streams retain approximate arrival-time alignment. Calibrate the camera and mounts.
 
+SLAM also consumes each camera observation once. Stamped phone JPEGs use exposure identity/time;
+legacy JPEG and WebRTC sources use decoded/presented frame identity and approximate arrival time.
+Between images, IMU prediction, range ingestion and navigation continue. KLT buffers change only
+for a fresh image; visual velocity uses the image-to-image interval and yaw integrated over that
+interval. Stale images (over 250 ms), clock changes and long gaps cannot become large visual
+motions: tracking is reseeded. Map reset drops the old decoded image and any pre-reset decode.
+Speculative camera rays are inserted only with a fresh image, never repeatedly at newer poses.
+
+`tests/visual_frames_test.cjs` covers 15 Hz images on 60 Hz control, exposure intervals,
+integrated yaw, missing/stale images and clock/enable resets. `tests/phone_camera_freshness.cjs`
+uses real stamped/ordinary JPEGs, an isolated relay and the production brain page. Repeated JPEGs
+run KLT once while IMU prediction continues; exposure timing, stale rejection and reset pass.
+
+The rendered 20-second `tests/camera_cadence_bench.cjs` has a 15 Hz camera, 50–66 ms delay,
+drops and a one-second outage. At 30 Hz control, the prior repeated-image behavior processes
+268 unique observations as 598 images; the corrected path processes exactly 268. Velocity RMSE
+is 3.01 versus 2.66 cm/s, pose RMSE 1.11 versus 1.13 cm (essentially unchanged), and mean SLAM
+work is 1.58 versus 1.05 ms on the desktop host. A 60 Hz sensitivity run processes 269 unique
+observations once and scores 0.99 cm pose RMSE. It is not a matched 30/60 Hz trajectory or
+actual-phone performance evidence. These tests enable camera VO and use only lidar for range.
+
 Phone map resets and pose-graph revisions discard old world-anchored colours, including manual
 optimization without a new loop-closure count. A map-frame
 identifier also invalidates colours across reconnects/restarts. Simulator
@@ -135,6 +156,14 @@ navigation: camera VO is disabled in these route benches. The live front-only ho
 passes, but its prior frozen map remains blocked at the unchanged 2 cm margin. Different
 braking/search timing changes the trajectory and subsequent measurements; this is not proof
 that the original mapping bottleneck has been resolved.
+
+A separate camera-enabled lidar/IMU run (`camera=1&cameraHz=15&cameraDelay=50`) reaches 11/11,
+mean requested-goal error 2.6 cm, with two low-obstacle contacts totalling 0.35 s (10/11
+contact-free arrivals). Its survey completes without contacts. It observes 4,696 camera frames
+once and skips 14,070 repeated-image ticks, reseeding after each test teleport. This extends
+the range-only baseline to ordinary rendered images; it does not solve low-obstacle safety.
+VO still uses fixed downsample intrinsics and a simplified ground projection, separate from
+the calibrated painting projection. Calibration/aspect and attitude consistency remain to fix.
 
 Interactive Hybrid A* and its Dijkstra heuristic now yield at approximately 3 ms intervals.
 The truck brakes before searching and holds zero throttle throughout. Paused ticks do not
