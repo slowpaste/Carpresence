@@ -125,15 +125,33 @@ Current results (`suite=furniture`, one survey lap, mesh geometry, realistic sen
 
 | Sensors | Arrivals | Physics contacts | Mean requested-goal error |
 | --- | --- | --- | --- |
-| Lidar only | 11/11 | 2 (0.38 s) | 4.3 cm |
-| Lidar + front VL53L7CX | 10/11 | 0 | 30.5 cm, including failure |
-| Lidar + front VL53L7CX + perimeter | 11/11 | 0 | 3.4 cm |
+| Lidar only | 11/11 | 1 (0.40 s) | 5.4 cm |
+| Lidar + front VL53L7CX | 11/11 | 0 | 2.5 cm |
+| Lidar + front VL53L7CX + perimeter | 11/11 | 0 | 2.4 cm |
 
-The front-only configuration fails home as unreachable about 3 m away, with synchronous
-planner retries reaching 126 ms in the traced repeat. `trace=1` preserves failed endpoint
-occupancy fields as well as the planned arcs/trajectory for reproduction. Its six held-out routes pass 6/6 with no contacts, mean error
-2.7 cm. The three-sensor held-out run also passes 6/6, mean error 3.8 cm. These results do not
-establish full camera-plus-range navigation: camera VO is disabled in these route benches.
+The front-only configuration's six held-out routes also pass 6/6, no contacts, mean error
+2.6 cm. These results use cooperative planning and do not establish full camera-plus-range
+navigation: camera VO is disabled in these route benches. The live front-only home route now
+passes, but its prior frozen map remains blocked at the unchanged 2 cm margin. Different
+braking/search timing changes the trajectory and subsequent measurements; this is not proof
+that the original mapping bottleneck has been resolved.
+
+Interactive Hybrid A* and its Dijkstra heuristic now yield at approximately 3 ms intervals.
+The truck brakes before searching and holds zero throttle throughout. Paused ticks do not
+consume the total active-compute budget. Search fields are snapshots; before motion, the
+whole path is checked against the latest field, and pose/map corrections trigger a restart.
+Cancellation/reset discards pending work; collision recovery cannot replace the same pending
+job every tick. Retry budgets of 90/300 ms are spread over ticks instead of blocking one tick.
+The route benchmark distinguishes total search compute from a single command call. Current
+worst command calls are 10.1–11.8 ms on the desktop host, including synchronous field work;
+actual phone performance remains unverified.
+
+`tests/planner_slicing_test.cjs` verifies identical routes and budget accounting, including
+heuristic construction. `tests/planner_slicing_browser.cjs` replays the committed blocked-map
+fixture and tests zero-throttle search, bounded failure, cancellation, braking, newly blocked
+paths, map revision and recovery. Its isolated maximum command call is 4.2 ms versus the
+previous 126 ms blocking live retry. The blocked map still stops as unreachable rather than
+lowering clearance to get a passing path. `trace=1` retains failure maps and trajectories.
 
 The original task suite is retained. Its south click overlaps the book stack (requested
 footprint clearance -7 cm); a separate run stops at an explicitly adjusted target, 13.9 cm

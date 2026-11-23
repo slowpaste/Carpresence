@@ -52,17 +52,28 @@ has been fixed and has a silhouette-preservation regression test.
   The first corrected-world run stalled against the sofa and is invalid as a premapped baseline;
   its apparently good route scores were not used. Original route fixtures remain available;
   `suite=furniture` moves one book-overlapping goal and one book-overlapping start to free space.
-- Current `room-solids-v2` lidar-only reaches 11/11 furniture-aware destinations, mean error
-  4.3 cm, but reports two low-obstacle contacts totalling 0.38 s. Goal arrival is not safety.
-- Lidar plus front VL53L7CX without perimeter sensors reaches 10/11 furniture-aware goals,
-  with no contacts. Home reports unreachable about 3 m from the goal, with repeated planner
-  failures and up to 126 ms command work on the desktop test host. The failure repeats with
-  trace enabled; the saved result includes its occupied-cell map for planner reproduction.
-  Six held-out routes in
-  the same room pass 6/6, no contacts, mean error 2.7 cm. This configuration remains incomplete.
-- Lidar/front-depth/perimeter reaches 11/11 furniture-aware goals (3.4 cm mean error) and 6/6
-  held-out goals (3.8 cm), no physics contacts. Negative conservative circle-clearance scores
-  can still disagree with the rigid-body geometry. All these route suites disable camera VO.
+- Current `room-solids-v2` cooperative-planner lidar-only reaches 11/11 furniture-aware
+  destinations, mean error 5.4 cm, but reports one low-obstacle contact lasting 0.40 s.
+  Goal arrival is not safety; 10/11 arrivals are contact-free.
+- Lidar plus front VL53L7CX without perimeter reaches 11/11 furniture-aware goals, mean error
+  2.5 cm, and 6/6 held-out goals, mean error 2.6 cm, with no physics contacts. A prior frozen
+  home map still has no found path at the unchanged 2 cm margin: resumable search stops on
+  that fixture. The live run takes a different path through the changing map; it is not proof
+  that tight-clearance mapping errors have been resolved.
+- Lidar/front-depth/perimeter reaches 11/11 furniture-aware goals (2.4 cm mean error), no
+  physics contacts. Negative conservative circle-clearance scores can still disagree with
+  rigid-body geometry. These route suites disable camera VO.
+- Interactive searches resume in approximately 3 ms slices after braking. Heuristic work,
+  duplicate queue entries and active-time budgets are included. Cancel/reset drops a pending
+  job; completion validates every sample against the current map and restarts after pose/map
+  correction. Collision recovery requests one search rather than restarting it every tick.
+  Current route runs report 10.1–11.8 ms maximum control calls on the desktop host, including
+  synchronous field preparation/validation. This is not an actual-phone latency guarantee.
+- The original blocked-map fixture is committed for reproduction. Its search spans multiple
+  control calls, emits zero throttle and stops after bounded retries, with 4.2 ms maximum
+  call time in an isolated run. Unit checks prove that paused time does not consume compute
+  budget and slicing preserves identical paths; browser checks cover cancellation, braking,
+  map changes, map revisions and collision recovery. Larger budgets never mean a 300 ms tick.
 - The original book-overlapping click is scored separately: requested footprint clearance is
   -7 cm; navigation reports adjusted arrival 13.9 cm away, with no contacts. This is not
   evidence that the footprint can occupy the requested point. The 15 cm gate is unchanged.
@@ -100,8 +111,9 @@ has been fixed and has a silhouette-preservation regression test.
 
 ## Remaining work
 
-Fix front-depth-only home planning failures and long synchronous retry work. Broaden dynamic,
-lost-localization and map-change cases; improve the remaining rock/collision proxy mismatch.
+Investigate tight-clearance map bottlenecks without reducing the clearance margin. Broaden
+dynamic and lost-localization cases; improve the remaining rock/collision proxy mismatch.
+Validate the cooperative planner and synchronous clearance-field work on the actual phone.
 Resolve lidar-only low-obstacle contacts using validated camera/ground evidence or measured
 depth; do not treat goal arrival as sufficient safety evidence.
 The user described current hardware as camera plus flat lidar: report lidar-only evidence

@@ -234,7 +234,7 @@ class Heap {
 /* Obstacle-aware holonomic heuristic                                                         */
 /* ------------------------------------------------------------------------------------------ */
 
-function dijkstraFromGoal(field, goalCell, minClear, window) {
+function* dijkstraFromGoal(field, goalCell, minClear, window, checkpoint) {
   const { dim, res } = field;
   const cost = new Float64Array(dim * dim).fill(Infinity);
   const heap = new Heap(4096);
@@ -245,7 +245,9 @@ function dijkstraFromGoal(field, goalCell, minClear, window) {
   const nb = DXS.map((dx, i) => dx + DYS[i] * dim);
   const nc = [1, 1, 1, 1, Math.SQRT2, Math.SQRT2, Math.SQRT2, Math.SQRT2];
   const D = field.dist;
+  let visits = 0;
   while (heap.n) {
+    if ((++visits & 127) === 0 && !(yield* checkpoint())) return null;
     const k = heap.pop();
     const ck = cost[k];
     const x = k % dim;
@@ -281,6 +283,14 @@ const TH_BINS = 72;
  *            expansions:number, cost:number} | null}
  */
 export function planHybridAStar(field, start, goal, opts = {}) {
+  const search = planHybridAStarSteps(field, start, goal, { ...opts, sliceMs: Infinity });
+  let result;
+  do { result = search.next(); } while (!result.done);
+  return result.value;
+}
+
+/** Resumable search. Call next() once per control tick; pauses do not consume CPU budget. */
+export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const veh = { ...DEFAULT_VEHICLE, ...(opts.vehicle || {}) };
   const margin = opts.margin ?? 0.02;
   const comfort = opts.comfort ?? 0.10;          // extra clearance below which a soft cost applies
@@ -295,9 +305,19 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const proxCost = opts.proxCost ?? 1.2;
   const goalTol = opts.goalTol ?? 0.05;
   const maxExp = opts.maxExpansions ?? 30000;
-  const budgetMs = opts.budgetMs ?? 90;          // wall-clock cap so the UI never stalls
-  const now = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
-  const tStart = now();
+  const budgetMs = opts.budgetMs ?? 90;          // total active compute; cooperative callers also cap each slice
+  const now = opts.now || (typeof performance !== 'undefined' ? () => performance.now() : () => Date.now());
+  let sliceStart = now(), activeMs = 0;
+  const elapsed = () => activeMs + now() - sliceStart;
+  const checkpoint = function* () {
+    const used = now() - sliceStart;
+    if (used >= (opts.sliceMs ?? 4)) {
+      activeMs += used;
+      yield;
+      sliceStart = now();
+    }
+    return elapsed() <= budgetMs;
+  };
   const hWeight = opts.heuristicWeight ?? 1.25;
   const startDir = opts.startDir ?? 0;           // current motion (+1/−1/0) to price an immediate gear change
   const { dim, res } = field;
@@ -327,7 +347,11 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     x1: Math.min(dim - 2, Math.max(sgx, ggx) + pad),
     y1: Math.min(dim - 2, Math.max(sgy, ggy) + pad),
   };
-  const hField = dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win);
+  const hField = yield* dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win, checkpoint);
+  if (!hField) {
+    if (opts.out) Object.assign(opts.out, { timedOut: true, expansions: 0, computeMs: elapsed(), exhausted: null });
+    return null;
+  }
   const hAt = (x, y) => {
     const c = field.cellOf(x, y);
     // The coarse cell-centre graph is only a heuristic. Bilinear clearance can admit
@@ -379,14 +403,16 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   let found = -1;
   let expansions = 0;
   let timedOut = false;
+  let pops = 0;
 
   while (heap.n && expansions < maxExp) {
+    // Duplicate closed states still cost CPU; they must not bypass the slice limit.
+    if ((++pops & 63) === 0 && !(yield* checkpoint())) { timedOut = true; break; }
     const cur = heap.pop();
     const ck = keyOf(NX[cur], NY[cur], NT[cur], ND[cur] || 1);
     if (closed.has(ck)) continue;
     closed.add(ck);
     expansions++;
-    if ((expansions & 255) === 0 && now() - tStart > budgetMs) { timedOut = true; break; }
 
     if (Math.hypot(NX[cur] - goal.x, NY[cur] - goal.y) <= goalTol) {
       found = cur;
@@ -440,7 +466,12 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     }
   }
 
-  if (opts.out) { opts.out.timedOut = timedOut; opts.out.expansions = expansions; }
+  if (opts.out) {
+    opts.out.timedOut = timedOut;
+    opts.out.expansions = expansions;
+    opts.out.computeMs = elapsed();
+    opts.out.exhausted = !timedOut && found < 0 ? (expansions >= maxExp ? 'limit' : 'open') : null;
+  }
   if (found < 0) return null;
 
   // Reconstruct primitives, resample at ~2 cm, split at cusps

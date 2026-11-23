@@ -16,7 +16,7 @@ import { clamp } from './protocol.js';
 import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import {
   ClearanceField,
-  planHybridAStar,
+  planHybridAStarSteps,
   nearestFeasible,
   steeringForCurvature,
   curvatureForSteering,
@@ -324,6 +324,7 @@ export class MonocularIMUVSLAM {
     this._lostSince = null;
     if (!this.mapConfig) this.mapConfig = {};
     this._navRetryBig = false;
+    this._navSearch = null;
     if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
     if (!this.driveConfig) this.driveConfig = { crawl: true };
     if (!this._navField) this._navField = new ClearanceField(GRID_DIM, GRID_RES_M);
@@ -2507,8 +2508,9 @@ export class MonocularIMUVSLAM {
   }
 
   /**
-   * Plans a kinematically feasible path (Hybrid A*: real turning radius, forward/reverse with
+   * Queues a kinematically feasible path (Hybrid A*: real turning radius, forward/reverse with
    * gear-change cost, footprint clearance) from the current pose to (goalX, goalY).
+   * computeAutonomyCommand advances the search while stopped; plannedPath stays empty until ready.
    * Failed searches stop and retry; a point-robot polyline is never sent to the tracker.
    */
   planPathTo(goalX, goalY, { reason = 'new goal', budgetMs = 90 } = {}) {
@@ -2517,10 +2519,10 @@ export class MonocularIMUVSLAM {
       this._navStop('rejected');
       return [];
     }
-    const minX = this.gridOriginX - MAP_HALF_M + 0.20;
-    const maxX = this.gridOriginX + MAP_HALF_M - 0.20;
-    const minY = this.gridOriginY - MAP_HALF_M + 0.20;
-    const maxY = this.gridOriginY + MAP_HALF_M - 0.20;
+    const minX = this.gridOriginX - MAP_HALF_M + 0.2;
+    const maxX = this.gridOriginX + MAP_HALF_M - 0.2;
+    const minY = this.gridOriginY - MAP_HALF_M + 0.2;
+    const maxY = this.gridOriginY + MAP_HALF_M - 0.2;
     const gx = clamp(goalX, minX, maxX);
     const gy = clamp(goalY, minY, maxY);
     const isNewGoal = !this.goal || Math.hypot(this.goal.x - gx, this.goal.y - gy) > 1e-6;
@@ -2537,7 +2539,6 @@ export class MonocularIMUVSLAM {
     this.navStats.replanReasons[reason] = (this.navStats.replanReasons[reason] || 0) + 1;
     if (reason !== 'follow') this.followSpeed = null;
 
-    const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const field = this._refreshNavField();
     const rReq = this._navRequiredClearance();
     // A goal inside an obstacle (or too close to a wall for the chassis) moves to the nearest spot that fits
@@ -2548,61 +2549,124 @@ export class MonocularIMUVSLAM {
       return [];
     }
     this.navTarget = target;
-    const v = this.pose.v || 0;
-    const out = {};
-    const start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
-    const precise = this._navArriveTries > 0;
-    let plan = planHybridAStar(field, start, target, {
-      vehicle: this.vehicle,
-      startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
-      budgetMs,
-      out,
-      ...(precise ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
-    });
-    if (!plan && precise && !out.timedOut) {
-      const leftMs = budgetMs - ((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0);
-      if (leftMs > 5) {
-        // A second state lattice can escape quantization dead ends. This is still a
-        // footprint-checked, curvature-constrained plan, never a point-robot polyline.
-        this.navStats.fallbacks++;
-        plan = planHybridAStar(field, start, target, {
-          vehicle: this.vehicle, startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
-          stepM: 0.06, stateResM: 0.03, goalTol: 0.03, budgetMs: leftMs, out,
-        });
-      } else out.timedOut = true;
-    }
-    const ms = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
-    this.navStats.plans++;
-    this.navStats.lastPlanMs = ms;
-    this.navStats.maxPlanMs = Math.max(this.navStats.maxPlanMs, ms);
-    this._navLastPlanT = this._navTime || 0;
-
-    if (plan) {
-      this.navStats.expansions = plan.expansions;
-      this._navFails = 0;
-      this._navRetryBig = false;
-      this._setNavPlan(plan);
-      return this.plannedPath;
-    }
-    this.navStats.failures++;
-    this.navStats.lastFailure = { reason, ...out, pose: { ...start }, target: { ...target } };
     this.navPlan = null;
     this.plannedPath = [];
     this.lookaheadPt = null;
-    // Ran out of time (slow device / busy CPU), not out of options: stop and retry once with a
-    // bigger budget while stationary instead of falling back to the grid path, which ignores the
-    // turning radius (that fallback caused the collisions seen when the CPU was loaded).
-    if (out.timedOut && budgetMs < 300) {
+    this._navRetryBig = false;
+    this._navSearch = {
+      reason,
+      budgetMs,
+      precise: this._navArriveTries > 0,
+      iterator: null,
+      out: {},
+      computeMs: 0,
+      phase: 0,
+    };
+    this.maneuverState = 'BLOCKED';
+    this.navStats.plans++;
+    this._navLastPlanT = this._navTime || 0;
+    return this.plannedPath;
+  }
+
+  _advanceNavSearch() {
+    const job = this._navSearch;
+    if (!job) return;
+    // Brake first: a multi-tick search must start from a stationary pose.
+    if (Math.abs(this.pose.v || 0) > 0.015) return;
+    const now = () => performance.now(),
+      t0 = now();
+    if (!job.iterator) {
+      const field = this._refreshNavField();
+      const target = nearestFeasible(field, this.goal, this._navRequiredClearance() + 0.005, 0.6);
+      if (!target) {
+        this._navStop('rejected');
+        return;
+      }
+      this.navTarget = target;
+      // Mapping continues between slices. Freeze the search field, then validate
+      // the finished path against the current map before allowing any movement.
+      job.field = Object.create(field);
+      job.field.dist = field.dist.slice();
+      job.field.x0 = field.x0;
+      job.field.y0 = field.y0;
+      job.start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
+      job.revision = this.mapRevision;
+      job.target = target;
+      job.iterator = planHybridAStarSteps(job.field, job.start, target, {
+        vehicle: this.vehicle,
+        budgetMs: job.budgetMs,
+        sliceMs: 3,
+        out: job.out,
+        startDir: 0,
+        ...(job.precise ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
+      });
+    }
+    const result = job.iterator.next();
+    job.computeMs += now() - t0;
+    this.navStats.lastPlanMs = job.computeMs;
+    this.navStats.maxPlanMs = Math.max(this.navStats.maxPlanMs, job.computeMs);
+    if (!result.done) return;
+    const plan = result.value;
+    if (!plan && job.precise && job.phase === 0 && !job.out.timedOut && job.budgetMs - job.computeMs > 5) {
+      this.navStats.fallbacks++;
+      job.phase = 1;
+      job.iterator = planHybridAStarSteps(job.field, job.start, job.target, {
+        vehicle: this.vehicle,
+        startDir: 0,
+        sliceMs: 3,
+        stepM: 0.06,
+        stateResM: 0.03,
+        goalTol: 0.03,
+        budgetMs: job.budgetMs - job.computeMs,
+        out: job.out,
+      });
+      return;
+    }
+    this._navSearch = null;
+    this._navLastPlanT = this._navTime || 0;
+    if (plan) {
+      const field = this._refreshNavField();
+      const rReq = this._navRequiredClearance(),
+        startClear = job.field.at(job.start.x, job.start.y);
+      const escape = startClear < rReq ? Math.max(0, startClear - 0.01) : rReq;
+      const grace = startClear < rReq ? field.res * Math.SQRT2 : 0;
+      let distance = 0,
+        previous = job.start;
+      const fits = plan.segments.every((seg) =>
+        seg.pts.every((p) => {
+          distance += Math.hypot(p.x - previous.x, p.y - previous.y);
+          previous = p;
+          const need = distance < 0.35 ? Math.min(rReq, escape + 0.4 * Math.max(0, distance - grace)) : rReq;
+          return field.at(p.x, p.y) >= need - 1e-6;
+        }),
+      );
+      const poseMoved =
+        Math.hypot(this.pose.x - job.start.x, this.pose.y - job.start.y) > 0.02 ||
+        Math.abs(wrapAngle(this.pose.theta - job.start.theta)) > 0.05;
+      if (!fits || poseMoved || this.mapRevision !== job.revision) {
+        this.navStats.failures++;
+        this.navStats.lastFailure = {
+          reason: 'search map changed', pathBlocked: !fits, poseMoved,
+          revisionChanged: this.mapRevision !== job.revision,
+          pose: { ...this.pose }, target: { ...job.target },
+        };
+        if (++this._navFails >= 3) this._navStop('unreachable');
+        else this.planPathTo(this.goal.x, this.goal.y, { reason: 'search map changed', budgetMs: job.budgetMs });
+        return;
+      }
+      this.navStats.expansions = plan.expansions;
+      this._navFails = 0;
+      this._setNavPlan(plan);
+      return;
+    }
+    this.navStats.failures++;
+    this.navStats.lastFailure = { reason: job.reason, ...job.out, pose: { ...job.start }, target: { ...job.target } };
+    if (job.out.timedOut && job.budgetMs < 300) {
       this.navStats.timeouts = (this.navStats.timeouts || 0) + 1;
       this._navRetryBig = true;
-      this.navPlan = null;
-      this.plannedPath = [];
-      return this.plannedPath;
+      return;
     }
-    this._navRetryBig = false;
-    this._navFails++;
-    if (this._navFails >= 3) this._navStop('unreachable');
-    return this.plannedPath;
+    if (++this._navFails >= 3) this._navStop('unreachable');
   }
 
   _setNavPlan(plan) {
@@ -2665,6 +2729,8 @@ export class MonocularIMUVSLAM {
   }
 
   clearGoal() {
+    this._navSearch = null;
+    this._navRetryBig = false;
     this.followSpeed = null;
     this.goal = null;
     this.navTarget = null;
@@ -3010,6 +3076,8 @@ export class MonocularIMUVSLAM {
   }
 
   _navStop(result) {
+    this._navSearch = null;
+    this._navRetryBig = false;
     this.autonomyActive = false;
     this.goalReached = false;
     this.navigationResult = result;
@@ -3059,13 +3127,15 @@ export class MonocularIMUVSLAM {
       }
     }
 
+    if (this._navSearch) {
+      this._advanceNavSearch();
+      return this._navHold(0);
+    }
     if (this._navRetryBig && !this.navPlan) {
-      // Previous search timed out: come to a stop, then search again with a 300 ms budget
-      // (a one-off long frame is harmless while stationary)
-      if (speed > 0.03) return this._navCmd(0, 0, 'BLOCKED');
       this.planPathTo(this.goal.x, this.goal.y, { reason: 'retry (timeout)', budgetMs: 300 });
     }
-    if (!this.navPlan && this.autonomyActive && this._navTime - this._navLastPlanT >= 0.5) this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
+    if (!this.navPlan && !this._navSearch && this.autonomyActive && this._navTime - this._navLastPlanT >= 0.5)
+      this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
     if (!this.navPlan) return this._navHold(0);
 
     // 2. Periodic validity check against the growing map

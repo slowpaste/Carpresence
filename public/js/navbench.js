@@ -558,7 +558,7 @@ async function run() {
     dirChanges: sum((r) => r.dirChanges),
     meanFinalErrCm: +(sum((r) => r.finalErrCm) / Math.max(1, n)).toFixed(1),
     worstMinClearCm: Math.min(...results.map((r) => r.minClearCm)),
-    maxPlanMs: +planMs.toFixed(1),
+    maxPlanMs: +Math.max(planMs, vslam.navStats.maxPlanMs || 0).toFixed(1),
     maxCmdMs: Math.max(...results.map((r) => r.maxCmdMs)),
     meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
   };
