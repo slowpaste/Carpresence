@@ -1105,10 +1105,10 @@ function drawKltOverlay(ctx, vx, vy, vw, vh, pitchRad, rollRad) {
   // Draw Shi-Tomasi corners & KLT motion trails
   ctx.save();
   for (const f of vslam.features) {
-    const px = vx + f.x * sx;
-    const py = vy + f.y * sy;
-    const tailX = vx + (f.x - f.dx * 2.5) * sx;
-    const tailY = vy + (f.y - f.dy * 2.5) * sy;
+    const px = vx + (f.x+.5) * sx;
+    const py = vy + (f.y+.5) * sy;
+    const tailX = vx + (f.x+.5 - f.dx * 2.5) * sx;
+    const tailY = vy + (f.y+.5 - f.dy * 2.5) * sy;
 
     // Velocity vector tail
     if (Math.hypot(f.dx, f.dy) > 0.15) {

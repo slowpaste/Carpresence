@@ -27,7 +27,7 @@
  */
 
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { cameraCal, forFrame, cameraPose, distortToPixel, hasDistortion, undistortImage } from './camera-model.js';
+import { cameraCal, forFrame, cornerIntrinsics, cameraPose, distortToPixel, hasDistortion, undistortImage, CAMERA_MODEL_VERSION } from './camera-model.js';
 import { PaintDepth, sampleColour } from './paint-depth.js';
 
 const POINT_RES_M = 0.02;
@@ -443,7 +443,9 @@ export class SplatCapture {
         created: new Date().toISOString(),
         keyframes: frames.length,
         points: pts.length / 6,
-        camera: { pinhole: { w: K.w, h: K.h, fx: K.fx, fy: K.fy, cx: K.cx, cy: K.cy }, images: 'undistorted', calibration: cameraCal() },
+        camera: { pinhole: { w: K.w, h: K.h, fx: K.fx, fy: K.fy, cx: K.cx, cy: K.cy },
+          modelVersion: CAMERA_MODEL_VERSION, pixelCoordinates: 'opencv-integer-centres', exportPixelCoordinates: 'image-corner',
+          images: 'undistorted', calibration: cameraCal() },
         frame: 'world: metres, z up (SLAM map frame)',
       }, null, 1)) },
     ];
@@ -563,6 +565,7 @@ function utf8(s) { return new TextEncoder().encode(s); }
 
 /** nerfstudio / instant-ngp transforms.json: camera-to-world in OpenGL axes (x right, y up, z back). */
 function nerfstudioTransforms(frames, K) {
+  K = cornerIntrinsics(K);
   return {
     camera_model: 'OPENCV',
     fl_x: K.fx, fl_y: K.fy, cx: K.cx, cy: K.cy, w: K.w, h: K.h,
@@ -619,6 +622,7 @@ class Bin {
 }
 
 function colmapCameras(K) {
+  K = cornerIntrinsics(K);
   const b = new Bin();
   b.u64(1);
   b.i32(1); b.i32(1); // camera 1, PINHOLE

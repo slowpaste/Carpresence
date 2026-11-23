@@ -17,7 +17,7 @@ const assert = require('node:assert/strict');
     const poseJitter = process.argv.includes('--pose-jitter');
     const pixelCentres = !process.argv.includes('--legacy-pixel-corners');
     const result = await page.evaluate(async ({heldout,poseJitter,pixelCentres}) => {
-      const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
+      const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { GroundFlowEvidence } = await import('/js/ground-flow-evidence.js');
       const { GroundPatchEvidence } = await import('/js/ground-patch-evidence.js');
@@ -42,9 +42,9 @@ const assert = require('node:assert/strict');
       const cc = colour.getContext('2d', { willReadFrequently: true }),
         tc = truth.getContext('2d', { willReadFrequently: true }),
         rc = reference.getContext('2d', { willReadFrequently: true });
-      // Simulator projection uses image edges; ImageData indices denote pixel centres.
-      const scoreK = cameraIntrinsics(W,H);
-      scoreK.cx -= .5; scoreK.cy -= .5;
+      // Independent simulator projection, not the production calibration being tested.
+      const focal=W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360);
+      const scoreK={fx:focal,fy:focal,cx:(W-1)/2,cy:(H-1)/2,k1:0,k2:0,k3:0,p1:0,p2:0};
       const resizePixel = (p, source, target) => (p+.5)*target/source-.5;
       const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
       const project = (p, c, K) => {
@@ -77,7 +77,7 @@ const assert = require('node:assert/strict');
       for (const scenario of scenarios) {
         const slam = new MonocularIMUVSLAM(),
           K = cameraIntrinsics(slam.w, slam.h);
-        if (pixelCentres) { K.cx -= .5; K.cy -= .5; }
+        if (!pixelCentres) { K.cx += .5; K.cy += .5; }
         const evidence = new GroundFlowEvidence(K);
         const patches = new GroundPatchEvidence(K,slam.w,slam.h), patchFloorIds = new Set(), patchTimes = [];
         const m = {

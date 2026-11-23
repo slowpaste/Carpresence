@@ -16,7 +16,7 @@ const fs = require('node:fs');
     const realSensors = process.argv.includes('--real-sensors');
     const result = await page.evaluate(
       async ({ oraclePose, meshGeometry, realSensors }) => {
-        const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
+        const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
         const { MonocularIMUVSLAM } = await import('/js/vslam.js');
         const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
         const { setCameraCalOverride, simCameraCal, distortToPixel } = await import('/js/camera-model.js');
@@ -42,12 +42,12 @@ const fs = require('node:fs');
         const ic = image.getContext('2d', { willReadFrequently: true }),
           tc = truth.getContext('2d', { willReadFrequently: true }),
           mc = map.getContext('2d');
-        const K = cameraIntrinsics(640, 400),
+        const K = {fx:320/Math.tan(CAM_FOV_H_DEG*Math.PI/360),fy:320/Math.tan(CAM_FOV_H_DEG*Math.PI/360),
+            cx:319.5,cy:199.5,k1:0,k2:0,k3:0,p1:0,p2:0},
           events = [],
           paintTimes = [],
           depthErrors = [],
           colourErrors = [];
-        K.cx -= .5; K.cy -= .5;
         const original = capture.points.add.bind(capture.points);
         capture.points.add = (anchor, lx, ly, z, r, g, b, w) => {
           events.push({ anchor, lx, ly, z, r, g, b });

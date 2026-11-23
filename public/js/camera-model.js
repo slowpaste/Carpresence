@@ -8,7 +8,8 @@
  *   3. the estimates in vehicle-spec.js (SPEC.cameraHfovDeg, LAYOUT.camera), no distortion.
  *
  * Intrinsics are for the frame size they were measured at (the stream the brain receives, e.g.
- * 640 × 400); forFrame() scales them to whatever size a frame is drawn at.
+ * 640 × 400). Integer coordinates identify pixel centres, as in OpenCV/ImageData.
+ * forFrame() preserves those centres when Canvas resizes the image.
  *
  * Mount: lens position in the body frame (x forward, y left, z up from the ground under the
  * wheelbase midpoint) and its rotation R = Rz(yaw) · Rpitch(pitchUp) · Rx(roll) applied to a camera
@@ -19,6 +20,7 @@
 import { SPEC, LAYOUT, CAMERA_CAL } from './vehicle-spec.js';
 
 export const CAL_KEY = 'teleplisence.cameraCal.v1';
+export const CAMERA_MODEL_VERSION = 'opencv-pixel-centres-v2';
 
 /** The simulator's camera (what sim-world.js renders): the vehicle-spec.js estimates, no distortion. */
 export function simCameraCal() { return { ...defaultCal(), source: 'simulator camera' }; }
@@ -30,7 +32,7 @@ function defaultCal() {
   return {
     source: 'estimate (vehicle-spec.js)',
     w, h,
-    K: { fx, fy: fx, cx: w / 2, cy: h / 2 },
+    K: { fx, fy: fx, cx: (w-1) / 2, cy: (h-1) / 2 },
     dist: { k1: 0, k2: 0, p1: 0, p2: 0, k3: 0 },
     mount: { x: LAYOUT.camera[0], y: LAYOUT.camera[1], z: LAYOUT.camera[2], pitchUpRad: LAYOUT.cameraPitchUpRad || 0, rollRad: 0, yawRad: 0 },
   };
@@ -91,8 +93,12 @@ export function setCameraCalOverride(c) { cached = c ? { ...c, dist: { k1: 0, k2
 /** Intrinsics + distortion for a frame drawn at w × h (scaled from the calibrated size). */
 export function forFrame(cal, w, h) {
   const sx = w / cal.w, sy = h / cal.h;
-  return { w, h, fx: cal.K.fx * sx, fy: cal.K.fy * sy, cx: cal.K.cx * sx, cy: cal.K.cy * sy, ...cal.dist };
+  return { w, h, fx: cal.K.fx * sx, fy: cal.K.fy * sy,
+    cx: (cal.K.cx+.5)*sx-.5, cy: (cal.K.cy+.5)*sy-.5, ...cal.dist };
 }
+
+/** COLMAP and our NeRF export measure from the image corner (first centre .5,.5). */
+export function cornerIntrinsics(k) { return {...k,cx:k.cx+.5,cy:k.cy+.5}; }
 
 /** Mount rotation: camera axes (fwd, left, up) in the body frame. */
 export function mountAxes(m) {
@@ -184,11 +190,12 @@ export function undistortImage(src, dst, k) {
   const w = src.width, h = src.height, s = src.data, d = dst.data;
   for (let v = 0; v < h; v++) {
     for (let u = 0; u < w; u++) {
-      const [su, sv] = distortToPixel((u + 0.5 - k.cx) / k.fx, (v + 0.5 - k.cy) / k.fy, k);
-      const x = Math.min(w - 1.001, Math.max(0, su - 0.5));
-      const y = Math.min(h - 1.001, Math.max(0, sv - 0.5));
+      const [su, sv] = distortToPixel((u - k.cx) / k.fx, (v - k.cy) / k.fy, k);
+      const x = Math.min(w - 1, Math.max(0, su));
+      const y = Math.min(h - 1, Math.max(0, sv));
       const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
-      const i00 = (y0 * w + x0) * 4, i10 = i00 + 4, i01 = i00 + w * 4, i11 = i01 + 4;
+      const x1=Math.min(w-1,x0+1),y1=Math.min(h-1,y0+1);
+      const i00 = (y0 * w + x0) * 4, i10 = (y0*w+x1)*4, i01 = (y1*w+x0)*4, i11 = (y1*w+x1)*4;
       const o = (v * w + u) * 4;
       for (let c = 0; c < 3; c++) {
         d[o + c] = (s[i00 + c] * (1 - fx) + s[i10 + c] * fx) * (1 - fy) + (s[i01 + c] * (1 - fx) + s[i11 + c] * fx) * fy;

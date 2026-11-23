@@ -18,7 +18,7 @@
 
 import { loadOpenCv, Charuco, calibrateLens, boardPose, mountFromBoardPose } from './calibrate-core.js';
 import { renderView, randomBoardPose, mountBoardPose } from './calibrate-synth.js';
-import { cameraCal, saveCameraCal, clearCameraCal, normalizeCameraCal, CAL_KEY } from './camera-model.js';
+import { cameraCal, forFrame, saveCameraCal, clearCameraCal, normalizeCameraCal, CAL_KEY } from './camera-model.js';
 import { LAYOUT } from './vehicle-spec.js';
 
 const $ = (id) => document.getElementById(id);
@@ -218,7 +218,7 @@ function stillness(det) {
 function roughK(w, h) {
   // Starting guess for telling views apart: the calibration in use, at this frame size
   const c = cameraCal();
-  return { fx: (c.K.fx * w) / c.w, fy: (c.K.fy * h) / c.h, cx: w / 2, cy: h / 2 };
+  return forFrame(c,w,h);
 }
 
 function viewFeatures(det) {
@@ -281,8 +281,7 @@ function mountFrame(det) {
   if (!measuring) { state.status = det ? `Mount: board seen (${det.ids.length} corners). Set the numbers, then Measure.` : 'Mount: board not seen.'; return; }
   const still = stillness(det);
   if (!det || det.ids.length < 12 || still > 0.6) { state.status = `Mount: ${state.mountSamples.length}/${MOUNT_VIEWS} · ${!det ? 'board not seen' : det.ids.length < 12 ? 'get the whole board in view' : 'hold still'}`; return; }
-  const sx = state.frameW / lens.w, sy = state.frameH / lens.h;
-  const K = { fx: lens.K.fx * sx, fy: lens.K.fy * sy, cx: lens.K.cx * sx, cy: lens.K.cy * sy };
+  const K = forFrame(lens,state.frameW,state.frameH);
   const p = boardPose(state.cv, state.board, det, K, lens.dist, state.squareM);
   if (!p) return;
   const tilt = rad(+$('m-tilt').value || 0);

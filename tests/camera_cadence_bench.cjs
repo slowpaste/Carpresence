@@ -20,7 +20,7 @@ const assert = require('node:assert/strict');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { MAPPING_ROUTE } = await import('/js/bench-common.js');
-      const { setCameraCalOverride, simCameraCal } = await import('/js/camera-model.js');
+      const { setCameraCalOverride, simCameraCal, CAMERA_MODEL_VERSION } = await import('/js/camera-model.js');
       setCameraCalOverride(simCameraCal());
       const results = [];
       for (const [mode, hz, projection, fusion = 'confidence'] of [
@@ -170,6 +170,7 @@ const assert = require('node:assert/strict');
         sim.gl?.getExtension('WEBGL_lose_context')?.loseContext();
       }
       return {
+        cameraModelVersion: CAMERA_MODEL_VERSION,
         note: '15 Hz rendered camera; 50–66 ms delay, dropped frames and a one-second outage. Same 30 Hz trajectory for paired modes; 60 Hz is a cadence sensitivity check. Camera VO is enabled; lidar only for measured range. Oracle tilt injects known attitude for diagnosis only, never production.',
         results,
       };

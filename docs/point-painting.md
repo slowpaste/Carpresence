@@ -49,9 +49,9 @@ lidar as the only range source; the fixed projection is a benchmark-only prior i
 | --- | --- | --- |
 | Repeated images, fixed projection, confidence filter | 1.29 cm | 1.90 cm/s |
 | Fresh images, fixed projection, confidence filter | 0.98 cm | 0.93 cm/s |
-| Fresh images, shared calibration, confidence filter | 1.05 cm | 0.90 cm/s |
-| Fresh shared calibration, former median fusion (A/B control) | 1.04 cm | 2.39 cm/s |
-| Shared calibration, known tilt, confidence filter (diagnostic only) | 1.12 cm | 0.74 cm/s |
+| Fresh images, shared calibration, confidence filter | 0.99 cm | 0.86 cm/s |
+| Fresh shared calibration, former median fusion (A/B control) | 1.14 cm | 2.31 cm/s |
+| Shared calibration, known tilt, confidence filter (diagnostic only) | 1.15 cm | 0.68 cm/s |
 
 These results include the fractional-template KLT fix. Previously the old patch was rounded
 while the new patch used the fractional feature position, accumulating drift. The independent
@@ -62,11 +62,11 @@ patches share the fractional centre and use three reusable 25-element arrays.
 
 Fresh runs process the 268 unique images once, versus 598 repeated-image updates. A matched
 former-fusion control retains the original upper-median and fixed variance; the production
-confidence filter reduces calibrated velocity RMSE from 2.39 to 0.90 cm/s while pose RMSE is
-essentially unchanged. It accepts 220 camera observations, rejects 45 for broad velocity
-spread, and has three with too few tracks. It does not certify any track as floor. The known-
+confidence filter with centre-aware calibration reduces velocity RMSE from 2.31 to 0.86 cm/s
+and pose RMSE from 1.14 to 0.99 cm. It accepts 216 observations, rejects 48 for broad velocity
+spread and one for local support, and has three with too few tracks. It does not certify any track as floor. The known-
 tilt diagnostic is never a production input. A 60 Hz sensitivity case processes 269 images
-once and scores 0.96 cm pose / 0.92 cm/s velocity RMSE. It is not a matched 30/60 Hz trajectory
+once and scores 0.98 cm pose / 0.88 cm/s velocity RMSE. It is not a matched 30/60 Hz trajectory
 comparison or actual-phone performance evidence.
 
 ### Confidence for visual motion
@@ -87,7 +87,7 @@ confidence decisions, and map resets clear them. Real JPEG tests exercise that a
 
 Simulation accuracy scores are versioned. The current evaluator uses native single-sample
 truth images and pixel-centre/world-XY scoring. Historical paint/floor scores below predate
-those corrections; the current results and limits are recorded in the final evaluator section.
+those corrections; current results and limits are recorded in the final two sections.
 
 ## Applying camera calibration
 
@@ -418,9 +418,9 @@ lidar.json and runs/navigation-visual-confidence-tof-heldout.json.
 Run `node tests/live_painting_quality_bench.cjs http://127.0.0.1:18081 --camera-vo` to score the
 live painter with visual motion active. This uses 10 Hz images delayed 50–66 ms for tracking,
 all three measured range sensors, independent depth/RGB scoring, network delay/jitter and three
-state publication phases. The stream retains 4,890–4,896 coloured cells, depth consistency
-95.32-95.33%, median depth discrepancy 1.17 cm, RGB MAE 4.01-4.10/255 on depth-consistent samples;
-source pose RMSE is 1.02 cm. The old latest-cloud control still paints zero cells at one phase.
+state publication phases. The stream retains 4,846-4,849 coloured cells, depth consistency
+95.17%, median depth discrepancy 1.22 cm, RGB MAE 3.43-3.47/255 on depth-consistent samples;
+source pose RMSE is 1.06 cm. The old latest-cloud control still paints zero cells at one phase.
 300 camera frames are consumed once, 255 accepted for visual velocity and 38 rejected for
 broad/mixed motion (seven have few tracks). This extends painting validation to camera-based
 localization; it does not prove lidar-only paint quality, inferred floor, physical calibration
@@ -428,8 +428,8 @@ or universal user preference. The range-only control remains the default benchma
 
 Add `--lidar-only` for the user's current camera-plus-flat-lidar configuration. In that separate
 camera-VO run, 300 lidar frames are mapped with zero front/perimeter frames. Across three state
-phases it retains 1,295–1,298 coloured cells, scores 99.37-99.38% depth consistency, 1.07 cm median
-depth discrepancy and RGB MAE 2.42-2.44/255 on consistent samples; source pose RMSE is 0.99 cm.
+phases it retains 1,316 coloured cells, scores 99.36-99.37% depth consistency, 1.08 cm median
+depth discrepancy and RGB MAE 1.81-1.85/255 on consistent samples; source pose RMSE is 0.99 cm.
 Coverage is much sparser than with 3D ToF: these are measured scan-plane surfaces, not a dense
 floor or full 3D reconstruction. The source simulator still samples unused perimeter data for
 its cadence diagnostics, but sensor gates exclude it and the benchmark asserts zero mapped
@@ -458,10 +458,10 @@ same projected camera pixel could hide misplaced colours. Missing references are
 separately. Floor-only RGB controls compare interior floor; antialiased object-edge colours
 are reported separately because those pixels genuinely blend surfaces in the ordinary camera.
 
-The corrected measured-paint replay scores 99.37-99.38% depth consistency / 2.42-2.44 RGB MAE
+Before the production pixel-centre fix, the corrected measured-paint replay scored 99.37-99.38% depth consistency / 2.42-2.44 RGB MAE
 for camera plus lidar, and 95.32-95.33% / 4.01-4.10 for all three range sensors. Cell counts and
-source poses are unchanged. These differences from prior percentages come from evaluator
-corrections, not improved live painting. The oracle-pose/mesh/real-sensors diagnostic scores
+source poses were unchanged at that checkpoint. Those differences from prior percentages came from evaluator
+corrections, not improved live painting. That oracle-pose/mesh/real-sensors diagnostic scored
 99.72% depth consistency, 0.72 cm median depth discrepancy and RGB MAE 2.50/255; truth pose is
 never a production input. Old percentages must not be compared as algorithm gains.
 
@@ -494,7 +494,7 @@ object patch, so this fails the 99% precision target even before real pose error
 pose-jitter control (2 mm position / 0.0035 rad angle amplitudes) retains only three observations
 from two tracks, with RGB errors 57.8 and 23.0/255. These are deterministic perturbations of
 known poses, not an end-to-end SLAM accuracy test. The experiment remains disabled in mapping,
-navigation and painting. Better plane/pose estimates, centre-aware production calibration,
+navigation and painting. Better plane/pose estimates,
 measured depth support and useful held-out coverage are required before enabling it.
 
 Run `node tests/ground_flow_bench.cjs http://127.0.0.1:18081`, then add `--heldout` and optionally
@@ -502,3 +502,49 @@ Run `node tests/ground_flow_bench.cjs http://127.0.0.1:18081`, then add `--heldo
 as an explicit diagnostic control; scorers always use correct pixel centres. JSON outputs in
 runs/ground-flow-results*.json include reference misses, false positives, depth, colour and
 compute costs. These results supersede earlier floor scores. Production painting/navigation gates are unchanged.
+
+## Production pixel-centre alignment
+
+The live model now uses integer pixel centres throughout (OpenCV/ImageData). Estimated native
+principal points are ((width-1)/2,(height-1)/2); measured calibration values are preserved.
+Resizing uses (principalPoint+0.5)*scale-0.5. Calibration mount fitting, visual odometry, measured
+colour sampling and undistortion share this rule. Undistortion handles the final row/column
+without shifting or blending outside the image. KLT and ToF overlays convert centres to Canvas
+coordinates only when drawn. Current code identifies `opencv-pixel-centres-v2`.
+
+COLMAP and the exported NeRF formats use image-corner intrinsics, so only the export adds 0.5
+to cx/cy. capture.json labels the native/export conventions explicitly. This follows the
+[COLMAP calibration convention](https://colmap.github.io/faq.html#using-calibration-from-opencv-kalibr-or-other-tools)
+and [Nerfstudio ray generator](https://github.com/nerfstudio-project/nerfstudio/blob/main/nerfstudio/cameras/cameras.py).
+Existing measured lens values are not shifted on load, and old datasets are not rewritten.
+
+`tests/camera_pixels_browser.cjs` compares projected fiducials with actual Canvas resizing at
+three sizes, including anisotropic reduction and enlargement. Maximum centre error is 0.044
+pixels versus 0.56 for the old control. Pure tests cover off-centre resize round trips,
+independent polynomial distortion on an image ramp (<=0.5 intensity quantization), exact
+identity edges and actual binary/JSON dataset exports at a resized frame size. Calibrated VO,
+ToF overlays, Apply-to-phone persistence/synchronization and measured-paint browser checks pass.
+
+Using the same scorer/route as the prior checkpoint, camera/lidar paint RGB MAE falls from
+2.42-2.44 to 1.81-1.85/255, depth consistency stays 99.36-99.37%, and retained cells rise from
+1,295-1,298 to 1,316. With all range sensors, RGB MAE falls from 4.01-4.10 to 3.43-3.47/255,
+while depth consistency falls slightly from 95.32-95.33% to 95.17% and source pose RMSE rises
+from 1.02 to 1.06 cm. These are image-sampling gains with mixed geometry effects, not a blanket
+mapping improvement. The matched 30 Hz camera replay scores 0.99 cm pose / 0.86 cm/s velocity
+RMSE, versus the prior 1.05 / 0.90. No inferred floor is enabled.
+
+The quiet camera/lidar navigation repeat reaches 11/11 goals, 10/11 contact-free, mean final
+error 4.8 cm and two contacts totalling 0.37 s. A preceding run with concurrent replay browsers
+reaches only 10/11: corner-pocket stops short after four corrections, with 12.7 cm true error
+but no reported arrival. The requested 15 cm gate is unchanged. Both outcomes are retained in
+runs/navigation-pixel-centres-{lidar,trace}.json; the trace run is the quiet repeat. Timing and
+outcome sensitivity under load need work; neither proves real-phone performance or resolves
+low-obstacle sensing. No physical device was calibrated or driven.
+
+The post-fix camera/lidar/front-VL53L7CX held-out suite reaches 6/6 goals without contact,
+mean true final error 4.4 cm. The future front sensor remains separate from current hardware.
+The post-fix oracle-pose paint diagnostic scores 99.72% depth consistency, 0.72 cm median depth
+discrepancy and RGB MAE 1.23/255, versus 2.50 before this production change under the same scorer.
+It isolates sampling/geometry correctness; it does not establish physical-device accuracy or
+navigation performance. Its desktop render p95 is 3.2 ms painted versus 3.0 ms height-only,
+with paint-update p95 16.6 ms at 10 Hz. Phone costs and user preference remain unverified.

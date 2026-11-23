@@ -101,7 +101,7 @@ has been fixed and has a silhouette-preservation regression test.
   numerical and browser controls verify valid forward/reverse corrections and rejected local,
   mixed and spike observations preserving prediction. Counts/last-observation age are published;
   real JPEG duplicate/reset tests verify one decision per image and cleared confidence on reset.
-  In a matched camera replay, confidence fusion scores 1.05 cm pose / 0.90 cm/s velocity RMSE
+  Before the production centre fix, a matched camera replay scores 1.05 cm pose / 0.90 cm/s velocity RMSE
   versus the exact former median rule's 1.04 / 2.39. Of 268 images, 220 provide corrections,
   45 are rejected for spread and three lack tracks. More corners do not erase shared uncertainty.
 - Camera-enabled lidar/IMU furniture navigation recovers to 10/11 contact-free arrivals, 11/11
@@ -173,6 +173,30 @@ has been fixed and has a silhouette-preservation regression test.
   small heights instead of flattening them. They remain disconnected from the live painter
   and navigation. Analytic plane/occlusion/brightness controls and held-out scorer checks pass.
 
+- Production intrinsics now use OpenCV integer pixel centres, centre-preserving resize,
+  consistent calibration-mount fitting/undistortion and Canvas overlay conversion. Measured
+  values are not shifted on load. COLMAP/NeRF exports add their required 0.5 at serialization;
+  capture metadata identifies native/export conventions. Actual Canvas fiducials agree within
+  0.044 pixels, while the legacy control misses by up to 0.56. Independent distortion-ramp,
+  resize-round-trip, exact image-edge and binary/JSON export tests pass, as do VO/ToF geometry,
+  phone calibration-control and measured-paint browser regressions.
+- With the unchanged corrected scorer, current camera/lidar painting retains 1,316 cells,
+  scores 99.36-99.37% depth consistency and RGB MAE 1.81-1.85/255 (previous 2.42-2.44). All-range
+  paint scores 95.17% / 3.43-3.47 RGB MAE, with slightly worse depth consistency and source pose
+  RMSE (1.06 versus 1.02 cm). The matched camera replay improves to 0.99 cm / 0.86 cm/s from
+  1.05 / 0.90. Report mixed effects, not universal accuracy improvement.
+- Quiet post-centre-fix lidar/camera navigation repeats 11/11 arrivals, 10/11 contact-free,
+  mean true final error 4.8 cm, two contacts totalling 0.37 s. The concurrent-browser run
+  reaches only 10/11: corner-pocket reports stopped-short after four corrections, true error
+  12.7 cm. Both runs are retained; success/clearance thresholds are unchanged. Load sensitivity
+  remains a real gap. No physical calibration, driving or phone runtime has been verified.
+
+- Post-fix camera/lidar/front-VL53L7CX held-out navigation repeats 6/6 without contact,
+  mean error 4.4 cm. The oracle-pose paint diagnostic scores 99.72% consistent / RGB MAE
+  1.23/255 versus the prior 2.50 with the same corrected scorer. It is a diagnostic, not
+  physical-device evidence. Desktop painted rendering p95 is 3.2 ms versus 3.0 ms height-only;
+  actual phone costs and user preference remain unverified.
+
 ## Remaining work
 
 Investigate tight-clearance map bottlenecks without reducing the clearance margin. Broaden
@@ -186,7 +210,7 @@ to isolate range localization; the camera-enabled run is separate and still has 
 Extend visual confidence to coherent floor-like objects and improve estimated attitude/ground-plane
 accuracy. The paired velocity regression is resolved, but navigation final error remains worse
 than the earlier baseline. Floor evidence is now nonzero but too sparse, pose-sensitive and
-insufficiently precise; pixel-centre handling in production calibration still needs correction.
+insufficiently precise. Validate the corrected production pixel-centre model on real devices.
 Interactive simulated camera rendering still
 follows display cadence; independent cadence/nav benches exercise 15 Hz observations.
 Measure actual-phone ingestion/overwrite rates; controlled source accounting does not establish

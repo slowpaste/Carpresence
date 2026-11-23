@@ -49,7 +49,8 @@ const assert = require('node:assert/strict');
           rad = 1 + cal.dist.k1 * r2 + cal.dist.k2 * r2 * r2;
         const xd = x * rad + 2 * cal.dist.p1 * x * y + cal.dist.p2 * (r2 + 2 * x * x);
         const yd = y * rad + cal.dist.p1 * (r2 + 2 * y * y) + 2 * cal.dist.p2 * x * y;
-        return { u: ((cal.K.cx + cal.K.fx * xd) * 160) / cal.w, v: ((cal.K.cy + cal.K.fy * yd) * 120) / cal.h };
+        return { u: ((cal.K.cx + cal.K.fx * xd + .5) * 160) / cal.w-.5,
+          v: ((cal.K.cy + cal.K.fy * yd + .5) * 120) / cal.h-.5 };
       };
       const landmarks = [
         [0.45, -0.12, 0],
@@ -151,7 +152,7 @@ const assert = require('node:assert/strict');
         maxMotionError,
         translatedVelocity,
         tiltOnlyVelocity: s.pose.v,
-        tofPixelError: Math.hypot(tof.uNorm * s.w - expected.u, tof.vNorm * s.h - expected.v),
+        tofPixelError: Math.hypot(tof.uNorm * s.w-.5 - expected.u, tof.vNorm * s.h-.5 - expected.v),
         intrinsics,
         calibrationReseed,
         sharedImplementation: sharedPose === capturePose,
@@ -167,7 +168,7 @@ const assert = require('node:assert/strict');
     );
     assert(result.tofPixelError < 1e-6 && result.sharedImplementation, JSON.stringify(result));
     assert(result.calibrationReseed, 'a changed calibration must not mix old and new feature geometry');
-    assert.deepEqual(result.intrinsics, [125, 153, 80.25, 59.4]);
+    assert.deepEqual(result.intrinsics, [125, 153, 79.875, 59.05]);
     console.log(
       'PASS calibrated VO: non-square resize, distortion, mount/body rotations, translation/tilt separation and ToF overlay',
       JSON.stringify(result),

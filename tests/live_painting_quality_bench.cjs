@@ -15,14 +15,14 @@ const assert = require('node:assert/strict');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
     const result = await page.evaluate(async ({ cameraVO, lidarOnly }) => {
-      const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
+      const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { RangePaintStream } = await import('/js/range-paint-stream.js');
       const { LiveColourFeed } = await import('/js/live-colour.js');
       const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
       const { brainStateSnapshot, encodeBrainMap, applyBrainMap, applyBrainState } = await import('/js/brain-link.js');
-      const { setCameraCalOverride, simCameraCal, distortToPixel } = await import('/js/camera-model.js');
+      const { setCameraCalOverride, simCameraCal, distortToPixel, CAMERA_MODEL_VERSION } = await import('/js/camera-model.js');
       setCameraCalOverride(simCameraCal());
       const W = 320,
         H = 200,
@@ -50,10 +50,9 @@ const assert = require('node:assert/strict');
       let latestTracking = null;
       const events = [],
         references = new Map(),
-        K = cameraIntrinsics(W, H),
+        K = {fx:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),fy:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),
+          cx:(W-1)/2,cy:(H-1)/2,k1:0,k2:0,k3:0,p1:0,p2:0},
         nextStates = phases.slice();
-      // Pixel indices sample centres; the simulator's estimated K uses image edges.
-      K.cx -= .5; K.cy -= .5;
       let nextCamera = 0,
         nextMap = 0,
         frameId = 0,
@@ -236,6 +235,7 @@ const assert = require('node:assert/strict');
       return {
         truthVersion: SIM_TRUTH_VERSION,
         scoringVersion: 'pixel-centres-v3',
+        cameraModelVersion: CAMERA_MODEL_VERSION,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
         sensors: lidarOnly ? 'lidar-only' : 'lidar-front-perimeter',
