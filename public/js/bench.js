@@ -14,7 +14,10 @@
 
 import { SyntheticSCX30World, ARENA_HALF_SIZE, ANNEX_NORTH_Y, DOORWAY_X_MIN, DOORWAY_X_MAX } from './sim-world.js';
 import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith, reseed } from './bench-common.js';
+import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith, realisticD500, rand as gaussRand, reseed } from './bench-common.js';
+import { MotionHistory, prepareD500 } from './lidar-prep.js';
+import { SplatCapture } from './splat-capture.js';
+import { setCameraCalOverride, simCameraCal } from './camera-model.js';
 
 const perturbScans = (d500, perim, tof) => perturbScansWith(d500, perim, tof, USE_NOISE);
 
@@ -24,9 +27,18 @@ globalThis.__physDbg = Object.fromEntries([...params].filter(([k]) => k.startsWi
 const MAX_SECONDS = parseFloat(params.get('seconds') || '260');
 const USE_CAMERA = params.get('camera') === '1';
 const USE_NOISE = params.get('noise') !== '0';
+// capture=1 (needs camera=1): record a splat dataset while driving; posted back as a .zip + a 3D snapshot
+const USE_CAPTURE = params.get('capture') === '1';
 // No wheel encoder on the SCX30: the speed prior is an ESC-throttle estimate with scale error + jitter
 const ODOM_SCALE_ERR = parseFloat(params.get('odomScale') || '1.12');
 const DT = 1 / 60;
+// lidarReal=1: the D500 as it really behaves (10 turns/s, sweep while moving, delay, edge ghosts,
+// weak returns, lost batches: bench-common.js realisticD500). lidarPrep=0: hand SLAM the raw turn
+// instead of the filtered, motion-corrected one (lidar-prep.js), for A/B.
+const LIDAR_REAL = params.get('lidarReal') === '1';
+const LIDAR_PREP = params.get('lidarPrep') !== '0';
+const LIDAR_HZ = parseFloat(params.get('lidarHz') || '10');
+const LIDAR_N = parseInt(params.get('lidarN') || '450', 10);
 
 const out = document.getElementById('out');
 const log = (s) => { out.textContent += `${s}\n`; };
@@ -221,8 +233,14 @@ async function run() {
   cam.width = 480;
   cam.height = 300;
   const camCtx = cam.getContext('2d');
+  const capture = USE_CAPTURE ? new SplatCapture() : null;
+  if (capture) { setCameraCalOverride(simCameraCal()); vslam.colorCloud = capture; capture.start(); }
 
   let wp = 0;
+  if (params.get('matchEven') === '0') vslam.mapConfig.matchEven = false;
+  const poseHist = [];
+  const motionHist = new MotionHistory(2);
+  let nextScanT = 0;
   let t = 0;
   let errSum = 0;
   let errN = 0;
@@ -277,9 +295,26 @@ async function run() {
     if (USE_CAMERA) sim.renderOnboardCamera(camCtx, cam.width, cam.height);
     const tofZones = sim.sampleToFGrid8x8();
     const perimeterToF = sim.samplePerimeterToF3();
-    const d500Scan = sim.sampleD500Lidar360(90);
-    perturbScans(d500Scan, perimeterToF, tofZones);
-    for (const r of d500Scan) if (r.hitType === 'floor') run._floorHits = (run._floorHits || 0) + 1;
+    let d500Scan = null, d500Partial = false;
+    if (LIDAR_REAL) {
+      const V = sim.vehicle;
+      poseHist.push({ t, x: V.x, y: V.y, z: V.z, theta: V.theta, pitch: V.pitch, roll: V.roll, R: V.R ? V.R.slice() : V.R });
+      while (poseHist.length > 2 && t - poseHist[0].t > 0.5) poseHist.shift();
+      if (t >= nextScanT) {
+        nextScanT += 1 / LIDAR_HZ;
+        d500Scan = realisticD500(sim, poseHist, t, { n: LIDAR_N, rand: gaussRand, off: (params.get('lidarOff') || '').split(',') });
+        run._scanN = (run._scanN || 0) + 1; run._scanLen = d500Scan.length;
+      }
+    } else d500Scan = sim.sampleD500Lidar360(90);
+    perturbScans(d500Scan || [], perimeterToF, tofZones);
+    if (d500Scan && LIDAR_PREP && LIDAR_REAL) {
+      const prep = prepareD500(d500Scan, motionHist, { tScan: d500Scan.t, tRef: t, typicalCount: d500Scan.count });
+      d500Scan = prep.rays; d500Partial = prep.partial; run._scanPrepLen = d500Scan.length;
+      const P = run._prep || (run._prep = { n: 0, weak: 0, ghost: 0, stray: 0, partial: 0 });
+      P.n++; P.weak += prep.stats.weak; P.ghost += prep.stats.ghost; P.stray += prep.stats.stray; P.partial += d500Partial ? 1 : 0;
+    }
+    if (!d500Scan) d500Scan = undefined;
+    for (const r of d500Scan || []) if (r.hitType === 'floor') run._floorHits = (run._floorHits || 0) + 1;
     run._maxPitch = Math.max(run._maxPitch || 0, Math.abs(sim.vehicle.pitch), Math.abs(sim.vehicle.roll));
 
     for (const k of KICKS) {
@@ -292,13 +327,16 @@ async function run() {
       }
     }
     const p0 = performance.now();
+    const prior = { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega };
     vslam.processFrame(
       cam,
       step.imu,
-      { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
+      prior,
       DT,
-      { ...step.vehicle, tofZones, perimeterToF, d500Scan }
+      { ...step.vehicle, tofZones, perimeterToF, d500Scan, d500Partial }
     );
+    motionHist.push(t, step.imu?.gyro?.z ?? prior.omega, vslam.pose.v || prior.v);
+    if (capture && USE_CAMERA) { try { capture.update(cam, vslam, { t, scanFresh: true }); } catch (err) { capture.lastError = capture.lastError || String(err?.stack || err); } }
     const pMs = performance.now() - p0;
     procMs += pMs;
     lapProc.ms += pMs; lapProc.n++; lapProc.max = Math.max(lapProc.max, pMs);
@@ -361,7 +399,7 @@ async function run() {
         vslam.scanMatch ? +vslam.scanMatch.score.toFixed(2) : null,
         vslam.scanMatch ? +vslam.scanMatch.inlierFrac.toFixed(2) : null,
         vslam.odomScale ? +vslam.odomScale.toFixed(3) : null, vslam.rangeRateStats ? `w${vslam.rangeRateStats.windows}/r${vslam.rangeRateStats.rejected}/t${vslam.rangeRateStats.turn || 0}/j${vslam.rangeRateStats.jump || 0}/n${vslam.rangeRateStats.noBeam || 0}` : (vslam.scanMatch?.weakAxis ?? null),
-        vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2), 'v', +sim.vehicle.v.toFixed(3), +(vslam.pose.v || 0).toFixed(3), 'p', +(sim.vehicle.pitch * 57.3).toFixed(2), +(sim.vehicle.roll * 57.3).toFixed(2), 'ax', +(sim.lastImu?.accel.x ?? 0).toFixed(2), 'om', +(sim.vehicle.omega || 0).toFixed(2)]);
+        vslam.attitude ? +((vslam.attitude.pitch - sim.vehicle.pitch) * 180 / Math.PI).toFixed(2) : null, vslam.attitude ? +((vslam.attitude.roll - sim.vehicle.roll) * 180 / Math.PI).toFixed(2) : null, +(((vslam.pose.z || 0) - sim.vehicle.z) * 100).toFixed(2), 'v', +sim.vehicle.v.toFixed(3), +(vslam.pose.v || 0).toFixed(3), 'p', +(sim.vehicle.pitch * 57.3).toFixed(2), +(sim.vehicle.roll * 57.3).toFixed(2), 'ax', +(sim.lastImu?.accel.x ?? 0).toFixed(2), 'om', +(sim.vehicle.omega || 0).toFixed(2), 'scans', run._scanN || 0, run._scanLen || 0, run._scanPrepLen || 0]);
     }
     t += DT;
     if (++frameNo % 120 === 0) await yieldToEventLoop();
@@ -374,6 +412,30 @@ async function run() {
     stitch = { added: r.stitched, elapsedMs: +r.elapsedMs.toFixed(1), rebuildMs: +(r.rebuildMs || 0).toFixed(1), precisionBefore: +before.precision.toFixed(3) };
   }
   const finalScore = scoreMap(sim, vslam);
+  let captureZip = null;
+  const shots = {};
+  if (capture) {
+    await capture.stop();
+    const blob = await capture.buildZip();
+    const buf = new Uint8Array(await blob.arrayBuffer());
+    let bin = '';
+    for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+    captureZip = btoa(bin);
+    // Snapshots of the coloured 3D map from two sides
+    const shot = document.createElement('canvas');
+    shot.width = 1200; shot.height = 800;
+    const sctx = shot.getContext('2d');
+    vslam.setMap3DMode(true);
+    vslam.setMapViewMode('manual');
+    Object.assign(vslam.mapView, { cx: 0, cy: 1.3, spanM: 7.5 });
+    for (const [name, yaw, pitch] of [['colour3d_a', -0.68, 0.7], ['colour3d_b', 2.2, 0.45], ['colour3d_top', 0, 1.5]]) {
+      Object.assign(vslam.mapView, { orbitYaw: yaw, orbitPitch: pitch });
+      vslam.renderTopDownMap(sctx, shot.width, shot.height, { layers: { camColour: true } });
+      shots[name] = shot.toDataURL('image/png');
+    }
+    vslam.renderTopDownMap(sctx, shot.width, shot.height, { layers: {} });
+    shots.height3d_top = shot.toDataURL('image/png');
+  }
   const finalErr = Math.hypot(vslam.pose.x - sim.vehicle.x, vslam.pose.y - sim.vehicle.y);
   const result = {
     simSeconds: +t.toFixed(1),
@@ -410,7 +472,9 @@ async function run() {
     stitch,
     loopStats: vslam.loopStats,
     scanMatchOkFrac: smTry ? +(smOk / smTry).toFixed(3) : null,
+    lidar: { real: LIDAR_REAL, prep: LIDAR_PREP, ...(run._prep ? { perTurn: { weak: +(run._prep.weak / run._prep.n).toFixed(1), ghost: +(run._prep.ghost / run._prep.n).toFixed(1), stray: +(run._prep.stray / run._prep.n).toFixed(1) }, partialTurns: run._prep.partial, turns: run._prep.n } : {}) },
     trace: params.get('trace') === '1' ? trace : undefined,
+    capture: capture ? capture.summary() : undefined,
   };
   for (const k of ['lap1', 'final']) {
     if (result[k]) {
@@ -424,8 +488,16 @@ async function run() {
   try {
     const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
     ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'bench_result', result }));
-      setTimeout(() => ws.close(), 200);
+      // The dataset goes in chunks: server.py refuses frames over 8 MB
+      if (captureZip) {
+        const CH = 3 * 1024 * 1024;
+        const n = Math.ceil(captureZip.length / CH);
+        for (let i = 0; i < n; i++) ws.send(JSON.stringify({ type: 'bench_capture_chunk', i, n, data: captureZip.slice(i * CH, (i + 1) * CH) }));
+      }
+      ws.send(JSON.stringify({ type: 'bench_result', result, shots }));
+      // Close once everything queued has gone out (the dataset can take a moment)
+      const closeWhenSent = () => (ws.bufferedAmount > 0 ? setTimeout(closeWhenSent, 100) : setTimeout(() => ws.close(), 200));
+      closeWhenSent();
     };
   } catch (err) {
     log(`ws error ${err}`);

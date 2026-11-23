@@ -1,0 +1,8 @@
+{
+  "name": "SCX30 Cockpit",
+  "short_name": "Cockpit",
+  "start_url": "/",
+  "display": "fullscreen",
+  "background_color": "#020617",
+  "theme_color": "#020617"
+}

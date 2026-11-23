@@ -1,0 +1,117 @@
+/**
+ * Camera colours (and splat capture) in the cockpit when SLAM runs on the truck: the brain on the
+ * phone publishes its pose and latest lidar returns (brain_state, ~10 Hz) and the map (~1 Hz); the
+ * phone sends the camera as JPEG frames. Both arrive here unevenly, so each frame is coloured a
+ * moment later, with the pose interpolated at the time its brain_state would have arrived
+ * (FRAME_POSE_LAG_MS after the frame: the brain processes the frame, then publishes).
+ *
+ * The cockpit's SLAM is a display replica then: its keyframes are rebuilt from every map message,
+ * so colours are anchored to the world frame instead (one fixed anchor). They don't follow loop
+ * closures; desktop.html (the brain itself on a computer) does, and has exact frame poses.
+ *
+ * Falling over: frames are held DELAY_MS before colouring, so when the brain reports a fall
+ * (brain_event rollover) the frames of the tip are still queued and are dropped. Nothing is
+ * coloured while the brain is paused (brain_state rollover) or the truck leans past MAX_TILT_DEG,
+ * and the pose history restarts afterwards (the truck has usually been moved).
+ */
+
+const FRAME_POSE_LAG_MS = 40;   // a frame's brain_state lands about this long after the frame
+const DELAY_MS = 900;           // wait this long: the pose after the frame has arrived, and a fall
+                                // (reported ~0.3-0.7 s after the tip starts) can still drop it
+const HIST_N = 80;
+const FRAMES_N = 16;
+const MAX_TILT_DEG = 12;
+const WORLD_ANCHOR = [{ pose: { x: 0, y: 0, theta: 0 } }];
+
+export class LiveColourFeed {
+  constructor(capture) {
+    this.capture = capture;
+    this.hist = [];      // {t, x, y, z, theta, pitch, roll}
+    this.scans = [];     // lidar returns (world, stride 5) waiting for the next coloured frame
+    this.frames = [];    // {t, canvas}
+    this._pool = [];
+    this._lastScanKey = '';
+    this.stats = { frames: 0, coloured: 0, scans: 0, dropped: 0, skipped: 0, tipped: 0 };
+    this.paused = false;
+  }
+
+  reset() {
+    this.hist.length = 0; this.scans.length = 0;
+    for (const f of this.frames) this._pool.push(f.canvas);
+    this.frames.length = 0;
+  }
+
+  /** The brain reported a fall: the queued frames include the tip. */
+  onRollover() { this.stats.dropped += this.frames.length; this.reset(); }
+
+  /** brain_state data as it arrives. */
+  onState(nowMs, d) {
+    if (!d?.pose) return;
+    if (d.rollover) { if (!this.paused) { this.paused = true; this.onRollover(); } return; }
+    if (this.paused) { this.paused = false; this.reset(); } // set down again, maybe elsewhere
+    const a = d.attitude || {};
+    const prev = this.hist[this.hist.length - 1];
+    let th = d.pose.theta;
+    if (prev) th = prev.theta + Math.atan2(Math.sin(th - prev.theta), Math.cos(th - prev.theta));
+    this.hist.push({ t: nowMs, x: d.pose.x, y: d.pose.y, z: d.pose.z || 0, theta: th, pitch: a.pitch || 0, roll: a.roll || 0, tilt: Number.isFinite(d.tiltDeg) ? d.tiltDeg : 0 });
+    if (this.hist.length > HIST_N) this.hist.shift();
+    // The same scan repeats in consecutive states until the lidar delivers a new one
+    const s = d.lastScanWorld;
+    if (Array.isArray(s) && s.length >= 5) {
+      const key = `${s.length}:${s[0]}:${s[1]}:${s[s.length - 5]}`;
+      if (key !== this._lastScanKey) { this._lastScanKey = key; this.scans.push(s); this.stats.scans++; if (this.scans.length > 6) this.scans.shift(); }
+    }
+  }
+
+  /** A decoded camera frame (ImageBitmap) as it arrives; copied, so the caller may close it. */
+  onFrame(nowMs, bmp) {
+    if (this.paused) return;
+    const w = bmp.width, h = bmp.height;
+    if (!w || !h) return;
+    let c = this._pool.pop();
+    if (!c) c = document.createElement('canvas');
+    if (c.width !== w || c.height !== h) { c.width = w; c.height = h; }
+    c.getContext('2d').drawImage(bmp, 0, 0);
+    this.frames.push({ t: nowMs, canvas: c });
+    this.stats.frames++;
+    while (this.frames.length > FRAMES_N) { this._pool.push(this.frames.shift().canvas); this.stats.dropped++; }
+  }
+
+  _poseAt(t) {
+    const h = this.hist;
+    if (h.length < 2 || t > h[h.length - 1].t || t < h[0].t) return null; // never extrapolate
+    let i = h.length - 1;
+    while (i > 0 && h[i - 1].t > t) i--;
+    const a = h[i - 1], b = h[i], f = (t - a.t) / Math.max(1e-3, b.t - a.t);
+    const L = (k) => a[k] + (b[k] - a[k]) * f;
+    return { x: L('x'), y: L('y'), z: L('z'), theta: L('theta'), pitch: L('pitch'), roll: L('roll') };
+  }
+
+  /** Every cockpit frame: colours the frames whose pose is known by now. */
+  tick(nowMs, vslam) {
+    while (this.frames.length && nowMs - this.frames[0].t >= DELAY_MS) {
+      const f = this.frames.shift();
+      // Behind (a slow cockpit frame): only the newest due frame is worth colouring
+      if (this.frames.length && nowMs - this.frames[0].t >= DELAY_MS) { this._pool.push(f.canvas); this.stats.skipped++; continue; }
+      const p = this._poseAt(f.t + FRAME_POSE_LAG_MS);
+      // Leaning (tipping, two wheels up) around the frame's time: skip it
+      const tipped = this.hist.some((h) => Math.abs(h.t - f.t - FRAME_POSE_LAG_MS) < 250 && h.tilt > MAX_TILT_DEG);
+      if (tipped) this.stats.tipped++;
+      if (p && !tipped && vslam.logOdds) {
+        // The replica with this frame's pose, the queued scans and a fixed world anchor
+        const v = Object.create(vslam);
+        v.pose = { x: p.x, y: p.y, z: p.z, theta: p.theta, v: 0 };
+        v.attitude = { pitch: p.pitch, roll: p.roll };
+        v.keyframes = WORLD_ANCHOR;
+        let scan = null;
+        if (this.scans.length) { scan = [].concat(...this.scans); this.scans.length = 0; }
+        v.lastScanWorld = scan || [];
+        try {
+          this.capture.update(f.canvas, v, { t: f.t / 1000, scanFresh: Boolean(scan) });
+          this.stats.coloured++;
+        } catch (err) { this.capture.lastError = String(err?.message || err); }
+      }
+      this._pool.push(f.canvas);
+    }
+  }
+}

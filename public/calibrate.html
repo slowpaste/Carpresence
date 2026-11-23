@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Camera Calibration</title>
+  <link rel="stylesheet" href="/css/styles.css">
+  <style>
+    html, body { margin: 0; height: 100%; }
+    body { background: #fff; color: #0f172a; font: 13px/1.45 system-ui, sans-serif; overflow: hidden; }
+    .bar { position: fixed; inset: 0 0 auto 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 6px 10px; background: #0f172a; color: #e2e8f0; z-index: 5; }
+    .bar h1 { font: 600 14px system-ui, sans-serif; margin: 0 8px 0 0; }
+    .step { border: 1px solid #334155; background: #1e293b; color: #cbd5e1; border-radius: 6px; padding: 4px 10px; cursor: pointer; font: inherit; }
+    .step.on { background: #2563eb; border-color: #2563eb; color: #fff; }
+    .step.done::after { content: ' ✓'; color: #86efac; }
+    .bar .sp { flex: 1; }
+    .bar .src { color: #94a3b8; font-size: 12px; }
+    #stage { position: fixed; inset: 40px 0 0 0; display: grid; place-items: center; background: #fff; }
+    #board { image-rendering: pixelated; display: block; }
+    .panel { position: fixed; right: 10px; bottom: 10px; width: 330px; max-height: calc(100% - 70px); overflow: auto; background: #0f172aee; color: #e2e8f0; border-radius: 8px; padding: 10px; z-index: 4; box-sizing: border-box; }
+    .panel h2 { font: 600 12px system-ui, sans-serif; text-transform: uppercase; letter-spacing: .06em; color: #94a3b8; margin: 0 0 6px; }
+    .panel p { margin: 0 0 8px; color: #cbd5e1; }
+    .panel label { display: flex; justify-content: space-between; gap: 8px; align-items: center; margin: 4px 0; }
+    .panel input[type=number] { width: 80px; background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 4px; padding: 2px 4px; }
+    .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+    .row .btn { flex: 1 1 auto; }
+    #preview { width: 100%; display: block; border-radius: 6px; background: #020617; margin-bottom: 6px; }
+    #status { white-space: pre-wrap; font: 11px/1.45 ui-monospace, monospace; color: #93c5fd; }
+    #result { white-space: pre; font: 10px/1.35 ui-monospace, monospace; color: #cbd5e1; max-height: 180px; overflow: auto; background: #020617; padding: 6px; border-radius: 4px; }
+    .warn { color: #fca5a5; }
+    /* Card sizing: a credit-card outline to match against a real card held on the screen */
+    #card { position: absolute; border: 2px solid #dc2626; border-radius: 3.18mm; box-sizing: border-box; display: none; }
+    #card .grip { position: absolute; right: -10px; bottom: -10px; width: 20px; height: 20px; border-radius: 50%; background: #dc2626; cursor: nwse-resize; touch-action: none; }
+    #card span { position: absolute; left: 8px; top: 6px; color: #dc2626; font-weight: 600; }
+    @media (max-width: 700px) { .panel { width: calc(100% - 20px); max-height: 45%; } }
+  </style>
+</head>
+<body>
+  <div class="bar">
+    <h1>Camera calibration</h1>
+    <button class="step" data-step="screen">1 · Screen size</button>
+    <button class="step" data-step="lens">2 · Lens</button>
+    <button class="step" data-step="mount">3 · Mount</button>
+    <button class="step" data-step="result">4 · Result</button>
+    <span class="sp"></span>
+    <span class="src" id="src">camera: connecting…</span>
+    <button class="step" id="btn-full">Full screen</button>
+  </div>
+  <div id="stage">
+    <canvas id="board"></canvas>
+    <div id="card"><span>Hold a bank card here and match its edges</span><div class="grip"></div></div>
+  </div>
+  <div class="panel">
+    <canvas id="preview" width="320" height="200"></canvas>
+    <div id="step-screen" class="sec">
+      <h2>1 · Screen size</h2>
+      <p>Hold any bank, ID or loyalty card (85.60 × 53.98 mm) flat against the screen and drag the red dot until the outline matches its edges. Arrow keys nudge it. Done once per screen; it's remembered unless the browser zoom or the screen changes.</p>
+      <div class="row"><button class="btn btn-small" id="card-minus">−</button><button class="btn btn-small" id="card-plus">+</button><button class="btn btn-small" id="card-done">Done</button></div>
+    </div>
+    <div id="step-lens" class="sec">
+      <h2>2 · Lens</h2>
+      <p>Point the truck's camera at the board from different places: near and far, from the left, right, above and below, tilted, and with the board in each corner of the picture (the corners are where the lens bends most). Hold still for a moment at each; views are taken automatically. Picking the truck up is fine.</p>
+      <div class="row"><button class="btn btn-small" id="lens-solve" disabled>Solve now</button><button class="btn btn-small" id="lens-clear">Clear views</button></div>
+    </div>
+    <div id="step-mount" class="sec">
+      <h2>3 · Mount</h2>
+      <p>Put the truck on a level surface (floor or desk) facing the screen squarely, about 30–50 cm away, so the whole board is in view. The screen's tilt is its top leaning away from the truck (a level app on a phone held against the screen: 90° = upright → enter 0).</p>
+      <label>Screen tilt, top away (°) <input type="number" id="m-tilt" step="0.5" value="0"></label>
+      <label>Lens height above ground (mm) <input type="number" id="m-z" step="1"></label>
+      <label>Lens ahead of the wheelbase centre (mm) <input type="number" id="m-x" step="1"></label>
+      <label>Lens left of the centre line (mm) <input type="number" id="m-y" step="1"></label>
+      <label>Truck wasn't square to the screen: keep yaw 0 <input type="checkbox" id="m-noyaw"></label>
+      <div class="row"><button class="btn btn-small" id="mount-go">Measure</button></div>
+    </div>
+    <div id="step-result" class="sec">
+      <h2>4 · Result</h2>
+      <p>Saved in this browser for this address (the cockpit and desktop.html opened from here use it). To use it everywhere, paste it into <code>CAMERA_CAL</code> in <code>public/js/vehicle-spec.js</code>.</p>
+      <div id="result"></div>
+      <div class="row"><button class="btn btn-small" id="res-copy">Copy for vehicle-spec.js</button><button class="btn btn-small" id="res-download">Download JSON</button><button class="btn btn-small" id="res-forget">Forget saved</button></div>
+    </div>
+    <div id="status"></div>
+  </div>
+  <script type="module" src="/js/calibrate.js"></script>
+</body>
+</html>

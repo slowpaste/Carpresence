@@ -21,13 +21,16 @@ class RolloverGuard {
     private var overSince = -1L
     private var underSince = -1L
     @Volatile private var acked = false
+    // A driver overrode the guard: it doesn't trip again until the truck has been flat once
+    @Volatile private var overridden = false
 
     /** [tiltDeg] from level, [throttle] of the frame about to go out (−1000..1000, 0 if none). True = block input. */
     @Synchronized
     fun update(tiltDeg: Double, now: Long, throttle: Int): Boolean {
         when (state) {
             State.OK -> {
-                if (tiltDeg > TRIP_DEG) {
+                if (overridden) { if (tiltDeg < CLEAR_DEG) overridden = false; overSince = -1L }
+                else if (tiltDeg > TRIP_DEG) {
                     if (overSince < 0) overSince = now
                     if (now - overSince >= TRIP_MS) { state = State.FALLEN; underSince = -1L; acked = false }
                 } else overSince = -1L
@@ -54,14 +57,20 @@ class RolloverGuard {
         return true
     }
 
+    /** A driver takes control back whatever the tilt (cockpit: click outside the notice). */
+    @Synchronized
+    fun override() {
+        state = State.OK; overSince = -1L; underSince = -1L; acked = false; overridden = true
+    }
+
     /** Acknowledged, waiting only for the throttle to be released. */
     val waitingForThrottle get() = state == State.WAIT_ACK && acked
 
     companion object {
-        const val TRIP_DEG = 60.0
-        const val TRIP_MS = 300L
-        const val CLEAR_DEG = 15.0     // "flat again"
-        const val CLEAR_MS = 1_500L    // ... and stable for this long
+        const val TRIP_DEG = 70.0      // really over (on its side is 90°; steep climbs stay well under)
+        const val TRIP_MS = 500L
+        const val CLEAR_DEG = 35.0     // "on its wheels again" (generous: it may be set down on uneven ground)
+        const val CLEAR_MS = 1_000L    // ... and stays so for this long
         const val THROTTLE_IDLE = 50   // of 1000
 
         /** The same frame with steering and throttle at neutral (flags kept), CRC redone. */

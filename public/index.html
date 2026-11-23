@@ -2,11 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <link rel="manifest" href="/manifest.webmanifest">
   <title>SCX30 Cockpit</title>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body>
+  <button id="btn-mbar" class="mbar-toggle mobile-only" type="button" aria-expanded="false" aria-label="Show the controls" title="Controls">▾</button>
   <header class="topbar">
     <div class="brand">
       <span class="brand-badge">SCX30</span>
@@ -23,7 +28,7 @@
         <span class="dot"></span>
         <span id="esp-status-text">ESC arming</span>
       </div>
-      <button id="btn-skip-arm" class="btn btn-small" type="button" title="Skip the 3 s ESC arming wait (simulator only)">Arm now</button>
+      <button id="btn-skip-arm" class="btn btn-small sim-only" type="button" title="Skip the 3 s ESC arming wait (simulator only)">Arm now</button>
 
       <div id="gamepad-status-pill" class="status-pill" title="Active input device">
         <span class="dot"></span>
@@ -36,12 +41,12 @@
       </div>
 
       <a class="btn btn-ghost" href="/phone.html" target="_blank" rel="noopener">Phone bridge ↗</a>
+      <a class="btn btn-ghost" href="/vr.html" target="_blank" rel="noopener" title="3D point cloud, camera projection and driver view, in a VR headset (WebXR) or this browser">VR view ↗</a>
       <span id="call-controls" class="call-controls">
-        <button id="btn-call" class="btn btn-ghost" type="button" title="Show your webcam on the truck's screen and talk through it">Call truck</button>
-        <button id="btn-call-mic" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your microphone on the truck's speaker" aria-label="Microphone"></button>
-        <button id="btn-call-cam" class="btn btn-ghost call-toggle" type="button" aria-pressed="true" title="Your webcam on the truck's screen" aria-label="Webcam"></button>
+        <button id="btn-call-speaker" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="The truck's microphone on your speakers" aria-label="Truck sound"></button>
+        <button id="btn-call-mic" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="Your microphone on the truck's speaker" aria-label="Microphone"></button>
+        <button id="btn-call-cam" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="Your webcam on the truck's screen" aria-label="Webcam"></button>
         <button id="btn-call-up" class="btn btn-ghost" type="button" title="Show the truck's top camera (people standing over it) in the vehicle camera view; the driving camera pauses meanwhile" aria-label="Truck's top camera" hidden></button>
-        <button id="btn-call-preview" class="btn btn-ghost" type="button" title="See how your webcam is framed on the truck's screen">Preview</button>
         <span id="call-status" class="call-status"></span>
       </span>
       <button id="btn-honk" class="btn btn-ghost" type="button" title="Honk on the truck's speaker (H · gamepad D-pad up)">Honk</button>
@@ -52,11 +57,15 @@
   <main class="cockpit">
     <section class="stage-col">
       <div class="stage-toolbar">
-        <div class="seg" role="group" aria-label="Main view" title="Which view fills the stage (V)">
+        <div class="seg mobile-only" role="group" aria-label="View">
+          <button id="btn-mview-map" class="seg-btn active" type="button" aria-pressed="true" title="The map with the camera picture in it">Map</button>
+          <button id="btn-mview-split" class="seg-btn" type="button" aria-pressed="false" title="Map and camera side by side">Split</button>
+        </div>
+        <div class="seg desk-only" role="group" aria-label="Main view" title="Which view fills the stage (V)">
           <button id="btn-primary-camera" class="seg-btn active" type="button" aria-pressed="true">Camera</button>
           <button id="btn-primary-map" class="seg-btn" type="button" aria-pressed="false">Map</button>
         </div>
-        <div class="seg" role="group" aria-label="Camera" title="Camera perspective (C)">
+        <div class="seg sim-only" role="group" aria-label="Camera" title="Camera perspective (C)">
           <button id="btn-cam-onboard" class="seg-btn active" type="button" aria-pressed="true">Onboard</button>
           <button id="btn-cam-chase" class="seg-btn" type="button" aria-pressed="false">Chase</button>
         </div>
@@ -71,8 +80,8 @@
             <label class="check" title="The stick asks for a speed and a turn; the truck holds that speed and slows or stops short of what its lidar and side sensors see"><input id="chk-assist" type="checkbox" checked> Assisted (speed hold + obstacle stop)</label>
             <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
             <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
-            <div class="menu-heading">Simulator</div>
-            <label class="check">Link lag (round trip)
+            <div class="menu-heading sim-only">Simulator</div>
+            <label class="check sim-only">Link lag (round trip)
               <select id="sel-sim-lag">
                 <option value="0">none</option>
                 <option value="150">150 ms</option>
@@ -90,12 +99,44 @@
           <div class="menu-panel">
             <div class="menu-heading">Camera</div>
             <label class="check"><input id="chk-klt" type="checkbox" checked> Optical-flow features</label>
-            <label class="check"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
+            <label class="check sim-only"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
             <div class="menu-heading">Map</div>
             <label class="check"><input id="chk-scan" type="checkbox" checked> Live scan</label>
             <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
             <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
             <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
+            <label class="check" title="The camera picture in the 3D map (T). Sphere: on a 1.5 m sphere around the camera (it passes through the floor; only the lens's curve is applied). Depth: stopped at the floor and mapped obstacles (experimental).">Camera picture in 3D map
+              <select id="sel-cam-project"><option value="off">off</option><option value="sphere" selected>sphere</option><option value="depth">depth (experimental)</option></select></label>
+            <label class="check cam-project-dist" title="How far from the camera the picture floats in the 3D map">Distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
+          </div>
+        </details>
+
+        <details id="capture-menu" class="menu">
+          <summary class="btn">Capture</summary>
+          <div class="menu-panel capture-panel">
+            <div class="menu-heading">Camera colours</div>
+            <div class="menu-heading">Splat dataset</div>
+            <div class="capture-row">
+              <button id="btn-capture" class="btn" type="button" title="Keep the sharpest frame every ~8 cm or ~8° with its camera pose">Start capture</button>
+              <button id="btn-capture-clear" class="btn" type="button">Clear</button>
+            </div>
+            <div class="capture-row">
+              <button id="btn-capture-folder" class="btn" type="button" title="Writes the frames as they are taken and refreshes poses and points every 10 s (Chrome / Edge)">Save into a folder…</button>
+              <button id="btn-capture-zip" class="btn" type="button">Download .zip</button>
+            </div>
+            <div class="menu-heading live-only">Run log (raw sensors)</div>
+            <div class="capture-row live-only">
+              <button id="btn-run-log" class="btn" type="button" title="Record everything the truck's sensors send (lidar, IMU, ESP32, camera, controls) on the phone, to replay the drive offline">Record run</button>
+            </div>
+            <p id="run-log-info" class="menu-note live-only">Saved on the phone; download below on the truck's Wi-Fi.</p>
+            <div id="run-log-list" class="run-log-list live-only"></div>
+            <p id="capture-info" class="menu-note">Runs where SLAM runs: here in the simulator, on desktop.html when the brain is on another computer, or here from the real truck's camera and published poses when its brain runs on the phone.</p>
+            <div class="menu-heading sim-only">Desktop brain test</div>
+            <label class="check sim-only" title="Send this simulator's camera, IMU, lidar and telemetry to the server as if it were the phone, and drive it with the brain's control frames. Open desktop.html on this server to run the brain there."><input id="chk-sim-truck" type="checkbox"> Be the truck for desktop.html (simulator)</label>
+            <p id="sim-truck-info" class="menu-note sim-only"></p>
+            <div class="menu-heading sim-only">VR view</div>
+            <label class="check sim-only" title="While simulating with no phone on the link, publish the simulated truck (pose, map, camera) to VR viewers on the same login, and let them drive it and set goals."><input id="chk-sim-share" type="checkbox" checked> Share the simulator with VR viewers</label>
+            <p id="sim-share-info" class="menu-note sim-only"></p>
           </div>
         </details>
       </div>
@@ -111,6 +152,7 @@
             <span id="hud-lag" class="hud-chip" hidden></span>
           </div>
           <button id="btn-pip-badge-cam" class="pip-corner-badge" type="button" title="Show the camera in the main view">Camera ⤢</button>
+          <button id="btn-pip-min-cam" class="pip-min-btn" type="button" title="Minimise the camera window (its picture is in the map)" hidden>–</button>
         </div>
 
         <div id="view-map-box" class="stage-view secondary-pip">
@@ -125,6 +167,11 @@
               <button id="btn-map-autofit" class="seg-btn active" type="button" aria-pressed="true" title="Frame the whole explored map">Fit</button>
               <button id="btn-map-follow" class="seg-btn" type="button" aria-pressed="false" title="Keep the truck centred">Follow</button>
               <button id="btn-map-free" class="seg-btn" type="button" aria-pressed="false" title="Free camera (drag to pan)">Free</button>
+            </div>
+            <div class="seg seg-small" role="group" aria-label="Point colours" title="3D map point colours: from the driving camera, or by height">
+              <input id="chk-cam-colour" type="checkbox" hidden>
+              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour the points and floor from the driving camera">Camera</button>
+              <button id="btn-colour-height" class="seg-btn active" type="button" aria-pressed="true" title="Colour the points by height">Height</button>
             </div>
             <div class="seg seg-small" role="group" aria-label="Zoom">
               <button id="btn-map-zoom-in" class="seg-btn" type="button" title="Zoom in" aria-label="Zoom in">+</button>
@@ -154,6 +201,7 @@
 
       <div class="action-bar">
         <button id="btn-auto-explore" class="btn btn-teal" type="button">Explore</button>
+        <button id="btn-follow" class="btn btn-teal" type="button" title="Follow the person standing in front of the truck (their legs in the lidar), keeping 0.7 m behind">Follow</button>
         <button id="btn-clear-goal" class="btn" type="button">Stop &amp; clear goal</button>
         <span class="bar-sep"></span>
         <button id="btn-stitch-map" class="btn" type="button" title="Search all keyframes for loop closures, re-optimize the pose graph and rebuild the map">Re-optimize map</button>
@@ -194,7 +242,7 @@
         </div>
       </div>
 
-      <details class="section" open>
+      <details class="section sim-only" open>
         <summary>
           <span>Sensors</span>
           <span id="loadout-mode-tag" class="summary-meta"></span>
@@ -204,7 +252,7 @@
             <span class="switch-name">D500 360° LiDAR</span><span class="switch-meta">45 g · 290 mA</span></label>
           <label class="switch-row"><input id="sw-tof400c" type="checkbox" checked><span class="switch"></span>
             <span class="switch-name">4× TOF400C perimeter</span><span class="switch-meta">5 g · 72 mA</span></label>
-          <label class="switch-row"><input id="sw-tof8x8" type="checkbox" checked><span class="switch"></span>
+          <label class="switch-row"><input id="sw-tof8x8" type="checkbox"><span class="switch"></span>
             <span class="switch-name">8×8 ToF (front)</span><span class="switch-meta">2 g · 35 mA</span></label>
           <label class="switch-row"><input id="sw-camera" type="checkbox" checked><span class="switch"></span>
             <span class="switch-name">Phone camera</span><span class="switch-meta">visual odometry</span></label>
@@ -216,7 +264,7 @@
         <div id="loadout-budget-text" class="mini-stats"></div>
       </details>
 
-      <details class="section">
+      <details class="section sim-only">
         <summary><span>8×8 ToF alignment</span><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></summary>
         <div class="calib-grid">
           <label class="calib-row">
@@ -286,6 +334,7 @@
         <button id="rollover-resume" class="btn btn-danger" type="button" disabled>Resume driving</button>
       </div>
       <p id="rollover-note" class="rollover-note"></p>
+      <p class="rollover-note rollover-hint">Click outside this box to override: the map is cleared and the controls come back now, upright or not.</p>
     </div>
   </div>
 

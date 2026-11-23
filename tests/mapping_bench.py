@@ -3,7 +3,7 @@
 Headless mapping benchmark runner.
 
 Spawns server.py, opens /bench.html in headless Firefox, and waits for the page to post its
-{type: 'bench_result'} message through the WebSocket relay (we connect as role=phone).
+{type: 'bench_result'} message through the WebSocket relay (we connect as role=listener).
 
 Usage:
   python3 tests/mapping_bench.py [--port 18090] [--seconds 260] [--camera] [--no-noise]
@@ -41,7 +41,9 @@ def lookup(result, dotted):
 
 
 async def wait_for_result(timeout):
-    reader, writer = await ts.connect_ws("phone")
+    # A passive listener: hears operators like a phone but isn't one (simulator sharing stays on)
+    reader, writer = await ts.connect_ws("listener")
+    chunks = {}
     try:
         while True:
             opcode, text = await asyncio.wait_for(ts.read_unmasked_ws_frame(reader), timeout=timeout)
@@ -51,7 +53,12 @@ async def wait_for_result(timeout):
             if msg.get("type") == "bench_progress":
                 print("[PROGRESS] " + json.dumps(msg.get("data")), flush=True)
                 continue
+            if msg.get("type") == "bench_capture_chunk":
+                chunks[msg["i"]] = msg["data"]
+                continue
             if msg.get("type") == "bench_result":
+                if chunks:
+                    msg["capture"] = "".join(chunks[i] for i in sorted(chunks))
                 return msg
     finally:
         writer.close()
@@ -67,6 +74,7 @@ def main():
     ap.add_argument("--extra", default="", help="extra query string, e.g. odomScale=1.0")
     ap.add_argument("--page", default="bench.html", help="page to open (bench.html or uitest.html)")
     ap.add_argument("--save-shots", default="", help="directory to write PNG snapshots posted by the page")
+    ap.add_argument("--save-capture", default="", help="write the splat dataset posted by the page (capture=1) to this .zip")
     ap.add_argument("--window", default="1500,960", help="headless window size W,H")
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--assert", dest="do_assert", action="store_true")
@@ -138,6 +146,10 @@ def main():
         for name, data_url in shots.items():
             (out / f"{name}.png").write_bytes(base64.b64decode(data_url.split(",", 1)[1]))
         print(f"[INFO] saved {len(shots)} snapshots to {out}")
+    if msg.get("capture") and args.save_capture:
+        import base64
+        Path(args.save_capture).write_bytes(base64.b64decode(msg["capture"]))
+        print(f"[INFO] saved splat dataset to {args.save_capture}")
     trace = result.pop("trace", None)
     print(json.dumps(result, indent=2))
     if trace:

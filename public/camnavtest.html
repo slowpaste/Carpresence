@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Camera Nav Test</title>
+  <style>
+    html, body { margin: 0; background: #000; }
+    iframe { width: 1440px; height: 900px; border: 0; }
+  </style>
+</head>
+<body>
+  <iframe id="app" src="/"></iframe>
+  <script type="module">
+    // The cockpit simulator: camera colours on by default, the camera picture on a sphere in the
+    // 3D map by default, and the ToFs showing the proximity warning on the map's truck model with
+    // the truck parked beside a wall.
+    // Run: python3 tests/mapping_bench.py --page camnavtest.html --window 1500,950 --save-shots DIR
+    const errors = [];
+    const frame = document.getElementById('app');
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    frame.addEventListener('load', async () => {
+      const w = frame.contentWindow;
+      w.addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason && e.reason.stack || e.reason)));
+      try {
+        await sleep(2500);
+        const d = w.document;
+        const app = w.__SCX30_APP__;
+        Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        app.gamepad.gamepadIndex = null;
+        d.getElementById('btn-skip-arm').click();
+        const defaults = { camColour: Boolean(app.state.mapLayers.camColour), camColourChk: d.getElementById('chk-cam-colour').checked };
+        // Map the room a little first
+        d.getElementById('btn-auto-explore').click();
+        await sleep(12000);
+        app.vslam.clearGoal();
+        await sleep(1500);
+        d.getElementById('btn-primary-camera').click();
+        await sleep(600);
+
+        const cv = d.getElementById('camera-canvas');
+        const shots = { camnav_camera: cv.toDataURL('image/png') };
+
+        // The camera picture laid into the 3D map
+        d.getElementById('btn-primary-map').click();
+        d.getElementById('btn-map-3d')?.click();
+        await sleep(300);
+        app.vslam.zoomMap(0.35);
+        await sleep(900);
+        const projOn = app.state.mapLayers.camProject === 'sphere' && d.getElementById('sel-cam-project').value === 'sphere' && Boolean(app.camNav()?.frame);
+        shots.camnav_map_projection = d.getElementById('map-canvas').toDataURL('image/png');
+        d.getElementById('btn-primary-camera').click();
+        await sleep(300);
+
+        // Parked with the left side 6 cm from the west wall: left ToF warns on the 3D map
+        const v = app.simWorld.vehicle;
+        v.x = -1.90; v.y = -1.3; v.theta = Math.PI / 2; v.v = 0;
+        await sleep(1500);
+        const prox = app.vslam.proximity ? { clear: { ...app.vslam.proximity.clear }, tof: app.vslam.proximity.tof ? { ...app.vslam.proximity.tof } : null } : null;
+        d.getElementById('btn-primary-map').click();
+        d.getElementById('btn-map-3d')?.click();
+        await sleep(300);
+        app.vslam.zoomMap(0.1);
+        await sleep(800);
+        shots.camnav_tof_warning = d.getElementById('map-canvas').toDataURL('image/png');
+
+        const result = {
+          defaults, projOn, prox, errors,
+          pass: {
+            heightColoursByDefault: !defaults.camColour && !defaults.camColourChk,
+            mapProjectionSphereByDefault: projOn,
+            leftToFWarns: Boolean(prox && prox.clear.left < 0.1 && prox.tof && prox.tof.left > 0 && prox.tof.left < 0.2),
+            noErrors: errors.length === 0,
+          },
+        };
+        send({ result, shots });
+      } catch (err) {
+        send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+      }
+    });
+  </script>
+</body>
+</html>

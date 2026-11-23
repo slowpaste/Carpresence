@@ -269,7 +269,8 @@ class BleLink(
                 """"servoPwmUs":${u8(4) or (u8(5) shl 8)},"rxHz":${u8(6)},"leftCm":${if (ext) u8(8) else 255},""" +
                 """"rightCm":${if (ext) u8(9) else 255},"rearCm":${if (ext) u8(10) else 255},""" +
                 """"frontCm":${if (b.size >= 12) u8(11) else 255}""" +
-                (if (b.size >= 14) ""","failsafeTrips":${u8(12)},"maxGapMs":${u8(13) * 10}""" else "") + "}"
+                (if (b.size >= 14) ""","failsafeTrips":${u8(12)},"maxGapMs":${u8(13) * 10}""" else "") +
+                (if (b.size >= 18) ""","xiaoMs":${u8(14).toLong() or (u8(15).toLong() shl 8) or (u8(16).toLong() shl 16) or (u8(17).toLong() shl 24)}""" else "") + "}"
         }
 
         /** Same check as decodeControlPacket(): magic 0xA5 and XOR CRC. */

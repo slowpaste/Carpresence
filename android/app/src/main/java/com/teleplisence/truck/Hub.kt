@@ -22,6 +22,9 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
     /** An operator acknowledges a rollover (safety course taken); true if it counted. */
     @Volatile var onRolloverAck: (() -> Boolean)? = null
+    @Volatile var onRolloverOverride: (() -> Unit)? = null
+    /** Raw sensor log of a run (RunRecorder): sees what goes out, started / ended by operators. */
+    @Volatile var recorder: RunRecorder? = null
 
 
     /** Control packets dropped for arriving too late (status: "staleControl"). */
@@ -80,11 +83,33 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type")
         if (type.startsWith("call_")) { routeCall(from, obj); return }
+        // Run log: an operator starts / ends a recording, or deletes an old one
+        if (from.role == Role.OPERATOR && (type == "run_start" || type == "run_stop" || type == "run_delete" || type == "run_list")) {
+            val rec = recorder ?: return
+            Thread {
+                val reply = JSONObject().put("type", "run_state")
+                when (type) {
+                    "run_start" -> reply.put("started", rec.start())
+                    "run_stop" -> reply.put("stopped", rec.stop())
+                    "run_delete" -> reply.put("deleted", rec.delete(obj.optString("name")))
+                    else -> {}
+                }
+                reply.put("recording", rec.recordingJson() ?: JSONObject.NULL).put("runs", rec.list())
+                broadcast(reply.toString())
+            }.start()
+            return
+        }
+        if (from.role == Role.BRAIN && type == "brain_state") recorder?.text(text)
         // Honk: an operator's goose honk, played by the truck screen (face.html) on the loudspeaker
         if (type == "rollover_ack" && from.role == Role.OPERATOR) {
             val ok = runCatching { onRolloverAck?.invoke() }.getOrNull() == true
             from.text(JSONObject().put("type", "rollover_ack_result").put("ok", ok).toString())
             return
+        }
+        if (type == "rollover_override" && from.role == Role.OPERATOR) {
+            runCatching { onRolloverOverride?.invoke() }
+            from.text(JSONObject().put("type", "rollover_ack_result").put("ok", true).toString())
+            // falls through: the brain (role=brain) also gets it and starts a fresh map
         }
         if (type == "honk") { if (from.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text(text) }; return }
         if ((type == "brain_state" && from.role == Role.BRAIN) || (type == "drive" && from.role == Role.OPERATOR)) {
@@ -105,7 +130,9 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             val ttl = obj.optLong("ttl", STALE_CONTROL_MS).coerceIn(STALE_CONTROL_MS, 2000L)
             val estop = (arr.optInt(6) and 0x04) != 0
             if (t > 0 && !estop && System.currentTimeMillis() - t > ttl) { staleControl++; return }
-            onControl(ByteArray(8) { arr.optInt(it).toByte() }, from.role.name.lowercase(), t)
+            val packet = ByteArray(8) { arr.optInt(it).toByte() }
+            recorder?.control(packet, from.role.name.lowercase())
+            onControl(packet, from.role.name.lowercase(), t)
         }
         when (from.role) {
             // Operators' commands (goals, joystick, settings) also reach the brain
@@ -139,14 +166,20 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     }
 
     /** Sensor data from the phone itself, to operators and the brain (status also to the screen). */
-    fun broadcast(text: String, droppable: Boolean = false, faceToo: Boolean = false) =
+    fun broadcast(text: String, droppable: Boolean = false, faceToo: Boolean = false) {
+        recorder?.text(text)
         clients.forEach { if (faceToo || it.role != Role.FACE) it.text(text, droppable) }
+    }
     /** Lidar revolutions: to the brain; to operators only while no brain maps (they then map for themselves). */
     fun broadcastLidar(text: String) {
+        recorder?.text(text)
         val brainUp = clients.any { it.role == Role.BRAIN && !it.closed }
         clients.forEach { if (it.role == Role.BRAIN || (!brainUp && it.role == Role.OPERATOR)) it.text(text, droppable = true) }
     }
-    fun broadcastVideo(jpeg: ByteArray) = clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, jpeg) }
+    fun broadcastVideo(jpeg: ByteArray, sensorNs: Long = 0L) {
+        recorder?.frame(jpeg, sensorNs)
+        clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, jpeg) }
+    }
 
     /** Binary from the brain (its map) goes to operators. */
     fun onClientBinary(from: Client, bytes: ByteArray) {

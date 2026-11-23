@@ -48,6 +48,7 @@ import {
   HEIGHT_LUT_CSS,
   heightIndex,
 } from './mapping.js';
+import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, TOF_SENSORS, proximityWarning, yawOffset } from './truck-shape.js';
 
 export const VSLAM_IMG_W = 160;
 export const VSLAM_IMG_H = 120;
@@ -60,6 +61,8 @@ export const GRID_DIM = Math.round(MAP_SIZE_M / GRID_RES_M); // 320x320
 const RANGE_PERIOD_S = 0.05;      // 20 Hz scan matching + insertion (D500 spins at 10 Hz)
 const MAX_RAYS = 1024;
 const RAY_STRIDE = 8;             // ox, oy, oz, ex, ey, ez, hit, src (levelled vehicle frame)
+const PEOPLE_KEEP_S = 1.5;         // people stay obstacles for planning this long after last seen
+const PERSON_R_M = 0.12;           // ... as a disc this big around each leg
 const KF_RAY_STRIDE = 8;          // ox, oy, oz, ex, ey, ez, flags, count (keyframe frame)
 const RAY_EVIDENCE_CAP = 3;       // identical rays stop adding evidence after this many repeats
 const CARVE_STOP_M = 0.06;        // free space stops this short of a hit (keeps thin walls)
@@ -100,6 +103,7 @@ const CLS_OVER = 3;
 
 // TOF400C mount points in the vehicle frame (m, x forward / y left)
 const TOF400C_MOUNTS = LAYOUT.tofs; // measured (vehicle-spec.js)
+const TOF_MAP_MAX_M = 0.2;          // perimeter ToFs map returns (and free space) only this close
 
 function wrapAngle(a) {
   while (a > Math.PI) a -= Math.PI * 2;
@@ -184,6 +188,8 @@ export class MonocularIMUVSLAM {
   }
 
   reset(initialPose = { x: -1.18, y: -1.05, theta: 0.58 }) {
+    this._people = null;
+    this.followPerson = null;
     this.pose = {
       x: initialPose.x,
       y: initialPose.y,
@@ -262,6 +268,7 @@ export class MonocularIMUVSLAM {
         orient: 'map',
         rot2D: 0,        // 2D view rotation (rad); world heading `rot2D + π/2` points screen-up
         rotVel: 0,
+        userRot2D: 0,    // north-up 2D: rotation set by a two-finger twist (held by the spring)
         carYawOffset: 0, // user orbit offset while car-locked (3D)
         velX: 0,
         velY: 0,
@@ -305,7 +312,7 @@ export class MonocularIMUVSLAM {
         nx1Compass: true,    // Bluefox NX1 3-Axis Magnetometer / Compass Heading EKF Fusion
         tof400c3x: true,     // 3x TOF400C (VL53L1X 4m) Side/Rear Perimeter Lasers (+60°, -60°, 180°)
         d500Lidar360: true,  // D500 360° 12m Spinning DTOF LiDAR (Omnidirectional SLAM + 360° ICP)
-        frontTof8x8: true,   // Front VL53L5CX 8x8 Multizone ToF Array (45°x45°)
+        frontTof8x8: false,  // Front VL53L5CX 8x8 Multizone ToF Array (45°x45°): not fitted yet
       };
     } else if (this.sensorConfig.nx1Compass === undefined) {
       this.sensorConfig.nx1Compass = true;
@@ -403,46 +410,27 @@ export class MonocularIMUVSLAM {
     if (a.length > 60) a.shift();
   }
 
+  /**
+   * Starting over after a fall (map cleared, set down): pitch / roll straight from gravity (the filter
+   * is slow, and one left mid-tip tilts every scan, so far walls land short), and visual tracking
+   * restarted (the last camera frame is from before the fall: pairing it with the next one reads
+   * as a big motion and turns the heading).
+   */
+  levelFromImu(imu) {
+    this.prevGray = null;
+    this.features = [];
+    this.trackedCount = 0;
+    this.inlierFlowCount = 0;
+    const a = imu?.accel;
+    const att = this.attitude;
+    Object.assign(att, { prevV: 0, aLin: 0, dOmega: 0, prevOmega: undefined });
+    if (!a) { att.pitch = 0; att.roll = 0; return; }
+    const g = Math.hypot(a.x || 0, a.y || 0, a.z || 0) || 9.81;
+    att.pitch = Math.asin(clamp((a.x || 0) / g, -0.6, 0.6));
+    att.roll = Math.asin(clamp((a.y || 0) / g, -0.6, 0.6));
+  }
+
   /** Scan-match fixes since the last call: [{t (s, processed time), x, y, theta, good}]. */
-  /**
-   * A cheap marker of the SLAM state now (for undoing a few seconds of bad data, e.g. the truck
-   * falling over): pose, how many keyframes / loop closures / trail points there are, the newest
-   * keyframe's ray count, the explored area. Also starts a new map-journal segment.
-   */
-  checkpoint() {
-    const t = this._clockS || 0;
-    this.voxelMap.journalMark?.(t);
-    const kf = this.keyframes[this.keyframes.length - 1];
-    return {
-      t,
-      pose: { ...this.pose },
-      kfN: this.keyframes.length, kfRays: kf ? kf.rayCount : 0,
-      lcN: this.loopClosures.length, trailN: this.vioTrail.length,
-      bounds: { ...this.exploredBounds },
-    };
-  }
-
-  /**
-   * Back to checkpoint `cp`: the map as it was then (voxel journal), keyframes / rays / loop
-   * closures / trail added since dropped, the pose put back. Returns the map columns restored, or
-   * -1 if the journal no longer reached back (the map is then left as it is).
-   */
-  rollbackTo(cp) {
-    const n = this.voxelMap.journalRollback ? this.voxelMap.journalRollback(cp.t) : -1;
-    if (this.keyframes.length > cp.kfN && cp.kfN > 0) this.keyframes.length = cp.kfN;
-    const kf = this.keyframes[this.keyframes.length - 1];
-    if (kf && kf.rayCount > cp.kfRays) {
-      for (const [key, idx] of kf.rayKeys) if (idx >= cp.kfRays) kf.rayKeys.delete(key);
-      kf.rayCount = cp.kfRays;
-    }
-    if (this.loopClosures.length > cp.lcN) this.loopClosures.length = cp.lcN;
-    if (this.vioTrail.length > cp.trailN && cp.trailN > 0) this.vioTrail.length = cp.trailN;
-    Object.assign(this.pose, cp.pose, { v: 0 });
-    Object.assign(this.exploredBounds, cp.bounds);
-    this._scanFixes = [];
-    return n;
-  }
-
   drainScanFixes() {
     const a = this._scanFixes || [];
     this._scanFixes = [];
@@ -479,6 +467,8 @@ export class MonocularIMUVSLAM {
     // per revolution (10 Hz), so between them the last scan stays current (obstacle checks, loop
     // closure) for up to half a second without being inserted again at a newer pose.
     const freshScan = this.sensorConfig.d500Lidar360 ? (groundTruth?.d500Scan || null) : null;
+    // A revolution cut short (lost batches, lidar-prep.js) is mapped but doesn't correct the pose
+    if (freshScan && groundTruth?.d500Partial) freshScan.partial = true;
     if (freshScan) { this.lastD500Scan = freshScan; this._d500AgeS = 0; }
     else {
       this._d500AgeS = (this._d500AgeS ?? Infinity) + dtClamped;
@@ -1025,6 +1015,14 @@ export class MonocularIMUVSLAM {
     }
   }
 
+  /** An obstacle (occupied 2D cell) at world (x, y)? */
+  isOccupiedAt(wx, wy, thresh = 0.6) {
+    const gx = Math.floor((wx - this.gridOriginX + MAP_HALF_M) / GRID_RES_M);
+    const gy = Math.floor((wy - this.gridOriginY + MAP_HALF_M) / GRID_RES_M);
+    if (gx < 0 || gy < 0 || gx >= GRID_DIM || gy >= GRID_DIM) return false;
+    return this.logOdds[gy * GRID_DIM + gx] > thresh;
+  }
+
   _worldToGrid(wx, wy) {
     const gx = Math.floor((wx - this.gridOriginX + MAP_HALF_M) / GRID_RES_M);
     const gy = Math.floor((wy - this.gridOriginY + MAP_HALF_M) / GRID_RES_M);
@@ -1090,6 +1088,7 @@ export class MonocularIMUVSLAM {
     const next = orient === 'car' ? 'car' : 'map';
     const changed = next !== mv.orient;
     if (changed) mv.rotVel = 0;
+    mv.userRot2D = 0;
     mv.orient = next;
     if (mv.orient === 'car') {
       mv.carYawOffset = 0;
@@ -1113,6 +1112,16 @@ export class MonocularIMUVSLAM {
   /** Current view yaw for the compass: north is drawn rotated clockwise by this angle. */
   getMapViewYaw() {
     return this.mapView.is3D ? this.mapView.orbitYaw : (this.mapView.rot2D || 0);
+  }
+
+  /** Turns the view by dRad (two-finger twist): the 3D orbit, or the 2D map's rotation. */
+  rotateMap(dRad) {
+    const mv = this.mapView;
+    if (mv.is3D) { this.orbitMapBy(dRad, 0); return; }
+    if (mv.orient === 'car') { this.setMapOrientation('map'); mv.userRot2D = mv.rot2D || 0; }
+    mv.userRot2D = wrapAngle((mv.userRot2D || 0) + dRad);
+    mv.rot2D = wrapAngle((mv.rot2D || 0) + dRad);
+    mv.rotVel = 0;
   }
 
   orbit3DMapByPixels(dPx, dPy) {
@@ -1182,10 +1191,10 @@ export class MonocularIMUVSLAM {
     const W_ROT = 3.2;
     let rotTarget = null;
     if (carLocked) rotTarget = this.pose.theta - Math.PI / 2 + (mv.is3D ? mv.carYawOffset : 0);
-    else if (!mv.is3D) rotTarget = 0;
+    else if (!mv.is3D) rotTarget = mv.userRot2D || 0;
     const rotKey = mv.is3D ? 'orbitYaw' : 'rot2D';
-    if (!mv.is3D && !carLocked && Math.abs(mv.rot2D) < 1e-4 && Math.abs(mv.rotVel) < 1e-4) {
-      mv.rot2D = 0;
+    if (!mv.is3D && !carLocked && Math.abs(mv.rot2D - (mv.userRot2D || 0)) < 1e-4 && Math.abs(mv.rotVel) < 1e-4) {
+      mv.rot2D = mv.userRot2D || 0;
       mv.rotVel = 0;
     } else if (rotTarget !== null) {
       const err = wrapAngle(rotTarget - mv[rotKey]);
@@ -1426,8 +1435,10 @@ export class MonocularIMUVSLAM {
       for (const ray of d500Scan) {
         const c = Math.cos(ray.relAngle);
         const s = Math.sin(ray.relAngle);
-        const isHit = ray.hit && ray.distM <= D500_MAX_HIT_M && ray.distM > 0.05;
-        const len = isHit ? ray.distM : Math.min(ray.distM, D500_MAX_FREE_M);
+        // A person's leg (people.js): clears the floor up to them, but isn't written as a wall
+        const person = ray.dynamic === true;
+        const isHit = !person && ray.hit && ray.distM <= D500_MAX_HIT_M && ray.distM > 0.05;
+        const len = person ? ray.distM - 0.08 : isHit ? ray.distM : Math.min(ray.distM, D500_MAX_FREE_M);
         if (len < 0.05) continue;
         const dx = LAYOUT.d500Centre[0]; // lidar sits behind the vehicle origin
         push(dx, 0, D500_MOUNT_Z, dx + c * len, s * len, D500_MOUNT_Z, isHit, SRC_D500);
@@ -1442,9 +1453,12 @@ export class MonocularIMUVSLAM {
         const m = TOF400C_MOUNTS[key];
         const c = Math.cos(beam.relAngle);
         const s = Math.sin(beam.relAngle);
-        const isHit = beam.hit && beam.distM <= 2.4;
-        const len = isHit ? beam.distM : Math.min(beam.distM, 2.0);
-        push(m.x, m.y, TOF400C_MOUNT_Z, m.x + c * len, m.y + s * len, TOF400C_MOUNT_Z, isHit, SRC_TOF4);
+        // Close range only: they're for low obstacles the lidar passes over; far returns from
+        // slightly-off mounts would smear walls the lidar already has
+        const isHit = beam.hit && beam.distM <= TOF_MAP_MAX_M;
+        const len = isHit ? beam.distM : Math.min(beam.distM, TOF_MAP_MAX_M);
+        const mz = Number.isFinite(m.z) ? m.z : TOF400C_MOUNT_Z; // measured lens height
+        push(m.x, m.y, mz, m.x + c * len, m.y + s * len, mz, isHit, SRC_TOF4);
       }
     }
 
@@ -1535,13 +1549,58 @@ export class MonocularIMUVSLAM {
    * Full range pipeline for one sensor tick:
    *   rays -> classify -> scan-to-map match (pose correction) -> voxel insertion -> keyframe record
    */
+  /**
+   * Scan-matching points, evened out: one per MATCH_CELL_M cell (near walls give far more points
+   * than far ones and would dominate), each weighted by how squarely its beam meets the surface
+   * (glancing returns are the least accurate). Compacts `mp` in place, fills this._matchW.
+   */
+  _evenMatchPoints(mp, nm) {
+    const cell = this.mapConfig.matchCellM ?? 0.04;
+    const seen = new Set();
+    let k = 0;
+    for (let i = 0; i < nm; i++) {
+      const x = mp[2 * i], y = mp[2 * i + 1];
+      const key = Math.round(x / cell) * 100003 + Math.round(y / cell);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      mp[2 * k] = x; mp[2 * k + 1] = y; k++;
+    }
+    const w = this._matchW && this._matchW.length >= k ? this._matchW : (this._matchW = new Float32Array(Math.max(k, MAX_RAYS)));
+    const ox = LAYOUT.d500Centre[0];
+    for (let i = 0; i < k; i++) {
+      w[i] = 1;
+      if (i === 0 || i === k - 1) continue;
+      const ax = mp[2 * i - 2], ay = mp[2 * i - 1], bx = mp[2 * i + 2], by = mp[2 * i + 3];
+      const px = mp[2 * i], py = mp[2 * i + 1];
+      const tx = bx - ax, ty = by - ay, tl = Math.hypot(tx, ty);
+      // Neighbours on the same surface only (consecutive along the scan, close together)
+      if (tl < 1e-4 || tl > 0.2 || Math.hypot(px - ax, py - ay) > 0.12 || Math.hypot(bx - px, by - py) > 0.12) continue;
+      const rx = px - ox, ry = py, rl = Math.hypot(rx, ry);
+      if (rl < 1e-3) continue;
+      // |sin| of the angle between the beam and the surface: 1 = square on, 0 = grazing
+      const sq = Math.abs(tx * ry - ty * rx) / (tl * rl);
+      w[i] = Math.max(0.3, Math.min(1, sq * 1.6));
+    }
+    return k;
+  }
+
   _updateRangeMapping(dt, tofZones, perimeterToF, d500Scan, vehiclePitch, vehicleRoll) {
     // Overlay projection for the 8x8 grid on the camera feed (pure visualisation)
     const projZones = this.projectToFZones(tofZones, vehiclePitch, vehicleRoll);
 
     this._rangeTimer += dt;
     const haveSensors = (d500Scan?.length || perimeterToF || tofZones?.length || this.sensorConfig?.nx1Camera);
-    if (!haveSensors || this._rangeTimer < RANGE_PERIOD_S) return;
+    // A lidar turn comes once: one that arrives between two mapping steps is held for the next one
+    // instead of being lost (it used to be, often several in a row when the lidar's rate and the
+    // frame rate fell into step); several in one step: the newest. Used at once when the last
+    // turn was mapped at least a step ago, so the real D500's 10 Hz turns are never delayed.
+    this._scanTimer = (this._scanTimer ?? Infinity) + dt;
+    if (d500Scan?.length) this._pendingD500 = d500Scan;
+    const scanDue = this._pendingD500 && this._scanTimer >= RANGE_PERIOD_S;
+    if (!haveSensors || (this._rangeTimer < RANGE_PERIOD_S && !scanDue)) return;
+    d500Scan = this._pendingD500 && (scanDue || this._rangeTimer >= RANGE_PERIOD_S) ? this._pendingD500 : null;
+    if (d500Scan) { this._pendingD500 = null; this._scanTimer = 0; }
+    this._d500Partial = Boolean(d500Scan?.partial);
     const tickDt = this._rangeTimer;
     this._rangeTimer = 0;
 
@@ -1608,7 +1667,9 @@ export class MonocularIMUVSLAM {
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
       Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
     this.scanMatch.attempted = false;
-    if (moving && nm >= 10 && this._hasSurroundScanner()) {
+    if (moving && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
+      const even = this.mapConfig.matchEven !== false;
+      if (even) nm = this._evenMatchPoints(mp, nm);
       const vm0 = this.voxelMap;
       this.likelihood.buildFromGridCentroids(
         this.logOdds, vm0.colFx, vm0.colFy, GRID_DIM,
@@ -1619,7 +1680,7 @@ export class MonocularIMUVSLAM {
         this.scanMatch.attempted = true;
         const pred = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
         const m = matchScan(this.likelihood, mp, nm, pred, {
-          xyWindow: 0.075, xyStep: 0.015, thWindow: 0.044, thStep: 0.0087,
+          xyWindow: 0.075, xyStep: 0.015, thWindow: 0.044, thStep: 0.0087, weights: even ? this._matchW : null,
         });
         const ok = m && m.score > 0.30 && m.inlierFrac > 0.45;
         this.scanMatch.ok = Boolean(ok);
@@ -2415,11 +2476,82 @@ export class MonocularIMUVSLAM {
     return true;
   }
 
+  /**
+   * True if the map has seen open floor around (x, y): no cell in the ring from rIn to r above the
+   * free threshold, and a few seen free (rays fan out, so far floor is only partly covered). A leg
+   * there stands in open space (people.js); the cells under it are skipped, since its own hits
+   * (written before it was known to be a person's) mark them. A wall end or furniture edge, which
+   * can seem to slide as the truck sees it from new angles, has the rest of the wall in the ring.
+   */
+  isSeenFree(x, y, r = 0.12, maxLo = -0.3, rIn = 0.05) {
+    const lo = this.logOdds, ox = this.gridOriginX - MAP_HALF_M, oy = this.gridOriginY - MAP_HALF_M;
+    const cx = Math.floor((x - ox) / GRID_RES_M), cy = Math.floor((y - oy) / GRID_RES_M), R = Math.ceil(r / GRID_RES_M);
+    let known = 0;
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const d2 = (dx * dx + dy * dy) * GRID_RES_M * GRID_RES_M;
+      if (d2 > r * r || d2 <= rIn * rIn) continue;
+      const gx = cx + dx, gy = cy + dy;
+      if (gx < 0 || gy < 0 || gx >= GRID_DIM || gy >= GRID_DIM) return false;
+      const v = lo[gy * GRID_DIM + gx];
+      if (v === 0) continue;
+      if (v > maxLo) return false;
+      known++;
+    }
+    return known >= 2;
+  }
+
+  /** People seen now (people.js, world [{x, y}]): temporary obstacles for planning (PEOPLE_KEEP_S). */
+  setPeople(people, forget = null) {
+    if (people?.length) { this._people = people.map((p) => ({ x: p.x, y: p.y })); this._peopleClock = this._clockS || 0; }
+    if (forget?.length) this._forgetAt(forget, 0.1);
+  }
+
+  /**
+   * Erases obstacles mapped at these world spots (a person's leg mapped before it was known to be
+   * one): the map columns within r, and the D500 hits recent keyframes stored there (so a rebuild
+   * doesn't bring them back; they stay as free-space rays).
+   */
+  _forgetAt(spots, r) {
+    const vm = this.voxelMap;
+    for (const [x, y] of spots) {
+      for (let dy = -r; dy <= r + 1e-9; dy += GRID_RES_M) for (let dx = -r; dx <= r + 1e-9; dx += GRID_RES_M) {
+        if (dx * dx + dy * dy <= r * r) vm.clearFootprint(x + dx, y + dy);
+      }
+    }
+    const kfs = this.keyframes.slice(-6);
+    for (const kf of kfs) {
+      const c = Math.cos(kf.pose.theta), s = Math.sin(kf.pose.theta), R = kf.rays;
+      for (let k = 0; k < kf.rayCount; k++) {
+        const o = k * KF_RAY_STRIDE, flags = R[o + 6];
+        if (!(flags & 1) || ((flags >> 4) & 7) !== SRC_D500) continue;
+        const wx = kf.pose.x + R[o + 3] * c - R[o + 4] * s, wy = kf.pose.y + R[o + 3] * s + R[o + 4] * c;
+        if (spots.some(([x, y]) => Math.hypot(wx - x, wy - y) < r)) R[o + 6] = flags & ~1;
+      }
+    }
+    vm.updateDerived();
+  }
+
   _refreshNavField() {
     const lo = this.logOdds;
+    // People seen in the last moments block a disc around them (they aren't in the map)
+    let tmp = null;
+    if (this._people?.length && (this._clockS || 0) - (this._peopleClock ?? -1e9) < PEOPLE_KEEP_S) {
+      tmp = new Set();
+      const ox = this.gridOriginX - MAP_HALF_M, oy = this.gridOriginY - MAP_HALF_M, R = Math.ceil(PERSON_R_M / GRID_RES_M);
+      const fp = this.followPerson;
+      for (const p of this._people) {
+        if (fp && Math.hypot(p.x - fp.x, p.y - fp.y) < 0.45) continue; // the one followed: follow mode keeps its distance
+        const cx = Math.floor((p.x - ox) / GRID_RES_M), cy = Math.floor((p.y - oy) / GRID_RES_M);
+        for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+          if (dx * dx + dy * dy > R * R) continue;
+          const gx = cx + dx, gy = cy + dy;
+          if (gx >= 0 && gy >= 0 && gx < GRID_DIM && gy < GRID_DIM) tmp.add(gy * GRID_DIM + gx);
+        }
+      }
+    }
     // Note: filtering out "low" cells by mapped height (to drive over 2-3 cm mounds) was tried and
     // removed: ground-height estimates drift by a few cm, so real 7-8 cm rocks also read as low.
-    this._navField.build((i) => lo[i] > 0.75, this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M);
+    this._navField.build(tmp ? (i) => lo[i] > 0.75 || tmp.has(i) : (i) => lo[i] > 0.75, this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M);
     this._navFieldT = this._navTime || 0;
     return this._navField;
   }
@@ -2449,6 +2581,7 @@ export class MonocularIMUVSLAM {
       this._navFails = 0;
     }
     this.navStats.replanReasons[reason] = (this.navStats.replanReasons[reason] || 0) + 1;
+    if (reason !== 'follow') this.followSpeed = null;
 
     const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const field = this._refreshNavField();
@@ -2693,6 +2826,7 @@ export class MonocularIMUVSLAM {
   }
 
   clearGoal() {
+    this.followSpeed = null;
     this.goal = null;
     this.plannedPath = [];
     this.lookaheadPt = null;
@@ -3184,7 +3318,12 @@ export class MonocularIMUVSLAM {
     // Forward cruise is capped at what can stop within the short sensing range for low obstacles:
     // rocks under the D500's ~10 cm scan plane only appear in the map ~20 cm out (ToF), and at
     // Full-mode speeds the truck reached them before it could react. Manual driving is unaffected.
-    const cruise = Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : 0.20, vTop * (dir > 0 ? 1 : 0.75));
+    // Following a person (leg-follow.js sets followSpeed; cleared with the goal): it may go faster, at their pace,
+    // along the ground they just walked; and it doesn't brake for the end of a path that keeps moving
+    const fs = this.followSpeed && dir > 0 ? this.followSpeed : null;
+    const cruise = fs
+      ? Math.min(this.driveConfig?.maxFollowSpeed ?? 0.6, vTop)
+      : Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : 0.20, vTop * (dir > 0 ? 1 : 0.75));
     let kAhead = Math.abs(kappa);
     for (let i = bestI; i < pts.length && seg.s[i] - seg.s[bestI] < 0.25; i += 2) kAhead = Math.max(kAhead, Math.abs(pts[i].k));
     const vCurv = Math.sqrt(0.5 / Math.max(kAhead, 1e-3));
@@ -3192,10 +3331,10 @@ export class MonocularIMUVSLAM {
     const clear = this._navField.at(this.pose.x, this.pose.y);
     const vClear = cruise * clamp((clear - this._navRequiredClearance()) / 0.12, 0.45, 1);
     const coast = speed * (0.18 + veh.latencyS); // distance covered while the ESC/motor spins down
-    const brakeDist = Math.max(0, remaining - coast - (isLast ? 0.005 : 0.0));
+    const brakeDist = Math.max(0, remaining + (fs ? fs.lead : 0) - coast - (isLast ? 0.005 : 0.0));
     const vStop = Math.sqrt(2 * 0.30 * brakeDist);
     const vMin = 0.035;
-    let vRef = Math.min(cruise, vCurv, vSteer, vClear, vStop);
+    let vRef = Math.min(cruise, vCurv, vSteer, vClear, vStop, fs ? fs.v : Infinity);
     if (brakeDist > 0.004) vRef = Math.max(vRef, Math.min(vMin, cruise));
     else vRef = 0;
 
@@ -3692,6 +3831,23 @@ export class MonocularIMUVSLAM {
       }
     }
 
+    // Camera colours (splat-capture.js): painted floor and coloured range returns replace the
+    // height colouring where the camera has coloured them; the rest keeps its height colour
+    const camColour = Boolean(layers.camColour && this.colorCloud);
+    let colouredDrawn = 0;
+    const colouredCols = camColour ? new Set() : null;
+    const colKey = (x, y) => Math.round(x / 0.05) * 100003 + Math.round(y / 0.05);
+    if (camColour) {
+      // Sizes a little over the cell pitch so neighbours overlap (no stripes between rows)
+      this.colorCloud.forEachColoured(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, r, g, b, isFloor) => {
+        if (isFloor) { if (splat(x, y, z - 0.002, r, g, b, 0.025 * 1.5, 2)) colouredDrawn++; }
+        else {
+          colouredCols.add(colKey(x, y));
+          if (splat(x, y, z, r, g, b, 0.02 * 1.3, 2)) colouredDrawn++;
+        }
+      });
+    }
+
     // Occupied voxels coloured by height
     const lo = this.heightRange.lo;
     const hi = this.heightRange.hi;
@@ -3700,6 +3856,7 @@ export class MonocularIMUVSLAM {
     vm.forEachOccupied(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, l, isFloor) => {
       // Floor returns are already represented by the ground layer; drawing them adds speckle
       if (isFloor) return;
+      if (colouredCols && colouredCols.has(colKey(x, y))) return;
       const k = heightIndex(z, lo, hi) * 3;
       if (splat(x, y, z, lut[k], lut[k + 1], lut[k + 2], GRID_RES_M * 0.95, 1.5)) drawn++;
     });
@@ -3755,44 +3912,95 @@ export class MonocularIMUVSLAM {
       line3(box, 'rgba(250, 204, 21, 0.95)', 1.5, [3, 3]);
     }
 
-    // Vehicle wireframe (pitched/rolled by the estimated attitude)
+    // Vehicle wireframe (truck-shape.js: body, phone, D500, camera, wheels that steer and roll),
+    // pitched / rolled by the estimated attitude
     {
       const ct = Math.cos(this.pose.theta), st = Math.sin(this.pose.theta);
       const cp = Math.cos(this.attitude.pitch), spp = Math.sin(this.attitude.pitch);
       const cr = Math.cos(this.attitude.roll), sr = Math.sin(this.attitude.roll);
-      const hl = 0.08, hw = 0.05, hh = 0.148;
-      const corners = [
-        [-hl, -hw, 0.01], [hl, -hw, 0.01], [hl, hw, 0.01], [-hl, hw, 0.01],
-        [-hl, -hw, hh], [hl, -hw, hh], [hl, hw, hh], [-hl, hw, hh],
-      ].map(([bx, by, bz]) => {
+      const P = (bx, by, bz) => {
         const y1 = by * cr - bz * sr;
         const z1 = by * sr + bz * cr;
         const x2 = bx * cp - z1 * spp;
         const z2 = bx * spp + z1 * cp;
         return this._project3D(this.pose.x + x2 * ct - y1 * st, this.pose.y + x2 * st + y1 * ct, this.pose.z + z2, cam);
-      });
-      if (corners.every(Boolean)) {
-        ctx.strokeStyle = this.collisionDetected ? '#f43f5e' : '#38bdf8';
-        ctx.lineWidth = 1.6;
+      };
+      const hex = (c) => `#${c.toString(16).padStart(6, '0')}`;
+      const strokePoly = (pts, closed) => {
+        if (!pts.every(Boolean)) return;
+        ctx.moveTo(pts[0].px, pts[0].py);
+        for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].px, pts[i].py);
+        if (closed) ctx.lineTo(pts[0].px, pts[0].py);
+      };
+      ctx.lineWidth = 1.4;
+      // Proximity (set by the cockpit each frame): clearances per side and the raw ToF readings
+      const prox = this.proximity || null;
+      const warn = (side) => proximityWarning(prox?.clear?.[side], Boolean(prox?.clear));
+      for (const b of TRUCK_BOXES) {
+        const [cx, cy, cz] = b.c, [hx, hy, hz] = b.s.map((v) => v / 2);
+        const w = b.tof ? warn(b.tof) : null;
+        ctx.strokeStyle = w ? `rgb(${w.rgb.join(',')})` : b.edge === 0x38bdf8 && this.collisionDetected ? '#f43f5e' : hex(b.edge);
+        ctx.lineWidth = w ? 1.4 + 2 * w.level : 1.4;
         ctx.beginPath();
-        for (const [a, b] of [[0,1],[1,2],[2,3],[3,0],[4,5],[5,6],[6,7],[7,4],[0,4],[1,5],[2,6],[3,7]]) {
-          ctx.moveTo(corners[a].px, corners[a].py);
-          ctx.lineTo(corners[b].px, corners[b].py);
+        if (b.round) {
+          const r = Math.min(hx, hy), ring = (z) => Array.from({ length: 14 }, (_, i) => P(cx + r * Math.cos((i / 14) * Math.PI * 2), cy + r * Math.sin((i / 14) * Math.PI * 2), z));
+          strokePoly(ring(cz - hz), true);
+          strokePoly(ring(cz + hz), true);
+          for (const a of [0, Math.PI / 2, Math.PI, 1.5 * Math.PI]) strokePoly([P(cx + r * Math.cos(a), cy + r * Math.sin(a), cz - hz), P(cx + r * Math.cos(a), cy + r * Math.sin(a), cz + hz)], false);
+        } else {
+          const k = [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1], [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]].map(([a, bb, c]) => {
+            const [ox, oy] = yawOffset(a * hx, bb * hy, b.yaw || 0);
+            return P(cx + ox, cy + oy, cz + c * hz);
+          });
+          for (const [i, j] of [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]]) strokePoly([k[i], k[j]], false);
         }
         ctx.stroke();
-        const nose = this._project3D(this.pose.x + 0.12 * ct, this.pose.y + 0.12 * st, this.pose.z + 0.06, cam);
-        if (nose) {
-          ctx.fillStyle = '#f8fafc';
-          ctx.beginPath();
-          ctx.arc(nose.px, nose.py, 3, 0, Math.PI * 2);
-          ctx.fill();
+      }
+      ctx.lineWidth = 1.4;
+      // ToF beams: out to the reading (dot at the hit), coloured by that side's warning
+      if (prox?.tof) {
+        for (const t of TOF_SENSORS) {
+          const d = prox.tof[t.key];
+          if (!(d > 0) || d > 1.2) continue;
+          const w = warn(t.key);
+          const [ex, ey] = yawOffset(d, 0, t.yaw);
+          const a = P(t.x, t.y, t.z), e = P(t.x + ex, t.y + ey, t.z);
+          if (!a || !e) continue;
+          ctx.strokeStyle = `rgba(${w.rgb.join(',')}, 0.85)`;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath(); ctx.moveTo(a.px, a.py); ctx.lineTo(e.px, e.py); ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.fillStyle = `rgb(${w.rgb.join(',')})`;
+          ctx.beginPath(); ctx.arc(e.px, e.py, 3 + 2 * w.level, 0, Math.PI * 2); ctx.fill();
         }
+      }
+      // Wheels: rim circle, tyre width, and spokes that turn with the distance rolled
+      this._wheelMotion = this._wheelMotion || new WheelMotion();
+      const wm = this._wheelMotion.update(this.pose, performance.now() / 1000, Number.isFinite(this.lastCmdSteering) ? this.lastCmdSteering : null);
+      const [fl, fr] = frontWheelAngles(wm.steer);
+      for (const w of WHEELS) {
+        const s = w.front ? (w.y > 0 ? fl : fr) : 0, cs = Math.cos(s), ss = Math.sin(s);
+        const at = (lx, ly, lz) => P(w.x + lx * cs - ly * ss, w.y + lx * ss + ly * cs, TYRE_R + lz);
+        const rim = (ly) => Array.from({ length: 16 }, (_, i) => { const a = (i / 16) * Math.PI * 2; return at(TYRE_R * Math.sin(a), ly, TYRE_R * Math.cos(a)); });
+        ctx.strokeStyle = '#94a3b8';
+        ctx.beginPath();
+        strokePoly(rim(TYRE_W / 2), true);
+        strokePoly(rim(-TYRE_W / 2), true);
+        ctx.stroke();
+        ctx.strokeStyle = '#f8fafc';
+        ctx.beginPath();
+        const side = Math.sign(w.y) * TYRE_W / 2;
+        for (let k = 0; k < 3; k++) {
+          const a = wm.spin + (k * Math.PI) / 3;
+          strokePoly([at(-0.85 * TYRE_R * Math.sin(a), side, -0.85 * TYRE_R * Math.cos(a)), at(0.85 * TYRE_R * Math.sin(a), side, 0.85 * TYRE_R * Math.cos(a))], false);
+        }
+        ctx.stroke();
       }
     }
 
-    if (width >= 380) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
+    if (width >= 380 && !camColour) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
     const pitchDeg = Math.round((this.mapView.orbitPitch * 180) / Math.PI);
-    this._drawMapBadge(ctx, width, height, `${drawn.toLocaleString()} pts · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
+    this._drawMapBadge(ctx, width, height, `${(camColour ? colouredDrawn : drawn).toLocaleString()} ${camColour ? 'coloured' : 'pts'} · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
     ctx.restore();
   }
 

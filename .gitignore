@@ -4,3 +4,6 @@ android/truck-key.properties
 # Honk sounds are the user's own files: kept out of the repository
 public/sounds/honks/*
 !public/sounds/honks/README.md
+runs/
+public/replays/
+android/.kotlin/

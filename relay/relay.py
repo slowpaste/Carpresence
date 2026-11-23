@@ -57,6 +57,12 @@ TURN_TTL_S = 24 * 3600
 DEVICE_SESSION_S = 365 * 24 * 3600
 MAX_OPERATOR_BUFFER = 2 * 1024 * 1024   # drop video/map for an operator whose link is this far behind
 MAX_UPLINK_BUFFER = 1 * 1024 * 1024
+
+# Simulator sharing (public/js/sim-share.js): while the phone is offline, a cockpit running the
+# simulator publishes it like a truck and VR viewers (vr.html) send it goals and driving. Passed
+# only between operator sessions of the same user; text limited to these message types.
+SIM_SHARE_TYPES = (b'"brain_state"', b'"brain_model"', b'"brain_event"', b'"brain_cmd"', b'"control"', b'"honk"', b'"sim_watch"')
+MAX_SIM_BINARY = 2 * 1024 * 1024
 PBKDF2_ITERS = 240_000
 
 def build_id() -> str:
@@ -317,6 +323,21 @@ class Relay:
             "guests": sum(1 for k in self.op_kinds.values() if k == "guest"),
         }
         return s
+
+    def sim_share(self, oid: int, opcode: int, payload: bytes):
+        """Phone offline: pass a simulator-share message to the sender's other sessions."""
+        if self.phone or oid not in self.operators:
+            return
+        if opcode == 0x1:
+            head = payload[:40]
+            if not (head.startswith(b'{"type":') and any(t in head for t in SIM_SHARE_TYPES)):
+                return
+        elif len(payload) > MAX_SIM_BINARY:
+            return
+        user = self.op_users.get(oid)
+        for other, peer in list(self.operators.items()):
+            if other != oid and self.op_users.get(other) == user:
+                peer.send(opcode, payload, droppable=opcode == 0x2)
 
     def to_phone(self, obj: dict):
         if self.phone:
@@ -689,7 +710,12 @@ class Server:
         peer.send(0x1, json.dumps({"type": "phone_status", "data": relay.status()}).encode())
         print(f"[relay] operator {oid} ({who['user']}) joined", flush=True)
         try:
-            await self.pump(reader, peer, on_text=lambda p: relay.to_phone({"t": "msg", "id": oid, "m": p.decode("utf-8", "replace")}))
+            def on_text(p):
+                if relay.phone:
+                    relay.to_phone({"t": "msg", "id": oid, "m": p.decode("utf-8", "replace")})
+                else:
+                    relay.sim_share(oid, 0x1, p)
+            await self.pump(reader, peer, on_text=on_text, on_binary=lambda p: relay.sim_share(oid, 0x2, p))
         finally:
             relay.remove_operator(oid)
             print(f"[relay] operator {oid} left", flush=True)

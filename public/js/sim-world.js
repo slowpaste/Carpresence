@@ -21,9 +21,9 @@ export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y =
 export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
-export const CAM_HEIGHT = LAYOUT.camera[2]; // the main camera's view point in the hood mirror (vehicle-spec.js)
+export const CAM_HEIGHT = LAYOUT.camera[2]; // the driving camera (vehicle-spec.js)
 export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // 45° hood mirror: looking straight ahead [est]
-export const CAM_OFFSET_Y = LAYOUT.camera[1];           // main camera on the centreline (via the hood mirror)
+export const CAM_OFFSET_Y = LAYOUT.camera[1];           // driving camera on the centreline
 export const TOF8X8_PITCH_DOWN = LAYOUT.tof8x8PitchDownRad;
 export const CAM_FOV_H_DEG = SPEC.cameraHfovDeg;
 export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
@@ -1094,9 +1094,48 @@ export class SyntheticSCX30World {
     return z;
   }
 
+  /**
+   * A person walking a loop of waypoints (for follow mode): two legs (5.5 cm radius cylinders)
+   * that swing while walking. Only the D500 sees them; they don't collide.
+   */
+  addWalker(path, { speed = 0.35, legR = 0.055 } = {}) {
+    const w = { path, speed, legR, seg: 0, x: path[0][0], y: path[0][1], heading: 0, phase: 0, legs: [], paused: false };
+    (this.walkers || (this.walkers = [])).push(w);
+    this._placeLegs(w, 0);
+    return w;
+  }
+
+  _placeLegs(w, moved) {
+    w.phase += moved / 0.35 * Math.PI; // one stride per 0.7 m
+    const c = Math.cos(w.heading), s = Math.sin(w.heading), sw = 0.13 * Math.sin(w.phase) * Math.min(1, w.speed / 0.2);
+    w.legs = [[-1, 1], [1, -1]].map(([side, swing]) => ({
+      x: w.x + c * sw * swing - s * 0.09 * side,
+      y: w.y + s * sw * swing + c * 0.09 * side,
+    }));
+  }
+
+  _updateWalkers(dt) {
+    for (const w of this.walkers || []) {
+      if (w.paused) { this._placeLegs(w, 0); continue; }
+      let left = w.speed * dt, moved = 0;
+      while (left > 1e-6) {
+        const [tx, ty] = w.path[(w.seg + 1) % w.path.length];
+        const dx = tx - w.x, dy = ty - w.y, d = Math.hypot(dx, dy);
+        if (d < 1e-6) { w.seg = (w.seg + 1) % w.path.length; if (w.path.length < 2) break; continue; }
+        w.heading = Math.atan2(dy, dx);
+        const stepM = Math.min(left, d);
+        w.x += (dx / d) * stepM; w.y += (dy / d) * stepM;
+        left -= stepM; moved += stepM;
+        if (stepM >= d - 1e-9) w.seg = (w.seg + 1) % w.path.length;
+      }
+      this._placeLegs(w, moved);
+    }
+  }
+
   step(escPwmUs, servoPwmUs, dt, { crawlMode = true } = {}) {
     const dtClamped = clamp(dt, 0.001, 0.08);
     this.time += dtClamped;
+    this._updateWalkers(dtClamped);
 
     const vPrev = this.vehicle.v;
     const pitchPrev = this.vehicle.pitch;
@@ -1856,7 +1895,7 @@ export class SyntheticSCX30World {
    * Accounts for 3D beam elevation tilt when the SCX30 pitches/rolls over terrain bumps,
    * and skips low rocks whose summit height is below the D500 laser plane!
    */
-  sampleD500Lidar360(numRays = 90) {
+  sampleD500Lidar360(numRays = 90, i0 = 0, i1 = numRays) {
     const v = this.vehicle;
     const Rb = this._bodyFrame();
     const [sx, sy, sz] = this._toWorldPt(Rb, LAYOUT.d500Centre[0], 0, D500_MOUNT_Z);
@@ -1865,7 +1904,7 @@ export class SyntheticSCX30World {
     const NY = ANNEX_NORTH_Y;
     const rays = [];
 
-    for (let i = 0; i < numRays; i++) {
+    for (let i = i0; i < i1; i++) {
       const relAngle = (i / numRays) * Math.PI * 2 - Math.PI;
       // Beam in the scan plane of the body-mounted turret (+ optional uncalibrated mount tilt)
       const mountPitch = this.realism ? this.realism.d500MountPitchRad : 0;
@@ -1942,6 +1981,20 @@ export class SyntheticSCX30World {
             bestT = tHit;
             hitType = 'rock';
           }
+        }
+      }
+
+      // 3b. People's legs (follow mode), tall enough for every beam
+      for (const w of this.walkers || []) {
+        for (const L of w.legs) {
+          const ox = sx - L.x, oy = sy - L.y;
+          const a2 = rdx * rdx + rdy * rdy;
+          if (a2 < 1e-6) continue;
+          const B = 2 * (ox * rdx + oy * rdy), C = ox * ox + oy * oy - w.legR * w.legR;
+          const disc = B * B - 4 * a2 * C;
+          if (disc < 0) continue;
+          const tHit = (-B - Math.sqrt(disc)) / (2 * a2);
+          if (tHit > 0.03 && tHit < bestT) { bestT = tHit; hitType = 'leg'; }
         }
       }
 

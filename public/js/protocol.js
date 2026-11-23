@@ -148,6 +148,7 @@ export function decodeTelemetryPacket(bytes) {
     rearCm: u8.length >= 11 ? u8[10] : 255,
     frontCm: u8.length >= 12 ? u8[11] : 255,
     ...(u8.length >= 14 ? { failsafeTrips: u8[12], maxGapMs: u8[13] * 10 } : {}),
+    ...(u8.length >= 18 ? { xiaoMs: view.getUint32(14, true) } : {}),
   };
 }
 

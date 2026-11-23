@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Calibration Test</title></head>
+<body>
+  <!-- Headless test of calibrate-core.js on synthetic views with known truth:
+       python3 tests/mapping_bench.py --page calibtest.html --save-shots DIR -->
+  <pre id="out"></pre>
+  <script>
+    // Anything that fails before the test's own try/catch (imports, OpenCV load) still reports
+    const report = (msg) => { const ws = new WebSocket(`ws://${location.host}/ws?role=operator`); ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', error: msg })); setTimeout(() => ws.close(), 500); }; };
+    window.addEventListener('error', (e) => report(`${e.message} @ ${e.filename}:${e.lineno}`));
+    window.addEventListener('unhandledrejection', (e) => report(String(e.reason?.stack || e.reason)));
+    window.__progress = (m) => { const ws = new WebSocket(`ws://${location.host}/ws?role=operator`); ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_progress', data: m })); setTimeout(() => ws.close(), 300); }; };
+  </script>
+  <script type="module">
+    import { loadOpenCv, Charuco, calibrateLens, boardPose, mountFromBoardPose } from '/js/calibrate-core.js';
+    import { renderView, randomBoardPose, mountBoardPose } from '/js/calibrate-synth.js';
+    import { undistortImage } from '/js/camera-model.js';
+    const params = new URLSearchParams(location.search);
+    const send = (payload) => {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    };
+    const deg = (r) => (r * 180) / Math.PI;
+    const rad = (d) => (d * Math.PI) / 180;
+    try {
+      window.__progress('loading opencv');
+      const cv = await loadOpenCv();
+      window.__progress('opencv ready');
+      const board = new Charuco(cv);
+      const squareM = 0.035;
+      const pxPerSquare = 90;
+      const B = { img: board.image(pxPerSquare), pxPerSquare, squareM };
+      const W = 640, H = 400;
+      // A wide-ish module with visible barrel distortion, centre off by a few pixels
+      const truth = { w: W, h: H, fx: 492.0, fy: 490.5, cx: 323.0, cy: 196.5, k1: -0.12, k2: 0.03, p1: 0.001, p2: -0.0005, k3: 0 };
+      let seed = +(params.get('seed') || 7);
+      const rnd = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 4294967296; };
+      const views = [];
+      const shots = {};
+      const nViews = +(params.get('views') || 20);
+      let tries = 0;
+      while (views.length < nViews && tries++ < nViews * 4) {
+        const pose = randomBoardPose(B, rnd);
+        const img = renderView(B, truth, W, H, pose, { seed: tries });
+        const det = board.detect(img);
+        if (det && det.ids.length >= 10) views.push(det);
+        if (tries <= 2) {
+          const c = document.createElement('canvas'); c.width = W; c.height = H;
+          c.getContext('2d').putImageData(img, 0, 0);
+          shots[`view${tries}`] = c.toDataURL('image/png');
+        }
+      }
+      window.__progress(`views ${views.length}`);
+      const t0 = performance.now();
+      const cal = calibrateLens(cv, board, views, W, H, squareM);
+      const lens = {
+        views: views.length, used: cal.used.length, rmsPx: +cal.rms.toFixed(3), solveMs: +(performance.now() - t0).toFixed(0),
+        fx: [+cal.K.fx.toFixed(2), truth.fx], fy: [+cal.K.fy.toFixed(2), truth.fy], cx: [+cal.K.cx.toFixed(2), truth.cx], cy: [+cal.K.cy.toFixed(2), truth.cy],
+        k1: [+cal.dist.k1.toFixed(4), truth.k1], k2: [+cal.dist.k2.toFixed(4), truth.k2], p1: [+cal.dist.p1.toFixed(5), truth.p1], p2: [+cal.dist.p2.toFixed(5), truth.p2],
+      };
+
+      // Mount: truck on the desk facing a monitor leaning back 4°
+      const mountTruth = { x: 0.03, y: 0.0, z: 0.07, pitchUpRad: rad(3.5), rollRad: rad(-1.2), yawRad: rad(1.5) };
+      const tiltRad = rad(4);
+      const bwm = 7 * squareM;
+      const P0 = [0.36, bwm / 2 + 0.01, 0.07 + 0.09]; // board top-left corner: left of centre, above the lens
+      const mpose = mountBoardPose(mountTruth, P0, tiltRad);
+      const mimg = renderView(B, truth, W, H, mpose, { seed: 99 });
+      { const c = document.createElement('canvas'); c.width = W; c.height = H; c.getContext('2d').putImageData(mimg, 0, 0); shots.mount = c.toDataURL('image/png'); }
+      const mdet = board.detect(mimg);
+      const K = { ...cal.K };
+      const bp = mdet && boardPose(cv, board, mdet, K, cal.dist, squareM);
+      const m = bp && mountFromBoardPose(bp, tiltRad);
+      // Same with the true lens, to separate lens error from the mount maths
+      const bpT = mdet && boardPose(cv, board, mdet, truth, truth, squareM);
+      const mT = bpT && mountFromBoardPose(bpT, tiltRad);
+      // Averaged over 12 views with the truck nudged by a few mm (what the page does with live frames)
+      const acc = { p: 0, r: 0, y: 0, n: 0 };
+      for (let k = 0; k < 12; k++) {
+        const Pj = [P0[0] + (rnd() - 0.5) * 0.01, P0[1] + (rnd() - 0.5) * 0.01, P0[2] + (rnd() - 0.5) * 0.004];
+        const im = renderView(B, truth, W, H, mountBoardPose(mountTruth, Pj, tiltRad), { seed: 200 + k });
+        const dj = board.detect(im);
+        const pj = dj && boardPose(cv, board, dj, cal.K, cal.dist, squareM);
+        if (!pj) continue;
+        const mj = mountFromBoardPose(pj, tiltRad);
+        acc.p += mj.pitchUpRad; acc.r += mj.rollRad; acc.y += mj.yawRad; acc.n++;
+      }
+      const avg = acc.n ? { n: acc.n, pitchUpDeg: +deg(acc.p / acc.n).toFixed(3), rollDeg: +deg(acc.r / acc.n).toFixed(3), yawDeg: +deg(acc.y / acc.n).toFixed(3) } : null;
+      const mount = m ? {
+        averaged: avg,
+        corners: mdet.ids.length, pnpRmsPx: +bp.rms.toFixed(3),
+        pitchUpDeg: [+deg(m.pitchUpRad).toFixed(3), 3.5], rollDeg: [+deg(m.rollRad).toFixed(3), -1.2], yawDeg: [+deg(m.yawRad).toFixed(3), 1.5],
+        withTrueLens: { pitchUpDeg: +deg(mT.pitchUpRad).toFixed(3), rollDeg: +deg(mT.rollRad).toFixed(3), yawDeg: +deg(mT.yawRad).toFixed(3) },
+        cameraFromBoardBody: m.cameraFromBoardBody.map((v) => +v.toFixed(4)), expected: [mountTruth.x - P0[0], mountTruth.y - P0[1], mountTruth.z - P0[2]].map((v) => +v.toFixed(4)),
+      } : { error: 'mount view: board not found' };
+      const ok = Math.abs(cal.K.fx / truth.fx - 1) < 0.01 && Math.abs(cal.K.cx - truth.cx) < 3 && Math.abs(cal.K.cy - truth.cy) < 3
+        && Math.abs(cal.dist.k1 - truth.k1) < 0.02 && m
+        && avg && Math.abs(avg.pitchUpDeg - 3.5) < 0.25 && Math.abs(avg.rollDeg + 1.2) < 0.25 && Math.abs(avg.yawDeg - 1.5) < 0.25;
+      // Datasets: undistortImage must leave a picture a plain pinhole camera explains
+      const zero = { k1: 0, k2: 0, p1: 0, p2: 0, k3: 0 };
+      const und = new ImageData(W, H);
+      const wide = renderView(B, truth, W, H, randomBoardPose(B, () => 0.93), { seed: 5 });
+      undistortImage(wide, und, truth);
+      const dRaw = board.detect(wide), dUnd = board.detect(und);
+      const undist = {
+        pinholeRmsRaw: dRaw ? +boardPose(cv, board, dRaw, truth, zero, squareM).rms.toFixed(3) : null,
+        pinholeRmsUndistorted: dUnd ? +boardPose(cv, board, dUnd, truth, zero, squareM).rms.toFixed(3) : null,
+      };
+      const ok2 = ok && undist.pinholeRmsUndistorted !== null && undist.pinholeRmsUndistorted < 0.6 && undist.pinholeRmsRaw > 2 * undist.pinholeRmsUndistorted;
+      const result = { pass: Boolean(ok2), lens, mount, undist };
+      document.getElementById('out').textContent = JSON.stringify(result, null, 2);
+      send({ result, shots });
+    } catch (err) {
+      send({ error: String(err?.stack || err?.message || err) });
+    }
+  </script>
+</body>
+</html>

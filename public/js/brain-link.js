@@ -264,14 +264,27 @@ const D500_MIN_MM = 100; // closer returns are the truck itself (phone cradle, s
  * or shiny object can never erase an obstacle from the map.
  */
 export function lidarToScan(msg) {
-  const { a, d } = msg || {};
+  const { a, d, i } = msg || {};
   if (!Array.isArray(a) || !Array.isArray(d)) return null;
+  const n = Math.min(a.length, d.length);
+  // Points come in measurement order over one turn (dur s), the last one at msg.t
+  const dur = msg.dur > 0 ? msg.dur : msg.rpm > 0 ? 60 / msg.rpm : 0.1;
   const rays = [];
-  for (let k = 0; k < a.length && k < d.length; k++) {
+  for (let k = 0; k < n; k++) {
     if (!(d[k] >= D500_MIN_MM)) continue;
     let rel = -(a[k] / 100) * (Math.PI / 180) + D500_ZERO_YAW_RAD;
     rel = Math.atan2(Math.sin(rel), Math.cos(rel));
-    rays.push({ relAngle: rel, distM: d[k] / 1000, hit: true });
+    const ray = { relAngle: rel, distM: d[k] / 1000, hit: true, tOff: -dur * (1 - (k + 1) / n) };
+    if (Array.isArray(i) && Number.isFinite(i[k])) ray.i = i[k];
+    rays.push(ray);
   }
-  return rays.length ? rays : null;
+  if (!rays.length) return null;
+  // Largest angle gap in what the D500 sent (no-return points included): lost batches, not open space
+  const raw = a.slice(0, n).sort((x, y) => x - y);
+  let gap = raw.length ? raw[0] + 36000 - raw[raw.length - 1] : 36000;
+  for (let k = 1; k < raw.length; k++) gap = Math.max(gap, raw[k] - raw[k - 1]);
+  rays.maxGapRad = (gap / 100) * (Math.PI / 180);
+  rays.t = Number.isFinite(msg.t) ? msg.t : null; // phone sensor clock (s), when the last point was measured
+  rays.count = n;
+  return rays;
 }

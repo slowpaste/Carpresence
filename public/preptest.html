@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Lidar Prep Test</title></head>
+<body>
+<!-- lidar-prep.js on synthetic scans: motion correction of a turn taken while driving and turning,
+     ghost / stray / weak filtering, broken-turn detection, lidarToScan timing.
+     Run: python3 tests/mapping_bench.py --page preptest.html -->
+<script type="module">
+function send(payload) {
+  const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+}
+try {
+const P = await import('/js/lidar-prep.js');
+const { LAYOUT } = await import('/js/vehicle-spec.js');
+const LX = LAYOUT.d500Centre[0];
+const w = 1.2, v = 0.4, hist = new P.MotionHistory(2);
+const pose = (t) => ({ x: (v / w) * Math.sin(w * t), y: (v / w) * (1 - Math.cos(w * t)), th: w * t });
+for (let t = 0; t <= 1.0001; t += 0.005) hist.push(t, w, v);
+const tRef = 1.0, tScan = 0.95, dur = 0.1, n = 400;
+const rays = [], truth = [];
+for (let k = 0; k < n; k++) {
+  const tm = tScan - dur * (1 - (k + 1) / n);
+  const p = pose(tm);
+  const ang = -k / n * 2 * Math.PI;
+  const lx = p.x + LX * Math.cos(p.th), ly = p.y + LX * Math.sin(p.th);
+  const dx = Math.cos(p.th + ang), dy = Math.sin(p.th + ang);
+  let tt = Infinity;
+  for (const [nx, ny, c] of [[1,0,2.5],[-1,0,2.5],[0,1,2.5],[0,-1,2.5]]) { const den = nx*dx+ny*dy; if (den > 1e-6) tt = Math.min(tt, (c - (nx*lx+ny*ly)) / den); }
+  rays.push({ relAngle: Math.atan2(Math.sin(ang), Math.cos(ang)), distM: tt, hit: true, tOff: tm - tScan, i: 150 });
+  truth.push([lx + dx * tt, ly + dy * tt]);
+}
+const toWorld = (rs, p) => rs.map((r) => { const bx = LX + r.distM * Math.cos(r.relAngle), by = r.distM * Math.sin(r.relAngle); return [p.x + bx * Math.cos(p.th) - by * Math.sin(p.th), p.y + bx * Math.sin(p.th) + by * Math.cos(p.th)]; });
+const err = (pts, tr) => { let s = 0, m = 0; pts.forEach((q, k) => { const e = Math.hypot(q[0] - tr[k][0], q[1] - tr[k][1]); s += e; m = Math.max(m, e); }); return { meanCm: +(s / pts.length * 100).toFixed(2), maxCm: +(m * 100).toFixed(2) }; };
+const now = pose(tRef);
+const raw = err(toWorld(rays, now), truth);
+const d = P.deskewScan(rays, hist, tScan, tRef);
+const fixed = err(toWorld(d, now), truth);
+const f = P.filterScan([
+  ...Array.from({ length: 60 }, (_, k) => ({ relAngle: -0.3 + k * 0.01, distM: k < 30 ? 1.0 : 3.0, hit: true, i: 150 })),
+  { relAngle: -0.3 + 29.5 * 0.01, distM: 2.0, hit: true, i: 150 },
+  { relAngle: -0.3 + 45.5 * 0.01, distM: 1.6, hit: true, i: 150 },
+  { relAngle: -0.3 + 20.5 * 0.01, distM: 1.0, hit: true, i: 3 },
+]);
+const clean = P.filterScan(rays);
+// A turn with 50° missing
+const cut = P.filterScan(rays.filter((r) => !(r.relAngle > 0.2 && r.relAngle < 1.07)));
+// Clock check: lidarToScan keeps times and order
+const BL = await import('/js/brain-link.js');
+const sc = BL.lidarToScan({ type: 'lidar', t: 12.5, dur: 0.1, a: [0, 9000, 18000, 27000], d: [500, 600, 700, 800], i: [100, 100, 5, 100] });
+const result = { raw, fixed, filter: f.stats, clean: clean.stats, cleanPartial: clean.partial, cutPartial: cut.partial, scanT: sc.t, scanTOff: sc.map((r) => +r.tOff.toFixed(3)), scanI: sc.map((r) => r.i) };
+result.pass = {
+  motionCorrected: fixed.maxCm < 1 && raw.maxCm > 5,
+  ghostDropped: f.stats.ghost === 1, strayDropped: f.stats.stray >= 1, weakDropped: f.stats.weak === 1,
+  cleanScanUntouched: clean.stats.ghost + clean.stats.stray + clean.stats.weak <= 4 && !clean.partial,
+  brokenTurnFlagged: cut.partial,
+  scanTimes: sc.t === 12.5 && Math.abs(sc[3].tOff) < 1e-9 && Math.abs(sc[0].tOff + 0.075) < 1e-9,
+};
+send({ result });
+
+} catch (err) { send({ error: String(err.stack || err) }); }
+</script></body></html>

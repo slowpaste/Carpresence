@@ -124,7 +124,8 @@ async def read_unmasked_ws_frame(reader: asyncio.StreamReader) -> tuple[int, str
     elif length == 127:
         length = struct.unpack("!Q", await reader.readexactly(8))[0]
     payload = await reader.readexactly(length)
-    return opcode, payload.decode("utf-8")
+    # Binary frames (camera JPEGs, the brain's map) stay bytes
+    return opcode, payload.decode("utf-8") if opcode == 1 else payload
 
 
 async def connect_ws(role: str):

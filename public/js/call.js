@@ -4,6 +4,12 @@
  * WebRTC peer-to-peer; signalling rides the cockpit's WebSocket as call_* messages, which the
  * phone app routes between this operator and its face page.
  *
+ * The cockpit calls by itself (app.js autoCall) with everything muted: the call is set up with
+ * empty audio and video senders, and the microphone / webcam are only opened when unmuted (then
+ * put on the sender with replaceTrack, no renegotiation) and closed again when muted, so nothing
+ * is captured (no permission prompt, no webcam light) until asked. The truck's sound plays only
+ * once its speaker button is on. With the webcam off, the truck screen shows a silhouette.
+ *
  * Browsers only allow the webcam on a secure origin: open the cockpit as https://<phone-ip>:8443/
  * (self-signed certificate) or through localhost.
  */
@@ -19,11 +25,16 @@ export class TruckCall {
     this.local = null;
     this.state = 'idle'; // idle | calling | connected | error
     this.message = '';
-    // What the operator sends. Chosen before or during a call; kept between calls.
-    this.micOn = true;
-    this.camOn = true;
+    // What the operator sends / hears: all off until turned on; kept between calls.
+    this.micOn = false;
+    this.camOn = false;
+    this.speakerOn = false;
     this.audio = new Audio();
     this.audio.autoplay = true;
+    this.audio.muted = true;
+    this.micStream = null;
+    this.camStream = null;
+    this.retryAt = 0;      // autoCall waits until then after a failed / refused call
     this.selfView = null; // optional <video> for the operator's own picture
     this.previewing = false; // webcam on locally only, to check framing before calling
     this.previewStream = null;
@@ -79,30 +90,27 @@ export class TruckCall {
 
   async start() {
     if (this.active) return;
-    if (!navigator.mediaDevices?.getUserMedia) {
-      this._set('error', window.isSecureContext ? 'no camera/microphone API' : 'needs https:// (port 8443) for the webcam');
-      return;
-    }
     try {
-      this.stopPreview(); // hand the webcam over to the call
-      this._set('calling', 'starting webcam…');
-      this.local = await navigator.mediaDevices.getUserMedia({
-        video: VIDEO,
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-      });
-      this._applyMedia();
-      if (this.selfView) this.selfView.srcObject = this.local;
+      this.stopPreview();
+      this._set('calling', 'connecting…');
       // Through the internet relay, /api/ice gives STUN/TURN servers; on the truck's own Wi-Fi none are needed
       const iceServers = await fetch('/api/ice').then((r) => (r.ok ? r.json() : {})).then((j) => j.iceServers || []).catch(() => []);
       this.iceServers = iceServers;
       const pc = new RTCPeerConnection({ iceServers });
       this.pc = pc;
       this.pendingIce = [];
-      this.local.getTracks().forEach((t) => pc.addTrack(t, this.local));
+      // Empty senders: the microphone / webcam go on them when unmuted (replaceTrack)
+      // Both in one stream, so the truck screen gets voice and picture together
+      const out = new MediaStream();
+      this.audioTr = pc.addTransceiver('audio', { direction: 'sendrecv', streams: [out] });
+      this.videoTr = pc.addTransceiver('video', { direction: 'sendrecv', streams: [out] });
+      if (this.micStream) await this.audioTr.sender.replaceTrack(this.micStream.getAudioTracks()[0]);
+      if (this.camStream) await this.videoTr.sender.replaceTrack(this.camStream.getVideoTracks()[0]);
       pc.ontrack = (ev) => {
         if (ev.track.kind === 'audio') {
           this.audio.srcObject = ev.streams[0] || new MediaStream([ev.track]);
-          this.audio.play().catch(() => {});
+          this.audio.muted = !this.speakerOn;
+          if (this.speakerOn) this.audio.play().catch(() => {});
         } else if (ev.track.kind === 'video') {
           // Silent until the truck switches its top camera on
           this.upStream = new MediaStream([ev.track]);
@@ -111,18 +119,18 @@ export class TruckCall {
       };
       pc.onicecandidate = (ev) => { if (ev.candidate) this.send({ type: 'call_ice', candidate: ev.candidate }); };
       pc.onconnectionstatechange = () => {
-        if (pc.connectionState === 'connected') this._set('connected', 'on the truck screen');
+        if (pc.connectionState === 'connected') this._set('connected', 'connected to the truck');
         else if (pc.connectionState === 'failed') this.hangUp('connection failed');
       };
       const offer = await pc.createOffer(); // the audio transceiver is send+receive: truck mic comes back
       await pc.setLocalDescription(offer);
       if (!this.send({ type: 'call_offer', sdp: pc.localDescription, audio: this.micOn, video: this.camOn, iceServers: this.iceServers })) this.hangUp('not connected to the truck');
       else {
-        this._set('calling', 'ringing…');
+        this._set('calling', 'connecting…');
         setTimeout(() => { if (this.pc === pc && this.state === 'calling') this.hangUp('no answer from the truck'); }, 15000);
       }
     } catch (err) {
-      this.hangUp(err.name === 'NotAllowedError' ? 'webcam/microphone permission denied' : err.message);
+      this.hangUp(err.message);
     }
   }
 
@@ -140,7 +148,7 @@ export class TruckCall {
         if (pc.remoteDescription) await pc.addIceCandidate(msg.candidate).catch(() => {});
         else (this.pendingIce || (this.pendingIce = [])).push(msg.candidate);
       }
-      else if (msg.type === 'call_busy') this.hangUp('the truck is in another call', false);
+      else if (msg.type === 'call_busy') { this.hangUp('the truck is in another call', false); this.retryAt = performance.now() + 30000; }
       else if (msg.type === 'call_unavailable') this.hangUp('the truck screen is not running', false);
       else if (msg.type === 'call_end') this.hangUp('call ended by the truck', false);
       else if (msg.type === 'call_upcam_state') {
@@ -155,14 +163,63 @@ export class TruckCall {
     }
   }
 
-  setMic(on) { this.micOn = on; this._applyMedia(); }
-  setCam(on) { this.camOn = on; this._applyMedia(); }
+  /** Opens (on) or closes (off) the microphone and puts it on the call. */
+  async setMic(on) {
+    if (on && !this.micStream) {
+      try {
+        this.micStream = await this._open({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true } });
+      } catch (err) { this._mediaError(err, 'microphone'); return; }
+    }
+    if (!on) { this.micStream?.getTracks().forEach((t) => t.stop()); this.micStream = null; }
+    this.micOn = on;
+    await this.audioTr?.sender.replaceTrack(on ? this.micStream.getAudioTracks()[0] : null).catch(() => {});
+    this._applyMedia();
+  }
 
-  /** Enables/disables the tracks (no renegotiation) and tells the truck screen what is off. */
+  /** Opens (on) or closes (off) the webcam and puts it on the call (and the self view). */
+  async setCam(on) {
+    if (on && !this.camStream) {
+      try { this.camStream = await this._open({ video: VIDEO }); } catch (err) { this._mediaError(err, 'webcam'); return; }
+    }
+    if (!on) { this.camStream?.getTracks().forEach((t) => t.stop()); this.camStream = null; }
+    this.camOn = on;
+    if (this.selfView) this.selfView.srcObject = on ? this.camStream : null;
+    await this.videoTr?.sender.replaceTrack(on ? this.camStream.getVideoTracks()[0] : null).catch(() => {});
+    this._applyMedia();
+  }
+
+  /** The truck's microphone on this computer's speakers. */
+  setSpeaker(on) {
+    this.speakerOn = on;
+    this.audio.muted = !on;
+    if (on) this.audio.play().catch(() => {});
+    this.onState(this);
+  }
+
+  async _open(constraints) {
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error(window.isSecureContext ? 'no camera/microphone API in this browser' : 'needs https:// for the webcam and microphone');
+    return navigator.mediaDevices.getUserMedia(constraints);
+  }
+
+  _mediaError(err, what) {
+    this.message = err.name === 'NotAllowedError' ? `${what} permission denied` : err.name === 'NotFoundError' ? `no ${what} found` : err.message;
+    this.onState(this);
+  }
+
+  /** Tells the truck screen what is off. */
   _applyMedia() {
-    this.local?.getAudioTracks().forEach((t) => { t.enabled = this.micOn; });
-    this.local?.getVideoTracks().forEach((t) => { t.enabled = this.camOn; });
     if (this.pc) this.send({ type: 'call_media', audio: this.micOn, video: this.camOn });
+    this.onState(this);
+  }
+
+  /** Hangs up and closes the microphone and webcam (leaving live mode). */
+  release() {
+    this.hangUp('', false);
+    this.micStream?.getTracks().forEach((t) => t.stop());
+    this.camStream?.getTracks().forEach((t) => t.stop());
+    this.micStream = null; this.camStream = null;
+    this.micOn = false; this.camOn = false;
+    if (this.selfView) this.selfView.srcObject = null;
     this.onState(this);
   }
 
@@ -170,14 +227,15 @@ export class TruckCall {
     if (notify && this.pc) this.send({ type: 'call_end' });
     this.pc?.close();
     this.pc = null;
-    this.local?.getTracks().forEach((t) => t.stop());
-    this.local = null;
-    if (this.selfView) this.selfView.srcObject = null;
+    this.audioTr = null;
+    this.videoTr = null;
+    // Keep what is unmuted open for the next (automatic) call
     this.audio.srcObject = null;
     if (this.upView) this.upView.srcObject = null;
     this.upStream = null;
     this.upOn = false;
     this.upPending = false;
+    this.retryAt = Math.max(this.retryAt, performance.now() + 8000);
     this._set(reason && reason !== 'hung up' ? 'error' : 'idle', reason);
     if (this.state === 'error') setTimeout(() => { if (this.state === 'error') this._set('idle'); }, 6000);
   }

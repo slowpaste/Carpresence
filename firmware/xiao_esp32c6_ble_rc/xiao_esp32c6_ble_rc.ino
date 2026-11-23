@@ -32,8 +32,9 @@
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CONTROL_CHAR_UUID   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
 #define TELEMETRY_CHAR_UUID "d8de624e-140f-4a22-8594-e2216b84a5f2"
-// Full D500 scan stream: notifications of [0x4C, seq, n] + n x 42-byte lidar packets
-// (each = bytes 2..43 of a checksummed LD packet: speed u16, start angle u16, 12 x (mm u16, intensity u8), end angle u16)
+// Full D500 scan stream: notifications of [0x4C, seq, n] + n x 44-byte lidar packets
+// (each = bytes 2..45 of a checksummed LD packet: speed u16, start angle u16, 12 x (mm u16, intensity u8),
+// end angle u16, the D500's timestamp u16 (ms, wraps at 30000): the phone maps it onto its own clock)
 #define LIDAR_CHAR_UUID     "6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4"
 
 // XIAO ESP32-C6 PWM & I2C / XSHUT Pins
@@ -125,8 +126,8 @@ uint16_t d500SpeedDps = 0;                 // the lidar's own reported speed (de
 constexpr int PIN_D500_PWM = D0;
 int d500PwmDuty = -1;                      // -1 = D0 released (lidar's own speed control)
 
-constexpr size_t LIDAR_PKT_BYTES = 42;      // speed .. end angle of one LD packet
-constexpr size_t LIDAR_PKTS_PER_NOTIFY = 5; // 3 + 5*42 = 213 bytes: needs the 247-byte MTU the phone requests
+constexpr size_t LIDAR_PKT_BYTES = 44;      // speed .. timestamp of one LD packet
+constexpr size_t LIDAR_PKTS_PER_NOTIFY = 5; // 3 + 5*44 = 223 bytes: needs the 247-byte MTU the phone requests
 uint8_t lidarBatch[3 + LIDAR_PKTS_PER_NOTIFY * LIDAR_PKT_BYTES];
 size_t  lidarBatchCount = 0;
 uint8_t lidarSeq = 0;
@@ -544,11 +545,12 @@ void publishTelemetry(uint32_t now) {
     lastHzCalcMs = now;
   }
 
-  // 14-byte extended telemetry packet (backward-compatible 8-byte prefix + 4 ToF cm bytes + link):
+  // 18-byte extended telemetry packet (backward-compatible 8-byte prefix + 4 ToF cm bytes + link + clock):
   // [0] 0x5A, [1] state, [2..3] escUs LE, [4..5] steerUs LE, [6] rxHz, [7] crc8(0..6),
   // [8] leftCm, [9] rightCm, [10] rearCm, [11] frontCm (0..254; 255 = nothing / not fitted),
-  // [12] failsafe entries since boot (wraps), [13] longest control-frame gap since last packet (10 ms units)
-  uint8_t pkt[14];
+  // [12] failsafe entries since boot (wraps), [13] longest control-frame gap since last packet (10 ms units),
+  // [14..17] millis() when the packet was built, LE (the phone maps it onto its own clock)
+  uint8_t pkt[18];
   pkt[0] = 0x5A;
   pkt[1] = static_cast<uint8_t>(sysState);
   pkt[2] = static_cast<uint8_t>(currentEscUs & 0xFF);
@@ -565,6 +567,8 @@ void publishTelemetry(uint32_t now) {
   pkt[12] = failsafeTrips;
   pkt[13] = static_cast<uint8_t>(min<uint32_t>(255, (maxGapMs + 9) / 10));
   maxGapMs = 0;
+  uint32_t stamp = millis();
+  for (int k = 0; k < 4; k++) pkt[14 + k] = static_cast<uint8_t>((stamp >> (8 * k)) & 0xFF);
 
   pTelemetryChar->setValue(pkt, sizeof(pkt));
   pTelemetryChar->notify();

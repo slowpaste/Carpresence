@@ -156,6 +156,11 @@ async function run() {
   if ((new URLSearchParams(location.search)).get('physics') !== '0') await sim.initPhysics();
   sim.reset();
   vslam.sensorConfig.nx1Camera = false;
+  // Sensor set the benchmark's baselines were measured with (sensors=d500,tof4 for the truck as fitted now)
+  const sensors = (new URLSearchParams(location.search).get('sensors') || 'd500,tof4,tof8').split(',');
+  vslam.sensorConfig.d500Lidar360 = sensors.includes('d500');
+  vslam.sensorConfig.tof400c3x = sensors.includes('tof4');
+  vslam.sensorConfig.frontTof8x8 = sensors.includes('tof8');
   vslam.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
   const esp = new ESP32C6Emulator({ bootArmDelayMs: 0 });
   esp.reset(0);

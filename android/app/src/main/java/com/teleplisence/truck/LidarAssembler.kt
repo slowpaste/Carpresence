@@ -33,21 +33,44 @@ class LidarAssembler(
     @Volatile var lostBatches = 0; private set
     @Volatile var rpm = 0; private set
 
+    // When each revolution was measured, on the phone's sensor clock (the IMU's): from the D500's
+    // own packet stamps over USB (mapped with [usbClock]), or the notification's arrival over BLE
+    // (the XIAO drops the stamp) minus a typical BLE delay
+    private val usbClock = ClockSync(wrapMs = 30_000)
+    private val bleClock = ClockSync(wrapMs = 30_000)
+    private var pktMs = 0.0      // the latest packet's time
+    private var revEndMs = 0.0   // the last packet of the revolution being collected
+    private var source = "ble"
+
     @Synchronized
     fun onNotify(b: ByteArray) {
         if (b.size < 3 || b[0] != 0x4C.toByte()) return
+        val arrival = ClockSync.nowMs()
+        pktMs = arrival - BLE_DELAY_MS
+        source = "ble"
         val s = b[1].toInt() and 0xFF
         if (lastSeq >= 0 && s != (lastSeq + 1) and 0xFF) lostBatches += ((s - lastSeq - 1) and 0xFF)
         lastSeq = s
         val count = b[2].toInt() and 0xFF
-        if (b.size < 3 + count * PKT) return
-        for (p in 0 until count) packet(b, 3 + p * PKT)
+        // Newer firmware passes the D500's own timestamp through (44-byte packets): exact times
+        val size = if (count > 0 && b.size >= 3 + count * PKT_STAMPED) PKT_STAMPED else PKT
+        if (b.size < 3 + count * size) return
+        for (p in 0 until count) {
+            val o = 3 + p * size
+            if (size == PKT_STAMPED) { pktMs = bleClock.toLocal(u16(b, o + 42).toLong(), arrival); source = "ble-stamped" }
+            packet(b, o)
+        }
         updateRate()
     }
 
     /** One packet body (42 bytes from [o]) straight from the D500 on the phone's USB port. */
     @Synchronized
-    fun onBody(b: ByteArray, o: Int) { packet(b, o); updateRate() }
+    fun onBody(b: ByteArray, o: Int) {
+        val now = ClockSync.nowMs()
+        pktMs = if (b.size >= o + 44) usbClock.toLocal(u16(b, o + 42).toLong(), now) else now
+        source = "usb"
+        packet(b, o); updateRate()
+    }
 
     private fun updateRate() {
         val now = SystemClock.elapsedRealtime()
@@ -63,6 +86,7 @@ class LidarAssembler(
         if (start >= 36000 || end >= 36000) return
         if (lastStart >= 0 && start < lastStart) flush(speed)
         lastStart = start
+        revEndMs = pktMs
         if (end < start) end += 36000
         val step = (end - start) / 11.0
         for (k in 0 until 12) {
@@ -79,7 +103,12 @@ class LidarAssembler(
             rpm = speedDegPerSec / 6
             onRevolution?.invoke(a, d, n)
             val sb = StringBuilder(n * 14 + 64)
-            sb.append("{\"type\":\"lidar\",\"seq\":").append(seq++).append(",\"rpm\":").append(rpm).append(",\"a\":[")
+            // t: when its last point was measured (s, phone sensor clock); dur: one turn (s)
+            val dur = if (speedDegPerSec > 0) 360.0 / speedDegPerSec else 0.1
+            sb.append("{\"type\":\"lidar\",\"seq\":").append(seq++).append(",\"rpm\":").append(rpm)
+                .append(",\"t\":").append(String.format(java.util.Locale.US, "%.4f", revEndMs / 1000.0))
+                .append(",\"dur\":").append(String.format(java.util.Locale.US, "%.4f", dur))
+                .append(",\"clk\":\"").append(source).append("\",\"a\":[")
             for (k in 0 until n) { if (k > 0) sb.append(','); sb.append(a[k]) }
             sb.append("],\"d\":[")
             for (k in 0 until n) { if (k > 0) sb.append(','); sb.append(d[k]) }
@@ -95,6 +124,8 @@ class LidarAssembler(
 
     companion object {
         const val PKT = 42
+        const val PKT_STAMPED = 44
+        const val BLE_DELAY_MS = 15.0 // typical notify-to-callback delay on the XIAO link
         const val MAX_POINTS = 1200 // a slow head can give ~900 points per turn
         const val MIN_POINTS = 60   // a revolution with fewer was cut short by lost batches
     }

@@ -34,12 +34,17 @@ class RelayHub:
         self.phones: set[asyncio.StreamWriter] = set()
         # SLAM + navigation brain (public/brain.html) running on this machine instead of the phone
         self.brains: set[asyncio.StreamWriter] = set()
+        # Passive listeners (test harnesses): hear what operators send, like a phone, but don't count
+        # as a truck on the link (simulator sharing stays on)
+        self.listeners: set[asyncio.StreamWriter] = set()
 
     def register(self, role: str, writer: asyncio.StreamWriter):
         if role == "phone":
             self.phones.add(writer)
         elif role == "brain":
             self.brains.add(writer)
+        elif role == "listener":
+            self.listeners.add(writer)
         else:
             self.operators.add(writer)
         asyncio.ensure_future(self.notify_brains())
@@ -48,6 +53,7 @@ class RelayHub:
         self.phones.discard(writer)
         self.operators.discard(writer)
         self.brains.discard(writer)
+        self.listeners.discard(writer)
         asyncio.ensure_future(self.notify_brains())
 
     async def notify_brains(self):
@@ -70,9 +76,12 @@ class RelayHub:
             "brains_connected": len(self.brains),
         }
 
-    async def relay(self, sender_role: str, opcode: int, payload: bytes):
+    async def relay(self, sender_role: str, opcode: int, payload: bytes, sender=None):
         if sender_role == "operator":
-            targets = self.phones | self.brains
+            targets = self.phones | self.brains | self.listeners
+            # No phone: simulator sharing between operators (see SIM_SHARE_TYPES)
+            if not self.phones and is_sim_share(opcode, payload):
+                targets = targets | {w for w in self.operators if w is not sender}
         elif sender_role == "phone":
             targets = self.operators | self.brains
         else:  # brain: state/map to operators, control frames to the phone bridge
@@ -87,6 +96,20 @@ class RelayHub:
                 dead.append(writer)
         for w in dead:
             targets.discard(w)
+
+
+# Simulator sharing (public/js/sim-share.js): while no phone is connected, a cockpit running the
+# simulator publishes it like a truck (brain_state, brain_model, map, camera JPEGs) and VR viewers
+# (vr.html) send it goals and driving; operators pass these to each other. Text messages are
+# limited to these types; binary (map, JPEG) passes as is.
+SIM_SHARE_TYPES = (b'"brain_state"', b'"brain_model"', b'"brain_event"', b'"brain_cmd"', b'"control"', b'"honk"', b'"sim_watch"')
+
+
+def is_sim_share(opcode: int, payload: bytes) -> bool:
+    if opcode == 0x2:
+        return True
+    head = payload[:40]
+    return head.startswith(b'{"type":') and any(t in head for t in SIM_SHARE_TYPES)
 
 
 def build_ws_frame(opcode: int, payload: bytes) -> bytes:
@@ -156,7 +179,7 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
     await writer.drain()
 
     role = (query.get("role") or ["operator"])[0]
-    if role not in ("operator", "phone", "brain"):
+    if role not in ("operator", "phone", "brain", "listener"):
         role = "operator"
 
     hub.register(role, writer)
@@ -173,6 +196,8 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
             elif opcode == 0x9:  # Ping -> Pong
                 writer.write(build_ws_frame(0xA, payload))
                 await writer.drain()
+            elif opcode in (0x1, 0x2) and role == "listener":
+                continue  # listeners only listen
             elif opcode in (0x1, 0x2):  # Text or Binary
                 # Lag measurement (cockpit driving aids): answered here with this machine's clock,
                 # like the phone app does, and not relayed
@@ -185,7 +210,7 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
                         continue
                     except (ValueError, AttributeError):
                         pass
-                await hub.relay(role, opcode, payload)
+                await hub.relay(role, opcode, payload, writer)
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
         pass
     finally:

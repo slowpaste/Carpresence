@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Lens Test</title></head>
+<body>
+  <!-- The calibrated lens (CAMERA_CAL) as the app uses it: pixel → undistorted ray → pixel must
+       round-trip across the whole frame, and undistortion must be monotonic (no fold-over), or the
+       VR overlay mesh and the coloured points would be wrong at the edges.
+       Run: python3 tests/mapping_bench.py --page lenstest.html -->
+  <script type="module">
+    import { cameraCal, forFrame, pixelToNormalised, distortToPixel } from '/js/camera-model.js';
+    import { CAMERA_CAL } from '/js/vehicle-spec.js';
+    const cal = cameraCal();
+    const out = { source: cal.source, usesBuiltIn: cal.source.includes('CAMERA_CAL') || cal.source === CAMERA_CAL?.source };
+    for (const [w, h] of [[640, 400], [480, 300], [240, 150]]) {
+      const K = forFrame(cal, w, h);
+      let maxErr = 0, fold = 0;
+      for (let v = 0; v <= h; v += h / 40) {
+        let prevX = -Infinity;
+        for (let u = 0; u <= w; u += w / 64) {
+          const [x, y] = pixelToNormalised(u, v, K);
+          const [u2, v2] = distortToPixel(x, y, K);
+          maxErr = Math.max(maxErr, Math.hypot(u2 - u, v2 - v));
+          if (x <= prevX) fold++;
+          prevX = x;
+        }
+      }
+      out[`${w}x${h}`] = { maxRoundTripPx: +maxErr.toExponential(2), fold };
+    }
+    const hfov = 2 * Math.atan(cal.w / 2 / cal.K.fx) * 57.2958;
+    out.hfovDeg = +hfov.toFixed(1);
+    const pass = out.usesBuiltIn && ['640x400', '480x300', '240x150'].every((k) => out[k].maxRoundTripPx < 0.01 && out[k].fold === 0);
+    const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+    ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', result: { pass, ...out } })); setTimeout(() => ws.close(), 500); };
+  </script>
+</body></html>

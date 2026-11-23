@@ -119,7 +119,10 @@ class MainActivity : Activity() {
                     if (!on) TruckService.instance?.setMainCamera(true) // never leave the driving camera off after a call
                     inCall = on
                     idle.visibility = if (on) View.GONE else View.VISIBLE
-                    panel.visibility = View.GONE
+                    // Only a call starting covers the menu: the page also reports "not in a call"
+                    // on every failed reconnect (each second while the link is stopped), which
+                    // used to keep shutting the menu
+                    if (on) panel.visibility = View.GONE
                     routeToSpeaker(on)
                 }
             }, "Android")
@@ -154,7 +157,6 @@ class MainActivity : Activity() {
         levelBtn = smallButton("Level") { TruckService.instance?.calibrateLevel() }
         flipBtn = smallButton("") { cycleFlip() }
         swayBtn = smallButton("") { cycleSway() }
-        val serverBtn = smallButton("Server") { showServerDialog() }
         val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
         fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
         // Status first, buttons last: upside down that puts the buttons along the screen's top edge
@@ -162,7 +164,7 @@ class MainActivity : Activity() {
         // the status lines scroll, so however long they get the buttons stay put.
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, 0, 0, dp(6)) }
         box.addView(android.widget.ScrollView(this).apply { addView(status) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn, serverBtn)); box.addView(row(runBtn, brainBtn, closeBtn))
+        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, brainBtn, closeBtn))
         // Upside down, like the face: it's used from the hood end (touch follows the rotation)
         panel = box.apply { setBackgroundColor(Color.parseColor("#f00b1220")); visibility = View.GONE; rotation = 180f }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
@@ -205,15 +207,6 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Dialogs open in the visible top half, not centred under the lidar, upside down like the menu. */
-    private fun topHalf(d: android.app.Dialog) {
-        d.window?.let { w ->
-            w.decorView.rotation = 180f
-            w.setGravity(Gravity.TOP)
-            w.setLayout(WindowManager.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * TruckService.VISIBLE_FRACTION).toInt())
-        }
-    }
-
     override fun onDestroy() { main.removeCallbacksAndMessages(null); face.destroy(); super.onDestroy() }
 
     /**
@@ -231,67 +224,6 @@ class MainActivity : Activity() {
             @Suppress("DEPRECATION")
             am.isSpeakerphoneOn = on
         }
-    }
-
-    /** Log the phone into the internet relay (relay/relay.py) so operators can reach it from anywhere. */
-    private fun showServerDialog() {
-        val up = TruckService.instance?.uplink
-        if (up == null) { status.text = "Start the link first"; return }
-        val pad = 48
-        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(pad, 24, pad, 0) }
-        val info = TextView(this).apply {
-            textSize = 13f
-            text = when (up.state) {
-                Uplink.State.ONLINE -> "Online at ${up.url} as ${up.user}. Operators log in there to drive."
-                Uplink.State.OFF -> "Operators anywhere can reach the truck through your server once the phone is logged in."
-                Uplink.State.LOGIN_NEEDED -> up.lastError ?: "Log in once; the truck stays logged in."
-                else -> "${up.state.name.lowercase().replace('_', ' ')}${up.lastError?.let { ": $it" } ?: ""}"
-            }
-        }
-        val urlIn = android.widget.EditText(this).apply {
-            hint = "Server, e.g. glub.plub.club"; setSingleLine()
-            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
-            setText(up.url ?: "https://glub.plub.club")
-        }
-        val userIn = android.widget.EditText(this).apply { hint = "User"; setSingleLine(); setText(up.user ?: "") }
-        val passIn = android.widget.EditText(this).apply {
-            hint = "Password"; setSingleLine()
-            inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
-        box.addView(info); box.addView(urlIn); box.addView(userIn); box.addView(passIn)
-        if (up.state == Uplink.State.ONLINE) {
-            box.addView(Button(this).apply {
-                text = "Sign out all guests"
-                setOnClickListener {
-                    isEnabled = false
-                    info.text = if (up.signOutGuests()) "Guests signed out. Anyone who scanned the QR code has to scan it again."
-                    else "Not connected to the server"
-                }
-            })
-        }
-        val dlg = android.app.AlertDialog.Builder(this)
-            .setTitle("Internet server")
-            .setView(android.widget.ScrollView(this).apply { addView(box) })
-            .setPositiveButton("Log in", null)
-            .setNegativeButton("Close", null)
-            .apply { if (up.user != null && up.state != Uplink.State.OFF) setNeutralButton("Log out") { _, _ -> up.logout() } }
-            .create()
-        dlg.setOnShowListener {
-            topHalf(dlg)
-            val ok = dlg.getButton(android.app.AlertDialog.BUTTON_POSITIVE)
-            ok.setOnClickListener {
-                ok.isEnabled = false
-                info.text = "Logging in…"
-                val (u, n, p) = Triple(urlIn.text.toString(), userIn.text.toString().trim(), passIn.text.toString())
-                Thread {
-                    val err = up.login(u, n, p)
-                    runOnUiThread {
-                        if (err == null) dlg.dismiss() else { info.text = err; ok.isEnabled = true }
-                    }
-                }.start()
-            }
-        }
-        dlg.show()
     }
 
     /** The driving page: the internet address when the phone is logged into the relay, else this phone's own. */
@@ -491,7 +423,7 @@ class MainActivity : Activity() {
         val net = when (relay) {
             "ONLINE" -> "● Online"
             "CONNECTING", "RETRYING" -> "○ Connecting to server"
-            "LOGIN_NEEDED" -> "✕ Server login needed: tap ⚙"
+            "LOGIN_NEEDED" -> "✕ Server refused the built-in key"
             else -> "○ Wi-Fi only"
         }
         val ble = st.optJSONObject("ble")

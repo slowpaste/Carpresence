@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Run Replay</title>
+<style>body { background: #0b0f14; color: #cbd5e1; font: 13px system-ui, sans-serif; margin: 16px; } img { max-width: 100%; }</style></head>
+<body>
+<!-- Replays a recorded run (runs/<name>.zip, unpacked by tests/replay_run.py into
+     public/replays/<name>/) through the brain's SLAM with one or more settings, and reports the
+     map-consistency scores of each (js/replay.js).
+     ?run=<name>&configs=<JSON array of settings>&endS=<s>  -->
+<div id="out">replaying…</div>
+<script type="module">
+import { replayRun, drawHits, drawGrid } from './js/replay.js';
+const q = new URLSearchParams(location.search);
+const run = q.get('run');
+const configs = JSON.parse(q.get('configs') || '[{}]');
+const endS = parseFloat(q.get('endS') || '0') || null;
+const startS = parseFloat(q.get('startS') || '0') || 0;
+function send(payload) {
+  const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 1500); };
+}
+function progress(data) {
+  try { const ws = new WebSocket(`ws://${location.host}/ws?role=operator`); ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_progress', data })); setTimeout(() => ws.close(), 300); }; } catch { /* fine */ }
+}
+try {
+  const text = await fetch(`/replays/${run}/events.jsonl`).then((r) => { if (!r.ok) throw new Error(`no replay data for ${run}`); return r.text(); });
+  const events = text.split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const frameAt = async (f) => {
+    try { const b = await fetch(`/replays/${run}/${f}`).then((r) => (r.ok ? r.blob() : null)); return b ? await createImageBitmap(b) : null; } catch { return null; }
+  };
+  const results = [], shots = {};
+  for (let k = 0; k < configs.length; k++) {
+    const cfg = { startS, ...(endS ? { endS } : {}), ...configs[k] };
+    const w0 = performance.now();
+    const r = await replayRun(events, frameAt, cfg);
+    const row = { cfg: configs[k], ...r.score, wallS: +((performance.now() - w0) / 1000).toFixed(1) };
+    results.push(row);
+    progress(row);
+    shots[`hits_${k}`] = drawHits(r.vslam);
+    shots[`grid_${k}`] = drawGrid(r.vslam);
+    document.getElementById('out').textContent = `${k + 1}/${configs.length} done`;
+  }
+  send({ result: { run, events: events.length, results }, shots });
+} catch (err) {
+  send({ error: String(err.stack || err) });
+}
+</script>
+</body>
+</html>

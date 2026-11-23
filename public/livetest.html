@@ -34,6 +34,8 @@ setTimeout(() => {
       remoteBrain: st ? performance.now() - st.brainLastMs < 2500 : null,
       hasFrame: Boolean(st?.liveImgFallback),
       voxels: app?.vslam?.voxelMap?.n,
+      call: app?.truckCall ? { state: app.truckCall.state, message: app.truckCall.message, mic: app.truckCall.micOn, cam: app.truckCall.camOn, speaker: app.truckCall.speakerOn } : null,
+      callButtons: ['btn-call-speaker', 'btn-call-mic', 'btn-call-cam'].map((id) => w.document.getElementById(id)?.getAttribute('aria-pressed')),
       frameChangesPerSec: +(changes / ((performance.now() - sampleStart) / 1000)).toFixed(1),
     };
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss:' : 'ws:'}//${location.host}/ws?role=operator`);

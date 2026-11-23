@@ -29,7 +29,17 @@ function setInCall(on) {
   window.Android?.setInCall?.(on); // hides the native control panel
 }
 
-document.getElementById('camoff').innerHTML = ICON.camOff;
+// Operator's webcam off: a head-and-shoulders silhouette in its place (the screen's sway still
+// moves it, so the truck keeps its driver)
+document.getElementById('camoff').innerHTML = `
+  <svg class="silhouette" viewBox="0 0 200 160" preserveAspectRatio="xMidYMax meet" aria-hidden="true">
+    <defs>
+      <radialGradient id="sil-g" cx="50%" cy="35%" r="70%">
+        <stop offset="0" stop-color="#475569"/><stop offset="1" stop-color="#1e293b"/>
+      </radialGradient>
+    </defs>
+    <path fill="url(#sil-g)" d="M100 22c-19 0-33 15-33 36 0 14 6 26 15 33l-2 9c-26 5-47 19-53 40-1 4-1 8-1 20h148c0-12 0-16-1-20-6-21-27-35-53-40l-2-9c9-7 15-19 15-33 0-21-14-36-33-36z"/>
+  </svg>`;
 document.getElementById('badge-mute').innerHTML = ICON.micOff;
 
 /** What the operator is sending: camera off shows a placeholder, mic off shows in the badge. */
@@ -64,8 +74,13 @@ async function onOffer(msg) {
   // The operator sends its ICE servers (STUN/TURN from the relay) when calling over the internet
   pc = new RTCPeerConnection({ iceServers: Array.isArray(msg.iceServers) ? msg.iceServers : [] });
   const myPc = pc;
+  // Every incoming track (the operator's voice and webcam) goes into one stream on the <video>:
+  // replacing it per track used to keep only the last one, which dropped the voice
+  const incoming = new MediaStream();
+  remote.srcObject = incoming;
   pc.ontrack = (ev) => {
-    remote.srcObject = ev.streams[0] || new MediaStream([ev.track]);
+    if (!incoming.getTracks().includes(ev.track)) incoming.addTrack(ev.track);
+    console.log(`call: operator ${ev.track.kind} track in; playing ${incoming.getAudioTracks().length} audio + ${incoming.getVideoTracks().length} video`);
     remote.play().catch(() => {});
     setInCall(true);
   };

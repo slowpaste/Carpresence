@@ -11,10 +11,14 @@
 import { encodeControlPacket, decodeControlPacket } from './protocol.js';
 import { MonocularIMUVSLAM } from './vslam.js';
 import { brainStateSnapshot, encodeBrainMap, lidarToScan } from './brain-link.js';
+import { LegFollower } from './leg-follow.js';
+import { MotionHistory, prepareD500 } from './lidar-prep.js';
+import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
 import { AssistDriver } from './assist.js';
+import { LAYOUT } from './vehicle-spec.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
@@ -30,18 +34,19 @@ const CURVE_KEY = 'teleplisence.speedCurve.v1';
 const MOTION_KEY = 'teleplisence.motionModel.v1';
 const MODEL_MS = 2000;        // learned models to operators (lag prediction there)
 // Rollover: mapping stops the moment the truck tips past FALL_DEG (its own IMU, faster than the
-// phone's guard), and everything mapped since it started tipping (past TIP_DEG, minus a margin for
-// the lidar's own lag) is taken back. It resumes when the phone's guard is OK again: flat, stable
-// and acknowledged by a driver.
-const TIP_DEG = 12;
-const FALL_DEG = 50;
-const FALL_MS = 150;
-const ROLLBACK_MARGIN_S = 0.4;
-const UPRIGHT_DEG = 15;
+// phone's guard). Once it is back on its wheels (flat and steady, and the phone's guard OK again:
+// acknowledged by a driver if it tripped) the map is cleared and mapping starts over from there.
+const FALL_DEG = 65;     // really over, not a steep climb or a bump
+const FALL_MS = 400;
+const UPRIGHT_DEG = 35;  // back on its wheels, maybe on uneven ground
 const UPRIGHT_MS = 1000;
-const CHECKPOINT_KEEP_S = 5;
+
+/** Set by pages that run this brain with extras (desktop.html): onFrame({frame, vslam, scanFresh, now}) after each SLAM step; onMapCleared() when the map starts over. */
+export const brainHooks = { onFrame: null, onMapCleared: null };
 
 const $ = (id) => document.getElementById(id);
+const follower = new LegFollower(); // follow mode: a person's legs in the lidar (cmd 'follow')
+const peopleTracker = new PeopleTracker(); // people's legs: kept out of the map, avoided (people.js)
 const log = (msg) => {
   const el = $('log');
   if (!el) return;
@@ -73,6 +78,10 @@ const assist = new AssistDriver(vslam.vehicle);
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
 
+// Gyro + speed over the last 2 s (phone sensor clock), to move each lidar point to where the
+// truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
+const motionHist = new MotionHistory(2);
+
 const st = {
   ws: null,
   frame: null,            // latest decoded camera frame (ImageBitmap)
@@ -92,12 +101,10 @@ const st = {
   perf: { n: 0, sum: 0, max: 0, ticks: 0, frames: 0, imu: 0, out: {} },
   decoding: false,
   // Rollover (see FALL_DEG)
-  tiltHist: [],           // [t (vslam clock s), tilt deg]
-  checkpoints: [],        // vslam.checkpoint() each tick, last CHECKPOINT_KEEP_S
   overSinceMs: -1, uprightSinceMs: -1,
   phoneRollover: 'OK',    // the phone guard: OK | FALLEN | WAIT_ACK
   phoneTripped: false,    // it tripped during this pause (so OK again means a driver acknowledged)
-  rollover: null,         // while paused: {sinceMs, rolledBackS, restored}
+  rollover: null,         // while paused: {sinceMs}
 };
 
 function send(obj) {
@@ -123,11 +130,17 @@ function connect() {
       case 'imu': onImu(msg.data); break;
       case 'ble_telemetry':
         st.telemetry = msg.data; st.telemetryMs = performance.now();
-        obstacles.setToF(tofFromTelemetry(msg.data), vslam.pose, st.telemetryMs);
+        st.tofRaw = tofFromTelemetry(msg.data);
+        st.tofFresh = true;
+        obstacles.setToF(st.tofRaw, vslam.pose, st.telemetryMs);
         break;
       case 'lidar': {
         const scan = lidarToScan(msg);
-        if (scan) { st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1; }
+        if (scan) {
+          // Typical point count per turn, to spot revolutions cut short by lost batches
+          st.lidarTypical = st.lidarTypical ? st.lidarTypical * 0.95 + scan.count * 0.05 : scan.count;
+          st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1;
+        }
         break;
       }
       case 'phone_status':
@@ -135,6 +148,8 @@ function connect() {
         if (msg.data?.ble?.rolloverState) onPhoneRollover(msg.data.ble.rolloverState);
         break;
       case 'rollover': onPhoneRollover(msg.state); break;
+      // A driver overrode the fall notice: fresh map and mapping again now, whatever the tilt
+      case 'rollover_override': st.phoneRollover = 'OK'; st.forceResume = true; break;
       case 'control': onOperatorPacket(msg.packet); break;
       case 'drive': onDrive(msg); break;
       case 'brain_cmd': onCommand(msg); break;
@@ -159,6 +174,7 @@ function onImu(s) {
   if (!s?.gyro || !s?.accel) return;
   st.perf.imu++;
   const a = st.imuAcc || (st.imuAcc = { n: 0, gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: 0 });
+  if (Number.isFinite(s.t)) motionHist.push(s.t, s.gyro.z, vslam.pose.v || 0);
   a.n++; a.gx += s.gyro.x; a.gy += s.gyro.y; a.gz += s.gyro.z; a.ax += s.accel.x; a.ay += s.accel.y; a.az += s.accel.z;
   st.lastImu = s;
 }
@@ -202,7 +218,7 @@ function onDrive(msg) {
   st.drive = msg; st.driveMs = performance.now();
   if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
   const manual = Math.abs(msg.v) > 0.005 || Math.abs(msg.steering || 0) > 0.08;
-  if (manual && vslam.autonomyActive) { vslam.clearGoal(); log('manual input: autonomy cancelled'); }
+  if (manual && (vslam.autonomyActive || follower.active)) { follower.stop(vslam); vslam.clearGoal(); log('manual input: autonomy cancelled'); }
 }
 
 function onPhoneRollover(state) {
@@ -224,59 +240,78 @@ function tiltDeg(imu) {
  * On a fall: rolls the map, keyframes and pose back to just before it started tipping.
  */
 function rolloverStep(now, imu) {
-  const t = vslam._clockS || 0;
   const tilt = tiltDeg(imu);
   st.lastTilt = tilt;
-  st.tiltHist.push([t, tilt]);
-  while (st.tiltHist.length > 2 && t - st.tiltHist[0][0] > CHECKPOINT_KEEP_S) st.tiltHist.shift();
-  const falling = tilt > FALL_DEG ? (st.overSinceMs < 0 ? (st.overSinceMs = now, false) : now - st.overSinceMs >= FALL_MS) : (st.overSinceMs = -1, false);
+  // Overridden: no new fall is detected until it has been upright once
+  if (st.overridden && tilt < UPRIGHT_DEG) st.overridden = false;
+  const falling = !st.overridden && tilt > FALL_DEG ? (st.overSinceMs < 0 ? (st.overSinceMs = now, false) : now - st.overSinceMs >= FALL_MS) : (st.overSinceMs = -1, false);
+  if (st.forceResume) {
+    st.forceResume = false;
+    st.overridden = true;
+    if (st.rollover) {
+      clearMap();
+      vslam.levelFromImu(imu);
+      log('fall notice overridden by a driver: map cleared, mapping again');
+      send({ type: 'brain_event', event: 'mapCleared' });
+      st.rollover = null;
+      st.phoneTripped = false;
+      st.lastTick = now;
+    }
+    return false;
+  }
 
   if (!st.rollover) {
     if (!falling && st.phoneRollover === 'OK') return false;
-    // Fell over: back to the last moment it was still level (with a margin), then stop mapping
-    let tStart = t;
-    for (let i = st.tiltHist.length - 1; i >= 0 && st.tiltHist[i][1] > TIP_DEG; i--) tStart = st.tiltHist[i][0];
-    const tCut = tStart - ROLLBACK_MARGIN_S;
-    let cp = null;
-    for (let i = st.checkpoints.length - 1; i >= 0; i--) { if (st.checkpoints[i].t <= tCut) { cp = st.checkpoints[i]; break; } }
-    cp = cp || st.checkpoints[0] || null;
-    const restored = cp ? vslam.rollbackTo(cp) : -1;
-    st.checkpoints = [];
-    st.rollover = { sinceMs: now, rolledBackS: cp ? +(t - cp.t).toFixed(2) : 0, restored };
+    st.rollover = { sinceMs: now };
+    follower.stop(vslam);
     st.phoneTripped = st.phoneRollover !== 'OK';
     st.uprightSinceMs = -1;
     if (vslam.autonomyActive) vslam.clearGoal();
-    st.lastMapMs = 0; // send the cleaned map at once
-    log(`fell over: mapping paused, ${st.rollover.rolledBackS} s of data taken back (${restored} map columns)`);
-    send({ type: 'brain_event', event: 'rollover', rolledBackS: st.rollover.rolledBackS, restored });
+    log('fell over: mapping paused; the map is cleared once it is back on its wheels');
+    send({ type: 'brain_event', event: 'rollover' });
     return true;
   }
-  // Paused: resume once flat and stable here, and the phone's guard is OK again (acknowledged if it tripped)
+  // Paused: once flat and stable, and the phone's guard is OK again, start a fresh map
   if (tilt < UPRIGHT_DEG) { if (st.uprightSinceMs < 0) st.uprightSinceMs = now; } else st.uprightSinceMs = -1;
   const flat = st.uprightSinceMs >= 0 && now - st.uprightSinceMs >= UPRIGHT_MS;
-  if (flat && st.phoneRollover === 'OK') {
-    log(st.phoneTripped ? 'upright and acknowledged: mapping resumed' : 'upright again: mapping resumed');
-    st.rollover = null;
-    st.phoneTripped = false;
-    st.lastTick = now;
-    return false;
-  }
-  return true;
+  if (!flat || st.phoneRollover !== 'OK') return true;
+  clearMap();
+  vslam.levelFromImu(imu);
+  log('upright: map cleared, mapping again');
+  send({ type: 'brain_event', event: 'mapCleared' });
+  st.rollover = null;
+  st.phoneTripped = false;
+  st.lastTick = now;
+  return false;
+}
+
+function clearMap() {
+  vslam.reset({ x: 0, y: 0, theta: 0 });
+  peopleTracker.reset();
+  vslam.vehicle.speedCurve = speedCurve;
+  applyMotion(vslam.vehicle);
+  st.lastMapMs = 0;
+  brainHooks.onMapCleared?.();
 }
 
 function onCommand(msg) {
   switch (msg.cmd) {
+    case 'follow':
+      if (follower.active) { follower.stop(vslam); log('follow stopped'); } else { vslam.clearGoal(); follower.start(performance.now() / 1000); log('follow: looking for legs ahead'); }
+      break;
     case 'goto':
+      follower.stop(vslam);
       vslam.autoExplore = false;
       vslam.planPathTo(msg.x, msg.y);
       log(`goal ${msg.x.toFixed(2)}, ${msg.y.toFixed(2)}`);
       break;
     case 'explore':
+      follower.stop(vslam);
       if (vslam.autoExplore) vslam.clearGoal(); else vslam.startAutoExplore();
       log(vslam.autoExplore ? 'exploring' : 'explore stopped');
       break;
-    case 'clearGoal': vslam.clearGoal(); break;
-    case 'reset': vslam.reset({ x: 0, y: 0, theta: 0 }); vslam.vehicle.speedCurve = speedCurve; applyMotion(vslam.vehicle); st.lastMapMs = 0; log('map cleared'); break;
+    case 'clearGoal': follower.stop(vslam); vslam.clearGoal(); break;
+    case 'reset': clearMap(); log('map cleared'); break;
     case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); motion.reset(); saveMotion(); applyMotion(vslam.vehicle); log('learned driving model reset'); break;
     case 'stitch': {
       const r = vslam.stitchMapNow();
@@ -309,17 +344,47 @@ function tick() {
     publish(now);
     return;
   }
-  st.checkpoints.push(vslam.checkpoint());
-  while (st.checkpoints.length > 2 && st.checkpoints[st.checkpoints.length - 1].t - st.checkpoints[0].t > CHECKPOINT_KEEP_S) st.checkpoints.shift();
   // Camera counts only while frames keep coming (it pauses while a call borrows it for the top
   // camera); a frozen last frame would read as "not moving" to visual odometry
   vslam.sensorConfig.nx1Camera = Boolean(st.frame) && now - (st.frameMs || 0) < 700;
   // Each revolution is mapped once, on the tick after it arrives; the lidar counts as fitted while scans keep coming
   vslam.sensorConfig.d500Lidar360 = now - st.lidarMs < 1000;
-  const sensors = st.lidarFresh ? { d500Scan: st.lidarScan } : null;
+  // Perimeter ToFs map their returns too (each reading once, as the lidar's revolutions). Only
+  // hits: telemetry can't tell "nothing in range" from "not fitted" (both 255)
+  vslam.sensorConfig.tof400c3x = now - (st.telemetryMs || -1e9) < 1000;
+  let perimeterToF = null;
+  if (st.tofFresh && st.tofRaw) {
+    for (const [k, d] of Object.entries(st.tofRaw)) {
+      const m = LAYOUT.tofs?.[k];
+      if (!m || !(d > 0.03)) continue;
+      (perimeterToF = perimeterToF || {})[k] = { relAngle: m.yawRad, distM: d, hit: true };
+    }
+  }
+  st.tofFresh = false;
+  // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
+  let d500 = null;
+  if (st.lidarFresh) {
+    const prep = prepareD500(st.lidarScan, motionHist, { tScan: st.lidarScan.t, typicalCount: st.lidarTypical || 0 });
+    d500 = prep;
+    const L = st.lidarStats || (st.lidarStats = { n: 0, weak: 0, ghost: 0, stray: 0, partial: 0, lagMs: 0 });
+    // People's legs: flagged (not mapped as walls), and temporary obstacles for the planner
+    const ppl = peopleTracker.update(prep.rays, vslam.pose, now / 1000, (x, y) => vslam.isSeenFree(x, y));
+    vslam.setPeople(ppl.people, ppl.forget);
+    L.n++; L.weak += prep.stats.weak; L.ghost += prep.stats.ghost; L.stray += prep.stats.stray; L.partial += prep.partial ? 1 : 0; L.lagMs = prep.stats.lagMs ?? L.lagMs;
+  }
+  const sensors = d500 || perimeterToF ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}) } : null;
   st.lidarFresh = false;
   const t0 = performance.now();
   vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
+  if (follower.active) {
+    const was = follower.state;
+    follower.step(vslam, sensors?.d500Scan || null, now / 1000);
+    if (follower.state !== was) log(`follow: ${follower.message || follower.state}`);
+  }
+  // Extras on a stronger machine (desktop.html: camera colours, splat capture)
+  if (brainHooks.onFrame && st.frame) {
+    try { brainHooks.onFrame({ frame: st.frame, vslam, scanFresh: Boolean(sensors?.d500Scan), now, tiltDeg: st.lastTilt || 0 }); } catch (err) { log(`capture error: ${err.message}`); }
+  }
   const ms = performance.now() - t0;
   if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);
   // Learn the ESC curve only from the pulse the ESP32 actually outputs
@@ -385,7 +450,13 @@ function publish(now) {
         assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },
         speedCurve: speedCurve.summary(),
         motion: motion.summary(),
-        rollover: st.rollover ? { paused: true, phone: st.phoneRollover, tiltDeg: Math.round(st.lastTilt || 0), rolledBackS: st.rollover.rolledBackS } : null,
+        tof: st.tofRaw && now - (st.telemetryMs || -1e9) < 600 ? st.tofRaw : null, // perimeter ToF readings (m)
+        tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
+        follow: follower.showing ? follower.summary() : null,
+        people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),
+        rollover: st.rollover ? {
+          paused: true, phone: st.phoneRollover, tiltDeg: Math.round(st.lastTilt || 0),
+        } : null,
       }),
     });
   }
@@ -419,7 +490,13 @@ setInterval(() => {
     slamMeanMs: P.n ? +(P.sum / P.n).toFixed(1) : 0,
     slamMaxMs: +P.max.toFixed(1),
     tickHz: P.ticks, frameHz: P.frames, imuHz: P.imu, lidarHz: P.scans || 0, lidarPoints: st.lidarScan?.length || 0,
+    // Lidar prep over the last second: points dropped per turn, broken turns, scan age when mapped
+    lidarPrep: st.lidarStats?.n ? {
+      weak: +(st.lidarStats.weak / st.lidarStats.n).toFixed(1), ghost: +(st.lidarStats.ghost / st.lidarStats.n).toFixed(1),
+      stray: +(st.lidarStats.stray / st.lidarStats.n).toFixed(1), partial: st.lidarStats.partial, lagMs: st.lidarStats.lagMs,
+    } : null,
   };
+  st.lidarStats = null;
   P.n = 0; P.sum = 0; P.max = 0; P.ticks = 0; P.frames = 0; P.imu = 0; P.scans = 0;
   const pose = vslam.pose;
   $('stats').textContent =

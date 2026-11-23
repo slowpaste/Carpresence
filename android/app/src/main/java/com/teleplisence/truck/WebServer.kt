@@ -15,6 +15,7 @@ class WebServer(
     port: Int,
     private val assets: AssetManager,
     private val hub: Hub,
+    private val recorder: RunRecorder?,
     private val statusJson: () -> String,
 ) : NanoWSD(port) {
 
@@ -47,6 +48,15 @@ class WebServer(
         val uri = session.uri.substringBefore('?')
         if (uri == "/api/status") return cors(newFixedLengthResponse(Response.Status.OK, "application/json", statusJson()))
         if (uri == "/api/honks") return newFixedLengthResponse(Response.Status.OK, "application/json", honkList())
+        // Run logs (RunRecorder): the list, and each run as a .zip
+        if (uri == "/api/runs" && recorder != null) return newFixedLengthResponse(Response.Status.OK, "application/json", recorder.list().toString())
+        if (uri.startsWith("/api/runs/") && uri.endsWith(".zip") && recorder != null) {
+            val name = uri.removePrefix("/api/runs/").removeSuffix(".zip")
+            val stream = recorder.zip(name) ?: return newFixedLengthResponse(Response.Status.NOT_FOUND, MIME_PLAINTEXT, "no run $name")
+            return newChunkedResponse(Response.Status.OK, "application/zip", stream).apply {
+                addHeader("Content-Disposition", "attachment; filename=\"$name.zip\"")
+            }
+        }
         var path = uri.trimStart('/').ifEmpty { "index.html" }
         if (path.endsWith("/")) path += "index.html"
         if (path.contains("..")) return newFixedLengthResponse(Response.Status.FORBIDDEN, MIME_PLAINTEXT, "forbidden")

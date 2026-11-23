@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Live Colour Test</title>
+  <style>
+    html, body { margin: 0; background: #000; }
+    iframe { width: 800px; height: 700px; border: 0; }
+  </style>
+</head>
+<body>
+  <!-- Headless test of camera colours in a live cockpit while SLAM runs elsewhere (live-colour.js),
+       the real-truck set-up: the simulator cockpit is the truck ("Be the truck for desktop.html"),
+       desktop.html?sim=1 is the brain and explores, and a second cockpit in live mode colours the
+       map from the JPEG stream + published poses. Its colours are compared with the brain's own
+       (exact frame poses), and with a shifted copy as a "wrong" baseline.
+       Run: python3 tests/mapping_bench.py --page livecolourtest.html --window 2500,800 [--extra explore=40] -->
+  <iframe id="truck" src="/"></iframe>
+  <iframe id="brain"></iframe>
+  <iframe id="viewer"></iframe>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const exploreSec = parseFloat(params.get('explore') || '40');
+    const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const watch = (w, tag) => {
+      w.addEventListener('error', (e) => errors.push(`${tag}: ${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(`${tag}: ${String(e.reason && e.reason.stack || e.reason)}`));
+    };
+    const load = (f, src) => new Promise((r) => { f.addEventListener('load', r, { once: true }); f.src = src; });
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    const $ = (id) => document.getElementById(id);
+    $('truck').addEventListener('load', async () => {
+      const tw = $('truck').contentWindow;
+      watch(tw, 'truck');
+      try {
+        await sleep(2500);
+        Object.defineProperty(tw.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        tw.document.getElementById('btn-skip-arm').click();
+        const chk = tw.document.getElementById('chk-sim-truck');
+        chk.checked = true; chk.dispatchEvent(new Event('change'));
+        await sleep(1000);
+        await load($('brain'), '/desktop.html?sim=1');
+        const bw = $('brain').contentWindow;
+        watch(bw, 'brain');
+        await load($('viewer'), '/?simcam=1');
+        const vw = $('viewer').contentWindow;
+        watch(vw, 'viewer');
+        await sleep(2500);
+        Object.defineProperty(vw.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        vw.document.getElementById('btn-mode-live').click();
+        await sleep(1500);
+        const colour = vw.document.getElementById('chk-cam-colour');
+        if (!colour.checked) { colour.checked = true; colour.dispatchEvent(new Event('change')); }
+        await sleep(1500);
+        bw.document.getElementById('btn-explore').click();
+        await sleep(exploreSec * 1000);
+        const V = vw.__SCX30_APP__, B = bw.__DESKTOP__;
+        // Compare colours cell by cell (4 cm): the viewer's against the brain's
+        const cells = (cap, dx = 0) => {
+          const m = new Map();
+          cap.forEachColoured(-20, -20, 20, 20, (x, y, z, r, g, b, isFloor) => {
+            const k = `${Math.round((x + dx) / 0.04)},${Math.round(y / 0.04)},${Math.round(z / 0.04)},${isFloor ? 1 : 0}`;
+            const c = m.get(k) || [0, 0, 0, 0];
+            c[0] += r; c[1] += g; c[2] += b; c[3]++;
+            m.set(k, c);
+          });
+          return m;
+        };
+        const brainCells = cells(B.capture);
+        const cmp = (m) => {
+          const d = [];
+          for (const [k, c] of m) {
+            const o = brainCells.get(k);
+            if (!o) continue;
+            d.push((Math.abs(c[0] / c[3] - o[0] / o[3]) + Math.abs(c[1] / c[3] - o[1] / o[3]) + Math.abs(c[2] / c[3] - o[2] / o[3])) / 3);
+          }
+          d.sort((a, b) => a - b);
+          return { n: d.length, median: d.length ? +d[d.length >> 1].toFixed(1) : null };
+        };
+        const same = cmp(cells(V.capture));
+        const shifted = cmp(cells(V.capture, 0.3));
+        const result = {
+          viewerMode: V.state.mode, viewer: V.capture.summary(), feed: V.liveColour.stats, brain: B.capture.summary(),
+          sameCells: same, shiftedCells: shifted, errors,
+        };
+        const pass = {
+          viewerLive: V.state.mode === 'live',
+          // A slow cockpit frame colours only the newest due camera frame (three pages share this browser)
+          framesColoured: V.liveColour.stats.coloured > 25,
+          pointsColoured: V.capture.summary().points > 500 && V.capture.summary().floorCells > 1000,
+          matchesBrain: same.n > 300 && same.median !== null && shifted.median !== null && same.median < 0.6 * shifted.median,
+          noErrors: errors.length === 0,
+        };
+        send({ result: { pass, allPass: Object.values(pass).every(Boolean), ...result } });
+      } catch (err) {
+        send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+      }
+    });
+  </script>
+</body>
+</html>

@@ -86,3 +86,70 @@ export function perturbScans(d500, perim, tof, enabled = true) {
   }
 }
 
+
+/**
+ * A D500 revolution as the real one behaves, for benchmarking the lidar preparation
+ * (lidar-prep.js): the head turns clockwise over `dur` while the truck moves (points sampled from
+ * the truck's pose at their own moment, from `hist` = [{t, x, y, z, theta, pitch, roll, R}]),
+ * the scan reaches SLAM `lagS` after its last point, edges give "mixed" ghost points between
+ * the near and far surface, some returns are weak and noisy (low intensity), a few drop out, and
+ * now and then a batch of packets is lost (a gap). Rays in measurement order, with tOff and i;
+ * rays.t = when the last point was measured (hist clock), rays.count = points sent.
+ */
+export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, rand = Math.random, off = [] } = {}) {
+  if (off.includes('lag')) lagS = 0;
+  if (off.includes('sweep')) dur = 0;
+  const flaw = (k) => !off.includes(k);
+  const v = sim.vehicle;
+  const keep = { x: v.x, y: v.y, z: v.z, theta: v.theta, pitch: v.pitch, roll: v.roll, R: v.R };
+  const tEnd = t - lagS;
+  const poseAt = (tm) => {
+    let k = hist.length - 1;
+    while (k > 0 && hist[k].t > tm) k--;
+    const a = hist[k], b = hist[Math.min(hist.length - 1, k + 1)];
+    const u = b.t > a.t ? Math.max(0, Math.min(1, (tm - a.t) / (b.t - a.t))) : 0;
+    let dth = b.theta - a.theta;
+    dth = Math.atan2(Math.sin(dth), Math.cos(dth));
+    return { x: a.x + (b.x - a.x) * u, y: a.y + (b.y - a.y) * u, z: a.z + (b.z - a.z) * u, theta: a.theta + dth * u,
+      pitch: a.pitch + (b.pitch - a.pitch) * u, roll: a.roll + (b.roll - a.roll) * u, R: u < 0.5 ? a.R : b.R };
+  };
+  const CH = 15, per = Math.ceil(n / CH);
+  const out = [];
+  // Clockwise: measurement goes from high to low relAngle index
+  for (let c = 0; c < CH; c++) {
+    const hi = n - c * per, lo = Math.max(0, hi - per);
+    if (hi <= 0) break;
+    const tm = tEnd - dur * (1 - (c + 0.5) / CH);
+    Object.assign(v, poseAt(tm));
+    const part = sim.sampleD500Lidar360(n, lo, hi);
+    for (let j = part.length - 1; j >= 0; j--) out.push(part[j]);
+  }
+  Object.assign(v, keep);
+  // Edge ghosts: a beam straddling a near and a far surface reads somewhere in between
+  const byAngle = out.slice().sort((a, b) => a.relAngle - b.relAngle);
+  for (let k = 1; k < byAngle.length; k++) {
+    const p = byAngle[k - 1], q = byAngle[k];
+    if (!flaw('ghost') || !p.hit || !q.hit || Math.abs(p.distM - q.distM) < 0.2 || rand() > 0.55) continue;
+    const far = p.distM > q.distM ? p : q, near = far === p ? q : p;
+    far.distM = near.distM + (far.distM - near.distM) * (0.2 + 0.6 * rand());
+    far.hitType = 'ghost';
+  }
+  const rays = [];
+  const N = out.length;
+  // A lost batch now and then: 40° missing
+  const gapAt = flaw('gap') && rand() < 0.03 ? rand() * N : -1, gapLen = Math.round(N * (40 / 360));
+  for (let j = 0; j < N; j++) {
+    const r = out[j];
+    if (gapAt >= 0 && j >= gapAt && j < gapAt + gapLen) continue;
+    if (flaw('drop') && r.hit && rand() < 0.015) continue; // no return
+    r.tOff = -dur * (1 - (j + 1) / N);
+    if (r.hit) {
+      if (flaw('weak') && rand() < 0.03) { r.i = 2 + Math.floor(rand() * 6); r.distM = Math.max(0.05, r.distM + gauss() * 0.25); }
+      else r.i = Math.max(20, Math.round(220 - 25 * r.distM + gauss() * 15));
+    }
+    rays.push(r);
+  }
+  rays.t = tEnd;
+  rays.count = N;
+  return rays;
+}

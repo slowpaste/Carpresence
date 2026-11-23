@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8"><title>Follow Replay</title></head>
+<body>
+<!-- Re-runs the leg tracker (leg-follow.js) on a recorded run's lidar turns with the brain's
+     recorded poses (no driving), and logs what it sees each turn around a time window.
+     ?run=<name>&from=<s>&to=<s>  (unpacked by tests/replay_run.py into public/replays/) -->
+<script type="module">
+import { findLegs, findPeople, LegFollower } from './js/leg-follow.js';
+import { lidarToScan } from './js/brain-link.js';
+import { MotionHistory, prepareD500 } from './js/lidar-prep.js';
+const q = new URLSearchParams(location.search);
+const run = q.get('run'), from = +q.get('from') || 0, to = +q.get('to') || 1e9;
+function send(payload) { const ws = new WebSocket(`ws://${location.host}/ws?role=operator`); ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 1500); }; }
+try {
+  const ev = (await fetch(`/replays/${run}/events.jsonl`).then((r) => r.text())).split('\n').filter(Boolean).map((l) => JSON.parse(l));
+  const t0 = ev[0].t;
+  const hist = new MotionHistory(2);
+  let pose = { x: 0, y: 0, theta: 0, v: 0 }, typical = 0, follow = null;
+  const fake = { pose, clearGoal() {}, planPathTo() {}, goal: null, autonomyActive: false };
+  const F = new LegFollower();
+  const rows = [];
+  for (const e of ev) {
+    const m = e.m; if (!m) continue;
+    const ts = (e.t - t0) / 1000;
+    if (m.type === 'imu' && Number.isFinite(m.data?.t)) hist.push(m.data.t, m.data.gyro.z, pose.v || 0);
+    if (m.type === 'brain_state') {
+      Object.assign(pose, m.data.pose);
+      const f = m.data.follow;
+      if (f?.active && !F.active && ts >= from - 3) { F.start(ts); follow = f; }
+    }
+    if (m.type === 'lidar' && ts >= from - 3 && ts <= to) {
+      const scan = lidarToScan(m); if (!scan) continue;
+      typical = typical ? typical * 0.95 + scan.count * 0.05 : scan.count;
+      const prep = prepareD500(scan, hist, { tScan: scan.t, typicalCount: typical });
+      const legs = findLegs(prep.rays), people = findPeople(legs);
+      const P0 = F.person ? { ...F.person } : null;
+      F.step(fake, prep.rays, ts);
+      if (ts >= from) {
+        const c = Math.cos(pose.theta), s = Math.sin(pose.theta);
+        const w = people.map((p) => { const lx = p.x - 0.029; return [+(pose.x + lx * c - p.y * s).toFixed(2), +(pose.y + lx * s + p.y * c).toFixed(2), p.pair ? 'P' : 'L']; });
+        let pred = null, dmin = null;
+        if (P0) {
+          const dt = Math.min(0.5, ts - P0.t); pred = [P0.x + P0.vx * dt, P0.y + P0.vy * dt];
+          dmin = Math.min(...w.map((p) => Math.hypot(p[0] - pred[0], p[1] - pred[1])), 99);
+        }
+        // Raw points near the last known position (lidar frame → world)
+        let near = [];
+        if (P0) {
+          const pr = [P0.x, P0.y];
+          for (const r of prep.rays) {
+            if (!r.hit) continue;
+            const lx = r.distM * Math.cos(r.relAngle) - 0.029, ly = r.distM * Math.sin(r.relAngle);
+            const wx = pose.x + lx * c - ly * s, wy = pose.y + lx * s + ly * c;
+            if (Math.hypot(wx - pr[0], wy - pr[1]) < 0.45) near.push([+wx.toFixed(2), +wy.toFixed(2), +r.distM.toFixed(2)]);
+          }
+        }
+        rows.push([+ts.toFixed(2), F.state, +(Math.hypot(pose.v || 0, 0)).toFixed(2), legs.length, pred ? pred.map((x) => +x.toFixed(2)) : null, dmin === null ? null : +dmin.toFixed(2), P0 ? +Math.hypot(P0.vx, P0.vy).toFixed(2) : null, w.slice(0, 4), prep.rays.length, near.length, near.length ? [near[0], near[near.length >> 1], near[near.length - 1]] : null, [+pose.x.toFixed(2), +pose.y.toFixed(2)]]);
+      }
+    }
+  }
+  send({ result: { rows } });
+} catch (err) { send({ error: String(err.stack || err) }); }
+</script></body></html>

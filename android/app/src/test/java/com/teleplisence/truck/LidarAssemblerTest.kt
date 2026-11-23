@@ -57,6 +57,30 @@ class LidarAssemblerTest {
         assertEquals(0, asm.lostBatches)
     }
 
+    @Test fun readsStampedPacketsFromNewerFirmware() {
+        val out = mutableListOf<JSONObject>()
+        val asm = LidarAssembler { out.add(JSONObject(it)) }
+        var start = 0
+        var stamp = 29_900 // wraps at 30 000 during the run
+        repeat(120 / 5) { s ->
+            val n = ByteArray(3 + 5 * 44)
+            n[0] = 0x4C; n[1] = s.toByte(); n[2] = 5
+            for (p in 0 until 5) {
+                packet(start).copyInto(n, 3 + p * 44)
+                n[3 + p * 44 + 42] = (stamp and 0xFF).toByte(); n[3 + p * 44 + 43] = ((stamp shr 8) and 0xFF).toByte()
+                start += 12 * stepCdeg; stamp = (stamp + 3) % 30_000
+            }
+            asm.onNotify(n)
+        }
+        assertTrue(out.size >= 2)
+        val full = out[1]
+        assertEquals("ble-stamped", full.getString("clk"))
+        assertEquals(0.1, full.getDouble("dur"), 1e-6)
+        val a = full.getJSONArray("a"); val d = full.getJSONArray("d")
+        assertTrue("points per turn ${a.length()}", a.length() in 440..460)
+        for (k in 0 until a.length()) assertEquals(distAt(a.getInt(k)).toDouble(), d.getInt(k).toDouble(), 1.0)
+    }
+
     @Test fun countsLostBatches() {
         val asm = LidarAssembler { }
         for (s in listOf(0, 1, 4)) asm.onNotify(byteArrayOf(0x4C, s.toByte(), 0))

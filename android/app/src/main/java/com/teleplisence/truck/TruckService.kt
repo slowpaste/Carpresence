@@ -26,6 +26,8 @@ import java.net.NetworkInterface
 class TruckService : LifecycleService() {
 
     private lateinit var hub: Hub
+    private lateinit var recorder: RunRecorder
+    private val xiaoClock = ClockSync()
     private lateinit var ble: BleLink
     private lateinit var imu: ImuSource
     private lateinit var camera: CameraSource
@@ -116,12 +118,21 @@ class TruckService : LifecycleService() {
         }
         hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
         hub.onRolloverAck = { rollover.ack().also { if (it) main.post { announceRollover() } } }
+        hub.onRolloverOverride = { rollover.override(); main.post { announceRollover() } }
         ble = BleLink(this, { bytes ->
-            BleLink.decodeTelemetry(bytes)?.let {
-                lastTelemetry = it
-                runCatching { org.json.JSONObject(it) }.getOrNull()?.let { t ->
+            val arrival = ClockSync.nowMs()
+            BleLink.decodeTelemetry(bytes)?.let { raw ->
+                var it = raw
+                runCatching { org.json.JSONObject(raw) }.getOrNull()?.let { t ->
                     surroundings.onToF(t.optInt("leftCm", 255), t.optInt("rightCm", 255), t.optInt("rearCm", 255), t.optInt("frontCm", 255))
+                    // t: when the XIAO built it, on the phone's sensor clock (s): its millis() mapped
+                    // through the least-delayed packets; older firmware: the arrival
+                    val local = if (t.has("xiaoMs")) xiaoClock.toLocal(t.getLong("xiaoMs"), arrival) else arrival
+                    t.put("t", Math.round(local) / 1000.0)
+                    if (t.has("xiaoMs")) t.put("linkMs", Math.round((arrival - local) * 10) / 10.0)
+                    it = t.toString()
                 }
+                lastTelemetry = it
                 hub.broadcast("""{"type":"ble_telemetry","data":$it}""")
             }
         }, { bytes ->
@@ -136,17 +147,19 @@ class TruckService : LifecycleService() {
             prefs.getString(KEY_LEVEL, null)?.split(',')?.mapNotNull { it.toDoubleOrNull() }
                 ?.takeIf { it.size == 9 }?.let { level = it.toDoubleArray() }
         }
-        camera = CameraSource(this, this, { hub.hasSubscribers() }) { jpeg, _, _ -> hub.broadcastVideo(jpeg) }.apply {
+        recorder = RunRecorder(getExternalFilesDir(null) ?: filesDir) { statusJson().toString() }
+        hub.recorder = recorder
+        camera = CameraSource(this, this, { hub.hasSubscribers() || recorder.active }) { jpeg, _, _ -> hub.broadcastVideo(jpeg, camera.frameNs) }.apply {
             flip = runCatching { CameraSource.Flip.valueOf(prefs.getString(KEY_CAM_FLIP, null) ?: DEFAULT_FLIP.name) }.getOrDefault(DEFAULT_FLIP)
         }
 
         startForegroundNotification()
         acquireLocks()
 
-        server = WebServer(PORT, assets, hub) { statusJson().toString() }.also {
+        server = WebServer(PORT, assets, hub, recorder) { statusJson().toString() }.also {
             try { it.startServer() } catch (t: Throwable) { serverError = t.message; Log.e(TAG, "server", t) }
         }
-        tlsServer = WebServer(HTTPS_PORT, assets, hub) { statusJson().toString() }.takeIf {
+        tlsServer = WebServer(HTTPS_PORT, assets, hub, recorder) { statusJson().toString() }.takeIf {
             try { it.useTls(this) && run { it.startServer(); true } } catch (t: Throwable) { Log.e(TAG, "https", t); false }
         }
         uplink = Uplink(this, hub).also { it.start() }
@@ -194,6 +207,7 @@ class TruckService : LifecycleService() {
 
     override fun onDestroy() {
         main.removeCallbacksAndMessages(null)
+        runCatching { recorder.stop() }
         server?.stop()
         tlsServer?.stop()
         brain?.stop()
@@ -211,6 +225,7 @@ class TruckService : LifecycleService() {
         put("ble", JSONObject().put("state", ble.state.name).put("device", ble.deviceName).put("rssi", ble.rssi)
             .put("writesPerSec", ble.writesPerSec).put("controlHz", controlHz).put("rollover", rollover.tripped).put("rolloverState", rollover.state.name).put("rolloverAcked", rollover.waitingForThrottle).put("controlMaxGapMs", controlMaxGapMs).put("pacingMs", Math.round(pacer.marginMs)).put("controlFrom", lastControlFrom)
             .put("error", ble.lastError).put("telemetry", lastTelemetry?.let { JSONObject(it) }))
+        put("recording", if (::recorder.isInitialized) recorder.recordingJson() ?: JSONObject.NULL else JSONObject.NULL)
         put("clients", JSONObject().put("operators", hub.count(Hub.Role.OPERATOR)).put("brains", hub.count(Hub.Role.BRAIN)).put("staleControl", hub.staleControl)
             .put("screens", hub.count(Hub.Role.FACE)))
         put("brain", JSONObject().put("onPhone", brain != null).put("lastLog", brain?.lastLog))

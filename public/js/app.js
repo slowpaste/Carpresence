@@ -23,6 +23,15 @@ import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, l
 import { DrivingAids } from './driving-aids.js';
 import { tofFromSim, tofFromTelemetry } from './proximity.js';
 import { Honker } from './honk.js';
+import { SplatCapture } from './splat-capture.js';
+import { setCameraCalOverride, simCameraCal } from './camera-model.js';
+import { wireCaptureUi } from './capture-ui.js';
+import { SimTruckLink } from './sim-truck-link.js';
+import { SimShare } from './sim-share.js';
+import { LiveColourFeed } from './live-colour.js';
+import { drawMapProjection } from './camera-nav.js';
+import { LegFollower } from './leg-follow.js';
+import { PeopleTracker } from './people.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -147,7 +156,7 @@ const state = {
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false },
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: false, camProject: 'sphere', camProjectM: 1.5 },
   crawlMode: true,
   estop: false,
   trimUs: 0,
@@ -181,12 +190,11 @@ const rolloverUi = (() => {
   const resume = $('rollover-resume');
   const note = $('rollover-note');
   let phase = 'OK';
-  let rolledBackS = null;
   const render = (acked) => {
     const live = state.mode === 'live';
     box.hidden = !live || phase === 'OK';
     if (box.hidden) { course.checked = false; resume.disabled = true; note.textContent = ''; return; }
-    const lost = rolledBackS ? ` The last ${rolledBackS.toFixed(1)} s it scanned while falling ${rolledBackS === 1 ? 'was' : 'were'} removed from the map.` : '';
+    const lost = ' The map is cleared when it is back on its wheels.';
     if (phase === 'FALLEN') {
       text.textContent = `The truck has fallen over. Driving is stopped and mapping is paused.${lost} Set it back on its wheels, on a flat surface.`;
       ack.hidden = true;
@@ -202,6 +210,13 @@ const rolloverUi = (() => {
     }
   };
   course.addEventListener('change', () => { resume.disabled = !course.checked; });
+  // Clicking outside the card overrides the guard: fresh map and controls back, whatever the tilt
+  box.addEventListener('click', (e) => {
+    if (e.target !== box || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
+    state.ws.send(JSON.stringify({ type: 'rollover_override' }));
+    phase = 'OK';
+    render(false);
+  });
   resume.addEventListener('click', () => {
     if (!course.checked || !state.ws || state.ws.readyState !== WebSocket.OPEN) return;
     state.ws.send(JSON.stringify({ type: 'rollover_ack' }));
@@ -212,14 +227,12 @@ const rolloverUi = (() => {
     fromPhone(s, acked) {
       if (typeof s !== 'string') return;
       if (s !== phase) {
-        if (s === 'OK') rolledBackS = null; // resolved: the next fall reports its own
         if (s === 'FALLEN') course.checked = false;
         note.textContent = '';
         phase = s;
       }
       render(Boolean(acked));
     },
-    rolledBack(s) { if (Number.isFinite(s) && s > 0) rolledBackS = s; render(false); },
     ackResult(ok) {
       note.textContent = ok ? '' : 'Not yet: it has to stay flat and steady first.';
       if (!ok) resume.disabled = !course.checked;
@@ -228,6 +241,47 @@ const rolloverUi = (() => {
 })();
 
 window.__SCX30_APP__.rolloverUi = rolloverUi;
+
+// --- Run log: a raw sensor recording on the phone (RunRecorder.kt), started / ended here ------
+const runLog = (() => {
+  const btn = $('btn-run-log'), info = $('run-log-info'), list = $('run-log-list');
+  let recording = null, runs = null, asked = false;
+  const viaRelay = () => Boolean(state.phoneStatus?.relay);
+  const fmt = (s) => `${Math.floor(s / 60)}:${String(Math.floor(s % 60)).padStart(2, '0')}`;
+  const send = (m) => { if (state.ws?.readyState === WebSocket.OPEN) state.ws.send(JSON.stringify(m)); };
+  function render() {
+    btn.textContent = recording ? `End run · ${fmt(recording.seconds)} · ${recording.mb.toFixed(0)} MB` : 'Record run';
+    btn.classList.toggle('recording', Boolean(recording));
+    info.textContent = recording
+      ? `Recording ${recording.name}: ${recording.frames} frames${recording.dropped ? `, ${recording.dropped} dropped` : ''}.`
+      : viaRelay() ? `Saved on the phone. Connected through the relay, so runs can't be downloaded here: open https://${state.phoneStatus?.server?.addresses?.[0] || '<phone address>'}:8443/ on the truck's Wi-Fi, or plug the phone into a computer.` : 'Saved on the phone; click one to download.';
+    list.replaceChildren();
+    for (const r of runs || []) {
+      const row = document.createElement('div');
+      row.className = 'run-row';
+      const label = `${r.name.slice(4)} · ${fmt(r.seconds)} · ${r.mb.toFixed(0)} MB`;
+      if (viaRelay()) { const t = document.createElement('span'); t.textContent = label; t.style.flex = '1'; row.append(t); }
+      else { const link = document.createElement('a'); link.href = `/api/runs/${r.name}.zip`; link.download = `${r.name}.zip`; link.textContent = label; row.append(link); }
+      const del = document.createElement('button');
+      del.type = 'button'; del.textContent = '✕'; del.title = `Delete ${r.name} from the phone`;
+      del.addEventListener('click', () => { if (confirm(`Delete ${r.name} from the phone?`)) send({ type: 'run_delete', name: r.name }); });
+      row.append(del);
+      list.append(row);
+    }
+  }
+  async function refreshList() {
+    // Through the relay the phone's web server isn't reachable: ask it over the socket instead
+    if (viaRelay()) { send({ type: 'run_list' }); return; }
+    try { runs = await fetch('/api/runs').then((r) => (r.ok ? r.json() : runs)); } catch { /* not served by the phone */ }
+    render();
+  }
+  btn.addEventListener('click', () => send({ type: recording ? 'run_stop' : 'run_start' }));
+  $('capture-menu').addEventListener('toggle', (e) => { if (e.target.open && state.mode === 'live') refreshList(); });
+  return {
+    fromStatus(rec) { const was = Boolean(recording); recording = rec || null; render(); if ((was && !recording) || (runs === null && !asked)) { asked = true; refreshList(); } },
+    fromPhone(msg) { recording = msg.recording || null; if (Array.isArray(msg.runs)) runs = msg.runs; render(); },
+  };
+})();
 
 // --- Honk: a synthesised goose honk on the truck's speaker (its screen plays it) -------------
 let honker = null;
@@ -249,10 +303,9 @@ function honk() {
 $('btn-honk')?.addEventListener('click', honk);
 
 // --- Telepresence call (operator webcam + mic → truck screen/speaker, truck mic → here) ---
-const btnCall = $('btn-call');
+const btnCallSpeaker = $('btn-call-speaker');
 const btnCallMic = $('btn-call-mic');
 const btnCallCam = $('btn-call-cam');
-const btnCallPreview = $('btn-call-preview');
 const btnCallUp = $('btn-call-up');
 const callStatus = $('call-status');
 const truckCall = new TruckCall((msg) => {
@@ -261,20 +314,18 @@ const truckCall = new TruckCall((msg) => {
   return true;
 }, {
   onState: (c) => {
-    btnCall.textContent = c.active ? 'Hang up' : 'Call truck';
-    btnCall.classList.toggle('in-call', c.state === 'connected');
-    // Mic / camera can be set before calling too, so you choose what the room gets from the start
-    setIconButton(btnCallMic, c.micOn ? ICON.mic : ICON.micOff, c.micOn ? 'Microphone on (click to mute)' : 'Microphone muted (click to unmute)');
-    setIconButton(btnCallCam, c.camOn ? ICON.cam : ICON.camOff, c.camOn ? 'Webcam on the truck screen (click to turn off)' : 'Webcam off (click to turn on)');
-    btnCallMic.classList.toggle('off', !c.micOn);
-    btnCallCam.classList.toggle('off', !c.camOn);
-    btnCallMic.setAttribute('aria-pressed', String(c.micOn));
-    btnCallCam.setAttribute('aria-pressed', String(c.camOn));
-    callStatus.textContent = c.message;
-    $('call-self-wrap').hidden = !((c.active && c.camOn) || c.previewing);
-    btnCallPreview.textContent = c.previewing ? 'Close preview' : 'Preview';
-    btnCallPreview.disabled = c.active;
-    btnCallPreview.classList.toggle('in-call', c.previewing);
+    // Always in a call with the truck (autoCall); these choose what goes each way, all off at first
+    const toggle = (btn, on, iconOn, iconOff, titleOn, titleOff) => {
+      setIconButton(btn, on ? iconOn : iconOff, on ? titleOn : titleOff);
+      btn.classList.toggle('off', !on);
+      btn.setAttribute('aria-pressed', String(on));
+    };
+    toggle(btnCallSpeaker, c.speakerOn, ICON.speaker, ICON.speakerOff, 'Hearing the truck (click to mute)', 'Truck sound muted (click to hear the truck)');
+    toggle(btnCallMic, c.micOn, ICON.mic, ICON.micOff, 'Microphone on the truck\'s speaker (click to mute)', 'Microphone off (click to talk through the truck)');
+    toggle(btnCallCam, c.camOn, ICON.cam, ICON.camOff, 'Webcam on the truck screen (click to turn off)', 'Webcam off: the truck screen shows a silhouette (click to show yourself)');
+    callStatus.textContent = c.state === 'connected' ? '' : c.message;
+    callStatus.title = c.message;
+    $('call-self-wrap').hidden = !c.camOn;
     btnCallUp.hidden = !c.active;
     btnCallUp.disabled = c.state !== 'connected' || c.upPending;
     setIconButton(btnCallUp, c.upOn ? ICON.topCam : ICON.topCamOff,
@@ -287,15 +338,17 @@ const truckCall = new TruckCall((msg) => {
 truckCall.selfView = $('call-self-view');
 truckCall.upView = $('call-up-view');
 truckCall.onState(truckCall); // draw the call buttons (icons) before anything has changed
+window.__SCX30_APP__.truckCall = truckCall;
 btnCallUp.addEventListener('click', () => truckCall.setUpCam(!truckCall.upOn));
-btnCall.addEventListener('click', () => {
-  if (truckCall.active) { truckCall.hangUp('hung up'); return; }
-  if (state.mode !== 'live') setMode('live');
-  truckCall.start();
-});
+btnCallSpeaker.addEventListener('click', () => truckCall.setSpeaker(!truckCall.speakerOn));
 btnCallMic.addEventListener('click', () => truckCall.setMic(!truckCall.micOn));
 btnCallCam.addEventListener('click', () => truckCall.setCam(!truckCall.camOn));
-btnCallPreview.addEventListener('click', () => truckCall.togglePreview());
+// Calls the truck by itself while live with the phone on the link (muted until the buttons say
+// otherwise); retries after a failure, later if another cockpit holds the call
+setInterval(() => {
+  const phoneHere = state.mode === 'live' && state.wsConnected && performance.now() - (state.phoneStatusMs || -1e9) < 6000;
+  if (phoneHere && !truckCall.active && performance.now() >= truckCall.retryAt) truckCall.start();
+}, 1000);
 /** The preview takes the shape of the truck's screen (reported by the phone), so the crop matches. */
 function setTruckAspect(screen) {
   if (screen?.w > 0 && screen?.h > 0) $('call-self-wrap').style.setProperty('--truck-aspect', `${screen.w} / ${screen.h}`);
@@ -319,8 +372,17 @@ function setSeg(activeBtn, ...others) {
   }
 }
 
+// The picture being drawn in the camera view and its pose (for the 3D map's projection)
+let camNav = null;
+
 function setMode(mode) {
   state.mode = mode;
+  // Nothing painted in one mode carries into the other: the simulator's camera colours and last
+  // picture must not land on the real truck's map (or the other way round)
+  camNav = null;
+  if (capture.recording) capture.stop();
+  capture.clear();
+  liveColour.reset();
   document.body.classList.toggle('mode-live', mode === 'live');
   if (mode === 'live') {
     setSeg(btnModeLive, btnModeSim);
@@ -328,7 +390,7 @@ function setMode(mode) {
     vslam.reset({ x: 0, y: 0, theta: 0 });
   } else {
     setSeg(btnModeSim, btnModeLive);
-    truckCall.hangUp('', false);
+    truckCall.release();
     disconnectLiveRelay();
     dropReplica(vslam);
     aids.applyModel(null, vslam.vehicle); // the simulated truck is the spec one
@@ -352,6 +414,34 @@ function setPrimaryView(primary) {
   viewMapBox.classList.toggle('secondary-pip', camIsPrimary);
   if (camIsPrimary) setSeg(btnPrimaryCamera, btnPrimaryMap);
   else setSeg(btnPrimaryMap, btnPrimaryCamera);
+  syncCamPipMin();
+}
+
+// Desktop: with the map as the main view and the camera picture projected into it, the camera
+// window can be minimised to a small tab
+function syncCamPipMin() {
+  const can = state.primaryView === 'map' && state.mapLayers.camProject !== 'off' && !document.body.classList.contains('mobile');
+  const btn = $('btn-pip-min-cam');
+  btn.hidden = !can;
+  const min = can && Boolean(state.camPipMin);
+  viewCameraBox.classList.toggle('pip-min', min);
+  btn.textContent = min ? 'Camera ▴' : '–';
+  btn.title = min ? 'Show the camera window' : 'Minimise the camera window (its picture is in the map)';
+}
+
+// Phones: the stage fills the screen with one of two views. Map: the map alone, in 3D with the
+// camera picture projected into it. Split: map and camera side by side.
+function setMobileView(v) {
+  state.mobileView = v;
+  document.body.classList.toggle('mview-map', v === 'map');
+  document.body.classList.toggle('mview-split', v === 'split');
+  setSeg(...(v === 'map' ? [$('btn-mview-map'), $('btn-mview-split')] : [$('btn-mview-split'), $('btn-mview-map')]));
+  setPrimaryView('map');
+  if (v === 'map') {
+    if (state.mapLayers.camProject === 'off') { state.mapLayers.camProject = 'sphere'; $('sel-cam-project').value = 'sphere'; $('slider-cam-project').closest('label').hidden = false; }
+    if (!vslam.mapView.is3D) setMap3D(true);
+  }
+  syncMapCamButtons();
 }
 
 function setCrawlMode(on) {
@@ -398,9 +488,89 @@ btnCamChase.addEventListener('click', () => setCameraView('chase'));
 btnPipBadgeCam.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('camera'); });
 btnPipBadgeMap.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('map'); });
 
+// Capture menu: camera colours + splat dataset (splat-capture.js), where this cockpit runs SLAM
+const capture = new SplatCapture();
+vslam.colorCloud = capture;
+// The simulator renders the estimated camera; a real calibration saved in this browser is for live
+let calMode = null;
+setInterval(() => {
+  if (calMode === state.mode) return;
+  calMode = state.mode;
+  // ?simcam=1 (tests): live frames that come from a simulator acting as the truck
+  setCameraCalOverride(state.mode === 'sim' || new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : null);
+}, 250);
+const captureUi = wireCaptureUi({
+  capture,
+  layers: state.mapLayers,
+  show3D: () => { if (!vslam.mapView.is3D) setMap3D(true); },
+});
+// SLAM on the truck: colour here from its camera frames + published poses (live-colour.js)
+const liveColour = new LiveColourFeed(capture);
+Object.assign(window.__SCX30_APP__, { capture, liveColour });
+
+// The simulator as the truck for a brain on another page (desktop.html), see sim-truck-link.js
+const simTruck = new SimTruckLink();
+const chkSimTruck = $('chk-sim-truck');
+const simTruckInfo = $('sim-truck-info');
+chkSimTruck.addEventListener('change', () => simTruck.setEnabled(chkSimTruck.checked && state.mode === 'sim'));
+setInterval(() => {
+  if (state.mode !== 'sim' && simTruck.enabled) { simTruck.setEnabled(false); chkSimTruck.checked = false; }
+  chkSimTruck.disabled = state.mode !== 'sim';
+  simTruckInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only.'
+    : !simTruck.enabled ? `Then open ${location.origin}/desktop.html?sim=1 (any computer that reaches this server).`
+      : `${simTruck.state} · ${simTruck.sent.frames} frames, ${simTruck.sent.scans} scans sent${simTruck.remotePacket(performance.now()) ? ' · driven by the brain' : ''}`;
+}, 500);
+
+// The simulator for VR viewers (vr.html) while no phone is on the link, see sim-share.js. Not while
+// the simulator is the truck for desktop.html: that brain publishes then.
+const simShare = new SimShare({
+  onCommand: (msg) => {
+    if (state.mode !== 'sim') return;
+    if (msg.cmd === 'goto' && Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+      if (state.estop) toggleEstop(false);
+      vslam.autoExplore = false;
+      vslam.planPathTo(msg.x, msg.y);
+    } else if (msg.cmd === 'explore') {
+      if (vslam.autoExplore) vslam.clearGoal();
+      else { if (state.estop) toggleEstop(false); vslam.startAutoExplore(); }
+    } else if (msg.cmd === 'clearGoal') vslam.clearGoal();
+    else if (msg.cmd === 'config' && typeof msg.crawl === 'boolean') setCrawlMode(msg.crawl);
+  },
+  onHonk: () => honk(),
+});
+const chkSimShare = $('chk-sim-share');
+const simShareInfo = $('sim-share-info');
+setInterval(() => {
+  simShare.setEnabled(chkSimShare.checked && state.mode === 'sim' && !simTruck.enabled);
+  simShareInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only (a real truck shares itself).'
+    : simTruck.enabled ? 'Off while this is the truck for desktop.html (its brain shares).'
+      : chkSimShare.checked ? `${simShare.status()} · open ${location.origin}/vr.html` : 'Off.';
+}, 500);
+
 // Layers menu
 chkKlt.addEventListener('change', () => { state.showKltOverlay = chkKlt.checked; });
 chkTofOverlay.addEventListener('change', () => { state.showTofOverlay = chkTofOverlay.checked; });
+// Point colours (Camera / Height) beside the 2D/3D buttons; the hidden checkbox is what
+// capture-ui.js reads and sets (recording turns camera colours on)
+{
+  const chk = $('chk-cam-colour'), bCam = $('btn-colour-cam'), bH = $('btn-colour-height');
+  const sync = () => {
+    bCam.classList.toggle('active', chk.checked); bCam.setAttribute('aria-pressed', String(chk.checked));
+    bH.classList.toggle('active', !chk.checked); bH.setAttribute('aria-pressed', String(!chk.checked));
+  };
+  const pick = (on) => { if (chk.checked !== on) { chk.checked = on; chk.dispatchEvent(new Event('change')); } sync(); };
+  bCam.addEventListener('click', () => pick(true));
+  bH.addEventListener('click', () => pick(false));
+  chk.addEventListener('change', sync);
+  setInterval(sync, 500);
+  setTimeout(sync, 0);
+}
+$('sel-cam-project').addEventListener('change', (e) => { state.mapLayers.camProject = e.target.value; $('slider-cam-project').closest('label').hidden = e.target.value === 'off'; if (e.target.value !== 'off' && !vslam.mapView.is3D) setMap3D(true); });
+$('sel-cam-project').addEventListener('change', () => syncCamPipMin());
+$('btn-pip-min-cam').addEventListener('click', (e) => { e.stopPropagation(); state.camPipMin = !state.camPipMin; syncCamPipMin(); });
+$('btn-mview-map').addEventListener('click', () => setMobileView('map'));
+$('btn-mview-split').addEventListener('click', () => setMobileView('split'));
+$('slider-cam-project').addEventListener('input', (e) => { state.mapLayers.camProjectM = +e.target.value; $('cam-project-dist-val').textContent = `${(+e.target.value).toFixed(1)} m`; });
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
 }
@@ -408,6 +578,8 @@ document.addEventListener('pointerdown', (e) => {
   if (layersMenu.open && !layersMenu.contains(e.target)) layersMenu.open = false;
   const drivingMenu = $('driving-menu');
   if (drivingMenu?.open && !drivingMenu.contains(e.target)) drivingMenu.open = false;
+  const captureMenu = $('capture-menu');
+  if (captureMenu?.open && !captureMenu.contains(e.target)) captureMenu.open = false;
 });
 
 // Sensors
@@ -476,6 +648,7 @@ btnTrimRight.addEventListener('click', () => adjustTrim(5));
 
 // Action bar
 btnAutoExplore.addEventListener('click', () => {
+  follower.stop(vslam);
   if (remoteBrain()) {
     if (state.estop && !vslam.autoExplore) toggleEstop(false);
     sendBrain({ cmd: 'explore' });
@@ -488,7 +661,61 @@ btnAutoExplore.addEventListener('click', () => {
   if (state.estop) toggleEstop(false);
   vslam.startAutoExplore();
 });
-btnClearGoal.addEventListener('click', () => (remoteBrain() ? sendBrain({ cmd: 'clearGoal' }) : vslam.clearGoal()));
+btnClearGoal.addEventListener('click', () => { follower.stop(vslam); if (remoteBrain()) sendBrain({ cmd: 'clearGoal' }); else vslam.clearGoal(); });
+// Follow mode (leg-follow.js): here in the simulator, on the brain when it drives the real truck
+const follower = new LegFollower();
+const peopleTracker = new PeopleTracker(); // people's legs in the lidar: kept out of the map, avoided (people.js)
+const btnFollow = $('btn-follow');
+btnFollow.addEventListener('click', () => {
+  if (state.estop) toggleEstop(false);
+  if (remoteBrain()) { sendBrain({ cmd: 'follow' }); return; }
+  if (follower.active) follower.stop(vslam);
+  else { vslam.clearGoal(); follower.start(performance.now() / 1000); }
+});
+window.__SCX30_APP__.follower = follower;
+window.__SCX30_APP__.peopleTracker = peopleTracker;
+/** What follow mode is doing now: the local one, or the brain's (brain_state.follow). */
+const followNow = () => (remoteBrain() ? state.brainFollow : (follower.showing ? follower.summary() : null));
+function syncFollowButton(f) {
+  const on = Boolean(f?.active);
+  btnFollow.classList.toggle('in-call', on);
+  btnFollow.textContent = !f ? 'Follow' : f.active ? (f.state === 'looking' ? 'Follow: looking…' : `Following · stop`) : 'Follow: lost';
+  btnFollow.title = f?.message ? `Follow mode: ${f.message}` : 'Follow the person standing in front of the truck (their legs in the lidar), keeping 0.7 m behind';
+}
+/** People's legs (people.js; kept out of the map, avoided): small pink discs. */
+function drawPeople(ctx, W, H, pts) {
+  if (!pts?.length) return;
+  ctx.save();
+  ctx.fillStyle = 'rgba(244, 114, 182, 0.85)';
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.7)';
+  ctx.lineWidth = 1;
+  for (const [x, y] of pts) {
+    const p = vslam.worldToCanvas(x, y, W, H);
+    if (p.px < 0) continue;
+    ctx.beginPath(); ctx.arc(p.px, p.py, 4.5, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+  }
+  ctx.restore();
+}
+/** Legs (small orange dots) and the person followed (ring) on the map. */
+function drawFollow(ctx, W, H, f) {
+  if (!f) return;
+  const at = (x, y) => vslam.worldToCanvas(x, y, W, H);
+  ctx.save();
+  ctx.fillStyle = '#fb923c';
+  for (const [x, y] of f.legs || []) { const p = at(x, y); if (p.px >= 0) { ctx.beginPath(); ctx.arc(p.px, p.py, 3.5, 0, Math.PI * 2); ctx.fill(); } }
+  if (f.person) {
+    const p = at(f.person.x, f.person.y);
+    if (p.px >= 0) {
+      ctx.strokeStyle = f.state === 'lost' ? '#f87171' : '#e879f9';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(p.px, p.py, 11, 0, Math.PI * 2); ctx.stroke();
+      ctx.font = '600 11px system-ui, sans-serif';
+      ctx.fillStyle = ctx.strokeStyle;
+      ctx.fillText(f.state === 'lost' ? 'lost' : 'following', p.px + 14, p.py + 4);
+    }
+  }
+  ctx.restore();
+}
 btnStitchMap.addEventListener('click', () => {
   if (remoteBrain()) {
     sendBrain({ cmd: 'stitch' });
@@ -526,9 +753,11 @@ function syncMapCamButtons() {
   if (mode === 'auto_fit') setSeg(btnMapAutofit, btnMapFollow, btnMapFree);
   else if (mode === 'follow') setSeg(btnMapFollow, btnMapAutofit, btnMapFree);
   else setSeg(btnMapFree, btnMapAutofit, btnMapFollow);
-  mapHintChip.textContent = is3D
-    ? 'Drag: orbit · Shift+drag: pan · Wheel: zoom · Click: drive here'
-    : 'Click: drive here · Drag: pan · Wheel: zoom';
+  mapHintChip.textContent = document.body.classList.contains('mobile')
+    ? (is3D ? 'Tap: drive here · Drag: orbit · Pinch: zoom · Twist: turn · Two fingers: pan' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
+    : is3D
+      ? 'Drag: orbit · Shift+drag: pan · Wheel: zoom · Click: drive here'
+      : 'Click: drive here · Drag: pan · Wheel: zoom';
 }
 
 function syncCompass() {
@@ -594,8 +823,37 @@ mapCanvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 let mapDragState = null;
+// Touch: two fingers pinch to zoom, twist to rotate and drag to pan (one finger: pan / orbit, tap:
+// drive there). While two are down, the single-finger drag is dropped so nothing jumps.
+const mapTouches = new Map();
+let mapPinch = null;
+const pinchOf = () => {
+  const [a, b] = [...mapTouches.values()];
+  return { d: Math.max(10, Math.hypot(b.x - a.x, b.y - a.y)), ang: Math.atan2(b.y - a.y, b.x - a.x), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
+};
+function mapPinchMove() {
+  const p = pinchOf(), q = mapPinch;
+  const rect = mapCanvas.getBoundingClientRect();
+  const sx = mapCanvas.width / Math.max(1, rect.width), sy = mapCanvas.height / Math.max(1, rect.height);
+  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
+  vslam.zoomMap(q.d / p.d, (p.cx - rect.left) * sx, (p.cy - rect.top) * sy, mapCanvas.width, mapCanvas.height);
+  let dA = p.ang - q.ang;
+  dA = Math.atan2(Math.sin(dA), Math.cos(dA));
+  if (Math.abs(dA) > 1e-3) vslam.rotateMap(dA);
+  vslam.panMapByPixels((p.cx - q.cx) * sx, (p.cy - q.cy) * sy, mapCanvas.width, mapCanvas.height);
+  mapPinch = p;
+  syncMapCamButtons();
+}
+const mapTouchEnd = (e) => {
+  mapTouches.delete(e.pointerId);
+  if (mapTouches.size < 2) mapPinch = null;
+};
 mapCanvas.addEventListener('pointerdown', (e) => {
-  applyInputProfile('desk');
+  if (e.pointerType === 'touch') {
+    mapTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (mapTouches.size === 2) { mapPinch = pinchOf(); mapDragState = null; return; }
+    if (mapTouches.size > 2) return;
+  } else applyInputProfile('desk');
   mapDragState = {
     pointerId: e.pointerId,
     startX: e.clientX,
@@ -608,6 +866,10 @@ mapCanvas.addEventListener('pointerdown', (e) => {
 });
 
 mapCanvas.addEventListener('pointermove', (e) => {
+  if (mapTouches.has(e.pointerId)) {
+    mapTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (mapPinch && mapTouches.size === 2) { mapPinchMove(); return; }
+  }
   if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
   if (Math.hypot(e.clientX - mapDragState.startX, e.clientY - mapDragState.startY) > 5) {
     mapDragState.moved = true;
@@ -627,6 +889,7 @@ mapCanvas.addEventListener('pointermove', (e) => {
 });
 
 mapCanvas.addEventListener('pointerup', (e) => {
+  mapTouchEnd(e);
   if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
   const wasDrag = mapDragState.moved;
   mapDragState = null;
@@ -641,6 +904,7 @@ mapCanvas.addEventListener('pointerup', (e) => {
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
   const worldPt = vslam.canvasToWorld(cx, cy, mapCanvas.width, mapCanvas.height);
   if (state.estop) toggleEstop(false);
+  follower.stop(vslam);
   if (remoteBrain()) {
     sendBrain({ cmd: 'goto', x: worldPt.x, y: worldPt.y });
     return;
@@ -649,7 +913,14 @@ mapCanvas.addEventListener('pointerup', (e) => {
   vslam.planPathTo(worldPt.x, worldPt.y);
 });
 
-mapCanvas.addEventListener('pointercancel', () => { mapDragState = null; });
+mapCanvas.addEventListener('pointercancel', (e) => { mapTouchEnd(e); mapDragState = null; });
+
+window.__SCX30_APP__.camNav = () => camNav;
+/** Remembers the picture being drawn and its pose. */
+function cameraNavOverlay(ctx, W, H, pose, shift, src = null) {
+  const sw = src?.videoWidth || src?.naturalWidth || src?.width || 0, sh = src?.videoHeight || src?.naturalHeight || src?.height || 0;
+  camNav = { pose: { x: pose.x, y: pose.y, theta: pose.theta }, attitude: { ...vslam.attitude }, shift, frame: src ? { src, sw, sh } : null };
+}
 
 // --- Virtual joystick ---
 let joystickDragging = false;
@@ -705,8 +976,13 @@ function connectLiveRelay() {
         applyBrainMap(vslam, event.data);
       } else if (!state.decodingFrame) {
         state.decodingFrame = true;
+        const arrivedMs = performance.now();
         createImageBitmap(new Blob([event.data], { type: 'image/jpeg' }))
-          .then((bmp) => { state.liveImgFallback?.close?.(); state.liveImgFallback = bmp; })
+          .then((bmp) => {
+            if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp);
+            state.liveImgFallback?.close?.();
+            state.liveImgFallback = bmp;
+          })
           .catch(() => {})
           .finally(() => { state.decodingFrame = false; });
       }
@@ -720,15 +996,20 @@ function connectLiveRelay() {
         return;
       }
       if (msg.type === 'brain_state' && msg.data) {
+        liveColour.onState(performance.now(), msg.data);
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
+        state.brainFollow = msg.data.follow || null;
+        state.brainPeople = msg.data.people || null;
         state.brainLastMs = performance.now();
         return;
       }
       if (msg.type === 'rollover') { rolloverUi.fromPhone(msg.state, msg.acked); return; }
       if (msg.type === 'rollover_ack_result') { rolloverUi.ackResult(msg.ok); return; }
-      if (msg.type === 'brain_event' && msg.event === 'rollover') { rolloverUi.rolledBack(msg.rolledBackS); return; }
-      if (msg.type === 'phone_status') { if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
+      if (msg.type === 'brain_event' && msg.event === 'rollover') { liveColour.onRollover(); return; }
+      if (msg.type === 'brain_event' && msg.event === 'mapCleared') { capture.clear(); liveColour.reset(); return; }
+      if (msg.type === 'run_state') { runLog.fromPhone(msg); return; }
+      if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
@@ -1145,12 +1426,14 @@ function frameStep(nowMs) {
   }
 
   // Human input cancels autonomy immediately
-  if (input.manualOverride && vslam.autonomyActive) {
+  if (input.manualOverride && (vslam.autonomyActive || follower.active)) {
+    follower.stop(vslam);
     if (remoteBrain()) sendBrain({ cmd: 'clearGoal' });
     else vslam.clearGoal();
   }
   const brainDriving = remoteBrain() && vslam.autonomyActive && !input.manualOverride && !state.estop;
   aids.tickPing(state.ws, nowMs);
+  if (remoteBrain() && captureUi.active()) liveColour.tick(nowMs, vslam);
 
   // Stick input as the truck receives it (the simulator can add link lag)
   const stick = state.mode === 'sim'
@@ -1216,7 +1499,9 @@ function frameStep(nowMs) {
     });
     packetHex = formatPacketHex(pkt);
     if (state.mode === 'sim') {
-      espEmulator.receivePacket(pkt, nowMs);
+      // A brain on the link (desktop.html) drives the sim truck unless someone steers here
+      const remote = simTruck.remotePacket(nowMs) || simShare.remotePacket(nowMs);
+      espEmulator.receivePacket(remote && !input.manualOverride && !state.estop ? remote : pkt, nowMs);
     } else if (state.ws && state.ws.readyState === WebSocket.OPEN && !brainDriving && (!remoteAssist || state.estop)) {
       // Stamped with the phone's clock: the phone drops packets that arrive too late
       state.ws.send(JSON.stringify(aids.stamp({ type: 'control', packet: Array.from(pkt) })));
@@ -1248,7 +1533,17 @@ function frameStep(nowMs) {
     simWorld.renderOnboardCamera(onboardCtx, onboardCanvas.width, onboardCanvas.height);
     const tofZones = vslam.sensorConfig.frontTof8x8 ? simWorld.sampleToFGrid8x8() : null;
     const perimeterToF = vslam.sensorConfig.tof400c3x ? simWorld.samplePerimeterToF3() : null;
-    const d500Scan = vslam.sensorConfig.d500Lidar360 ? simWorld.sampleD500Lidar360(90) : null;
+    // People (people.js): with someone walking in the simulator, a 1° scan finds their legs; their
+    // points are flagged, and SLAM gets every 4th ray as usual (flags and all)
+    let d500Scan = null, fineScan = null;
+    if (vslam.sensorConfig.d500Lidar360) {
+      if (simWorld.walkers?.length) {
+        fineScan = simWorld.sampleD500Lidar360(360);
+        const pr = peopleTracker.update(fineScan, vslam.pose, nowMs / 1000, (x, y) => vslam.isSeenFree(x, y));
+        vslam.setPeople(pr.people, pr.forget);
+        d500Scan = fineScan.filter((_, k) => k % 4 === 0);
+      } else d500Scan = simWorld.sampleD500Lidar360(90);
+    }
     vslamMetrics = vslam.processFrame(
       onboardCanvas,
       imuSample,
@@ -1256,11 +1551,16 @@ function frameStep(nowMs) {
       dt,
       { ...simStep.vehicle, tofZones, perimeterToF, d500Scan }
     );
+    if (captureUi.active()) capture.update(onboardCanvas, vslam, { t: nowMs / 1000, scanFresh: true });
+    // Follow mode: legs need a finer scan than mapping uses (1° like the real D500's ~0.8°)
+    if (follower.active) follower.step(vslam, fineScan || simWorld.sampleD500Lidar360(360), nowMs / 1000);
     // The truck's own side/rear ToFs (fitted on the real truck whatever the SLAM sensor set):
     // the firmware twin's reflex stops and the proximity glow / assisted driving use them
     const perim = perimeterToF || simWorld.samplePerimeterToF3();
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
+    simTruck.tick(nowMs, { sim: simWorld, camera: onboardCanvas, imu: imuSample, esp: espSnap, perimeter: perim });
+    simShare.tick(nowMs, { vslam, camera: onboardCanvas });
     aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
     if (espSnap.reflex && input.manualOverride) driveLabel = `Reflex stop (${espSnap.reflex}) · ${driveLabel}`;
@@ -1272,8 +1572,10 @@ function frameStep(nowMs) {
     const seen = aids.simDelayFrame(onboardCanvas, vslam.pose, nowMs);
     aids.predict(seen.pose, seen.ageMs, aids.settings.simLagMs / 2, predIntent, nowMs);
     if (state.cameraView === 'onboard') {
-      drawShifted(cameraCtx, W, H, aids.pictureShift(W), () => {
+      const simShift = aids.pictureShift(W);
+      drawShifted(cameraCtx, W, H, simShift, () => {
         cameraCtx.drawImage(seen.canvas, 0, 0, W, H);
+        cameraNavOverlay(cameraCtx, W, H, seen.pose, simShift, seen.canvas);
         if (state.showTofOverlay && vslam.sensorConfig.frontTof8x8) drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
         if (state.showKltOverlay && vslam.sensorConfig.nx1Camera && !seen.ageMs) {
           drawKltOverlay(cameraCtx, 0, 0, W, H, simStep.vehicle.pitch, simStep.vehicle.roll);
@@ -1307,6 +1609,7 @@ function frameStep(nowMs) {
     if (remoteBrain()) {
       if (frameSource && !topCam) drawShifted(cameraCtx, W, H, shift, () => {
         cameraCtx.drawImage(frameSource, 0, 0, W, H);
+        cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource);
         if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
       });
       const rs = vslam.remoteStats || {};
@@ -1321,7 +1624,7 @@ function frameStep(nowMs) {
         compassHeadingDeg: null,
       };
     } else if (frameSource && !topCam) {
-      drawShifted(cameraCtx, W, H, shift, () => cameraCtx.drawImage(frameSource, 0, 0, W, H));
+      drawShifted(cameraCtx, W, H, shift, () => { cameraCtx.drawImage(frameSource, 0, 0, W, H); cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource); });
       const liveSensors = state.liveLidarFresh ? { d500Scan: state.liveLidarScan } : null;
       state.liveLidarFresh = false;
       vslamMetrics = vslam.processFrame(
@@ -1331,6 +1634,7 @@ function frameStep(nowMs) {
         dt,
         liveSensors
       );
+      if (captureUi.active()) capture.update(frameSource, vslam, { t: nowMs / 1000, scanFresh: Boolean(liveSensors) });
       if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
     } else if (!topCam) {
       cameraCtx.fillStyle = '#94a3b8';
@@ -1370,8 +1674,13 @@ function frameStep(nowMs) {
   }
 
   // Proximity glow on the camera view (sides, front bumper, rear corners)
-  aids.drawGlow(cameraCtx, cameraCanvas.width, cameraCanvas.height, aids.clearances(nowMs), cmdSteering, speedMs, dt);
+  const clearNow = aids.clearances(nowMs);
+  aids.drawGlow(cameraCtx, cameraCanvas.width, cameraCanvas.height, clearNow, cmdSteering, speedMs, dt);
+  // The truck model on the map shows each ToF's warning and reading
+  const tofObs = aids.obstacles.tof;
+  vslam.proximity = { clear: clearNow, tof: nowMs - tofObs.ms < 600 ? tofObs.raw : null };
   updateLagChip(nowMs);
+  document.body.classList.toggle('has-gamepad', gamepad.gamepadIndex !== null && gamepad.gamepadIndex !== undefined);
 
   // 4. Map (backing store matches CSS size so pixels are square)
   const mapRect = mapCanvas.getBoundingClientRect();
@@ -1382,6 +1691,18 @@ function frameStep(nowMs) {
     mapCanvas.height = dispH;
   }
   vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers });
+  // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
+  if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
+    const depth = state.mapLayers.camProject === 'depth';
+    const cam3 = vslam._get3DCameraParams(mapCanvas.width, mapCanvas.height);
+    try {
+      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...camNav.frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: depth, blocked: depth ? (x, y) => vslam.isOccupiedAt(x, y) : null, maxM: state.mapLayers.camProjectM });
+    } catch (err) { console.warn('camera projection', err); }
+  }
+  drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
+  const followState = followNow();
+  drawFollow(mapCtx, mapCanvas.width, mapCanvas.height, followState);
+  syncFollowButton(followState);
 
   // Compass needle: north on screen is rotated clockwise by the current view yaw
   compassNeedle.style.transform = `rotate(${vslam.getMapViewYaw()}rad)`;
@@ -1438,9 +1759,43 @@ vslam.setMapViewMode('follow');
 }
 syncMapCamButtons();
 syncCompass();
-// Optional deep links: ?view=map  ?map=3d  ?orient=car
+// Optional deep links: ?view=map  ?map=3d  ?orient=car  ?mobile=1|0
 {
   const q = new URLSearchParams(location.search);
+  // Phones (touch, small screen) get the mobile layout; ?mobile=1 / 0 forces it
+  const phone = q.has('mobile') ? q.get('mobile') === '1'
+    : window.matchMedia?.('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 820;
+  if (phone) {
+    document.body.classList.add('mobile');
+    setMobileView(q.get('mview') === 'split' ? 'split' : 'map');
+    // The bars live in a drawer (the ▾ arrow); E-STOP floats on its own, always reachable
+    btnEstop.classList.add('estop-float');
+    document.body.appendChild(btnEstop);
+    const mbar = $('btn-mbar');
+    mbar.addEventListener('click', () => {
+      const open = document.body.classList.toggle('mbar-open');
+      mbar.textContent = open ? '▴' : '▾';
+      mbar.setAttribute('aria-expanded', String(open));
+      mbar.setAttribute('aria-label', open ? 'Hide the controls' : 'Show the controls');
+      if (!open) document.querySelectorAll('details.menu[open]').forEach((m) => { m.open = false; });
+      bars();
+    });
+    // The second panel sits under the first (its height changes with the wrapping)
+    const bars = () => {
+      const t = document.querySelector('.topbar');
+      document.documentElement.style.setProperty('--m-bar1', `${Math.round(t.offsetTop + t.offsetHeight + 8)}px`);
+    };
+    bars();
+    window.addEventListener('resize', bars);
+    window.addEventListener('orientationchange', () => setTimeout(bars, 300));
+    // Where the browser allows it (Android, iPad), the first touch also hides its own bars.
+    // iPhone Safari doesn't: there, Share → Add to Home Screen opens it without them.
+    const goFull = () => {
+      const el = document.documentElement;
+      (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el)?.catch?.(() => {});
+    };
+    window.addEventListener('pointerdown', goFull, { once: true });
+  }
   if (q.get('view') === 'map') setPrimaryView('map');
   if (q.get('view') === 'camera') setPrimaryView('camera');
   if (q.get('map') === '3d') setMap3D(true);
@@ -1458,7 +1813,7 @@ function followTruck(s) {
   if (!autoMode || !s) return;
   const online = !!s.ble && s.relay?.phoneOnline !== false;
   if (online && state.mode !== 'live') setMode('live');
-  else if (!online && s.relay && state.mode === 'live' && !truckCall.active) setMode('sim');
+  else if (!online && s.relay && state.mode === 'live' && !(truckCall.active && (truckCall.micOn || truckCall.camOn))) setMode('sim'); // the automatic (muted) call doesn't hold live mode
 }
 function pollStatus() {
   fetch('/api/status').then((r) => (r.ok ? r.json() : null)).then((s) => {

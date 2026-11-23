@@ -23,7 +23,7 @@ class RolloverGuardTest {
         assertFalse("no ack while still on its side", g.ack())
         // Set back down: flat, but only stable after CLEAR_MS
         g.update(5.0, 1000, 0)
-        g.update(5.0, 2000, 0); assertEquals(RolloverGuard.State.FALLEN, g.state)
+        g.update(5.0, 1000 + RolloverGuard.CLEAR_MS - 100, 0); assertEquals(RolloverGuard.State.FALLEN, g.state)
         g.update(5.0, 1000 + RolloverGuard.CLEAR_MS, 0)
         assertEquals(RolloverGuard.State.WAIT_ACK, g.state)
         // Flat for a long time but nobody acknowledged: still blocked
@@ -38,12 +38,24 @@ class RolloverGuardTest {
 
     @Test fun tippingAgainBeforeTheAckStartsOver() {
         val g = RolloverGuard()
-        g.update(170.0, 0, 0); g.update(170.0, 400, 0)
+        g.update(170.0, 0, 0); g.update(170.0, RolloverGuard.TRIP_MS + 100, 0)
         g.update(3.0, 1000, 0); g.update(3.0, 1000 + RolloverGuard.CLEAR_MS, 0)
         assertEquals(RolloverGuard.State.WAIT_ACK, g.state)
-        g.update(40.0, 3000, 0)
+        g.update(60.0, 3000, 0)
         assertEquals(RolloverGuard.State.FALLEN, g.state)
         assertFalse(g.ack())
+    }
+
+    @Test fun overrideGivesControlBackWhileStillTipped() {
+        val g = RolloverGuard()
+        g.update(170.0, 0, 0); g.update(170.0, RolloverGuard.TRIP_MS + 100, 0)
+        assertEquals(RolloverGuard.State.FALLEN, g.state)
+        g.override()
+        assertFalse(g.update(170.0, 1000, 600))
+        assertFalse(g.update(170.0, 5000, 600)) // doesn't trip again while it's still over
+        g.update(3.0, 6000, 0)                  // upright once: armed again
+        g.update(170.0, 7000, 0)
+        assertTrue(g.update(170.0, 7000 + RolloverGuard.TRIP_MS, 0))
     }
 
     @Test fun neutralKeepsAValidFrame() {

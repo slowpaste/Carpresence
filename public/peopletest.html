@@ -1,0 +1,98 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>People Test</title>
+<style>html, body { margin: 0; background: #000; } iframe { width: 1440px; height: 900px; border: 0; }</style></head>
+<body>
+<!-- People in the lidar (people.js) in the cockpit simulator: someone walks across in front of the
+     standing truck and back. Their trail must not end up in the map as walls, they must block the
+     planner while seen, and the room must still be mapped (rocks and walls unchanged). Run twice:
+     with people tracking, and with it off (?off=1) for comparison.
+     Run: python3 tests/mapping_bench.py --page peopletest.html --window 1500,950 -->
+<iframe id="app" src="/"></iframe>
+<script>
+  const errors = [];
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const off = new URLSearchParams(location.search).get('off') === '1';
+  const frame = document.getElementById('app');
+  function send(payload) {
+    const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+    ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+  }
+  frame.addEventListener('load', async () => {
+    const w = frame.contentWindow;
+    w.addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+    w.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason && e.reason.stack || e.reason)));
+    try {
+      await sleep(2500);
+      const d = w.document, app = w.__SCX30_APP__, sim = app.simWorld, vs = app.vslam;
+      Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [] });
+      app.gamepad.gamepadIndex = null;
+      d.getElementById('btn-skip-arm').click();
+      await sleep(2000);
+      if (off) app.peopleTracker.update = (rays) => ({ people: [], marked: 0 });
+      // The open south lane, truck at its west end facing east, SLAM restarted there
+      const v = sim.vehicle;
+      v.x = -1.5; v.y = -1.62; v.theta = 0; v.v = 0;
+      if (sim.physics) { sim.physics.reset(v.x, v.y, v.theta, sim.getGroundElevation(v.x, v.y)); sim._physLast = { x: v.x, y: v.y, theta: v.theta }; }
+      vs.reset({ x: v.x, y: v.y, theta: v.theta });
+      await sleep(2500); // map the room from here first
+      const G = vs.logOdds, N = 320;
+      const occAt = (x, y) => {
+        const gx = Math.floor((x - (vs.gridOriginX - 8)) / 0.05), gy = Math.floor((y - (vs.gridOriginY - 8)) / 0.05);
+        let best = -9;
+        for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) best = Math.max(best, G[(gy + dy) * N + gx + dx] ?? -9);
+        return best > 0.75;
+      };
+      const occCount = () => { let n = 0; for (let i = 0; i < G.length; i++) if (G[i] > 0.75) n++; return n; };
+      const before = occCount();
+      const trailPts = [];
+      const pathT = [[-0.3, -0.7], [-0.3, -2.3], [0.2, -2.3], [0.2, -0.7]];
+      for (let k = 0; k < pathT.length - 1; k++) {
+        const [ax, ay] = pathT[k], [bx, by] = pathT[k + 1], L = Math.hypot(bx - ax, by - ay);
+        for (let s = 0; s <= L; s += 0.05) { const x = ax + (bx - ax) * s / L, y = ay + (by - ay) * s / L; trailPts.push([x, y, occAt(x, y)]); }
+      }
+      // Someone walks across the lane 1.2 m ahead (north to south), turns, walks back
+      const path = [[-0.3, -0.7], [-0.3, -2.3], [0.2, -2.3], [0.2, -0.7]];
+      const walker = sim.addWalker(path, { speed: 0.5 });
+      let blockedSeen = 0, samples = 0, peopleSeen = 0; const dbg = [];
+      const t0 = performance.now();
+      while (performance.now() - t0 < 9000 && walker.seg < path.length - 1) {
+        await sleep(100);
+        samples++;
+        if (app.peopleTracker.people.length) peopleSeen++;
+        if (samples % 5 === 0) {
+          const near = app.peopleTracker.tracks.filter((t) => Math.hypot(t.x - walker.x, t.y - walker.y) < 0.4)
+            .map((t) => [t.id, t.n, t.free, t.moved ? 1 : 0, +Math.hypot(t.x - t.sx / Math.min(t.n, 4), t.y - t.sy / Math.min(t.n, 4)).toFixed(2), +vs.isSeenFree(walker.x, walker.y)]);
+          dbg.push([+(samples / 10).toFixed(1), near]);
+        }
+        // The planner's field: is the walker's spot blocked?
+        vs._refreshNavField();
+        const f = vs._navField;
+        const clear = f.at(walker.x, walker.y);
+        if (clear < 0.12) blockedSeen++;
+      }
+      sim.walkers.length = 0;
+      await sleep(1500);
+      // Their trail: occupied cells along the path (sampled every 5 cm, legs ±0.1 m either side)
+      // ... counting only cells that weren't occupied before they walked (walls they passed by)
+      let trail = 0, pts = 0;
+      const where = [];
+      for (const [x, y, was] of trailPts) { if (was) continue; pts++; if (occAt(x, y)) { trail++; where.push([+x.toFixed(2), +y.toFixed(2)]); } }
+      const after = occCount();
+      const result = { off, trailCellsHit: trail, trailPts: pts, trailFrac: +(trail / pts).toFixed(3), trailWhere: where, dbg, occBefore: before, occAfter: after,
+        blockedFrac: +(blockedSeen / Math.max(1, samples)).toFixed(2), peopleFrac: +(peopleSeen / Math.max(1, samples)).toFixed(2), errors };
+      result.pass = off ? { noErrors: errors.length === 0 } : {
+        trailNotMapped: result.trailFrac < 0.05,
+        roomStillMapped: after > before * 0.95,
+        seenAsPerson: result.peopleFrac > 0.3, // recognised after ~0.5 m of walking onto open floor
+        blocksPlannerWhileSeen: result.blockedFrac > 0.4,
+        noErrors: errors.length === 0,
+      };
+      send({ result, shots: { people_map: d.getElementById('map-canvas').toDataURL('image/png') } });
+    } catch (err) {
+      send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+    }
+  });
+</script>
+</body>
+</html>

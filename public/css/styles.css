@@ -248,6 +248,10 @@ body.mode-live .sim-only { display: none !important; }
 
 .driving-panel { min-width: 270px; max-width: min(340px, 90vw); }
 .driving-panel select { margin-left: auto; background: var(--bg-panel); color: var(--text-main); border: 1px solid var(--border-strong); border-radius: 4px; padding: 1px 4px; }
+.capture-panel { min-width: 260px; max-width: min(320px, 90vw); }
+.capture-row { display: flex; gap: 6px; margin: 4px 0; flex-wrap: wrap; }
+.capture-row .btn { flex: 1 1 auto; }
+.btn.recording { background: #7f1d1d; border-color: #ef4444; color: #fecaca; }
 .menu-note { margin: 6px 0 0; font-size: 0.72rem; line-height: 1.35; color: var(--text-muted); }
 .hud-chip[hidden] { display: none; }
 .hud-chip.warn { border-color: rgba(245, 158, 11, 0.7); color: #fbbf24; }
@@ -730,7 +734,7 @@ kbd {
 
 /* Icon-only call buttons (mic, webcam, truck's top camera) */
 .call-controls .btn .icon { display: block; }
-.call-controls #btn-call-mic, .call-controls #btn-call-cam, .call-controls #btn-call-up {
+.call-controls #btn-call-speaker, .call-controls #btn-call-mic, .call-controls #btn-call-cam, .call-controls #btn-call-up {
   padding-left: 0.6rem; padding-right: 0.6rem; display: inline-flex; align-items: center; justify-content: center;
 }
 .call-controls .btn.pending .icon { animation: icon-pending 0.9s ease-in-out infinite alternate; }
@@ -744,3 +748,125 @@ kbd {
 .rollover-card p { margin: 0 0 12px; line-height: 1.45; }
 .rollover-check { display: flex; gap: 8px; align-items: flex-start; margin: 4px 0 12px; }
 .rollover-note { font-size: 0.8rem; color: var(--text-muted); margin: 0; min-height: 1em; }
+
+/* Mapping paused after a fall while the brain finds the truck in its map again */
+
+.rollover-hint { opacity: 0.7; font-size: 0.75rem; }
+.rollover-overlay { cursor: pointer; }
+.rollover-card { cursor: default; }
+.cam-project-dist[hidden] { display: none; }
+.cam-project-dist input[type=range] { width: 110px; }
+
+/* ---------- Camera window minimised (desktop, map main view with the picture projected) ---------- */
+.pip-min-btn { position: absolute; top: 6px; right: 6px; z-index: 16; padding: 0 8px; height: 24px; border-radius: 6px; border: 1px solid var(--border-strong); background: rgba(2, 6, 23, 0.75); color: var(--text-main); font: 600 0.8rem var(--font-sans); cursor: pointer; }
+.pip-min-btn[hidden] { display: none; }
+.stage-view.secondary-pip.pip-min { width: auto; height: 30px; aspect-ratio: auto; min-width: 104px; }
+.stage-view.pip-min > :not(.pip-min-btn) { display: none !important; }
+.stage-view.pip-min .pip-min-btn { position: static; width: 100%; height: 100%; border: 0; border-radius: 0; }
+#map-canvas { touch-action: none; }
+
+/* ---------- Mobile (phones: body.mobile, set by app.js) ---------- */
+.mobile-only { display: none !important; }
+body.mobile .mobile-only { display: inline-flex !important; }
+body.mobile .desk-only { display: none !important; }
+body.mobile { height: 100dvh; min-height: 0; overflow: hidden; touch-action: manipulation;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left); }
+body.mobile .topbar { padding: 4px 8px; gap: 6px; flex-wrap: wrap; }
+body.mobile .brand, body.mobile .status-pill, body.mobile .map-stats, body.mobile #hud-tilt { display: none !important; }
+body.mobile .cockpit { display: flex; flex-direction: column; flex: 1; min-height: 0; padding: 4px; gap: 4px; }
+body.mobile .stage-col { flex: 1; min-height: 0; gap: 4px; }
+body.mobile .stage-toolbar, body.mobile .action-bar { gap: 4px; }
+body.mobile .action-bar { padding-bottom: env(safe-area-inset-bottom); }
+body.mobile .btn { padding: 4px 8px; font-size: 0.78rem; }
+body.mobile .pip-stage { flex: 1; aspect-ratio: auto; max-height: none; min-height: 0; border-radius: 6px; }
+body.mobile .pip-corner-badge, body.mobile .pip-min-btn { display: none !important; }
+body.mobile .menu-panel { position: fixed; left: 8px; right: 8px; top: 56px; max-height: 65dvh; overflow: auto; min-width: 0; max-width: none; }
+/* Only the joystick of the side column, floating over the view */
+body.mobile .side-col { position: fixed; left: 10px; bottom: calc(56px + env(safe-area-inset-bottom)); z-index: 30; width: auto; pointer-events: none; }
+body.mobile .side-col > :not(.stick-section) { display: none !important; }
+body.mobile .stick-section { pointer-events: auto; background: transparent; border: 0; padding: 0; box-shadow: none; }
+body.mobile .stick-section > :not(.joystick-pad) { display: none !important; }
+body.mobile .joystick-pad { width: 118px; height: 118px; opacity: 0.85; }
+/* Map: the map alone (the camera picture is projected into it) */
+body.mobile.mview-map #view-camera-box { display: none !important; }
+/* Split: map and camera side by side (stacked when the phone is upright) */
+body.mobile.mview-split .pip-stage { display: flex; flex-direction: row; }
+@media (orientation: portrait) { body.mobile.mview-split .pip-stage { flex-direction: column; } }
+body.mobile.mview-split .stage-view { position: relative !important; inset: auto !important; right: auto !important; bottom: auto !important;
+  width: auto !important; height: auto !important; aspect-ratio: auto !important; flex: 1 1 0; min-width: 0; min-height: 0;
+  border: 0; border-radius: 0; box-shadow: none; }
+body.mobile.mview-split #view-camera-box { order: 0; }
+body.mobile.mview-split #view-map-box { order: 1; }
+/* One row per bar on phones (scroll sideways for the rest), so the view keeps the height */
+body.mobile .topbar, body.mobile .topbar-controls, body.mobile .stage-toolbar, body.mobile .action-bar {
+  flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
+body.mobile .topbar::-webkit-scrollbar, body.mobile .stage-toolbar::-webkit-scrollbar, body.mobile .action-bar::-webkit-scrollbar { display: none; }
+body.mobile .topbar > *, body.mobile .topbar-controls > *, body.mobile .stage-toolbar > *, body.mobile .action-bar > * { flex: 0 0 auto; }
+body.mobile .toolbar-spacer { flex: 1 0 4px; }
+body.mobile .stage-toolbar .menu-panel { z-index: 60; }
+
+/* Fully full screen on phones: the stage covers the whole screen and the bars float over it
+   (--m-top / --m-bottom: their heights, set by app.js, so the view's own overlays sit clear) */
+body.mobile { padding: 0; background: #020617; }
+body.mobile .pip-stage { position: fixed; inset: 0; z-index: 1; border: 0; border-radius: 0; }
+body.mobile .topbar { position: fixed; top: 0; left: 0; right: 0; z-index: 20; border: 0;
+  padding: calc(env(safe-area-inset-top) + 4px) calc(env(safe-area-inset-right) + 8px) 4px calc(env(safe-area-inset-left) + 8px);
+  background: linear-gradient(rgba(2, 6, 23, 0.78), rgba(2, 6, 23, 0.45)); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+body.mobile .stage-toolbar { position: fixed; left: 0; right: 0; top: var(--m-bar1, 44px); z-index: 20;
+  padding: 2px calc(env(safe-area-inset-right) + 8px) 2px calc(env(safe-area-inset-left) + 8px); }
+body.mobile .action-bar { position: fixed; left: 0; right: 0; bottom: 0; z-index: 20;
+  padding: 4px calc(env(safe-area-inset-right) + 8px) calc(env(safe-area-inset-bottom) + 4px) calc(env(safe-area-inset-left) + 8px);
+  background: linear-gradient(rgba(2, 6, 23, 0.45), rgba(2, 6, 23, 0.78)); backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+body.mobile .map-cam-controls, body.mobile .hud-overlay-top, body.mobile .map-compass { top: calc(var(--m-top, 84px) + 6px); }
+body.mobile .map-overlay-bottom { bottom: calc(var(--m-bottom, 44px) + 6px); }
+body.mobile .side-col { bottom: calc(var(--m-bottom, 44px) + 12px); left: calc(env(safe-area-inset-left) + 10px); }
+body.mobile .menu-panel { top: calc(var(--m-top, 84px) + 4px); }
+/* Split: the lower / right view needs no top offset, the upper / left no bottom one */
+body.mobile.mview-split #view-map-box .map-cam-controls, body.mobile.mview-split #view-map-box .map-compass { top: 6px; }
+@media (orientation: landscape) { body.mobile.mview-split #view-map-box .map-cam-controls, body.mobile.mview-split #view-map-box .map-compass { top: calc(var(--m-top, 84px) + 6px); } }
+/* A gamepad drives: no on-screen stick */
+body.has-gamepad .side-col .stick-section { display: none !important; }
+
+/* Phones: the bars hide in a drawer behind the ▾ arrow (top centre), so the map has the whole
+   screen; open, they slide in as rounded panels well inside the screen's rounded corners / notch,
+   with their buttons wrapping. E-STOP stays on screen at all times. */
+.mbar-toggle { display: none; }
+body.mobile .mbar-toggle { display: inline-flex !important; position: fixed; z-index: 45; top: calc(env(safe-area-inset-top) + 6px); left: 50%;
+  transform: translateX(-50%); width: 56px; height: 34px; align-items: center; justify-content: center; border-radius: 17px;
+  border: 1px solid var(--border-strong); background: rgba(2, 6, 23, 0.8); color: var(--text-main); font-size: 1.1rem;
+  backdrop-filter: blur(6px); -webkit-backdrop-filter: blur(6px); }
+body.mobile .topbar, body.mobile .topbar-controls, body.mobile .stage-toolbar, body.mobile .action-bar { flex-wrap: wrap; overflow: visible; }
+body.mobile .toolbar-spacer { display: none; }
+body.mobile .topbar, body.mobile .stage-toolbar, body.mobile .action-bar {
+  left: calc(env(safe-area-inset-left) + 14px); right: calc(env(safe-area-inset-right) + 14px);
+  padding: 8px 10px; gap: 8px; border-radius: 14px; border: 1px solid var(--border-strong);
+  background: rgba(2, 6, 23, 0.9); backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+  transition: transform 0.25s ease, opacity 0.25s ease; justify-content: center; }
+body.mobile .topbar { top: calc(env(safe-area-inset-top) + 48px); }
+body.mobile .stage-toolbar { top: var(--m-bar1, 120px); }
+body.mobile .action-bar { bottom: calc(env(safe-area-inset-bottom) + 14px); }
+body.mobile .btn, body.mobile .seg-btn { min-height: 36px; }
+body.mobile:not(.mbar-open) .topbar, body.mobile:not(.mbar-open) .stage-toolbar { transform: translateY(calc(-100% - 140px)); opacity: 0; pointer-events: none; }
+body.mobile:not(.mbar-open) .action-bar { transform: translateY(calc(100% + 60px)); opacity: 0; pointer-events: none; }
+body.mobile.mbar-open .topbar, body.mobile.mbar-open .stage-toolbar, body.mobile.mbar-open .action-bar { transform: none; opacity: 1; }
+/* With the drawer closed the view's own overlays sit just below the arrow */
+body.mobile .map-cam-controls, body.mobile .hud-overlay-top { top: calc(env(safe-area-inset-top) + 48px); }
+body.mobile .map-overlay-bottom { bottom: calc(env(safe-area-inset-bottom) + 10px); }
+body.mobile .side-col { bottom: calc(env(safe-area-inset-bottom) + 16px); left: calc(env(safe-area-inset-left) + 16px); }
+body.mobile .menu-panel { top: calc(env(safe-area-inset-top) + 56px); left: calc(env(safe-area-inset-left) + 14px); right: calc(env(safe-area-inset-right) + 14px); z-index: 60; }
+/* E-STOP, moved out of the bar by app.js: always there, clear of the corner */
+body.mobile #btn-estop.estop-float { position: fixed; z-index: 46; top: calc(env(safe-area-inset-top) + 6px); right: calc(env(safe-area-inset-right) + 18px);
+  min-height: 38px; padding: 6px 14px; border-radius: 19px; box-shadow: 0 4px 14px rgba(0, 0, 0, 0.5); }
+body.mobile .topbar > .topbar-controls { flex: 1 1 100%; min-width: 0; justify-content: center; gap: 8px; }
+body.mobile .topbar-controls > * { flex: 0 1 auto; }
+body.mobile .menu-panel .check { flex-wrap: wrap; }
+body.mobile .menu-panel select { max-width: 100%; }
+
+body:not(.mode-live) .live-only { display: none !important; }
+.run-log-list { display: flex; flex-direction: column; gap: 3px; max-height: 160px; overflow: auto; font-size: 0.74rem; }
+.run-log-list .run-row { display: flex; gap: 6px; align-items: center; }
+.run-log-list .run-row a { color: var(--accent); flex: 1; text-decoration: none; }
+.run-log-list .run-row a:hover { text-decoration: underline; }
+.run-log-list .run-row span { color: var(--text-muted); }
+.run-log-list .run-row button { background: none; border: 0; color: var(--text-faint); cursor: pointer; padding: 0 4px; }
+.run-log-list .run-row button:hover { color: #f87171; }

@@ -1,0 +1,117 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Follow Test</title>
+  <style>html, body { margin: 0; background: #000; } iframe { width: 1440px; height: 900px; border: 0; }</style>
+</head>
+<body>
+  <!-- Follow mode in the cockpit simulator: a walker (two swinging legs the D500 sees) starts
+       1 m in front of the truck, walks away and turns; the truck must lock on, follow at about
+       the follow distance, hold while they stand, and stop once they're gone.
+       Run: python3 tests/mapping_bench.py --page followtest.html --window 1500,950 --save-shots DIR -->
+  <iframe id="app" src="/"></iframe>
+  <script>
+    const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const frame = document.getElementById('app');
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    frame.addEventListener('load', async () => {
+      const w = frame.contentWindow;
+      w.addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason && e.reason.stack || e.reason)));
+      try {
+        await sleep(2500);
+        const d = w.document, app = w.__SCX30_APP__, sim = app.simWorld, vs = app.vslam;
+        Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        app.gamepad.gamepadIndex = null;
+        d.getElementById('btn-skip-arm').click();
+        await sleep(2000);
+        // The open south lane: the truck at its west end facing east, SLAM restarted there; the
+        // walker 1 m ahead walks east along it, then turns north-east
+        const v = sim.vehicle;
+        v.x = -1.5; v.y = -1.62; v.theta = 0; v.v = 0;
+        if (sim.physics) { sim.physics.reset(v.x, v.y, v.theta, sim.getGroundElevation(v.x, v.y)); sim._physLast = { x: v.x, y: v.y, theta: v.theta }; }
+        vs.reset({ x: v.x, y: v.y, theta: v.theta });
+        await sleep(1500);
+        const path = [[-0.5, -1.62], [0.9, -1.62], [1.45, -1.15]];
+        // Nothing leg-like in the empty room (walls, rock edges, the sofa), from a few spots
+        const LF = await w.eval("import('/js/leg-follow.js')");
+        const falseLegs = [], spots = [[-1.5, -1.62, 0], [0, -1.6, 1.2], [-1.2, 1.4, -0.6], [0.9, 1.5, -2.2], [-0.2, 2.6, 1.57]];
+        const keep = { x: v.x, y: v.y, theta: v.theta };
+        for (const [x, y, th] of spots) {
+          Object.assign(v, { x, y, theta: th });
+          const people = LF.findPeople(LF.findLegs(sim.sampleD500Lidar360(360)));
+          falseLegs.push(people.filter((q) => Math.hypot(q.x, q.y) < 2.5 && Math.abs(Math.atan2(q.y, q.x)) < 1.3).length);
+        }
+        Object.assign(v, keep);
+        const walker = sim.addWalker(path.concat([path[2]]), { speed: 0.3 });
+        walker.paused = true;
+        await sleep(600);
+        d.getElementById('btn-follow').click();
+        const t0 = performance.now();
+        let lockedAt = -1, travelled = 0, last = { x: v.x, y: v.y }, minGap = 9, trace = [];
+        const truthGap = () => Math.hypot(walker.x - v.x, walker.y - v.y);
+        // Estimate vs truth, each relative to its own truck pose (frame-free)
+        const estErr = () => {
+          const p = app.follower.person;
+          if (!p) return null;
+          const er = Math.hypot(p.x - vs.pose.x, p.y - vs.pose.y), eb = Math.atan2(p.y - vs.pose.y, p.x - vs.pose.x) - vs.pose.theta;
+          const tr = truthGap(), tb = Math.atan2(walker.y - v.y, walker.x - v.x) - v.theta;
+          const ex = er * Math.cos(eb) - tr * Math.cos(tb), ey = er * Math.sin(eb) - tr * Math.sin(tb);
+          return Math.hypot(ex, ey);
+        };
+        // Stand 1 s, then walk the route (≈ 2.1 m at 0.3 m/s), then stand
+        const errs = [];
+        while (performance.now() - t0 < 16000) {
+          await sleep(100);
+          const el = performance.now() - t0;
+          if (el > 1000) walker.paused = false;
+          if (lockedAt < 0 && app.follower.state !== 'looking') lockedAt = el;
+          travelled += Math.hypot(v.x - last.x, v.y - last.y); last = { x: v.x, y: v.y };
+          minGap = Math.min(minGap, truthGap());
+          const e = estErr(); if (e !== null) errs.push(e);
+          if (el % 1000 < 100) trace.push({ t: +(el / 1000).toFixed(1), gap: +truthGap().toFixed(2), state: app.follower.state, v: +v.v.toFixed(2) });
+          // At the end of the route the walker stands still (last waypoint repeated)
+          if (walker.seg >= 2) walker.paused = true;
+        }
+        const followGap = truthGap();
+        const shots = { follow_map: d.getElementById('map-canvas').toDataURL('image/png') };
+        // Standing: the truck holds
+        await sleep(2500);
+        const holdSpeed = Math.abs(v.v), holdState = app.follower.state;
+        const dbg = { goal: vs.goal && [+vs.goal.x.toFixed(2), +vs.goal.y.toFixed(2)], person: app.follower.person && [+app.follower.person.x.toFixed(2), +app.follower.person.y.toFixed(2)],
+          pose: [+vs.pose.x.toFixed(2), +vs.pose.y.toFixed(2)], walker: [+walker.x.toFixed(2), +walker.y.toFixed(2)], people: (vs._people || []).map((q) => [+q.x.toFixed(2), +q.y.toFixed(2)]),
+          reasons: vs.navStats.replanReasons, fails: vs._navFails, pathN: (vs.plannedPath || []).length, fs: vs.followSpeed, msg: app.follower.message || app.follower.status };
+        // Gone: lost, stopped
+        sim.walkers.length = 0;
+        await sleep(4000);
+        const goneState = app.follower.state, goneActive = app.follower.active, goneSpeed = Math.abs(v.v);
+        errs.sort((a, b) => a - b);
+        const result = {
+          path: path.map((p) => p.map((q) => +q.toFixed(2))), trace, dbg, lockedAtMs: Math.round(lockedAt), travelled: +travelled.toFixed(2),
+          followGap: +followGap.toFixed(2), minGap: +minGap.toFixed(2), estErrMedian: +(errs[Math.floor(errs.length / 2)] || 9).toFixed(3),
+          holdSpeed: +holdSpeed.toFixed(3), holdState, goneState, goneActive, goneSpeed: +goneSpeed.toFixed(3),
+          collisions: vs.collisionCount, falseLegs, errors,
+        };
+        result.pass = {
+          lockedOn: lockedAt >= 0 && lockedAt < 1500,
+          noLegsInEmptyRoom: falseLegs.every((n) => n === 0),
+          followed: travelled > 1.2,
+          keptDistance: followGap > 0.4 && followGap < 1.5 && minGap > 0.3,
+          trackedTheRightSpot: result.estErrMedian < 0.2,
+          holdsWhileTheyStand: holdSpeed < 0.05,
+          stopsWhenGone: !goneActive && goneState === 'lost' && goneSpeed < 0.05,
+          noErrors: errors.length === 0,
+        };
+        send({ result, shots });
+      } catch (err) {
+        send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+      }
+    });
+  </script>
+</body>
+</html>

@@ -14,9 +14,12 @@ const call = new TruckCall(send, { onState: (c) => states.push(`${c.state}:${c.m
 ws.onmessage = (ev) => { try { const m = JSON.parse(ev.data); if (m.type?.startsWith('call_')) call.onMessage(m); } catch {} };
 ws.onopen = async () => {
   const q = new URLSearchParams(location.search);
-  call.micOn = q.get('mic') !== '0';
-  call.camOn = q.get('cam') !== '0';
+  // Calls muted (as the cockpit does), then unmutes what the test asks for
   await call.start();
+  await new Promise((r) => setTimeout(r, 1500));
+  if (q.get('mic') !== '0') await call.setMic(true);
+  if (q.get('cam') !== '0') await call.setCam(true);
+  if (q.get('speaker') !== '0') call.setSpeaker(true);
   const secs = +(new URLSearchParams(location.search).get('secs') || 10);
   setTimeout(async () => {
     const r = { states, connection: call.pc?.connectionState ?? 'none', micOn: call.micOn, camOn: call.camOn };

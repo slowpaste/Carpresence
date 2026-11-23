@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
@@ -23,12 +22,11 @@ import java.util.concurrent.TimeUnit
  * behind NAT or 4G, so it dials out and keeps one WebSocket open; every operator who logs in on the
  * relay appears here as an ordinary Hub operator (driving, video, brain, calls all work unchanged).
  *
- * Login: POST /api/login with user + password gives a long-lived device token, stored in prefs
- * (the password is never stored). Logging out or a 401 forgets the token.
- *
- * Built-in key: a build with android/truck-key.properties carries a server + device token, so a
- * fresh install goes online on launch with nothing typed. Once online, the token is renewed
- * weekly (POST /api/renew) and the renewed one is kept in prefs, so the key does not run out.
+ * Login: only the built-in key. A build with android/truck-key.properties carries a server + device
+ * token, so the phone goes online on launch with nothing typed (there is no login screen: its
+ * keyboard is under the lidar). Once online, the token is renewed weekly (POST /api/renew) and the
+ * renewed one is kept in prefs, so the key does not run out; a 401 on a renewed token falls back to
+ * the built-in one, and a refused built-in key is tried again on the next Start link.
  */
 class Uplink(private val ctx: Context, private val hub: Hub) {
 
@@ -105,6 +103,9 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
 
     fun start() {
         running = true
+        // No login on the phone any more (its keyboard is under the lidar): every Start link tries
+        // the built-in key again, even if the server refused it last time
+        prefs.edit().remove(KEY_BAKED_OFF).apply()
         if (token != null && url != null) connect() else state = if (url != null) State.LOGIN_NEEDED else State.OFF
     }
 
@@ -125,36 +126,6 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
         .put("operators", operators).put("error", lastError)
 
     /** Blocking (call off the main thread). Returns null on success or an error message. */
-    fun login(rawUrl: String, user: String, password: String): String? {
-        val base = normalize(rawUrl) ?: return "Enter the server address, e.g. https://glub.plub.club"
-        val body = JSONObject().put("user", user).put("password", password).toString()
-            .toRequestBody("application/json".toMediaType())
-        return try {
-            http.newCall(Request.Builder().url("$base/api/login").post(body).build()).execute().use { r ->
-                val js = runCatching { JSONObject(r.body?.string() ?: "") }.getOrNull()
-                if (!r.isSuccessful) return js?.optString("error")?.takeIf { it.isNotEmpty() } ?: "HTTP ${r.code}"
-                val tok = js?.optString("token")?.takeIf { it.isNotEmpty() } ?: return "the server gave no token"
-                prefs.edit().putString(KEY_URL, base).putString(KEY_USER, user).putString(KEY_TOKEN, tok)
-                    .putLong(KEY_RENEWED_AT, System.currentTimeMillis()).remove(KEY_BAKED_OFF).apply()
-                main.post { ws?.cancel(); ws = null; dropAll(); backoffMs = 1000; lastError = null; if (running) connect() }
-                null
-            }
-        } catch (t: Throwable) {
-            "could not reach $base (${t.message})"
-        }
-    }
-
-    fun logout() {
-        // Also stops the built-in key until someone logs in again
-        prefs.edit().remove(KEY_TOKEN).putBoolean(KEY_BAKED_OFF, true).apply()
-        main.post {
-            ws?.close(1000, "logout"); ws = null
-            dropAll()
-            lastError = null
-            state = if (url != null) State.LOGIN_NEEDED else State.OFF
-        }
-    }
-
     private fun connect() {
         val base = url ?: return
         val tok = token ?: run { state = State.LOGIN_NEEDED; return }
@@ -236,11 +207,18 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
                 main.post {
                     if (ws !== webSocket) return@post
                     ws = null; dropAll()
-                    // A rejected built-in key is not retried forever: the app then asks for a login
+                    // A rejected built-in key is not retried forever: Start link tries it again
                     val wasBaked = prefs.getString(KEY_TOKEN, null) == null
+                    if (!wasBaked && baked) {
+                        // A saved (typed or renewed) token was refused: fall back to the built-in key
+                        Log.w(TAG, "saved token refused, trying the built-in key")
+                        prefs.edit().remove(KEY_TOKEN).remove(KEY_URL).remove(KEY_USER).remove(KEY_RENEWED_AT).apply()
+                        backoffMs = 1000; if (running) connect()
+                        return@post
+                    }
                     prefs.edit().remove(KEY_TOKEN).apply { if (wasBaked) putBoolean(KEY_BAKED_OFF, true) }.apply()
-                    lastError = if (wasBaked) "the built-in key was refused (password changed?) — log in once"
-                        else "login expired or password changed — log in again"
+                    lastError = if (wasBaked) "the built-in key was refused (password changed?): rebuild with a new key, then Start link"
+                        else "login expired or password changed"
                     state = State.LOGIN_NEEDED
                 }
                 return
@@ -269,11 +247,5 @@ class Uplink(private val ctx: Context, private val hub: Hub) {
         const val MAX_QUEUE = 256 * 1024L
         const val PAIR_REFRESH_MS = 60_000L   // relay keeps each code valid 90 s
 
-        fun normalize(raw: String): String? {
-            var s = raw.trim().trimEnd('/')
-            if (s.isEmpty()) return null
-            if (!s.startsWith("http://") && !s.startsWith("https://")) s = "https://$s"
-            return runCatching { java.net.URI(s) }.getOrNull()?.takeIf { it.host != null }?.let { "${it.scheme}://${it.authority}" }
-        }
     }
 }

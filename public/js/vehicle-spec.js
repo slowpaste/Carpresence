@@ -57,10 +57,13 @@ export const SPEC = {
 const BODY_BOTTOM_Z = 0.040;                       // [est] fender line, clears the tyres at full bump
 const HOOD_TOP_Z = 0.054;                           // [est] hood / cowl
 const WINDSHIELD_X = 0.030;                         // [est] cabin front
+// The body's tail ends ~1 cm short of the 162 mm overall length: the rear ToF sits on the spare-tyre
+// holder (in place of the spare) and sticks out past it [measured]. lengthM stays the overall length.
+export const BODY_REAR_X = -SPEC.lengthM / 2 + 0.010;
 const BOX = (x0, x1, z0, z1, w = SPEC.widthM - 0.002) => ({ c: [(x0 + x1) / 2, 0, (z0 + z1) / 2], s: [x1 - x0, w, z1 - z0] });
 export const BODY = {
   hood: BOX(WINDSHIELD_X, SPEC.lengthM / 2, BODY_BOTTOM_Z, HOOD_TOP_Z),
-  cabin: BOX(-SPEC.lengthM / 2, WINDSHIELD_X, BODY_BOTTOM_Z, SPEC.bodyHeightM),
+  cabin: BOX(BODY_REAR_X, WINDSHIELD_X, BODY_BOTTOM_Z, SPEC.bodyHeightM),
 };
 
 // Mount layout (body frame, metres). The phone lies flat on the cabin roof, screen up, its top
@@ -80,9 +83,10 @@ export const LAYOUT = {
   phoneTiltRad: PHONE_TILT_RAD,
   lens: [LENS_X, 0, ROOF_Z],                        // looking down
   mirror: [LENS_X, 0, MIRROR_Z],
-  // Effective camera = the lens seen in the mirror: at mirror height, set back by the lens'
-  // height above the mirror, looking straight ahead (45° mirror) [est]
-  camera: [0.029, 0, 0.070],                        // [measured] ~1" behind the front axle, 2.75" up
+  // Driving camera: a camera module on a ribbon cable pointing straight ahead (no hood mirror any
+  // more). Position and angles are estimates until calibrate.html measures them (camera-model.js
+  // uses CAMERA_CAL below, or a calibration saved in the browser, before these)
+  camera: [0.029, 0, 0.070],                        // [est] ~1" behind the front axle, 2.75" up
   cameraPitchUpRad: 0,
   // Front ranging board (VL53L3CX now) on the hood front, centred, about level [measured]
   tof8x8: [0.079, 0, 0.044],
@@ -99,6 +103,44 @@ export const LAYOUT = {
     rear: { x: -0.079, y: 0, z: 0.038, yawRad: Math.PI },
     front: { x: 0.079, y: 0, z: 0.044, yawRad: 0 },
   },
+};
+
+// Camera calibration from calibrate.html ("Copy for vehicle-spec.js"): intrinsics at the stream's
+// frame size, OpenCV distortion and the measured mount. null = use the estimates above.
+// Measured 2026-11-21 with calibrate.html (18 views, 0.136 px): ~49° across, the camera
+// rolled ~6° and pitched ~4° down on its ribbon cable. Lens position x / z: the estimates above.
+export const CAMERA_CAL = {
+  "source": "calibrate.html 2026-11-21",
+  "w": 640,
+  "h": 400,
+  "K": {
+    "fx": 695.53,
+    "fy": 696.377,
+    "cx": 316.903,
+    "cy": 212.489
+  },
+  "dist": {
+    "k1": 0.223099,
+    "k2": -0.798015,
+    "p1": 0.00201688,
+    "p2": -0.00142396,
+    "k3": 0
+  },
+  "rmsPx": 0.136,
+  "views": 18,
+  "squareMm": 23.33,
+  "mount": {
+    "x": 0.029,
+    "y": -0.002,
+    "z": 0.07,
+    "pitchUpRad": -0.0695978,
+    "rollRad": -0.104915,
+    "yawRad": 0.00950432
+  },
+  "mountCheck": {
+    "screenTiltDeg": 0,
+    "distanceToScreenM": 0.427
+  }
 };
 LAYOUT.tof8x8Z = LAYOUT.tof8x8[2];
 

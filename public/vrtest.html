@@ -1,0 +1,308 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VR View Test</title>
+  <style>
+    html, body { margin: 0; background: #000; }
+    iframe { border: 0; vertical-align: top; }
+    #truck { width: 700px; height: 560px; }
+    #brain { width: 700px; height: 560px; }
+    #vr { width: 960px; height: 600px; }
+  </style>
+</head>
+<body>
+  <!-- Headless end-to-end test of vr.html (flat fallback renderer) against the simulator: the
+       cockpit is the truck ("Be the truck for desktop.html"), desktop.html?sim=1 is the brain and
+       explores, vr.html?sim=1 joins as an operator. Checks the VR page receives brain state, maps and
+       camera frames, builds its cloud, switches view modes (also through the dashboard compass) and
+       places the projection at the true camera pose; posts screenshots of each mode.
+       Run: python3 tests/mapping_bench.py --page vrtest.html --port 18300 --save-shots DIR
+            [--extra explore=40] -->
+  <iframe id="truck" src="/"></iframe><iframe id="brain"></iframe><iframe id="vr"></iframe>
+  <script>
+    const params = new URLSearchParams(location.search);
+    const exploreSec = parseFloat(params.get('explore') || '40');
+    const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const watch = (w, tag) => {
+      w.addEventListener('error', (e) => errors.push(`${tag}: ${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(`${tag}: ${String(e.reason && e.reason.stack || e.reason)}`));
+    };
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    const load = (frame, src) => new Promise((r) => { frame.addEventListener('load', r, { once: true }); frame.src = src; });
+    const $ = (id) => document.getElementById(id);
+
+    (async () => {
+      const checks = {};
+      const shots = {};
+      try {
+        await load($('truck'), '/');
+        const tw = $('truck').contentWindow;
+        watch(tw, 'cockpit');
+        await sleep(2500);
+        const td = tw.document;
+        Object.defineProperty(tw.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        td.getElementById('btn-skip-arm').click();
+        const chk = td.getElementById('chk-sim-truck');
+        chk.checked = true;
+        chk.dispatchEvent(new Event('change'));
+        await sleep(1500);
+
+        // VR page before the brain exists: must load and say so
+        await load($('vr'), '/vr.html?sim=1&test=1&mode=god');
+        const vw = $('vr').contentWindow;
+        watch(vw, 'vr');
+        await sleep(3000);
+        const VR = vw.__VR__;
+        checks.beforeBrain = { status: VR.link.status().text, stats: VR.stats() };
+        shots.vr_0_nobrain = VR.snapshot();
+
+        await load($('brain'), '/desktop.html?sim=1');
+        const bw = $('brain').contentWindow;
+        watch(bw, 'desktop');
+        await sleep(3000);
+        bw.document.getElementById('btn-explore').click();
+        await sleep(exploreSec * 1000);
+
+        const s0 = VR.stats();
+        checks.afterExplore = s0;
+        shots.vr_1_god = VR.snapshot();
+
+        // Dashboard compass toggles the view
+        const clicked = VR.dash.clickAt({ x: 808, y: 176 });
+        await sleep(300);
+        checks.compass = { clicked, modeAfter: VR.ui.mode };
+
+        VR.setMode('driver', 'smooth');
+        VR.ui.proj = true; VR.ui.opacity = 0.6; VR.ui.projDist = 1;
+        await sleep(2500);
+        checks.driverSmooth = VR.stats();
+        shots.vr_2_driver_smooth = VR.snapshot();
+
+        VR.setMode('driver', 'raw');
+        await sleep(1500);
+        checks.driverRaw = VR.stats();
+        shots.vr_3_driver_raw = VR.snapshot();
+
+        VR.setMode('driver', 'locked');
+        VR.ui.opacity = 0.9;
+        await sleep(1200);
+        checks.driverLocked = VR.stats();
+        shots.vr_4_driver_locked_opaque = VR.snapshot();
+
+        // Live projective painting of the cloud, raw view
+        VR.setMode('driver', 'raw');
+        VR.ui.proj = false; VR.ui.paint = true;
+        await sleep(1200);
+        shots.vr_5_driver_paint = VR.snapshot();
+
+        // Accumulated camera colours, god view
+        VR.ui.paint = false; VR.ui.proj = true;
+        checks.colourDefault = VR.ui.colour; // camera colours are the default
+        if (VR.ui.colour !== 'camera') VR.dash.clickAt({ x: 16 + 4 * (152 + 16) + 70, y: 452 + 40 }); // "Colours" button
+        VR.setMode('god');
+        await sleep(6000);
+        checks.cameraColours = { colour: VR.ui.colour, stats: VR.stats().cloud };
+        shots.vr_6_god_camcolours = VR.snapshot();
+        shots.vr_dash = VR.dash.canvas.toDataURL('image/png');
+
+        // XR input logic with synthetic controllers: one-hand drag, two-hand scale, ray click on the dash
+        {
+          const T = VR._test, V = T.THREE;
+          VR.setMode('god');
+          await sleep(200);
+          const [c0, c1] = T.controllers;
+          const pad = () => ({ gamepad: { buttons: [], axes: [0, 0, 0, 0] }, targetRayMode: 'tracked-pointer' });
+          const up = new V.Euler(Math.PI / 2, 0, 0); // rays point up, away from the dashboard
+          c0.userData.source = pad(); c1.userData.source = pad();
+          c0.position.set(0.3, 1.0, -0.3); c0.quaternion.setFromEuler(up);
+          c1.position.set(-0.3, 1.0, -0.3); c1.quaternion.setFromEuler(up);
+          // three's XR controller groups have matrixAutoUpdate off (it writes .matrix from the pose)
+          const sync = () => { c0.updateMatrix(); c1.updateMatrix(); };
+          sync();
+          T.xrInput(0.016);
+          const origin = () => new V.Vector3(0, 0, 0).applyMatrix4(T.godM);
+          const scaleOf = () => new V.Vector3().setFromMatrixScale(T.godM).x;
+          const o0 = origin(), s0 = scaleOf();
+          c0.dispatchEvent({ type: 'squeezestart' });
+          c0.position.x += 0.2; c0.position.y += 0.1;
+          sync();
+          T.xrInput(0.016);
+          const d1 = origin().sub(o0);
+          c1.dispatchEvent({ type: 'squeezestart' });
+          c1.position.x -= 0.3; // hands 0.8 m → 1.1 m apart along x
+          sync();
+          T.xrInput(0.016);
+          const s2 = scaleOf();
+          c0.dispatchEvent({ type: 'squeezeend' }); c1.dispatchEvent({ type: 'squeezeend' });
+          // Ray click: aim controller 0 at the centre of the "Trail" button
+          const b = VR.dash.buttons.find((x) => x.id === 'trail');
+          const local = new V.Vector3(((b.x + b.w / 2) / 1024 - 0.5) * 0.5, -((b.y + b.h / 2) / 832 - 0.5) * (0.5 * 832 / 1024), 0);
+          VR.dash.mesh.updateMatrixWorld(true);
+          const target = VR.dash.mesh.localToWorld(local.clone());
+          c0.position.copy(target).add(new V.Vector3(0.05, 0.1, 0.4));
+          c0.updateMatrix(); // lookAt reads the world matrix
+          c0.lookAt(c0.position.clone().multiplyScalar(2).sub(target)); // +Z away from it: the ray (-Z) points at it
+          const trailBefore = VR.ui.trail;
+          sync();
+          T.xrInput(0.016);
+          const hovered = VR.dash.hover;
+          const rc = new V.Raycaster();
+          rc.ray.origin.setFromMatrixPosition(c0.matrixWorld);
+          rc.ray.direction.set(0, 0, -1).transformDirection(c0.matrixWorld);
+          const dbg = { origin: rc.ray.origin.toArray().map((v) => +v.toFixed(3)), dir: rc.ray.direction.toArray().map((v) => +v.toFixed(3)),
+            target: target.toArray().map((v) => +v.toFixed(3)), hits: rc.intersectObject(VR.dash.mesh).length, dashVisible: VR.dash.group.visible };
+          c0.dispatchEvent({ type: 'selectstart' });
+          checks.xrInput = {
+            oneHandMove: [d1.x, d1.y, d1.z].map((v) => +v.toFixed(4)),
+            twoHandScaleRatio: +(s2 / s0).toFixed(4),
+            hovered, trailToggled: VR.ui.trail !== trailBefore, dbg,
+            expectedScaleRatio: +(Math.hypot(1.1, 0.1) / Math.hypot(0.8, 0.1)).toFixed(4),
+          };
+          c0.userData.source = null; c1.userData.source = null;
+          VR.ui.trail = true;
+        }
+
+        // Driving with synthetic controllers through the real XR input path (vr-drive.js)
+        {
+          const T = VR._test, V = T.THREE;
+          VR.setMode('driver', 'raw');
+          await sleep(300);
+          const [cR, cL] = T.controllers;
+          const btns = () => Array.from({ length: 6 }, () => ({ pressed: false, value: 0 }));
+          const mk = (hand, extra = {}) => ({ handedness: hand, targetRayMode: 'tracked-pointer', gamepad: { buttons: btns(), axes: [0, 0, 0, 0] }, ...extra });
+          cR.userData.source = mk('right'); cL.userData.source = mk('left');
+          const aimAt = (c, target) => {
+            c.position.copy(T.anchor.pos).add(new V.Vector3(0.15, -0.3, 0));
+            c.updateMatrix();
+            c.lookAt(c.position.clone().multiplyScalar(2).sub(target));
+            c.updateMatrix();
+          };
+          // Rays pointing at the sky: no ground aim, no dashboard
+          const sky = (c) => { c.position.copy(T.anchor.pos); c.quaternion.setFromEuler(new V.Euler(Math.PI / 2, 0, 0)); c.updateMatrix(); };
+          sky(cR); sky(cL);
+          VR.dash.group.visible = true;
+          T.testXr.on = true;
+          VR.ui.pointer = 'straight'; // this test aims straight rays; vrsharetest covers the arc
+          const pose = () => VR.stats().pose;
+          if (!VR.link.brain?.autonomyActive) { VR.driver.explore(); await sleep(1500); }
+          const before = { autonomy: Boolean(VR.link.brain?.autonomyActive), sent: { ...VR.driver.sent } };
+          // Drive toward whichever of ahead / behind has more free room on the brain's map (exploration
+          // often ends with the truck by a wall, where assisted driving rightly holds it back)
+          const vs = VR.link.vslam;
+          const room = (sign) => {
+            const p = pose();
+            for (let d = 0.1; d <= 0.8; d += 0.05) {
+              const g = vs._worldToGrid(p.x + sign * d * Math.cos(p.theta), p.y + sign * d * Math.sin(p.theta));
+              if (!g || vs.logOdds[g.gy * 320 + g.gx] > 0.4) return d;
+            }
+            return 0.8;
+          };
+          const dir = room(1) >= room(-1) ? 1 : -1;
+          const trigBtn = dir > 0 ? cR : cL;                                         // right trigger forward, left reverse
+          const p0 = pose();
+          trigBtn.userData.source.gamepad.buttons[0] = { pressed: true, value: 0.8 };
+          await sleep(1200);
+          const autonomyAfterInput = Boolean(VR.link.brain?.autonomyActive);
+          await sleep(1300);
+          const p1 = pose();
+          trigBtn.userData.source.gamepad.buttons[0] = { pressed: false, value: 0 };
+          const sentDuring = { packets: VR.driver.sent.packets - before.sent.packets, drives: VR.driver.sent.drives - before.sent.drives };
+          await sleep(1500);
+          const pStop = pose();
+          await sleep(500);
+          const pStop2 = pose();
+          const fwd = p0 && p1 ? dir * ((p1.x - p0.x) * Math.cos(p0.theta) + (p1.y - p0.y) * Math.sin(p0.theta)) : null;
+          // Hand-tracking pinch (trigger on a hand source) must not drive
+          const pk0 = VR.driver.sent.packets + VR.driver.sent.drives;
+          cR.userData.source = mk('right', { hand: {} });
+          cR.userData.source.gamepad.buttons[0] = { pressed: true, value: 1 };
+          await sleep(600);
+          const pinchInput = { ...VR.driver.input };
+          cR.userData.source = mk('right');
+          // Laser goal: aim the right ray at a spot the truck has driven through, 0.8–1.6 m away (free
+          // and reachable), and press A
+          const pg = pose();
+          const tr = (vs.vioTrail || []).filter((q) => { const d = Math.hypot(q.x - pg.x, q.y - pg.y); return d > 0.8 && d < 1.6; });
+          const goalR = tr.length ? { x: tr[tr.length >> 1].x, y: tr[tr.length >> 1].y } : { x: pg.x + 0.9 * Math.cos(pg.theta), y: pg.y + 0.9 * Math.sin(pg.theta) };
+          const ZUP = new V.Matrix4().makeRotationX(-Math.PI / 2);
+          const gz = VR.link.hist.length ? VR.link.hist[VR.link.hist.length - 1].z : 0;
+          const tgt = new V.Vector3(goalR.x, goalR.y, gz).applyMatrix4(ZUP).applyMatrix4(T.worldRoot.matrix);
+          aimAt(cR, tgt);
+          await sleep(200);
+          const aimed = VR._test.aimMarker.visible ? { x: +VR._test.aimMarker.position.x.toFixed(3), y: +VR._test.aimMarker.position.y.toFixed(3) } : null;
+          const goals0 = VR.driver.sent.goals;
+          cR.userData.source.gamepad.buttons[4] = { pressed: true, value: 1 };
+          await sleep(100);
+          cR.userData.source.gamepad.buttons[4] = { pressed: false, value: 0 };
+          sky(cR);
+          const dGoal0 = Math.hypot(goalR.x - pg.x, goalR.y - pg.y);
+          const goalFromTrail = tr.length > 0;
+          await sleep(1500);
+          const goalAutonomy = Boolean(VR.link.brain?.autonomyActive);
+          const pp = VR.link.vslam.plannedPath || [];
+          const planEnd = pp.length ? pp[pp.length - 1] : null;
+          const planEndErrM = planEnd ? +Math.hypot(planEnd.x - goalR.x, planEnd.y - goalR.y).toFixed(3) : null;
+          await sleep(4500);
+          const pgl = pose();
+          const dGoal1 = Math.hypot(goalR.x - pgl.x, goalR.y - pgl.y);
+          // B: E-STOP on (packets with the E-STOP flag), then off
+          cR.userData.source.gamepad.buttons[5] = { pressed: true, value: 1 };
+          await sleep(100);
+          cR.userData.source.gamepad.buttons[5] = { pressed: false, value: 0 };
+          await sleep(300);
+          const estopOn = VR.driver.estop, estopLabel = VR.driver.label;
+          cR.userData.source.gamepad.buttons[5] = { pressed: true, value: 1 };
+          await sleep(100);
+          cR.userData.source.gamepad.buttons[5] = { pressed: false, value: 0 };
+          await sleep(200);
+          T.testXr.on = false;
+          cR.userData.source = null; cL.userData.source = null;
+          shots.vr_7_dash_driving = VR.dash.canvas.toDataURL('image/png');
+          checks.driving = {
+            autonomyBefore: before.autonomy, autonomyAfterInput, sentDuring,
+            dir, room: [+room(1).toFixed(2), +room(-1).toFixed(2)], movedM: fwd !== null ? +fwd.toFixed(3) : null,
+            coastAfterStopM: pStop && pStop2 ? +Math.hypot(pStop2.x - pStop.x, pStop2.y - pStop.y).toFixed(3) : null,
+            pinchInput, pinchSent: VR.driver.sent.packets + VR.driver.sent.drives - pk0,
+            goal: { target: goalR, goalFromTrail, aimed, sent: VR.driver.sent.goals - goals0, autonomyAfterGoal: goalAutonomy, dBefore: +dGoal0.toFixed(3), dAfter: +dGoal1.toFixed(3), planEndErrM },
+            estopOn, estopLabel, estopCleared: !VR.driver.estop,
+          };
+        }
+
+        const a = checks.afterExplore;
+        const pass = {
+          gotStates: a.link.states > 20,
+          gotMaps: a.link.maps > 3,
+          gotFrames: a.link.frames > 50,
+          cloudBuilt: a.cloud.vox > 200,
+          compassToggled: checks.compass.clicked === 'compass' && checks.compass.modeAfter === 'driver',
+          rawHeadAtCamera: checks.driverRaw.headToCamM !== null && checks.driverRaw.headToCamM < 1e-3,
+          projAtTrueCamera: checks.driverSmooth.projAxisErr !== null && checks.driverSmooth.projAxisErr < 1e-4,
+          projVisible: checks.driverSmooth.projVisible,
+          cameraColoured: checks.cameraColours.stats.coloured > 20,
+          xrOneHandDrag: Math.abs(checks.xrInput.oneHandMove[0] - 0.2) < 1e-3 && Math.abs(checks.xrInput.oneHandMove[1] - 0.1) < 1e-3,
+          xrTwoHandScale: Math.abs(checks.xrInput.twoHandScaleRatio - checks.xrInput.expectedScaleRatio) < 2e-3,
+          xrRayClick: checks.xrInput.hovered === 'trail' && checks.xrInput.trailToggled,
+          driveCancelsAutonomy: checks.driving.autonomyBefore && !checks.driving.autonomyAfterInput,
+          driveTriggerMovesTruck: checks.driving.movedM > 0.1,
+          driveStopsOnRelease: checks.driving.coastAfterStopM !== null && checks.driving.coastAfterStopM < 0.03,
+          pinchDoesNotDrive: checks.driving.pinchInput.throttle === 0,
+          laserAimOnGround: checks.driving.goal.aimed !== null && Math.hypot(checks.driving.goal.aimed.x - checks.driving.goal.target.x, checks.driving.goal.aimed.y - checks.driving.goal.target.y) < 0.05,
+          // The brain took the pointed spot as its goal (its plan ends there) and drives toward it
+          laserGoalPlanned: checks.driving.goal.sent === 1 && checks.driving.goal.autonomyAfterGoal && checks.driving.goal.planEndErrM !== null && checks.driving.goal.planEndErrM < 0.15,
+          laserGoalApproached: checks.driving.goal.dAfter < checks.driving.goal.dBefore - 0.05,
+          estopToggles: checks.driving.estopOn && checks.driving.estopLabel === 'E-STOP' && checks.driving.estopCleared,
+          noErrors: errors.length === 0 && VR.consoleErrors.length === 0,
+        };
+        send({ result: { pass, allPass: Object.values(pass).every(Boolean), checks, errors, consoleErrors: VR.consoleErrors }, shots });
+      } catch (err) {
+        send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+      }
+    })();
+  </script>
+</body>
+</html>

@@ -1,0 +1,260 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VR Share Test</title>
+  <style>
+    html, body { margin: 0; background: #000; }
+    iframe { width: 960px; height: 800px; border: 0; }
+  </style>
+</head>
+<body>
+  <!-- Headless end-to-end test of simulator sharing (sim-share.js): the cockpit runs the simulator
+       with no phone and no brain on the link; vr.html must get its pose, map and camera, drive it
+       with (synthetic) controllers and send it a laser goal.
+       Run: python3 tests/mapping_bench.py --page vrsharetest.html --window 2000,900 [--save-shots DIR] -->
+  <iframe id="cockpit" src="/"></iframe>
+  <iframe id="vr"></iframe>
+  <script>
+    const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const watch = (w, tag) => {
+      w.addEventListener('error', (e) => errors.push(`${tag}: ${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(`${tag}: ${String(e.reason && e.reason.stack || e.reason)}`));
+    };
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    const cf = document.getElementById('cockpit'), vf = document.getElementById('vr');
+    cf.addEventListener('load', async () => {
+      const cw = cf.contentWindow;
+      watch(cw, 'cockpit');
+      try {
+        await sleep(2500);
+        const app = cw.__SCX30_APP__;
+        Object.defineProperty(cw.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        cw.document.getElementById('btn-skip-arm').click();
+        const idleInfo = cw.document.getElementById('sim-share-info').textContent;
+        vf.src = '/vr.html';
+        await new Promise((r) => vf.addEventListener('load', r, { once: true }));
+        const vw = vf.contentWindow;
+        watch(vw, 'vr');
+        await sleep(9000);
+        const VR = vw.__VR__;
+        const first = VR.stats();
+        const shareInfo = cw.document.getElementById('sim-share-info').textContent;
+        const simLive = Boolean(VR.link.brain?.sim);
+        if (!first.pose) {
+          send({ error: `no pose in VR: ${JSON.stringify({ link: first.link, idleInfo, shareInfo, mode: app.state.mode, errors })}` });
+          return;
+        }
+
+        // Floor surface: rays that reach the ground within 3 m must end on the ground under the truck,
+        // the rest on the 3 m dome; the shared simulator must use the simulator's camera
+        const T0 = VR._test;
+        VR.ui.projDist = 'floor';
+        await sleep(600);
+        const surf = (() => {
+          const g = T0.proj.mesh.geometry.attributes.position, M = T0.proj.group.matrix, fp = T0.getFramePose();
+          const C = new T0.THREE.Vector3().setFromMatrixPosition(M);
+          let onFloor = 0, onDome = 0, other = 0;
+          for (let i = 0; i < g.count; i++) {
+            const p = new T0.THREE.Vector3(g.getX(i), g.getY(i), g.getZ(i)).applyMatrix4(M);
+            if (Math.abs(p.z - fp.z) < 0.002) onFloor++;
+            else if (Math.abs(p.distanceTo(C) - 3) < 0.002) onDome++;
+            else other++;
+          }
+          return { onFloor, onDome, other, n: g.count };
+        })();
+        const simCamUsed = Math.abs(T0.getFrameK().k1) < 1e-12;
+        const shots = {};
+        VR.setMode('driver', 'locked'); VR.ui.opacity = 0.9;
+        await sleep(800);
+        shots.share_floor_driver = VR.snapshot();
+        VR.setMode('god');
+        await sleep(800);
+        shots.share_floor_god = VR.snapshot();
+        VR.ui.opacity = 0.6;
+        VR.ui.projDist = 1;
+        const dashLens = Boolean(VR.dash._lensKey && VR.dash._lensKey !== 'none');
+
+        // Drive: right trigger forward for 2.5 s through the XR input path
+        const T = VR._test, V = T.THREE;
+        VR.setMode('driver', 'raw');
+        await sleep(300);
+        const [cR, cL] = T.controllers;
+        const btns = () => Array.from({ length: 6 }, () => ({ pressed: false, value: 0 }));
+        const mk = (hand) => ({ handedness: hand, targetRayMode: 'tracked-pointer', gamepad: { buttons: btns(), axes: [0, 0, 0, 0] } });
+        cR.userData.source = mk('right'); cL.userData.source = mk('left');
+        const sky = (c) => { c.position.copy(T.anchor.pos); c.quaternion.setFromEuler(new V.Euler(Math.PI / 2, 0, 0)); c.updateMatrix(); };
+        sky(cR); sky(cL);
+        T.testXr.on = true;
+        VR.ui.pointer = 'straight';
+        const spin0 = T.truck.motion.spin;
+        const v0 = { ...app.simWorld.vehicle };
+        cR.userData.source.gamepad.buttons[0] = { pressed: true, value: 0.8 };
+        await sleep(2500);
+        cR.userData.source.gamepad.buttons[0] = { pressed: false, value: 0 };
+        const v1 = { ...app.simWorld.vehicle };
+        const simMoved = (v1.x - v0.x) * Math.cos(v0.theta) + (v1.y - v0.y) * Math.sin(v0.theta);
+        const spinFwd = T.truck.motion.spin - spin0;
+        // Steer right (left stick) while creeping forward: the front wheels must turn right
+        cR.userData.source.gamepad.buttons[0] = { pressed: true, value: 0.6 };
+        cL.userData.source.gamepad.axes[2] = 1;
+        await sleep(1800);
+        const steerRight = T.truck.motion.steer;
+        // Close-ups of the truck mid-turn: VR (god view, camera next to it) and the cockpit's 3D map
+        {
+          VR.setMode('god');
+          await sleep(200);
+          const tp = new V.Vector3();
+          T.truck.group.updateMatrixWorld(true);
+          T.truck.group.getWorldPosition(tp);
+          const ws = VR.stats().worldScale;
+          T.controls.enabled = false;
+          T.camera.position.copy(tp).add(new V.Vector3(0.22 * ws, 0.16 * ws, 0.24 * ws));
+          T.camera.lookAt(tp);
+          shots.truck_vr_turning = VR.snapshot();
+          T.controls.enabled = true;
+          VR.setMode('driver', 'raw');
+          cw.document.dispatchEvent(new KeyboardEvent('keydown', { code: 'KeyT', key: 't' }));
+          app.vslam.zoomMap(0.12);
+          await sleep(500);
+          const mc = cw.document.getElementById('map-canvas');
+          shots.truck_cockpit_map = mc.toDataURL('image/png');
+        }
+        const wheelYaw = T.truck.wheels.map((w) => +w.pivot.rotation.z.toFixed(3));
+        cR.userData.source.gamepad.buttons[0] = { pressed: false, value: 0 };
+        cL.userData.source.gamepad.axes[2] = 0;
+        await sleep(1500);
+
+        // Laser goal on the ground 0.7 m ahead (in the shared map's frame), A to send
+        const p = VR.stats().pose;
+        const goal = { x: p.x + 0.7 * Math.cos(p.theta), y: p.y + 0.7 * Math.sin(p.theta) };
+        const ZUP = new V.Matrix4().makeRotationX(-Math.PI / 2);
+        const gz = VR.link.hist.length ? VR.link.hist[VR.link.hist.length - 1].z : 0;
+        const tgt = new V.Vector3(goal.x, goal.y, gz).applyMatrix4(ZUP).applyMatrix4(T.worldRoot.matrix);
+        cR.position.copy(T.anchor.pos).add(new V.Vector3(0.15, -0.3, 0));
+        cR.updateMatrix();
+        cR.lookAt(cR.position.clone().multiplyScalar(2).sub(tgt));
+        cR.updateMatrix();
+        await sleep(200);
+        cR.userData.source.gamepad.buttons[4] = { pressed: true, value: 1 };
+        await sleep(100);
+        cR.userData.source.gamepad.buttons[4] = { pressed: false, value: 0 };
+        sky(cR);
+        await sleep(800);
+        const vs = app.vslam;
+        const pp = vs.plannedPath || [];
+        const end = pp.length ? pp[pp.length - 1] : null;
+        const cockpitGoal = { autonomy: Boolean(vs.autonomyActive), planEndErrM: end ? +Math.hypot(end.x - goal.x, end.y - goal.y).toFixed(3) : null };
+        // Arc pointer: a level controller (a straight ray would never reach the ground) lands its arc
+        // on the ground ahead; A sends the truck there
+        VR.ui.pointer = 'arc';
+        VR.setMode('driver', 'locked');
+        await sleep(300);
+        cR.position.copy(T.anchor.pos).add(new V.Vector3(0.1, 0.3, 0)); // above the truck's floor
+        cR.quaternion.setFromEuler(new V.Euler(0, T.anchor.yaw, 0)); // level, facing forward
+        cR.updateMatrix();
+        await sleep(300);
+        const am = T.aimMarker;
+        const arc = { visible: cR.userData.arc.visible, aimed: am.visible ? { x: +am.position.x.toFixed(3), y: +am.position.y.toFixed(3), z: +am.position.z.toFixed(3) } : null };
+        const gzA = VR.link.hist.length ? VR.link.hist[VR.link.hist.length - 1].z : 0;
+        const pA = VR.stats().pose;
+        arc.aheadM = arc.aimed ? +((arc.aimed.x - pA.x) * Math.cos(pA.theta) + (arc.aimed.y - pA.y) * Math.sin(pA.theta)).toFixed(3) : null;
+        arc.onGround = arc.aimed ? Math.abs(arc.aimed.z - 0.005 - gzA) < 0.01 : false;
+        const goalsBefore = VR.driver.sent.goals;
+        cR.userData.source.gamepad.buttons[4] = { pressed: true, value: 1 };
+        await sleep(100);
+        cR.userData.source.gamepad.buttons[4] = { pressed: false, value: 0 };
+        await sleep(800);
+        const ppA = app.vslam.plannedPath || [];
+        const endA = ppA.length ? ppA[ppA.length - 1] : null;
+        arc.goalSent = VR.driver.sent.goals - goalsBefore;
+        arc.planEndErrM = endA && arc.aimed ? +Math.hypot(endA.x - arc.aimed.x, endA.y - arc.aimed.y).toFixed(3) : null;
+        VR.driver.stopAutonomy();
+        // Right stick forward throws further, back shorter; a thumbstick click toggles the pointer
+        const arcCtl = {};
+        const landAhead = () => { const a = T.aimMarker; return a.visible ? (a.position.x - pA.x) * Math.cos(pA.theta) + (a.position.y - pA.y) * Math.sin(pA.theta) : -1; };
+        const gpR = cR.userData.source.gamepad;
+        gpR.axes[3] = 0.9; await sleep(700); gpR.axes[3] = 0; await sleep(150);
+        arcCtl.near = +landAhead().toFixed(3); arcCtl.speedNear = +VR.ui.arcSpeed.toFixed(2);
+        gpR.axes[3] = -0.9; await sleep(1100); gpR.axes[3] = 0; await sleep(150);
+        arcCtl.far = +landAhead().toFixed(3); arcCtl.speedFar = +VR.ui.arcSpeed.toFixed(2);
+        VR.ui.arcSpeed = 5;
+        const click = async () => { gpR.buttons[3] = { pressed: true, value: 1 }; await sleep(100); gpR.buttons[3] = { pressed: false, value: 0 }; await sleep(100); };
+        await click(); arcCtl.afterClick = VR.ui.pointer;
+        await click(); arcCtl.afterClick2 = VR.ui.pointer;
+        sky(cR);
+        VR.ui.pointer = 'straight';
+
+        // Driver view height: grip (right) and move the hand down 0.4 m → the view rises 0.4 m,
+        // still straight above the truck's camera (raw view: head = camera + lift)
+        VR.setMode('god');
+        await sleep(200);
+        const godLook = { body: T.truck.group.children.some((ch) => ch.visible), outline: T.truck.footprint.visible, frustum: T.proj.lines.visible };
+        VR.setMode('driver', 'raw');
+        await sleep(200);
+        cR.updateMatrixWorld(true);
+        cR.dispatchEvent({ type: 'squeezestart' });
+        cR.position.y -= 0.4;
+        cR.updateMatrix();
+        await sleep(300);
+        cR.dispatchEvent({ type: 'squeezeend' });
+        await sleep(300);
+        const bodyShown = T.truck.group.children.some((ch) => ch.visible);
+        const lift = { value: VR.ui.driverLift, headToCamM: VR.stats().headToCamM, bodyShown, outlineShown: T.truck.footprint.visible, frustumShown: T.proj.lines.visible };
+        VR.resetView();
+        await sleep(200);
+        lift.afterReset = VR.ui.driverLift;
+
+        // E-STOP from VR (B) stops the simulator truck
+        cR.userData.source.gamepad.buttons[5] = { pressed: true, value: 1 };
+        await sleep(100);
+        cR.userData.source.gamepad.buttons[5] = { pressed: false, value: 0 };
+        await sleep(1500);
+        const vE = Math.abs(app.simWorld.vehicle.v || 0);
+        const espEstop = app.espEmulator ? Boolean(app.espEmulator.estopLatched ?? app.espEmulator.state?.estop) : null;
+        T.testXr.on = false;
+        cR.userData.source = null; cL.userData.source = null;
+        // Viewer gone: the cockpit stops publishing within ~5 s
+        const statesAt = VR.link.counts.states;
+        vf.src = 'about:blank';
+        await sleep(6500);
+        const stillPublishing = cw.document.getElementById('sim-share-info').textContent;
+
+        const result = {
+          idleInfo, shareInfo, simLive, first: { link: first.link, cloud: first.cloud, pose: first.pose },
+          surf, simCamUsed, dashLens, arc, lift, godLook, arcCtl, wheels: { spinFwd: +spinFwd.toFixed(2), steerRight: +steerRight.toFixed(3), wheelYaw },
+          simMovedM: +simMoved.toFixed(3), cockpitGoal, speedAfterEstop: +vE.toFixed(3), espEstop, stillPublishing, statesAt, errors,
+        };
+        const pass = {
+          vrGetsSimState: simLive && first.link.states > 30,
+          vrGetsMap: first.link.maps >= 3 && first.cloud.n > 50,
+          vrGetsFrames: first.link.frames > 30,
+          vrDrivesSim: simMoved > 0.1,
+          floorSurfaceOnGround: surf.onFloor > surf.n * 0.25 && surf.onDome > surf.n * 0.2 && surf.other === 0,
+          sharedSimUsesSimCamera: simCamUsed,
+          dashUndistorted: dashLens,
+          wheelsRollForward: spinFwd > 0.3 / 0.0175 * 0.5,
+          wheelsSteerRight: steerRight < -0.1 && wheelYaw[0] < 0 && wheelYaw[1] < wheelYaw[0],
+          arcLandsOnGround: arc.visible && arc.onGround && arc.aheadM > 0.3,
+          arcGoalPlanned: arc.goalSent === 1 && arc.planEndErrM !== null && arc.planEndErrM < 0.15,
+          gripRaisesView: Math.abs(lift.value - 0.4) < 0.01 && Math.abs(lift.headToCamM - 0.4) < 0.01 && lift.afterReset === 0,
+          driverShowsOutlineOnly: !lift.bodyShown && lift.outlineShown && !lift.frustumShown && godLook.body && !godLook.outline && godLook.frustum,
+          stickClickTogglesArc: arcCtl.afterClick === 'straight' && arcCtl.afterClick2 === 'arc',
+          stickThrowsFurther: arcCtl.far > arcCtl.near + 0.3 && arcCtl.speedFar > arcCtl.speedNear,
+          laserGoalOnCockpit: cockpitGoal.planEndErrM !== null && cockpitGoal.planEndErrM < 0.15,
+          vrEstopStops: vE < 0.03,
+          stopsWithoutViewer: /no VR viewer/.test(stillPublishing),
+          noErrors: errors.length === 0,
+        };
+        send({ result: { pass, allPass: Object.values(pass).every(Boolean), ...result }, shots });
+      } catch (err) {
+        send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+      }
+    });
+  </script>
+</body>
+</html>

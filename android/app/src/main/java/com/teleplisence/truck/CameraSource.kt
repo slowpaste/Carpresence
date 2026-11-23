@@ -47,6 +47,8 @@ class CameraSource(
 
     private val exec = Executors.newSingleThreadExecutor()
     private var provider: ProcessCameraProvider? = null
+    /** Sensor exposure time of the frame being sent (ns, the camera's timestamp base: normally elapsedRealtimeNanos). */
+    @Volatile var frameNs = 0L
     private var lastNs = 0L
     private var count = 0; private var windowNs = 0L
     private val out = ByteArrayOutputStream(64 * 1024)
@@ -73,6 +75,7 @@ class CameraSource(
                         val now = System.nanoTime()
                         if (wanted() && now - lastNs >= 1_000_000_000L / targetFps) {
                             lastNs = now
+                            frameNs = img.imageInfo.timestamp
                             val bmp = upright(img.toBitmap())
                             out.reset()
                             bmp.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)

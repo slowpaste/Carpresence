@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Mobile Test</title>
+  <style>html, body { margin: 0; background: #000; } iframe { border: 0; display: block; }</style>
+</head>
+<body>
+  <!-- The cockpit's phone layout (?mobile=1) at iPhone sizes: Map view (map alone, 3D, camera
+       projected), Split view (side by side in landscape, stacked upright), two-finger pinch /
+       twist / pan on the map; and on the desktop layout, minimising the camera window while the
+       map is the main view with the picture projected.
+       Run: python3 tests/mapping_bench.py --page mobiletest.html --window 1500,950 --save-shots DIR -->
+  <iframe id="f"></iframe>
+  <script>
+    const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const frame = document.getElementById('f');
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+    }
+    async function load(src, w, h) {
+      frame.style.width = `${w}px`; frame.style.height = `${h}px`;
+      frame.src = src;
+      await new Promise((r) => frame.addEventListener('load', r, { once: true }));
+      const win = frame.contentWindow;
+      win.addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+      win.addEventListener('unhandledrejection', (e) => errors.push(String(e.reason && e.reason.stack || e.reason)));
+      await sleep(2500);
+      return win;
+    }
+    const box = (el) => { const r = el.getBoundingClientRect(); return { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) }; };
+    const visible = (el) => { const r = el.getBoundingClientRect(); return r.width > 2 && r.height > 2 && getComputedStyle(el).display !== 'none'; };
+    function touch(win, el, type, id, x, y) {
+      el.dispatchEvent(new win.PointerEvent(type, { pointerId: id, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, isPrimary: id === 1 }));
+    }
+    (async () => {
+      try {
+        const shots = {}, r = { errors };
+        // --- iPhone upright, Map view
+        let w = await load('/?mobile=1', 390, 844);
+        let d = w.document, app = w.__SCX30_APP__;
+        d.getElementById('btn-skip-arm').click();
+        const stage = box(d.getElementById('pip-stage')), mapB = box(d.getElementById('view-map-box'));
+        r.mapView = {
+          mobile: d.body.classList.contains('mobile'), stage, map: mapB,
+          cameraHidden: !visible(d.getElementById('view-camera-box')),
+          sideHidden: !visible(d.querySelector('.side-col .section')),
+          joystick: visible(d.getElementById('joystick-pad')),
+          is3D: app.vslam.mapView.is3D, projection: app.state.mapLayers.camProject,
+          pageScrolls: d.documentElement.scrollHeight > 844 + 2 || d.documentElement.scrollWidth > 390 + 2,
+        };
+        // The bars sit in a drawer: hidden at first, E-STOP still on screen clear of the corner
+        const bars = ['.topbar', '.stage-toolbar', '.action-bar'].map((q) => d.querySelector(q));
+        const onScreen = (el) => { const b = el.getBoundingClientRect(); return getComputedStyle(el).opacity > 0.5 && b.bottom > 0 && b.top < 844; };
+        const es = box(d.getElementById('btn-estop'));
+        r.drawer = { hiddenAtFirst: bars.every((b) => !onScreen(b)), estop: es, estopClear: visible(d.getElementById('btn-estop')) && es.x + es.w <= 390 - 12 && es.y >= 0 };
+        d.getElementById('btn-mbar').click();
+        await sleep(500);
+        const btns = bars.flatMap((b) => [...b.querySelectorAll("button, summary, select")]).filter((el) => visible(el) && !el.closest("details:not([open]) .menu-panel"));
+        const out = btns.map((el) => ({ id: el.id || el.textContent.trim().slice(0, 14), ...box(el) })).filter((b) => b.x < 12 || b.x + b.w > 390 - 12 || b.y < 0 || b.y + b.h > 844);
+        r.drawer.openShown = bars.every(onScreen);
+        r.drawer.buttons = btns.length;
+        r.drawer.tooCloseToEdge = out;
+        d.getElementById('btn-mbar').click();
+        await sleep(500);
+        r.drawer.closedAgain = bars.every((b) => !onScreen(b));
+        // A gamepad connected: the on-screen stick goes
+        app.gamepad.gamepadIndex = 0;
+        await sleep(300);
+        r.mapView.stickHiddenWithGamepad = !visible(d.getElementById('joystick-pad'));
+        app.gamepad.gamepadIndex = null;
+        await sleep(300);
+        r.mapView.stickBackWithout = visible(d.getElementById('joystick-pad'));
+        await sleep(1500);
+        shots.mobile_map = d.getElementById('map-canvas').toDataURL('image/png');
+        // Gestures: pinch out (zoom in), twist, two-finger drag
+        const mc = d.getElementById('map-canvas'), mr = mc.getBoundingClientRect();
+        const cx = mr.left + mr.width / 2, cy = mr.top + mr.height / 2;
+        app.vslam.setMapViewMode('manual');
+        const before = { span: app.vslam.mapView.spanM, yaw: app.vslam.mapView.orbitYaw, cx: app.vslam.mapView.cx, cy: app.vslam.mapView.cy };
+        touch(w, mc, 'pointerdown', 1, cx - 40, cy); touch(w, mc, 'pointerdown', 2, cx + 40, cy);
+        for (let k = 1; k <= 5; k++) { touch(w, mc, 'pointermove', 1, cx - 40 - k * 12, cy); touch(w, mc, 'pointermove', 2, cx + 40 + k * 12, cy); }
+        const afterPinch = app.vslam.mapView.spanM;
+        // twist: rotate the pair by ~30°
+        for (let k = 1; k <= 6; k++) {
+          const a = (k * 5 * Math.PI) / 180, rr = 100;
+          touch(w, mc, 'pointermove', 1, cx - rr * Math.cos(a), cy - rr * Math.sin(a)); touch(w, mc, 'pointermove', 2, cx + rr * Math.cos(a), cy + rr * Math.sin(a));
+        }
+        const afterTwist = app.vslam.mapView.orbitYaw;
+        touch(w, mc, 'pointerup', 1, 0, 0); touch(w, mc, 'pointerup', 2, 0, 0);
+        const goalBefore = app.vslam.goal;
+        r.gestures = { spanBefore: +before.span.toFixed(2), spanAfterPinch: +afterPinch.toFixed(2), yawTurnDeg: +(((afterTwist - before.yaw) * 180) / Math.PI).toFixed(1), noGoalFromGesture: app.vslam.goal === goalBefore };
+        // 2D twist rotates the flat map
+        d.getElementById('btn-map-2d').click();
+        await sleep(200);
+        touch(w, mc, 'pointerdown', 1, cx - 80, cy); touch(w, mc, 'pointerdown', 2, cx + 80, cy);
+        for (let k = 1; k <= 6; k++) { const a = (k * 5 * Math.PI) / 180; touch(w, mc, 'pointermove', 1, cx - 80 * Math.cos(a), cy - 80 * Math.sin(a)); touch(w, mc, 'pointermove', 2, cx + 80 * Math.cos(a), cy + 80 * Math.sin(a)); }
+        touch(w, mc, 'pointerup', 1, 0, 0); touch(w, mc, 'pointerup', 2, 0, 0);
+        await sleep(1500); // the spring must hold the twist, not undo it
+        r.gestures.rot2DDegHeld = +((app.vslam.mapView.rot2D * 180) / Math.PI).toFixed(1);
+
+        // --- iPhone sideways, Split view
+        w = await load('/?mobile=1&mview=split', 844, 390);
+        d = w.document; app = w.__SCX30_APP__;
+        const cb = box(d.getElementById('view-camera-box')), mb = box(d.getElementById('view-map-box'));
+        r.split = { camera: cb, map: mb, sideBySide: cb.w > 400 && mb.w > 400 && cb.h >= 388 && Math.abs(cb.y - mb.y) < 4 && cb.x + cb.w <= mb.x + 2 };
+        await sleep(1000);
+        shots.mobile_split_map = d.getElementById('map-canvas').toDataURL('image/png');
+        // upright: stacked
+        w = await load('/?mobile=1&mview=split', 390, 844);
+        d = w.document;
+        const cb2 = box(d.getElementById('view-camera-box')), mb2 = box(d.getElementById('view-map-box'));
+        r.splitUpright = { camera: cb2, map: mb2, stacked: cb2.h > 400 && mb2.h > 400 && cb2.y + cb2.h <= mb2.y + 2 };
+
+        // --- Desktop: minimise the camera window
+        w = await load('/?view=map', 1440, 900);
+        d = w.document; app = w.__SCX30_APP__;
+        const btn = d.getElementById('btn-pip-min-cam');
+        const shown = !btn.hidden;
+        btn.click(); await sleep(300);
+        const minBox = box(d.getElementById('view-camera-box'));
+        const canvasHidden = !visible(d.getElementById('camera-canvas'));
+        btn.click(); await sleep(300);
+        const restored = box(d.getElementById('view-camera-box'));
+        d.getElementById('sel-cam-project').value = 'off'; d.getElementById('sel-cam-project').dispatchEvent(new Event('change'));
+        const hiddenWhenOff = btn.hidden;
+        r.desktop = { notMobile: !d.body.classList.contains('mobile'), buttonShown: shown, minBox, canvasHidden, restored, hiddenWhenOff };
+
+        r.pass = {
+          mobileLayout: r.mapView.mobile,
+          mapViewFullScreen: r.mapView.cameraHidden && r.mapView.stage.x === 0 && r.mapView.stage.y === 0 && r.mapView.stage.w === 390 && r.mapView.stage.h === 844 && r.mapView.map.w >= 388 && r.mapView.map.h >= 842,
+          barsInDrawer: r.drawer.hiddenAtFirst && r.drawer.openShown && r.drawer.closedAgain && r.drawer.buttons > 8,
+          buttonsClearOfEdges: r.drawer.tooCloseToEdge.length === 0,
+          estopAlwaysReachable: r.drawer.estopClear,
+          stickHidesWithGamepad: r.mapView.stickHiddenWithGamepad && r.mapView.stickBackWithout,
+          mapView3DProjected: r.mapView.is3D && r.mapView.projection !== 'off',
+          sideColumnHiddenJoystickKept: r.mapView.sideHidden && r.mapView.joystick,
+          noPageScroll: !r.mapView.pageScrolls,
+          pinchZooms: afterPinch < before.span * 0.8,
+          twistTurns: Math.abs(r.gestures.yawTurnDeg) > 15,
+          twistHeld2D: Math.abs(r.gestures.rot2DDegHeld) > 15,
+          gestureNotATap: r.gestures.noGoalFromGesture,
+          splitSideBySide: r.split.sideBySide,
+          splitStackedUpright: r.splitUpright.stacked,
+          desktopMinimise: shown && minBox.h <= 40 && canvasHidden && restored.h > 100 && hiddenWhenOff && r.desktop.notMobile,
+          noErrors: errors.length === 0,
+        };
+        send({ result: r, shots });
+      } catch (err) {
+        send({ error: `${err.stack || err}\n${errors.join('\n')}` });
+      }
+    })();
+  </script>
+</body>
+</html>
