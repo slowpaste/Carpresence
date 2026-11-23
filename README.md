@@ -93,7 +93,12 @@ The **Teleplisence** Android app makes the NX1 the whole truck computer. No lapt
 
 ---
 
-## Hardware Wiring (SCX30 + GP-M32 + XIAO ESP32-C6 + D500 + 3× TOF400C + 8x8 VL53L5CX)
+## Hardware Wiring (SCX30 + GP-M32 + XIAO ESP32-C6 + D500 + front VL53L7CX)
+
+The installed front sensor is now **VL53L7CX**, selected by default in the firmware.
+The diagram also documents optional perimeter ToFs; the mapping configuration does not assume
+those sensors are fitted. See [8x8 setup](docs/point-painting.md#replacement-front-8x8-tof)
+and the [installed-sensor test checklist](docs/hardware-acceptance.md).
 
 Everything runs from the truck's 2S LiPo through the ESC's 5 V output (BEC); the phone only
 powers itself. The D500 talks to the XIAO (not the phone's USB).
@@ -104,7 +109,7 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
  (D500 PWM, opt.) D0 ──┤ 1                          14 ├── 5V   <── 5 V bus: ESC red + servo middle + D500 P5V
   (ESC throttle)  D1 ──┤ 2                          13 ├── GND  <── Ground bus: ESC black, servo, D500, ToFs, 8x8
  (Servo signal)   D2 ──┤ 3                          12 ├── 3V3  ──> 3.3 V sensor bus: 3× TOF400C VIN + 8x8 VIN
-  (XSHUT Left)    D3 ──┤ 4                          11 ├── D10  ──> 8x8 VL53L5CX XSHUT (enable)
+  (XSHUT Left)    D3 ──┤ 4                          11 ├── D10  ──> 8x8 VL53L7CX LPn (enable)
   (I2C SCL)       D4 ──┤ 5                          10 ├── D9   <── D500 Tx (230400 baud)
   (I2C SDA)       D5 ──┤ 6                           9 ├── D8   (free: optional front ToF XSHUT)
   (XSHUT Right)   D6 ──┤ 7                           8 ├── D7   ──> Rear TOF400C XSHUT
@@ -125,7 +130,7 @@ powers itself. The D500 talks to the XIAO (not the phone's USB).
 | **Left ToF `XSHUT`** | Left TOF400C (`+60°`, 30° forward of straight out) → I²C `0x30` | **`D3`** (`GPIO21`) |
 | **Right ToF `XSHUT`** | Right TOF400C (`−60°`) → I²C `0x31` | **`D6`** (`GPIO16`) |
 | **Rear ToF `XSHUT`** | Rear TOF400C (`180°`) → I²C `0x32` | **`D7`** (`GPIO17`) |
-| **8x8 `XSHUT`** | VL53L5CX enable (stays at I²C `0x29`, switched on after the ToFs are moved) | **`D10`** (`GPIO18`) |
+| **8x8 `XSHUT`** | VL53L7CX LPn (enabled after perimeter address assignment; initialized at I²C `0x35`) | **`D10`** (`GPIO18`) |
 | **D500 `Tx`** | D500 pin 1 (**long-dashed** wire; the circle on the LDROBOT board marks it) | **`D9`** (`GPIO20`, `Serial1` RX) |
 | **D500 `PWM`** | D500 pin 2 (**mostly white** wire). Optional: unconnected = its own 10 Hz | **`D0`** (`GPIO0`), or leave it loose and insulated |
 | *Unused* | `GPIO1` on every ToF and on the 8x8 (interrupt outputs) | — |
@@ -165,13 +170,14 @@ firmware mirrors both pulses at the output (`REVERSE_ESC`, `REVERSE_STEER`). Eve
 > **SDA on `D5`, SCL on `D4`:** that's how this truck's harness was soldered; the ESP32-C6 can
 > put I²C on any pins, so the firmware follows the harness (`PIN_I2C_SDA` / `PIN_I2C_SCL`).
 >
-> **The "8x8" board is a VL53L3CX** (its ID registers read `EA AA`; a VL53L5CX reads `F0 02`):
-> single zone, ~3 m, multi-target. It's wired the same way; it just has no 8×8 grid.
-
-> **Firmware status:** the front VL53L3CX is read (moved to I²C `0x34`, short mode, 33 ms) and
-> sent as `frontCm`, byte 11 of the now 12-byte telemetry; targets near the floor's distance
-> (`FRONT_FLOOR_MM`, 200 mm: 44 mm up and level, measured) are ignored. A VL53L7CX is on order to
-> replace it (same wiring; its `LPn` goes to `D10`). The D500 speed control on `D0` is not driven yet.
+> **Previous front board:** the original board identified as VL53L3CX (`EA AA`), a single-zone
+> device despite its label. It has been replaced with VL53L7CX. The old single-zone driver
+> remains available for that hardware; it is not the installed 64-zone sensor.
+>
+> **Current front-depth path:** firmware selects `CARPRESENCE_TOF8_MODEL=7`, initializes 64 zones
+> at 5 Hz and publishes timestamped T8 v1 BLE packets. Update the phone app as well to decode
+> them. Confirm grid orientation and camera alignment before mapping. The D500 speed control
+> on `D0` is not driven yet.
 
 ---
 
