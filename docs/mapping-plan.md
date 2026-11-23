@@ -322,3 +322,28 @@ completion. All-occupied-geometry scoring on the ordinary prospective painting r
 2,741/2,896 voxels within 4 cm and only one beyond 10 cm; visible scatter includes grid
 quantization. Continue with low-obstacle/encoder-free localization and point presentation,
 using both colour and complete-geometry scores rather than selected painted points alone.
+
+
+## Fresh front-depth navigation evidence
+
+The low-object failure has a concrete prospective-front improvement. Fresh measured ToF
+obstacle-band hits now protect the next path immediately through a bounded 0.8-second
+navigation overlay. This avoids waiting for old free evidence to be overcome in persistent
+occupancy. It does not infer a floor, paint extra samples, alter the clearance margin or
+change stored geometry. New cells trigger immediate path revalidation; floor/overhang,
+expired, disabled-control, memory-cap and reset tests cover the guard.
+
+With phone inputs, prospective camera/lidar/front now reaches 11/11 furniture goals (4.0 cm
+mean final error, +2.0 cm worst conservative clearance) and 6/6 held-out goals (2.6 cm mean,
++5.8 cm worst clearance), with zero counted contacts in both. Current camera/lidar remains
+9/11: no missing depth is invented. The low object still ends that route on tracking loss,
+and an adjusted corner stop is 15.9 cm from the requested point. The scorer-only visibility
+replay shows how late the side of rock-7 enters the front sensor's narrow view in the turn.
+
+A separate map-loss bug is also fixed: footprint carving and front floor-height updates no
+longer mutate the map at a lost pose. Occupancy/ground/default-height/version snapshots prove
+the freeze, while an intercepted legacy-write control demonstrates the former corruption.
+See midpoint-validation.md for artifacts and limitations. Next investigate encoder-free
+visual/range localization and low-obstacle observation for the currently fitted sensors,
+then broaden environment/noise/timing tests and real-phone/preference evidence. The overall
+objective remains unachieved.

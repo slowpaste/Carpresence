@@ -259,6 +259,8 @@ export class MonocularIMUVSLAM {
     this._trailAccum = 0;
 
     // Autonomy, Collision & Reverse Maneuver state
+    this._frontRangeHits = new Map();
+    this._navRangeChanged = false;
     this.goal = null;
     this.navTarget = null;
     this.navigationResult = null;
@@ -389,6 +391,8 @@ export class MonocularIMUVSLAM {
    * as a big motion and turns the heading).
    */
   levelFromImu(imu) {
+    this._frontRangeHits.clear();
+    this._navRangeChanged = false;
     this.lastVisualMotion = null;
     this.prevGray = null;
     this.visualFrames.previous = null;
@@ -1627,6 +1631,7 @@ export class MonocularIMUVSLAM {
     this.rangeStats.perimeter += Number(Boolean(perimeterToF));
     const vm = this.voxelMap;
     // Columns with no ground evidence are assumed level with the vehicle (local planarity)
+    const previousGround = vm.defaultGround;
     vm.defaultGround = this.pose.z;
     const buf = this._rays;
 
@@ -1819,6 +1824,7 @@ export class MonocularIMUVSLAM {
     }
     if (lost) this.mapStats.lostFrames++;
     this.mapLost = lost;
+    if (lost) vm.defaultGround = previousGround;
     for (let i = 0; i < n; i++) {
       const o = i * RAY_STRIDE;
       const ox = this.pose.x + buf[o] * c - buf[o + 1] * s;
@@ -1829,8 +1835,15 @@ export class MonocularIMUVSLAM {
       const ez = this.pose.z + buf[o + 5];
       const hit = buf[o + 6] > 0;
       const src = buf[o + 7];
+      if (!lost && hit && cls[i] === CLS_BAND && src === SRC_TOF8 && this.driveConfig.frontRangeGuard !== false) {
+        const key = `${Math.floor(ex / GRID_RES_M)},${Math.floor(ey / GRID_RES_M)}`;
+        const previous = this._frontRangeHits.get(key);
+        if (!previous || this._clockS - previous.t > .8) this._navRangeChanged = true;
+        this._frontRangeHits.set(key, { x: ex, y: ey, t: this._clockS });
+        while (this._frontRangeHits.size > 512) this._frontRangeHits.delete(this._frontRangeHits.keys().next().value);
+      }
       if (hit) this.lastScanWorld.push(ex, ey, ez, cls[i], src);
-      if (hit && cls[i] === CLS_FLOOR && src === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
+      if (!lost && hit && cls[i] === CLS_FLOOR && src === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
       // Record into the keyframe (local frame) and only apply to the grid while under the evidence cap
       const lox = (ox - kf.pose.x) * kc + (oy - kf.pose.y) * ks;
       const loy = -(ox - kf.pose.x) * ks + (oy - kf.pose.y) * kc;
@@ -1843,7 +1856,7 @@ export class MonocularIMUVSLAM {
     }
 
     // 4. Robot body occupies its footprint: ground height + clear obstacle band
-    this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
+    if (!lost) this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
     vm.updateDerived();
     this._recomputeExploredBounds();
     this._mapDirtyForRender = true;
@@ -2191,6 +2204,8 @@ export class MonocularIMUVSLAM {
     this.pose.x = np.x;
     this.pose.y = np.y;
     this.pose.theta = np.theta;
+    this._frontRangeHits.clear();
+    this._navRangeChanged = false;
     this._lastMatchPose = { x: np.x, y: np.y };
     this._refreshTrail();
     this._pruneRedundantKeyframes();
@@ -2554,6 +2569,14 @@ export class MonocularIMUVSLAM {
           if (gx >= 0 && gy >= 0 && gx < GRID_DIM && gy < GRID_DIM) tmp.add(gy * GRID_DIM + gx);
         }
       }
+    }
+    // Fresh front-depth hits protect the next motion immediately, even if prior
+    // free-space evidence delays their becoming occupied in the persistent map.
+    for (const [key, p] of this._frontRangeHits) {
+      if (this._clockS - p.t > .8) { this._frontRangeHits.delete(key); continue; }
+      if (this.driveConfig.frontRangeGuard === false) continue;
+      const { gx, gy, inBounds } = this._worldToGrid(p.x, p.y);
+      if (inBounds) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
     }
     // Note: filtering out "low" cells by mapped height (to drive over 2-3 cm mounds) was tried and
     // removed: ground-height estimates drift by a few cm, so real 7-8 cm rocks also read as low.
@@ -3263,7 +3286,8 @@ export class MonocularIMUVSLAM {
 
     // 2. Periodic validity check against the growing map
     this._navCheckT += dt;
-    if (this._navCheckT >= 0.3 && this._navTime - this._navLastPlanT > 0.4) {
+    if (this._navRangeChanged || (this._navCheckT >= 0.3 && this._navTime - this._navLastPlanT > 0.4)) {
+      this._navRangeChanged = false;
       this._navCheckT = 0;
       if (!this._navPathStillClear()) {
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'blocked' });

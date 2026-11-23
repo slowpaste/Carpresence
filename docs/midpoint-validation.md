@@ -124,3 +124,64 @@ ordinary replay. Coloured-point precision alone still cannot validate the comple
 view; preserve these all-geometry tail scores when improving its appearance. The colour and
 height screenshots were both inspected. Rendering timing uses only ten desktop samples and
 is too weak for a phone performance or paint-versus-height speed claim.
+
+
+## Loss-write freeze and fresh front-depth guard
+
+The tracking-loss pause previously skipped occupancy ray insertion but still called
+`setGround` for floor returns and `_applyFootprint` at the untrusted pose. Those operations
+could change ground height and clear real low obstacles while supposedly frozen. Ground
+samples, footprint carving and the fallback ground height now remain unchanged during loss.
+`paint_loss_browser.cjs` snapshots occupancy, ground arrays, version and fallback ground;
+the guarded update changes none. `--legacy-loss-writes` restores the three old operations
+only in an intercepted test module and demonstrates that the same fixture changes geometry.
+
+The physical trace now records exact body height/rotation for scorer-only sensor replay.
+`front_observability_browser.cjs` replays those poses against the original mesh and counts
+front-depth returns from rock-7. In the troublesome turn, its centre is far to the sensor's
+right. At the sampled 4.47-second pose, six zones see the rock but only two endpoints exceed
+the 2.5 cm obstacle band threshold. Conservative circle clearance is already -4.5 cm; this is
+not proof of rigid-body contact. Earlier half-second samples see no rock. This is sparse pose
+sampling, not every exposure, and does not establish whether an earlier mapping lap saw it.
+It demonstrates the poor side coverage of the current 60-degree front sensor in this turn.
+
+A temporary front-range guard now overlays fresh measured obstacle-band ToF endpoints on the
+navigation clearance field, independently of mature occupancy log odds. A new cell forces
+path revalidation on the next control tick instead of waiting for the normal periodic check
+and post-plan cooldown. The overlay is capped at 512 entries and expires after 0.8 seconds;
+reset, recovery levelling and pose-graph correction clear it. It does not paint points or
+change persistent occupied/free geometry. Floor and overhang returns are excluded; tracking
+loss admits no new endpoints. The currently described camera/lidar-only hardware cannot
+benefit from front-depth returns that do not exist yet.
+
+`front_range_guard_browser.cjs` starts with strongly free persistent evidence. A fresh measured
+band hit still has -1.125 persistent log odds after insertion but now blocks the next motion,
+causing a zero-throttle replan before the usual cooldown. The disabled control keeps driving;
+floor, overhang and expired-point controls keep driving and reset clears the overlay.
+`legacyRangeGuard=1` disables only this guard in navbench and result metadata identifies it.
+
+The initial physical camera/lidar/front three-goal sequence now reaches 3/3 with zero counted
+contacts, mean final error 5.2 cm and minimum conservative circle clearance +2.2 cm. Previously
+the same sequence ended the low-object goal on tracking loss. This is promising rather than
+completion. The subsequent full furniture suite reaches 11/11, all contact-free, mean final
+error 4.0 cm and minimum conservative clearance +2.0 cm (`navigation-front-range-full.json`).
+It uses the same phone-input configuration and unchanged truth/arrival/clearance gates.
+The held-out and current-hardware runs remain separate acceptance evidence.
+
+
+The held-out prospective-front suite also reaches 6/6, all contact-free, mean final error
+2.6 cm and minimum conservative clearance +5.8 cm (`navigation-front-range-heldout.json`).
+These tests keep the same sensor calibration, noise seed and room; they are route generalization,
+not proof across devices or arbitrary environments. The existing current-hardware and
+front-guard-disabled controls remain necessary to distinguish depth support from unrelated
+tracking changes. `front_range_guard_browser.cjs` also stresses the 512-entry cap and expiry.
+
+
+The matched guard-disabled three-goal control (`navigation-front-range-control.json`,
+`legacyRangeGuard=1`) reaches only 2/3: between-rocks ends on localization loss at 6.2 seconds,
+13.9 cm pose error and negative conservative clearance. With the guard, all three pass with
+positive clearance. The current-hardware full repeat (`navigation-loss-write-lidar-full.json`)
+remains 9/11 and zero counted contacts, with the same low-object loss and a 15.9 cm adjusted
+corner endpoint. These failures remain acceptance gaps; the prospective sensor is not silently
+assumed to be fitted. Browser regression checks cover actual cockpit click/cancel/E-STOP,
+cooperative planning, phone range publication and both loss-write controls.

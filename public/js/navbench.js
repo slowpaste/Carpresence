@@ -173,6 +173,7 @@ async function run() {
   const sim = new SyntheticSCX30World();
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  if (params.get('legacyRangeGuard') === '1') vslam.driveConfig.frontRangeGuard = false;
   if(params.get('legacyReference')==='1')vslam.vehicle.referenceOffsetM=0;
   const yawRate = Number(params.get('maxAutoYawRate'));
   if (Number.isFinite(yawRate) && yawRate > 0) vslam.driveConfig.maxAutoYawRate = yawRate;
@@ -441,6 +442,8 @@ async function run() {
     // location cannot describe this new fixture; ordinary driving never clears it here.
     vslam._lastMatchPose = null;
     vslam._lastGoodMatchS = null;
+    vslam._frontRangeHits.clear();
+    vslam._navRangeChanged = false;
     vslam._matchFailStreak = 0;
     vslam._lostSince = null;
     vslam.mapLost = false;
@@ -528,7 +531,7 @@ async function run() {
       if (params.get('trace') === '1' && frames % 30 === 0) {
         estimatorTrace.push({ t: +(t - t0).toFixed(2), pose: {...vslam.pose},
           prior: {...vslam.lastControlPrior}, attitude: {...vslam.attitude},
-          actual: {x:v.x,y:v.y,theta:v.theta,v:v.v,pitch:v.pitch,roll:v.roll},
+          actual: {x:v.x,y:v.y,z:v.z,theta:v.theta,v:v.v,pitch:v.pitch,roll:v.roll,R:v.R?.slice()},
           mapLost: vslam.mapLost, match: {...vslam.scanMatch},
           matchFailures: vslam._matchFailStreak, visual: {...vslam.lastVisualMotion} });
         traj.push([+(t - t0).toFixed(1), +v.x.toFixed(2), +v.y.toFixed(2), +(v.theta * 180 / Math.PI).toFixed(0), +v.v.toFixed(2), cmd.maneuverState || '-']);
@@ -617,6 +620,7 @@ async function run() {
   const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   result.legacyStationary = params.get('legacyStationary') === '1';
   result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : 'measured-speed-contact-control';
+  result.frontRangeGuard = vslam.driveConfig.frontRangeGuard !== false;
   result.speedCurve = speedCurve?.summary() ?? null;
   result.maxAutoYawRate = vslam.driveConfig.maxAutoYawRate ?? .65;
   result.kinematics = params.get('legacyReference') === '1' ? 'rear-reference-control' : 'wheelbase-midpoint-v1';
