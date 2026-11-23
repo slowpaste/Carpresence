@@ -1559,7 +1559,7 @@ function frameStep(nowMs) {
     const perim = perimeterToF || simWorld.samplePerimeterToF3();
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
-    simTruck.tick(nowMs, { sim: simWorld, camera: onboardCanvas, imu: imuSample, esp: espSnap, perimeter: perim });
+    simTruck.tick(nowMs, { sim: simWorld, camera: onboardCanvas, imu: imuSample, esp: espSnap, perimeter: perim, tofZones });
     simShare.tick(nowMs, { vslam, camera: onboardCanvas });
     aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);

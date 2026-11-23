@@ -17,6 +17,7 @@ import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
+import { validTofZones, prepareTof8 } from './tof8x8.js';
 import { AssistDriver } from './assist.js';
 import { LAYOUT } from './vehicle-spec.js';
 
@@ -113,7 +114,12 @@ function send(obj) {
 
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws?role=brain`);
+  // Desktop-hosted mapping/training can consume the phone directly on the LAN.
+  const source = new URLSearchParams(location.search).get('truck');
+  const url = source ? new URL(source) : new URL(`${proto}//${location.host}/ws`);
+  if (!['ws:', 'wss:'].includes(url.protocol)) throw new Error('truck must be a ws:// or wss:// URL');
+  url.searchParams.set('role', 'brain');
+  const ws = new WebSocket(url);
   ws.binaryType = 'blob';
   st.ws = ws;
   ws.onopen = () => { log('connected to the truck link'); $('link').textContent = 'link: connected'; };
@@ -141,6 +147,18 @@ function connect() {
           st.lidarTypical = st.lidarTypical ? st.lidarTypical * 0.95 + scan.count * 0.05 : scan.count;
           st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1;
         }
+        break;
+      }
+      case 'tof8x8': {
+        const data = msg.data;
+        const key = `${data?.xiaoMs}:${data?.seq}`;
+        if (key === st.tof8Key) break;
+        st.tof8Key = key;
+        st.tof8Zones = validTofZones(data);
+        st.tof8Data = data;
+        vslam.tof8Stats = { valid: st.tof8Zones.length, received: (vslam.tof8Stats?.received || 0) + 1, at: performance.now() };
+        st.tof8Ms = performance.now(); st.tof8Fresh = true;
+        if (vslam.tofFovAuto !== false && Number.isFinite(data?.fovDeg) && data.fovDeg >= 20 && data.fovDeg <= 100) vslam.tofCalibration.fovDeg = data.fovDeg;
         break;
       }
       case 'phone_status':
@@ -361,6 +379,9 @@ function tick() {
     }
   }
   st.tofFresh = false;
+  vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
+  const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
+  st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
   let d500 = null;
   if (st.lidarFresh) {
@@ -372,7 +393,7 @@ function tick() {
     vslam.setPeople(ppl.people, ppl.forget);
     L.n++; L.weak += prep.stats.weak; L.ghost += prep.stats.ghost; L.stray += prep.stats.stray; L.partial += prep.partial ? 1 : 0; L.lagMs = prep.stats.lagMs ?? L.lagMs;
   }
-  const sensors = d500 || perimeterToF ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}) } : null;
+  const sensors = d500 || perimeterToF || tofZones ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}), ...(tofZones ? { tofZones } : {}) } : null;
   st.lidarFresh = false;
   const t0 = performance.now();
   vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
@@ -383,7 +404,7 @@ function tick() {
   }
   // Extras on a stronger machine (desktop.html: camera colours, splat capture)
   if (brainHooks.onFrame && st.frame) {
-    try { brainHooks.onFrame({ frame: st.frame, vslam, scanFresh: Boolean(sensors?.d500Scan), now, tiltDeg: st.lastTilt || 0 }); } catch (err) { log(`capture error: ${err.message}`); }
+    try { brainHooks.onFrame({ frame: st.frame, vslam, scanFresh: Boolean(sensors), now, frameId: st.frameSeq, frameAgeMs: now - st.frameMs, tiltDeg: st.lastTilt || 0 }); } catch (err) { log(`capture error: ${err.message}`); }
   }
   const ms = performance.now() - t0;
   if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);

@@ -29,6 +29,7 @@
 
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { cameraCal, forFrame, mountAxes, distortToPixel, hasDistortion, undistortImage } from './camera-model.js';
+import { PaintDepth, sampleColour } from './paint-depth.js';
 
 const POINT_RES_M = 0.02;
 const FLOOR_RES_M = 0.025;
@@ -106,6 +107,16 @@ class Accum {
       this.index.set(key, i);
       this.anchor[i] = a;
     }
+    // Bound observation history and downweight large colour disagreements at boundaries.
+    // A single misprojected frame must not repaint a well observed surface.
+    if (this.w[i] > 2) {
+      const residual = Math.max(Math.abs(r - this.r[i] / this.w[i]), Math.abs(g - this.g[i] / this.w[i]), Math.abs(b - this.b[i] / this.w[i]));
+      w *= Math.min(1, 45 / Math.max(1, residual));
+    }
+    if (this.w[i] > 12) {
+      const f = 12 / this.w[i];
+      for (const arr of [this.lx, this.ly, this.z, this.r, this.g, this.b, this.w]) arr[i] *= f;
+    }
     this.lx[i] += lx * w; this.ly[i] += ly * w; this.z[i] += z * w;
     this.r[i] += r * w; this.g[i] += g * w; this.b[i] += b * w; this.w[i] += w;
   }
@@ -135,15 +146,22 @@ export class SplatCapture {
     this._pendingWrites = 0;
     this._lastMetaT = 0;
     this.lastError = null;
-    this.stats = { colourTicks: 0, colouredHits: 0, sharpLast: 0 };
+    this.stats = { colourTicks: 0, colouredHits: 0, tofHits: 0, sharpLast: 0 };
     this._sample = null;
     this._pending = [];       // x, y, z of range returns waiting for the next colour tick
+    this._pendingSources = [];
+    this.generation = 0;
+    this._frameId = null;
   }
 
   // ---- State -----------------------------------------------------------------------------
 
   clear() {
+    this.generation++;
+    this._frameId = null;
+    this._lastColourT = -1;
     this._pending = [];
+    this._pendingSources = [];
     this.points.clear();
     this.floor.clear();
     this.keyframes = [];
@@ -173,6 +191,7 @@ export class SplatCapture {
       error: this.lastError,
       colourTicks: this.stats.colourTicks,
       colouredHits: this.stats.colouredHits,
+      tofHits: this.stats.tofHits,
     };
   }
 
@@ -182,7 +201,7 @@ export class SplatCapture {
    * frame: canvas / ImageBitmap / video with the camera picture SLAM just processed.
    * t: seconds (any clock, monotonic). scanFresh: vslam.lastScanWorld holds this tick's returns.
    */
-  update(frame, vslam, { t, scanFresh = true } = {}) {
+  update(frame, vslam, { t, scanFresh = true, frameId = null, frameAgeMs = 0 } = {}) {
     if (!frame || !vslam?.keyframes?.length) return;
     if (this._kfArr !== vslam.keyframes) {
       // Map cleared / SLAM reset: what was anchored to the old keyframes has nothing to sit on
@@ -193,10 +212,15 @@ export class SplatCapture {
     // rates); they are world points, so colouring them a few tens of ms later is fine
     if (scanFresh && vslam.lastScanWorld?.length) {
       const sw = vslam.lastScanWorld;
-      for (let i = 0; i < sw.length && this._pending.length < 60000; i += 5) this._pending.push(sw[i], sw[i + 1], sw[i + 2]);
+      for (let i = 0; i < sw.length && this._pending.length < 60000; i += 5) {
+        this._pending.push(sw[i], sw[i + 1], sw[i + 2]); this._pendingSources.push(sw[i + 4]);
+      }
     }
+    // Keep range returns for the next fresh image, but never paint an old image at a new pose.
+    if (frameAgeMs > 250 || (frameId !== null && frameId === this._frameId)) return;
     if (t - this._lastColourT < COLOUR_EVERY_S) return;
     this._lastColourT = t;
+    this._frameId = frameId;
     const fw = frame.videoWidth || frame.width;
     const fh = frame.videoHeight || frame.height;
     if (!fw || !fh) return;
@@ -218,14 +242,25 @@ export class SplatCapture {
 
     // Range returns since the last colour tick
     const pend = this._pending;
+    this._depth = new PaintDepth(img.w, img.h);
+    for (let i = 0; i < pend.length; i += 3) {
+      const dx = pend[i] - cam.C[0], dy = pend[i + 1] - cam.C[1], dz = pend[i + 2] - cam.C[2];
+      const z = dx * cam.fwd[0] + dy * cam.fwd[1] + dz * cam.fwd[2];
+      if (z <= 0.06) continue;
+      const [u, v] = distortToPixel((dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2]) / z,
+        (dx * cam.down[0] + dy * cam.down[1] + dz * cam.down[2]) / z, K);
+      this._depth.add(u, v, z);
+    }
     for (let i = 0; i < pend.length; i += 3) {
       const c = this._colourAt(pend[i], pend[i + 1], pend[i + 2], cam, K, img, vslam, 0.06);
       if (!c) continue;
       const [lx, ly] = toLocal(pend[i], pend[i + 1]);
       this.points.add(a, lx, ly, pend[i + 2], c[0], c[1], c[2], c[3]);
       this.stats.colouredHits++;
+      if (this._pendingSources[i / 3] === 2) this.stats.tofHits++;
     }
     pend.length = 0;
+    this._pendingSources.length = 0;
 
     // Free floor in front of the camera
     this._paintFloor(a, vslam, cam, K, img, toLocal);
@@ -281,13 +316,13 @@ export class SplatCapture {
     const yc = dx * cam.down[0] + dy * cam.down[1] + dz * cam.down[2];
     const [u, v] = distortToPixel(xc / zc, yc / zc, K);
     if (u < EDGE_PX || v < EDGE_PX || u >= img.w - EDGE_PX || v >= img.h - EDGE_PX) return null;
+    if (this._depth && !this._depth.visible(u, v, zc)) return null;
     if (occluded(vslam, cam.C, wx, wy, wz, stopShortM)) return null;
-    const p = ((v | 0) * img.w + (u | 0)) * 4;
-    const d = img.data;
+    const rgb = sampleColour(img, u, v);
     // Nearer and more central views count for more (finer pixels, less lens fall-off)
     const edge = Math.min(u, img.w - u, v, img.h - v) / (0.5 * img.h);
     const w = Math.min(1, edge * 2) / (0.25 + zc);
-    return [d[p], d[p + 1], d[p + 2], w];
+    return [...rgb, w];
   }
 
   _paintFloor(a, vslam, cam, K, img, toLocal) {
@@ -429,6 +464,31 @@ export class SplatCapture {
       out.push(pts[j], pts[j + 1], pts[j + 2], pts[j + 3], pts[j + 4], pts[j + 5]);
     }
     return out;
+  }
+
+  /** Bounded training snapshot. Measured returns and inferred floor remain distinguishable. */
+  liveSnapshot(maxFrames = 160, maxPoints = 40000) {
+    const ready = this._framePoses(), last = ready[ready.length - 1]?.k;
+    // A stream resolution change must not mix incompatible intrinsics in one training batch.
+    const all = ready.filter(({k}) => k.w === last.w && k.h === last.h);
+    const selected = all.length <= maxFrames ? all : Array.from({ length: maxFrames }, (_, i) => all[Math.round(i * (all.length - 1) / (maxFrames - 1))]);
+    const K = cameraIntrinsics(selected[0]?.k.w || 640, selected[0]?.k.h || 400);
+    const transforms = nerfstudioTransforms(selected, K);
+    // Floor is an inference, not a measured range return. Limit its share of the seed cloud.
+    const measured = [], floor = [];
+    this.forEachColoured(-1e9, -1e9, 1e9, 1e9, (x, y, z, r, g, b, isFloor) => {
+      (isFloor ? floor : measured).push(x, y, z, r, g, b);
+    }, { minW: 0.4 });
+    const sample = (a, n) => {
+      if (a.length / 6 <= n) return a;
+      const out = [], step = a.length / 6 / n;
+      for (let i = 0; i < n; i++) { const k = Math.floor(i * step) * 6; out.push(...a.slice(k, k + 6)); }
+      return out;
+    };
+    return { generation: this.generation, transforms,
+      anchors: this._anchorPoses().map(p => p ? [p.x, p.y, p.theta] : null),
+      measured: sample(measured, Math.floor(maxPoints * 0.75)), floor: sample(floor, Math.floor(maxPoints * 0.25)),
+      images: selected.map(({ k }) => ({ name: k.name, blob: k.blob })) };
   }
 
   /** The dataset's metadata files: [{name, data: Uint8Array}] (images are separate). */

@@ -138,6 +138,12 @@ class TruckService : LifecycleService() {
         }, { bytes ->
             bleLidarMs = System.currentTimeMillis()
             if (!lidarUsb.live()) lidar.onNotify(bytes) // one lidar: if USB has it, ignore anything else
+        }, { bytes ->
+            BleLink.decodeTof8(bytes)?.let { frame ->
+                val arrival = ClockSync.nowMs()
+                frame.put("t", xiaoClock.toLocal(frame.getLong("xiaoMs"), arrival) / 1000.0)
+                hub.broadcast(org.json.JSONObject().put("type", "tof8x8").put("data", frame).toString(), droppable = true)
+            }
         })
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
         imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { a, g ->

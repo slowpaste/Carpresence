@@ -312,7 +312,7 @@ export class MonocularIMUVSLAM {
         nx1Compass: true,    // Bluefox NX1 3-Axis Magnetometer / Compass Heading EKF Fusion
         tof400c3x: true,     // 3x TOF400C (VL53L1X 4m) Side/Rear Perimeter Lasers (+60°, -60°, 180°)
         d500Lidar360: true,  // D500 360° 12m Spinning DTOF LiDAR (Omnidirectional SLAM + 360° ICP)
-        frontTof8x8: false,  // Front VL53L5CX 8x8 Multizone ToF Array (45°x45°): not fitted yet
+        frontTof8x8: false,  // Replacement VL53L7CX: enabled when fresh depth frames arrive
       };
     } else if (this.sensorConfig.nx1Compass === undefined) {
       this.sensorConfig.nx1Compass = true;
@@ -1492,7 +1492,12 @@ export class MonocularIMUVSLAM {
         const up = -rz * sc - ry * cc;
         const ox = LAYOUT.tof8x8[0];
         const oz = TOF8X8_MOUNT_Z + offZ;
-        push(ox, 0, oz, ox + fwd, -rx, oz + up, isHit, SRC_TOF8);
+        const motion = tofZones.motion;
+        if (motion) {
+          const c = Math.cos(motion.theta), s = Math.sin(motion.theta);
+          push(ox * c + motion.x, ox * s + motion.y, oz,
+            (ox + fwd) * c + rx * s + motion.x, (ox + fwd) * s - rx * c + motion.y, oz + up, isHit, SRC_TOF8);
+        } else push(ox, 0, oz, ox + fwd, -rx, oz + up, isHit, SRC_TOF8);
       }
     }
 

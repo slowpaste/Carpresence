@@ -17,6 +17,7 @@ import struct
 import subprocess
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
+from live_splat import LiveSplats
 
 PROJECT_DIR = Path(__file__).resolve().parent
 PUBLIC_DIR = PROJECT_DIR / "public"
@@ -217,7 +218,7 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
         hub.unregister(role, writer)
 
 
-async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, hub: RelayHub):
+async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, hub: RelayHub, splats=None):
     try:
         raw_head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=10.0)
     except Exception:
@@ -244,6 +245,25 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     parsed = urlparse(raw_target)
     path = parsed.path
     query = parse_qs(parsed.query)
+
+    if path.startswith('/api/splat/'):
+        try:
+            if not splats:
+                code, ctype, data = 503, 'application/json', json.dumps({'enabled': False, 'error': 'Start server.py with --brush PATH to enable live splatting'}).encode()
+            elif headers.get('origin') and urlparse(headers['origin']).netloc != headers.get('host'):
+                code, ctype, data = 403, 'application/json', b'{"error":"same-origin requests only"}'
+            else:
+                length = int(headers.get('content-length', '0'))
+                if not 0 <= length <= 12 * 1024 * 1024:
+                    raise ValueError('request too large')
+                body = await asyncio.wait_for(reader.readexactly(length), timeout=20) if length else b''
+                code, ctype, data = await splats.request(method, path[len('/api/splat/'):].split('/'), body)
+        except (ValueError, TypeError, KeyError, asyncio.IncompleteReadError, asyncio.TimeoutError) as e:
+            code, ctype, data = 400, 'application/json', json.dumps({'error': str(e)}).encode()
+        writer.write(http_response(code, 'OK' if code == 200 else 'Request Failed', ctype, data))
+        await writer.drain()
+        writer.close()
+        return
 
     if path == "/ws" and headers.get("upgrade", "").lower() == "websocket":
         await handle_websocket(reader, writer, headers, query, hub)
@@ -310,8 +330,9 @@ def ensure_self_signed_cert() -> tuple[Path, Path]:
     return cert_file, key_file
 
 
-async def run_server(host: str, port: int, use_https: bool):
+async def run_server(host: str, port: int, use_https: bool, brush=None, splat_steps=400, splat_max=100000):
     hub = RelayHub()
+    splats = LiveSplats(PROJECT_DIR / 'runs' / 'splats', brush, splat_steps, splat_max) if brush else None
     ssl_ctx = None
     if use_https:
         cert_file, key_file = ensure_self_signed_cert()
@@ -319,15 +340,19 @@ async def run_server(host: str, port: int, use_https: bool):
         ssl_ctx.load_cert_chain(certfile=str(cert_file), keyfile=str(key_file))
 
     server = await asyncio.start_server(
-        lambda r, w: handle_client(r, w, hub),
+        lambda r, w: handle_client(r, w, hub, splats),
         host=host,
         port=port,
         ssl=ssl_ctx,
     )
     scheme = "https" if use_https else "http"
     print(f"[SCX30 Server] Listening on {scheme}://{host}:{port} (serving {PUBLIC_DIR})")
-    async with server:
-        await server.serve_forever()
+    try:
+        async with server:
+            await server.serve_forever()
+    finally:
+        if splats:
+            await splats.close()
 
 
 def main():
@@ -335,10 +360,17 @@ def main():
     parser.add_argument("--host", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--https", action="store_true", help="Enable HTTPS/WSS using a local self-signed cert (needed for WebBluetooth on mobile)")
+    parser.add_argument('--brush', help='Brush 0.3 executable; enables same-origin live mapping API')
+    parser.add_argument('--splat-steps', type=int, default=400, help='Brush steps per live batch (default 400)')
+    parser.add_argument('--splat-max', type=int, default=100000, help='Maximum live Gaussians (default 100000)')
     args = parser.parse_args()
+    if args.brush and not Path(args.brush).is_file():
+        parser.error('--brush must point to an existing Brush executable')
+    if not 200 <= args.splat_steps <= 10000 or not 1000 <= args.splat_max <= 200000:
+        parser.error('splat steps must be 200..10000; splat max must be 1000..200000')
 
     try:
-        asyncio.run(run_server(args.host, args.port, args.https))
+        asyncio.run(run_server(args.host, args.port, args.https, args.brush, args.splat_steps, args.splat_max))
     except KeyboardInterrupt:
         pass
 

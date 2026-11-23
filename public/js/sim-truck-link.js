@@ -32,7 +32,8 @@ export class SimTruckLink {
     this.brainPacket = null;
     this.brainPacketMs = -1e9;
     this._jpegBusy = false;
-    this._last = { jpeg: 0, lidar: 0, tel: 0 };
+    this._last = { jpeg: 0, lidar: 0, tel: 0, tof8: 0 };
+    this._tof8Seq = 0;
     this.sent = { frames: 0, scans: 0 };
   }
 
@@ -86,10 +87,19 @@ export class SimTruckLink {
   }
 
   /** Once per simulator frame, after the sim stepped and the onboard camera rendered. */
-  tick(nowMs, { sim, camera, imu, esp, perimeter }) {
+  tick(nowMs, { sim, camera, imu, esp, perimeter, tofZones }) {
     const ws = this.ws;
     if (!this.enabled || !ws || ws.readyState !== WebSocket.OPEN) return;
     ws.send(JSON.stringify({ type: 'imu', data: { ...imu, t: nowMs / 1000, frame: 'vehicle' } }));
+    if (tofZones?.length === 64 && nowMs - this._last.tof8 >= 200) {
+      this._last.tof8 = nowMs;
+      const distancesMm = Array(64).fill(0), status = Array(64).fill(255);
+      for (const z of tofZones) {
+        const i = z.row * 8 + z.col;
+        if (z.hitType !== 'max') { distancesMm[i] = Math.round(z.distM * 1000); status[i] = 5; }
+      }
+      ws.send(JSON.stringify({ type: 'tof8x8', data: { seq: this._tof8Seq++ % 256, xiaoMs: Math.round(nowMs), t: nowMs / 1000, fovDeg: 45, distancesMm, status } }));
+    }
 
     if (nowMs - this._last.jpeg >= JPEG_EVERY_MS && !this._jpegBusy) {
       this._last.jpeg = nowMs;

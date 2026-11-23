@@ -28,6 +28,7 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <ESP32Servo.h>
+#include "tof8_config.h"
 
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CONTROL_CHAR_UUID   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -36,6 +37,7 @@
 // (each = bytes 2..45 of a checksummed LD packet: speed u16, start angle u16, 12 x (mm u16, intensity u8),
 // end angle u16, the D500's timestamp u16 (ms, wraps at 30000): the phone maps it onto its own clock)
 #define LIDAR_CHAR_UUID     "6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4"
+#define TOF8_CHAR_UUID      "c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4"
 
 // XIAO ESP32-C6 PWM & I2C / XSHUT Pins
 constexpr int PIN_ESC_THROTTLE = D1;
@@ -87,6 +89,8 @@ Servo steerServo;
 enum class FrontChip { NONE, L3CX, L5CX, OTHER };
 FrontChip probeFrontBoard();
 void initFrontL3cx();
+void initFrontTof8();
+void pollFrontTof8();
 
 void writeEsc(int us)   { escServo.writeMicroseconds(REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us); }
 void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us); }
@@ -177,6 +181,14 @@ BLECharacteristic* pControlChar   = nullptr;
 BLECharacteristic* pTelemetryChar = nullptr;
 BLECharacteristic* pLidarChar     = nullptr;
 BLE2902*           pLidarCccd     = nullptr;
+BLECharacteristic* pTof8Char = nullptr;
+BLE2902* pTof8Cccd = nullptr;
+#if CARPRESENCE_TOF8_MODEL
+Tof8Sensor frontTof8(&Wire, PIN_L5CX_LPN);
+Tof8Results tof8Results; // large ULD result buffer: keep it out of the loop stack
+bool tof8Online = false;
+uint8_t tof8Seq = 0;
+#endif
 
 extern volatile bool bleConnected; // defined with the other state below
 void publishLidarBatch() {
@@ -288,7 +300,9 @@ void initPerimeterToFSensors() {
   tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-60 deg)");
   tofRearOnline  = initSingleToF(tofRear,  PIN_XSHUT_REAR,  I2C_ADDR_REAR,  "REAR (180 deg)");
   tofFrontOnline = initSingleToF(tofFront, PIN_XSHUT_FRONT, I2C_ADDR_FRONT, "FRONT-LOW (0 deg)");
-  if (probeFrontBoard() == FrontChip::L3CX) initFrontL3cx();
+  const FrontChip front = probeFrontBoard();
+  if (front == FrontChip::L3CX) initFrontL3cx();
+  else if (front == FrontChip::L5CX) initFrontTof8();
   // What's on the bus now (expect 0x30 0x31 0x32; the 8x8 is off again)
   Serial.print("[SCX30] I2C scan:");
   int found = 0;
@@ -335,7 +349,7 @@ FrontChip probeFrontBoard() {
     Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x00); Wire.endTransmission();
     bool ok = readReg16(0x0000, id, 2);
     Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x02); Wire.endTransmission();
-    if (ok && id[0] == 0xF0 && id[1] == 0x02) { Serial.println("[SCX30] front board (D10): VL53L5CX/L7CX found (8x8) - firmware support still to come"); kind = FrontChip::L5CX; }
+    if (ok && id[0] == 0xF0 && id[1] == 0x02) { Serial.println("[SCX30] front board (D10): VL53L5CX/L7CX family found (8x8)"); kind = FrontChip::L5CX; }
     else Serial.printf("[SCX30] front board (D10): unknown chip at 0x29 (id %02X %02X)\n", id[0], id[1]);
   }
   digitalWrite(PIN_L5CX_LPN, LOW);
@@ -354,6 +368,55 @@ void initFrontL3cx() {
   }
   frontL3cxOnline = true;
   Serial.printf("[SCX30] front VL53L3CX online at I2C 0x%02X (short mode, 33 ms)\n", I2C_ADDR_FRONT_L3CX);
+}
+
+void initFrontTof8() {
+#if CARPRESENCE_TOF8_MODEL
+  frontTof8.begin();
+  if (frontTof8.init_sensor(0x35 << 1) != 0 ||
+      frontTof8.TOF8_FN(set_resolution)(64) != 0 ||
+      frontTof8.TOF8_FN(set_ranging_frequency_hz)(5) != 0 ||
+      frontTof8.TOF8_FN(start_ranging)() != 0) {
+    digitalWrite(PIN_L5CX_LPN, LOW);
+    Serial.println("[SCX30] 8x8 init failed: check selected model and wiring");
+    return;
+  }
+  tof8Online = true;
+  Serial.println("[SCX30] 8x8 online, 64 zones at 5 Hz, I2C 0x35");
+#else
+  Serial.println("[SCX30] 8x8 fitted: select CARPRESENCE_TOF8_MODEL=5 or 7 and install its STM32duino library");
+#endif
+}
+
+void pollFrontTof8() {
+#if CARPRESENCE_TOF8_MODEL
+  if (!tof8Online) return;
+  Wire.beginTransmission(0x35);
+  if (Wire.endTransmission() != 0) { tof8Online = false; return; }
+  uint8_t ready = 0;
+  if (frontTof8.TOF8_FN(check_data_ready)(&ready) != 0 || !ready) return;
+  if (frontTof8.TOF8_FN(get_ranging_data)(&tof8Results) != 0) return;
+  if (!bleConnected || !pTof8Char || !pTof8Cccd->getNotifications()) return;
+  uint8_t packet[202] = {0x54, 0x38, 1, tof8Seq++};
+  const uint32_t stamp = millis();
+  for (int i = 0; i < 4; ++i) packet[4 + i] = (stamp >> (i * 8)) & 0xFF;
+  packet[8] = TOF8_FOV_CENTIDEG & 0xFF; packet[9] = TOF8_FOV_CENTIDEG >> 8;
+  for (int row = 0; row < 8; ++row) for (int col = 0; col < 8; ++col) {
+    int r = TOF8_FLIP_ROWS ? 7 - row : row;
+    int c = TOF8_FLIP_COLUMNS ? 7 - col : col;
+    for (int turn = 0; turn < TOF8_QUARTER_TURNS; ++turn) { const int old = r; r = 7 - c; c = old; }
+    const int src = r * 8 + c, dst = row * 8 + col;
+    uint16_t best = 0; uint8_t status = 255;
+    for (int t = 0; t < TOF8_TARGETS && t < tof8Results.nb_target_detected[src]; ++t) {
+      const int i = src * TOF8_TARGETS + t;
+      const int mm = tof8Results.distance_mm[i];
+      if (tof8Results.target_status[i] == 5 && mm >= 60 && mm <= 2500 && (!best || mm < best)) { best = mm; status = 5; }
+    }
+    packet[10 + dst * 2] = best & 0xFF; packet[11 + dst * 2] = best >> 8;
+    packet[138 + dst] = status;
+  }
+  pTof8Char->setValue(packet, sizeof(packet)); pTof8Char->notify();
+#endif
 }
 
 // The ST driver retries a failed I2C read forever, which would freeze the control loop: only
@@ -629,6 +692,8 @@ void setup() {
   pLidarChar = pService->createCharacteristic(LIDAR_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
   pLidarCccd = new BLE2902();
   pLidarChar->addDescriptor(pLidarCccd);
+  pTof8Char = pService->createCharacteristic(TOF8_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  pTof8Cccd = new BLE2902(); pTof8Char->addDescriptor(pTof8Cccd);
 
   pService->start();
 
@@ -676,6 +741,7 @@ void loop() {
     lastTofPollMs = now;
     pollPerimeterToFSensors();
     pollFrontL3cx();
+    pollFrontTof8();
   }
 
   if (now - lastPwmTickMs >= PWM_TICK_MS) {

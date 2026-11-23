@@ -7,3 +7,5 @@ public/sounds/honks/*
 runs/
 public/replays/
 android/.kotlin/
+# Brush's device-specific autotuning cache
+target/

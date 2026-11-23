@@ -31,6 +31,7 @@ class BleLink(
     private val ctx: Context,
     private val onTelemetry: (ByteArray) -> Unit,
     private val onLidar: (ByteArray) -> Unit = {},
+    private val onTof8: (ByteArray) -> Unit = {},
 ) {
 
     enum class State { OFF, SCANNING, CONNECTING, READY }
@@ -196,6 +197,11 @@ class BleLink(
             } else if (lid != null) {
                 lastError = "MTU $mtu too small for the lidar stream"
             }
+            val tof8 = svc.getCharacteristic(TOF8)
+            if (tof8 != null && mtu - 3 >= 202) {
+                g.setCharacteristicNotification(tof8, true)
+                tof8.getDescriptor(CCCD)?.let { cccdQueue.add(it) }
+            }
             writeNextCccd(g)
             state = State.READY
             if (lid == null || mtu - 3 >= LIDAR_NOTIFY_BYTES) lastError = null
@@ -215,6 +221,7 @@ class BleLink(
         override fun onCharacteristicChanged(g: BluetoothGatt, c: BluetoothGattCharacteristic, value: ByteArray) {
             when (c.uuid) {
                 TELEMETRY -> onTelemetry(value)
+                TOF8 -> onTof8(value)
                 LIDAR -> { lidarNotifies++; lidarBytes += value.size; onLidar(value) }
             }
         }
@@ -226,6 +233,7 @@ class BleLink(
             val v = c.value ?: return
             when (c.uuid) {
                 TELEMETRY -> onTelemetry(v)
+                TOF8 -> onTof8(v)
                 LIDAR -> { lidarNotifies++; lidarBytes += v.size; onLidar(v) }
             }
         }
@@ -251,9 +259,21 @@ class BleLink(
         val CONTROL: UUID = UUID.fromString("beb5483e-36e1-4688-b7f5-ea07361b26a8")
         val TELEMETRY: UUID = UUID.fromString("d8de624e-140f-4a22-8594-e2216b84a5f2")
         val LIDAR: UUID = UUID.fromString("6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4")
+        val TOF8: UUID = UUID.fromString("c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         private val STATE_NAMES = mapOf(0 to "ARMING", 1 to "DISARMED", 2 to "READY", 3 to "FAILSAFE")
+
+        /** T8 v1: canonical top-left first, millimetres and ST per-zone status. */
+        fun decodeTof8(b: ByteArray): org.json.JSONObject? {
+            if (b.size != 202 || b[0] != 0x54.toByte() || b[1] != 0x38.toByte() || b[2] != 1.toByte()) return null
+            fun u8(i: Int) = b[i].toInt() and 0xFF
+            val t = (0..3).fold(0L) { v, i -> v or (u8(4 + i).toLong() shl (8 * i)) }
+            return org.json.JSONObject().put("seq", u8(3)).put("xiaoMs", t)
+                .put("fovDeg", (u8(8) or (u8(9) shl 8)) / 100.0)
+                .put("distancesMm", org.json.JSONArray((0..63).map { u8(10 + it * 2) or (u8(11 + it * 2) shl 8) }))
+                .put("status", org.json.JSONArray((0..63).map { u8(138 + it) }))
+        }
 
         /** Same fields as decodeTelemetryPacket() in protocol.js, as JSON. Null if the frame is bad. */
         fun decodeTelemetry(b: ByteArray): String? {

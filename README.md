@@ -238,6 +238,12 @@ The driving camera colours the map, and the same frames make a Gaussian-splat da
 - **Headless check:** `python3 tests/mapping_bench.py --camera --extra "laps=1&capture=1" --save-capture /tmp/cap.zip --save-shots /tmp/shots`, then `python3 tests/splat_check.py /tmp/cap.zip --assert`. That checks the COLMAP and nerfstudio poses agree and that the points, projected with the exported poses, land on pixels of their own colour.
 
 
+### Live point painting and splatting
+
+For continuously painted points and live Brush training, see [Live mapping](docs/live-mapping.md).
+This adds desktop Gaussian views, versioned model delivery, and the replacement 8x8 ToF path
+through firmware, BLE, SLAM, camera alignment, painting, and replay.
+
 ### Camera calibration (`calibrate.html`)
 
 This measures the driving camera's lens and how it sits on the truck, using a ChArUco board (a checkerboard with ArUco markers) drawn on the screen of the computer showing the page. It uses OpenCV.js 4.10, loaded from the OpenCV docs site, so it needs internet. It takes frames from the same JPEG stream the cockpit gets: open it from the phone (`https://<phone>:8443/calibrate.html`) or the relay while the link is running.

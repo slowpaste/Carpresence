@@ -24,6 +24,7 @@ import { MotionModel } from './motion-model.js';
 import { tofFromTelemetry } from './proximity.js';
 import { LAYOUT } from './vehicle-spec.js';
 import { PeopleTracker } from './people.js';
+import { prepareTof8 } from './tof8x8.js';
 
 const TICK_MS = 33;
 const TELEMETRY_FRESH_MS = 300;
@@ -75,6 +76,9 @@ export async function replayRun(events, frameAt, cfg = {}) {
       } else if (m.type === 'ble_telemetry') {
         st.telemetry = m.data; st.telemetryMs = e.t;
         st.tofRaw = tofFromTelemetry(m.data); st.tofFresh = true;
+      } else if (m.type === 'tof8x8') {
+        st.tof8Data = m.data; st.tof8Ms = e.t; st.tof8Fresh = true;
+        if (Number.isFinite(m.data?.fovDeg) && m.data.fovDeg >= 20 && m.data.fovDeg <= 100) vslam.tofCalibration.fovDeg = m.data.fovDeg;
       } else if (m.type === 'lidar') {
         const scan = lidarToScan(m);
         if (!scan) continue;
@@ -111,6 +115,9 @@ export async function replayRun(events, frameAt, cfg = {}) {
       }
     }
     st.tofFresh = false;
+    vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
+    const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, hist) : null;
+    st.tof8Fresh = false;
     let d500 = null;
     if (st.lidarFresh) {
       if (cfg.prep === false) d500 = { rays: st.lidarScan, partial: false };
@@ -126,7 +133,7 @@ export async function replayRun(events, frameAt, cfg = {}) {
       stats.scans++;
     }
     st.lidarFresh = false;
-    const sensors = d500 || perimeterToF ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}) } : null;
+    const sensors = d500 || perimeterToF || tofZones ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}), ...(tofZones ? { tofZones } : {}) } : null;
     const p0 = performance.now();
     vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
     stats.procMs += performance.now() - p0;
