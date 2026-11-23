@@ -3,6 +3,8 @@
 The phone runs its built-in SLAM and navigation. The regular cockpit colours its published range
 returns from the camera stream; simulator mode paints locally in the same page. No desktop brain,
 GPU trainer, model service or second machine is required. Select Camera beside the 3D map.
+Unpainted measured geometry stays blue-grey in camera mode; height colours remain available
+with Camera off. Both views preserve the measured obstacle geometry.
 
 Only D500 and physical ToF return positions receive colour. Camera-derived obstacle estimates and
 unmeasured floor are excluded. Unknown camera-space depth is rejected. A floating camera picture
@@ -548,3 +550,53 @@ discrepancy and RGB MAE 1.23/255, versus 2.50 before this production change unde
 It isolates sampling/geometry correctness; it does not establish physical-device accuracy or
 navigation performance. Its desktop render p95 is 3.2 ms painted versus 3.0 ms height-only,
 with paint-update p95 16.6 ms at 10 Hz. Phone costs and user preference remain unverified.
+
+## Complete map publication and visual review
+
+Map publication now derives its crop from observed occupancy, ground heights and occupied
+voxel columns, independently of GUI rendering. Previously MAP1 used display/explored bounds:
+a hidden phone could omit far measured surfaces until a later view update or rebuild. In the
+regression fixture, two measured obstacles 2.5 m from the stationary vehicle became zero received
+voxels; 56 occupancy cells and one ground-height cell were omitted. The new packet preserves
+both obstacles, all known cells within transport quantization and the ground sample. It also
+survives a 4 m rolling-grid shift, rejects clicks through received obstacles, clears on reset,
+and rejects malformed packets before replacing local storage. The decoder initializes replica
+storage itself; callers cannot silently decode into the local VoxelMap representation.
+
+Observed bounds are cached by map version and rolling origin, and local fit/rebuild bounds use
+the same evidence. The MAP1 layout is unchanged. Since the crop now covers observed data,
+metres of unknown grid padding are removed: the fixture packet is 51,224 bytes, versus 102,024
+with padding (the old clipped packet was smaller because it lost evidence). The current replay
+publishes at most 68,900 bytes with lidar and 81,832 with all range sensors; mean desktop encode
+work is about 0.7 ms per 1 Hz map publication. Physical phone/network costs remain unverified.
+
+The live-paint benchmark now explicitly uses the actual cockpit replica and asserts that each
+phase receives the entire latest voxel snapshot. The earlier setup populated replica fields on
+a local VoxelMap, so its height rendering was empty; earlier numeric point-colour scores did
+not validate the displayed geometry. Current lidar replay receives 1,201 occupied voxels versus
+351 with the clipped publication. It retains 1,287-1,290 coloured cells, scores 99.46% depth
+consistency, median depth discrepancy 1.08 cm and RGB MAE 1.74-1.79/255 on consistent samples.
+All-range replay receives 2,819 voxels, retains 4,565-4,572 coloured cells, scores 95.88-95.89%
+depth consistency and RGB MAE 3.39-3.43/255. Source trajectories/pose errors are unchanged. Full
+map evidence lets the existing occlusion check reject more paint; fewer colours alone would
+not prove better quality. Counts, consistency and publication-phase stability are separate.
+
+`--screenshots` saves painted/height PNGs after settling Auto Fit and freezing the same camera.
+The complete depth silhouette survives colour toggling (zero missing geometry pixels in both
+sensor configurations). Unpainted voxels now use a neutral blue-grey in camera mode, with a
+small legend, instead of unrelated height-ramp colours competing with camera RGB. The badge
+reports both map and coloured samples. This changes display styling, not occupancy or safety.
+
+Run `node tests/live_painting_quality_bench.cjs http://127.0.0.1:18081 --camera-vo --lidar-only --screenshots`.
+The pair is runs/live-paint-quality-camera-vo-lidar-only-{painted,height}.png. Repeat without
+`--lidar-only` for the prospective three-sensor map. Short render timings are diagnostic: the
+height-first sample includes an approximately 60 ms outlier, so it does not establish a general
+rendering speed advantage. These images support user review, not a universal preference claim.
+
+`tests/map_publication_browser.cjs`, existing geometry/cache and real cockpit click/cancel/
+E-STOP tests, isolated fake-phone range publication and HTTP/protocol/relay checks pass. gjs
+remains unavailable; that check is skipped. The full camera/lidar click-drive suite still
+reaches 11/11 goals, 10/11 contact-free, mean final error 4.8 cm, two contacts totalling 0.37 s.
+A separate 120 s autonomous-exploration test stops after a failed frontier, with low-obstacle
+contacts and long inactivity. That failure is retained in runs/exploration-observed-map-final-
+lidar.json and still needs recovery/target-selection work. Navigation is not fully solved.

@@ -14,14 +14,15 @@ const assert = require('node:assert/strict');
     await page.goto((process.argv[2] || 'http://127.0.0.1:18081') + '/brain.html');
     const cameraVO = process.argv.includes('--camera-vo');
     const lidarOnly = process.argv.includes('--lidar-only');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly }) => {
+    const screenshots = process.argv.includes('--screenshots');
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, screenshots }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { RangePaintStream } = await import('/js/range-paint-stream.js');
       const { LiveColourFeed } = await import('/js/live-colour.js');
       const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
-      const { brainStateSnapshot, encodeBrainMap, applyBrainMap, applyBrainState } = await import('/js/brain-link.js');
+      const { brainStateSnapshot, encodeBrainMap, applyBrainMap, applyBrainState, makeReplica } = await import('/js/brain-link.js');
       const { setCameraCalOverride, simCameraCal, distortToPixel, CAMERA_MODEL_VERSION } = await import('/js/camera-model.js');
       setCameraCalOverride(simCameraCal());
       const W = 320,
@@ -48,8 +49,9 @@ const assert = require('node:assert/strict');
       trackingImage.width = W; trackingImage.height = H;
       const trackingContext = trackingImage.getContext('2d'), cameraQueue = [];
       let latestTracking = null;
-      const events = [],
-        references = new Map(),
+      const events = [], mapEncodeTimes = [], mapSizes = [];
+      let lastMapVoxels=0;
+      const references = new Map(),
         K = {fx:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),fy:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),
           cx:(W-1)/2,cy:(H-1)/2,k1:0,k2:0,k3:0,p1:0,p2:0},
         nextStates = phases.slice();
@@ -126,7 +128,10 @@ const assert = require('node:assert/strict');
         if (t + 1e-8 >= nextMap) {
           nextMap += 1;
           lastMapArrival = Math.max(lastMapArrival + 1, t * 1000 + 180 + rand() * 160);
-          events.push({ at: lastMapArrival, kind: 'map', data: encodeBrainMap(slam) });
+          const started=performance.now(),packet=encodeBrainMap(slam);
+          mapEncodeTimes.push(performance.now()-started);mapSizes.push(packet.byteLength);
+          lastMapVoxels=new DataView(packet).getUint32(48,true);
+          events.push({ at: lastMapArrival, kind: 'map', data: packet });
         }
         if (i % 90 === 0) await new Promise((r) => setTimeout(r, 0));
       }
@@ -135,7 +140,7 @@ const assert = require('node:assert/strict');
         average = (a) => a.reduce((s, x) => s + x, 0) / Math.max(1, a.length);
       const percentile = (a, q) =>
         a.slice().sort((a, b) => a - b)[Math.min(a.length - 1, Math.floor(a.length * q))] || 0;
-      const results = {};
+      const results = {}, shots = {};
       for (let phase = 0; phase < phases.length; phase++)
         for (const mode of ['legacy', 'stream']) {
           const capture = new SplatCapture(),
@@ -195,6 +200,7 @@ const assert = require('node:assert/strict');
               }
             },
           });
+          makeReplica(replica);
           const frame = document.createElement('canvas');
           frame.width = W;
           frame.height = H;
@@ -230,7 +236,33 @@ const assert = require('node:assert/strict');
             paintMeanMs: average(times),
             paintP95Ms: percentile(times, 0.95),
             feed: { ...feed.stats },
+            replicaVoxels: replica.voxelMap.n,
           };
+          if (screenshots && phase===0 && mode==='stream') {
+            replica.colorCloud=capture;
+            replica.setMap3DMode(true); replica.setMapViewMode('auto_fit');
+            for(let i=0;i<100;i++) replica._updateMapCamera();
+            replica.setMapViewMode('manual'); // Freeze the settled camera for the A/B.
+            const map=document.createElement('canvas'); map.width=1000;map.height=750;
+            const context=map.getContext('2d');
+            let heightDepth=null;
+            const display={};
+            for(const camColour of [false,true]) {
+              const renderTimes=[];
+              for(let i=0;i<12;i++) {
+                const start=performance.now();
+                replica.renderTopDownMap(context,map.width,map.height,{layers:{camColour,scan:false,trajectory:true}});
+                if(i>=2)renderTimes.push(performance.now()-start);
+              }
+              replica.renderTopDownMap(context,map.width,map.height,{layers:{camColour,scan:false,trajectory:true}});
+              shots[camColour?'painted':'height']=map.toDataURL('image/png');
+              display[camColour?'painted':'height']={samples:renderTimes.length,medianMs:percentile(renderTimes,.5),
+                meanMs:average(renderTimes),p95Ms:percentile(renderTimes,.95)};
+              if(!camColour) heightDepth=replica._splat.zbuf.slice();
+              else display.missingGeometryPixels=heightDepth.reduce((n,z,i)=>n+Number(z<1e8&&replica._splat.zbuf[i]>z+.001),0);
+            }
+            results[key][mode].display=display;
+          }
         }
       return {
         truthVersion: SIM_TRUTH_VERSION,
@@ -247,12 +279,18 @@ const assert = require('node:assert/strict');
           frames: frameId,
           visual: { ...slam.visualFrames.stats },
           motionDecisions: { ...slam.visualMotionCounts },
+          map: {lastVoxels:lastMapVoxels,maxBytes:Math.max(...mapSizes),
+            encodeMeanMs:average(mapEncodeTimes),encodeP95Ms:percentile(mapEncodeTimes,.95)},
         },
         results,
+        shots,
       };
-    }, {cameraVO, lidarOnly});
+    }, {cameraVO, lidarOnly, screenshots});
     fs.mkdirSync('runs', { recursive: true });
-    fs.writeFileSync(`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}.json`, JSON.stringify(result, null, 2));
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : ''}`;
+    for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
+    delete result.shots;
+    fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
     if (cameraVO) {
       assert(result.source.visual.frames > 200, 'camera-enabled paint scoring needs real tracked observations');
       assert(result.source.motionDecisions.accepted > 100, 'confidence filtering must retain useful visual motion');
@@ -263,6 +301,9 @@ const assert = require('node:assert/strict');
     }
     const maximumCells = Math.max(...Object.values(result.results).map((p) => p.stream.finalColouredCells));
     for (const phase of Object.values(result.results)) {
+      assert(phase.stream.replicaVoxels>100,'paint review must include the received measured map');
+      assert.equal(phase.stream.replicaVoxels,result.source.map.lastVoxels,'all phases must retain the complete latest map snapshot');
+      if(phase.stream.display) assert.equal(phase.stream.display.missingGeometryPixels,0,'painting must retain the complete depth silhouette');
       assert(phase.stream.accepted > 1000, 'must paint useful data at every publication phase');
       assert(
         phase.stream.finalColouredCells >= maximumCells * 0.95,

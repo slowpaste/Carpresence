@@ -54,12 +54,14 @@ export function brainStateSnapshot(vslam, extra = {}) {
 
 /** Big, slow state (binary): the explored window of the 2D layers plus the 3D voxels. */
 export function encodeBrainMap(vslam) {
-  const b = vslam.exploredBounds;
+  const b = vslam.voxelMap.observedBounds?.() || vslam.exploredBounds;
   const toG = (w, o) => Math.floor((w - o + MAP_HALF_M) / GRID_RES_M);
-  const gx0 = Math.max(0, toG(b.minX - 1, vslam.gridOriginX));
-  const gy0 = Math.max(0, toG(b.minY - 1, vslam.gridOriginY));
-  const gx1 = Math.min(GRID_DIM - 1, toG(b.maxX + 1, vslam.gridOriginX));
-  const gy1 = Math.min(GRID_DIM - 1, toG(b.maxY + 1, vslam.gridOriginY));
+  // Bounds already cover observed cells. Extra metres of unknown padding cost
+  // bandwidth without adding evidence; the decoder clears cells outside this rectangle.
+  const gx0 = Math.max(0, toG(b.minX, vslam.gridOriginX));
+  const gy0 = Math.max(0, toG(b.minY, vslam.gridOriginY));
+  const gx1 = Math.min(GRID_DIM - 1, toG(b.maxX, vslam.gridOriginX));
+  const gy1 = Math.min(GRID_DIM - 1, toG(b.maxY, vslam.gridOriginY));
   const w = Math.max(0, gx1 - gx0 + 1);
   const h = Math.max(0, gy1 - gy0 + 1);
 
@@ -192,7 +194,17 @@ export function applyBrainState(vslam, s) {
 }
 
 export function applyBrainMap(vslam, buf) {
+  if (!isBrainMap(buf) || buf.byteLength<68) throw Error('Invalid brain map header');
   const dv = new DataView(buf);
+  const startX=dv.getUint32(16,true),startY=dv.getUint32(20,true);
+  const cols=dv.getUint32(24,true),rows=dv.getUint32(28,true);
+  const expectedBytes=68+cols*rows*5+dv.getUint32(48,true)*8+dv.getUint32(52,true)*12+
+    dv.getUint32(56,true)*8+dv.getUint32(60,true)*24;
+  if(startX+cols>GRID_DIM||startY+rows>GRID_DIM||expectedBytes!==buf.byteLength ||
+      ![8,12,32,36,40,44,64].every(offset=>Number.isFinite(dv.getFloat32(offset,true)))) {
+    throw Error('Invalid brain map dimensions or payload');
+  }
+  makeReplica(vslam);
   let o = 4;
   const u32 = () => { const v = dv.getUint32(o, true); o += 4; return v; };
   const f32 = () => { const v = dv.getFloat32(o, true); o += 4; return v; };

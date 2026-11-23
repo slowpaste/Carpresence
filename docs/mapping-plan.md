@@ -197,10 +197,30 @@ has been fixed and has a silhouette-preservation regression test.
   physical-device evidence. Desktop painted rendering p95 is 3.2 ms versus 3.0 ms height-only;
   actual phone costs and user preference remain unverified.
 
+- Map publication uses cached observed-grid bounds rather than GUI-dependent bounds. The
+  unrendered-phone regression previously lost two distant obstacles, 56 occupancy cells and
+  a ground sample; all now survive, including rolling-origin shift and reset. Received obstacles
+  reject clicks through them. Decoder storage initializes as a replica and rejects malformed
+  packets before mutation. Unknown grid padding is removed without changing the MAP1 layout.
+- The corrected actual-replica paint replay receives 1,201 lidar-map voxels rather than the
+  clipped 351. It retains 1,287-1,290 coloured cells, 99.46% depth consistency and RGB MAE
+  1.74-1.79/255. All-range receives 2,819 voxels, 95.88-95.89% consistency / 3.39-3.43 RGB MAE.
+  Source poses are unchanged. Current max map messages are 68.9/81.8 kB; mean desktop encoding
+  about 0.7 ms. Earlier replay did not initialize replica storage, so its empty height view
+  could not validate real displayed geometry. The benchmark now checks actual received geometry.
+- Matched settled-camera PNGs and zero-lost-depth-pixel checks cover painted/height views. In
+  camera mode unpainted geometry is blue-grey with a legend; height colours remain a separate
+  view. Actual user preference and phone rendering/network costs are unverified. Short desktop
+  render samples include a height-first timing outlier and do not establish a general speed gain.
+- Post-change camera/lidar click navigation retains 11/11 arrivals, 10/11 contact-free, 4.8 cm
+  mean final error and 0.37 s contact. A 120 s exploration test still stops after an unreachable
+  frontier, with low-obstacle contacts and long inactivity. Retain that failure; frontier
+  failure recovery and dynamic/cleared-obstacle colour history need independent validation.
+
 ## Remaining work
 
 Investigate tight-clearance map bottlenecks without reducing the clearance margin. Broaden
-dynamic and lost-localization cases; improve the remaining rock/collision proxy mismatch.
+dynamic and lost-localization cases, including colour history after obstacles move or clear; improve the remaining rock/collision proxy mismatch.
 Validate the cooperative planner and synchronous clearance-field work on the actual phone.
 Resolve lidar-only low-obstacle contacts using validated camera/ground evidence or measured
 depth; do not treat goal arrival as sufficient safety evidence.

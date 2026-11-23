@@ -1178,7 +1178,7 @@ export class MonocularIMUVSLAM {
   }
 
   _updateMapCamera() {
-    this._expandExploredBounds(this.pose.x, this.pose.y);
+    this._recomputeExploredBounds();
     const mv = this.mapView;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
     const dt = mv.lastT ? clamp((now - mv.lastT) / 1000, 0.001, 0.05) : 1 / 60;
@@ -1810,6 +1810,7 @@ export class MonocularIMUVSLAM {
     // 4. Robot body occupies its footprint: ground height + clear obstacle band
     this._applyFootprint(this.pose.x, this.pose.y, this.pose.z, this.pose.theta);
     vm.updateDerived();
+    this._recomputeExploredBounds();
     this._mapDirtyForRender = true;
   }
 
@@ -2318,19 +2319,10 @@ export class MonocularIMUVSLAM {
 
   _recomputeExploredBounds() {
     const b = { minX: this.pose.x - 0.6, maxX: this.pose.x + 0.6, minY: this.pose.y - 0.6, maxY: this.pose.y + 0.6 };
-    const dim = GRID_DIM;
-    const x0 = this.gridOriginX - MAP_HALF_M;
-    const y0 = this.gridOriginY - MAP_HALF_M;
-    for (let gy = 0; gy < dim; gy++) {
-      for (let gx = 0; gx < dim; gx++) {
-        if (this.logOdds[gy * dim + gx] === 0) continue;
-        const wx = x0 + (gx + 0.5) * GRID_RES_M;
-        const wy = y0 + (gy + 0.5) * GRID_RES_M;
-        if (wx < b.minX) b.minX = wx;
-        if (wx > b.maxX) b.maxX = wx;
-        if (wy < b.minY) b.minY = wy;
-        if (wy > b.maxY) b.maxY = wy;
-      }
+    const observed=this.voxelMap.observedBounds?.() || (this.remote ? this.exploredBounds : null);
+    if(observed) {
+      b.minX=Math.min(b.minX,observed.minX);b.maxX=Math.max(b.maxX,observed.maxX);
+      b.minY=Math.min(b.minY,observed.minY);b.maxY=Math.max(b.maxY,observed.maxY);
     }
     this.exploredBounds = b;
   }
@@ -3886,7 +3878,12 @@ export class MonocularIMUVSLAM {
       if (isFloor) return;
       const k = heightIndex(z, lo, hi) * 3;
       const colour = colours?.get(colourKey(x, y, z));
-      if (splat(x, y, z, colour?.r ?? lut[k], colour?.g ?? lut[k + 1], colour?.b ?? lut[k + 2], GRID_RES_M * 0.95, 1.5)) drawn++;
+      // In camera mode, unpainted geometry remains visible without posing as
+      // camera colour or competing with it using the unrelated height palette.
+      const r=colour?.r ?? (camColour ? 120 : lut[k]);
+      const g=colour?.g ?? (camColour ? 140 : lut[k+1]);
+      const b=colour?.b ?? (camColour ? 164 : lut[k+2]);
+      if (splat(x, y, z, r, g, b, GRID_RES_M * 0.95, 1.5)) drawn++;
     });
 
     // Live scan returns (white) on top of the cloud
@@ -4035,8 +4032,13 @@ export class MonocularIMUVSLAM {
     }
 
     if (width >= 380 && !camColour) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
+    if (width >= 380 && camColour) {
+      ctx.font='10px ui-monospace, monospace'; ctx.fillStyle='#94a3b8';
+      ctx.fillText('Unpainted points: blue-grey',16,20);
+    }
     const pitchDeg = Math.round((this.mapView.orbitPitch * 180) / Math.PI);
-    this._drawMapBadge(ctx, width, height, `${(camColour ? colouredDrawn : drawn).toLocaleString()} ${camColour ? 'coloured' : 'pts'} · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
+    const count=camColour ? `${drawn.toLocaleString()} map · ${colouredDrawn.toLocaleString()} coloured` : `${drawn.toLocaleString()} pts`;
+    this._drawMapBadge(ctx, width, height, `${count} · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
     ctx.restore();
   }
 

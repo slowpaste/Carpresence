@@ -86,6 +86,24 @@ export class VoxelMap {
     return Number.isNaN(g) ? this.defaultGround : g;
   }
 
+  /** Observed active-grid extent, independent of whether a map view has been rendered. */
+  observedBounds() {
+    const cache=this._observedBounds;
+    if(cache?.version===this.version && cache.x===this.originX && cache.y===this.originY) return cache.bounds;
+    let x0=this.dim,y0=this.dim,x1=-1,y1=-1;
+    for(let i=0;i<this.logOdds2D.length;i++) {
+      if(!this.colOcc[i] && this.logOdds2D[i]===0 && this.maxZ[i]===0 && !Number.isFinite(this.groundZ[i])) continue;
+      const x=i%this.dim,y=Math.floor(i/this.dim);
+      x0=Math.min(x0,x);y0=Math.min(y0,y);x1=Math.max(x1,x);y1=Math.max(y1,y);
+    }
+    const bounds=x1<0 ? null : {
+      minX:this.originX-this.half+x0*this.res,maxX:this.originX-this.half+(x1+1)*this.res,
+      minY:this.originY-this.half+y0*this.res,maxY:this.originY-this.half+(y1+1)*this.res,
+    };
+    this._observedBounds={version:this.version,x:this.originX,y:this.originY,bounds};
+    return bounds;
+  }
+
   worldToCol(wx, wy) {
     const gx = Math.floor((wx - this.originX + this.half) / this.res);
     const gy = Math.floor((wy - this.originY + this.half) / this.res);
