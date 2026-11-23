@@ -265,6 +265,8 @@ export class MonocularIMUVSLAM {
     this.autonomyActive = false;
     this.goalReached = false;
     this.autoExplore = false;
+    this._exploreFailures = [];
+    this._explorePending = false;
     if (!this.sensorConfig) {
       this.sensorConfig = {
         nx1Camera: true,     // Bluefox NX1 Rear Camera (Monocular KLT + BRIEF Place Recognition)
@@ -2538,6 +2540,7 @@ export class MonocularIMUVSLAM {
    * Failed searches stop and retry; a point-robot polyline is never sent to the tracker.
    */
   planPathTo(goalX, goalY, { reason = 'new goal', budgetMs = 90 } = {}) {
+    if (!this.autoExplore) this._explorePending = false;
     if (!Number.isFinite(goalX) || !Number.isFinite(goalY)) {
       this.clearGoal();
       this._navStop('rejected');
@@ -2753,6 +2756,7 @@ export class MonocularIMUVSLAM {
   }
 
   clearGoal() {
+    this._explorePending = false;
     this._navSearch = null;
     this._navRetryBig = false;
     this.followSpeed = null;
@@ -2773,8 +2777,26 @@ export class MonocularIMUVSLAM {
 
   startAutoExplore() {
     this.autoExplore = true;
+    this._explorePending = false;
+    this._exploreStartedAt = this._navTime || 0;
+    this._exploreHasTarget = false;
+    this._exploreWaitUntil = 0;
     this._waypointCollisions = 0;
     this._pickNextExploreWaypoint();
+  }
+
+  _excludeExploreTarget() {
+    const target = this.activeFrontier || this.goal;
+    if (!target) return;
+    const now = this._navTime || 0;
+    this._exploreFailures = this._exploreFailures.filter(p => now - p.t < 60);
+    this._exploreFailures.push({ x: target.x, y: target.y, t: now });
+    this._exploreFailures = this._exploreFailures.slice(-32);
+  }
+
+  _exploreTargetAvailable(target) {
+    return !this._exploreFailures.some(p => (this._navTime || 0) - p.t < 60 &&
+      Math.hypot(target.x - p.x, target.y - p.y) < 0.4);
   }
 
   /**
@@ -2789,9 +2811,10 @@ export class MonocularIMUVSLAM {
     // Every 4th exploration goal (once we have >= 5 keyframes), revisit an older keyframe to close a loop!
     if (this.keyframes.length >= 5 && this._exploreStep > 0 && this._exploreStep % 3 === 0) {
       const targetKf = this.keyframes[Math.max(0, this.keyframes.length - 5)];
-      if (Math.hypot(targetKf.pose.x - this.pose.x, targetKf.pose.y - this.pose.y) > 0.45) {
+      if (this._exploreTargetAvailable(targetKf.pose) && Math.hypot(targetKf.pose.x - this.pose.x, targetKf.pose.y - this.pose.y) > 0.45) {
         this._exploreStep++;
         this.activeFrontier = { x: targetKf.pose.x, y: targetKf.pose.y, isLoopTarget: true };
+        this._exploreHasTarget = true;
         this.planPathTo(targetKf.pose.x, targetKf.pose.y);
         return;
       }
@@ -2846,6 +2869,7 @@ export class MonocularIMUVSLAM {
     let bestGoal = null;
     let bestUtility = -Infinity;
     for (const cl of clusters) {
+      if (!this._exploreTargetAvailable(cl)) continue;
       const dist = Math.hypot(cl.x - this.pose.x, cl.y - this.pose.y);
       if (dist < 0.35 || dist > 2.8) continue;
       const ang = Math.atan2(cl.y - this.pose.y, cl.x - this.pose.x);
@@ -2860,22 +2884,32 @@ export class MonocularIMUVSLAM {
     this._exploreStep++;
     if (bestGoal) {
       this.activeFrontier = { x: bestGoal.x, y: bestGoal.y, isLoopTarget: false };
+      this._exploreHasTarget = true;
       this.planPathTo(bestGoal.x, bestGoal.y);
       return;
     }
 
-    // Fallback patrol loop around room corridors
-    const waypoints = [
-      { x: -0.25, y: -0.75 },
-      { x: 0.72, y: -0.95 },
-      { x: 1.35, y: 0.05 },
-      { x: 0.55, y: 1.28 },
-      { x: -0.82, y: 1.15 },
-      { x: -1.18, y: -1.05 },
-    ];
-    const wp = waypoints[this._exploreStep % waypoints.length];
-    this.activeFrontier = { x: wp.x, y: wp.y, isLoopTarget: false };
-    this.planPathTo(wp.x, wp.y);
+    // Revisit observed poses, never simulator-specific coordinates in an unknown room.
+    const wp = this.keyframes.map(k => k.pose).find(p =>
+      this._exploreTargetAvailable(p) && Math.hypot(p.x - this.pose.x, p.y - this.pose.y) > 0.45);
+    if (wp) {
+      this.activeFrontier = { x: wp.x, y: wp.y, isLoopTarget: true };
+      this._exploreHasTarget = true;
+      this.planPathTo(wp.x, wp.y);
+      return;
+    }
+    // Explore may be requested before the first range frame has populated the map.
+    if (!this._exploreHasTarget && (this._navTime || 0) - this._exploreStartedAt < 3) {
+      this.goal = { x: this.pose.x, y: this.pose.y };
+      this.autonomyActive = true;
+      this._explorePending = true;
+      this._exploreWaitUntil = (this._navTime || 0) + 0.5;
+      this.maneuverState = 'EXPLORE_WAIT';
+      return;
+    }
+    this.autoExplore = false;
+    this.activeFrontier = null;
+    this._navStop('exploration-exhausted');
   }
 
   /**
@@ -3050,7 +3084,7 @@ export class MonocularIMUVSLAM {
       if (this.autonomyActive && this.goal) {
         this._waypointCollisions++;
         if (this.autoExplore && this._waypointCollisions >= 3) {
-          this._pickNextExploreWaypoint();
+          this._navStop('unreachable');
         }
         // Back off ~12 cm straight away from the contact, then replan from there
         this.maneuverState = 'COLLISION_REVERSE';
@@ -3110,7 +3144,17 @@ export class MonocularIMUVSLAM {
     this.lookaheadPt = null;
     this.lastCmdThrottle = 0;
     this.lastCmdSteering = 0;
-    this.maneuverState = result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
+    // Defer target selection to the next control tick: synchronous rejection in
+    // planPathTo must not recurse through a list of blocked exploration goals.
+    if (this.autoExplore && ['unreachable', 'rejected', 'stopped-short'].includes(result)) {
+      this._excludeExploreTarget();
+      this._explorePending = true;
+      this.autonomyActive = true;
+      this.maneuverState = 'EXPLORE_RETRY';
+      return this._navHold(0);
+    }
+    this._explorePending = false;
+    this.maneuverState = result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
@@ -3137,6 +3181,13 @@ export class MonocularIMUVSLAM {
     }
     const v = this.pose.v || 0;
     const speed = Math.abs(v);
+
+    if (this._explorePending) {
+      if (speed > 0.015 || this._navTime < this._exploreWaitUntil) return this._navHold(0);
+      this._explorePending = false;
+      this._pickNextExploreWaypoint();
+      return this._navHold(0);
+    }
 
     // 1. Bump recovery: back straight off the contact, then replan from the new pose
     if (this.maneuverState === 'COLLISION_REVERSE') {
@@ -3262,7 +3313,6 @@ export class MonocularIMUVSLAM {
         this._navNoMotionTries = noMotion ? this._navNoMotionTries + 1 : 0;
         this._navLastStopPose = {x:this.pose.x,y:this.pose.y,theta:this.pose.theta};
         if (this._navArriveTries >= 4 || this._navNoMotionTries >= 2) {
-          if (this.autoExplore) { this._pickNextExploreWaypoint(); return this._navHold(0); }
           return this._navStop('stopped-short');
         }
         // Stopped short / overshot by more than 5 cm: plan a short correction

@@ -600,3 +600,29 @@ reaches 11/11 goals, 10/11 contact-free, mean final error 4.8 cm, two contacts t
 A separate 120 s autonomous-exploration test stops after a failed frontier, with low-obstacle
 contacts and long inactivity. That failure is retained in runs/exploration-observed-map-final-
 lidar.json and still needs recovery/target-selection work. Navigation is not fully solved.
+
+## Exploration target recovery
+
+Failed exploration goals now brake and defer selection to the next control tick rather than
+leaving exploration enabled with autonomy inactive. Rejected, unreachable and stopped-short
+targets are excluded within 40 cm for 60 seconds of control time (at most 32 world-coordinate
+records). Loop-return targets use the same exclusion. Three contacts at a target also exclude
+it. This does not relax footprint clearance or enable a point-robot fallback. Manual clicks,
+cancel and E-STOP retain their stopping behavior; replacing exploration with a manual goal
+discards pending exploration selection.
+
+The simulator-room fallback coordinates are removed. With no frontier, patrol can revisit
+previously observed keyframe poses. If neither is available, exploration reports "No exploration
+targets available" and stops. A request before the first map scan waits stationary for up to
+three seconds, checking at half-second intervals. The first test without this startup wait
+stopped immediately and drove zero metres; it is retained in runs/exploration-recovery-lidar.json.
+
+The corrected camera/flat-lidar, mesh-geometry, physical-simulation 120-second repeat
+(runs/exploration-recovery-startup-lidar.json) drives 15.6 m through nine target selections,
+with zero inactive time, two stalls totaling 8.5 s and one contact. The previous final-map run
+drove 4.1 m with about 81 s inactive and four contacts. The route changed, so this is evidence
+of continued exploration, not a matched-route collision-rate claim. The new run has no path
+search failures; deterministic browser controls separately verify rejected/unreachable target
+skipping, bounded exhaustion, braking, startup timeout, world-coordinate cooldown and cancel/
+manual replacement. Existing real cockpit click/cancel/E-STOP checks also pass. Contact and
+stall behavior remain unresolved; no physical-device performance is established.
