@@ -26,5 +26,8 @@ If builds, sensor delivery, alignment, painting, reconnects and basic driving be
 that is the evidence needed to decide whether to promote the branch. No physical trial has
 been validated by the development-session simulator results.
 
+Software integration checks for the live panel, invalid zones and calibration resets are
+described in [live depth alignment](live-tof-calibration.md).
+
 See [point painting](point-painting.md#replacement-front-8x8-tof),
 [render visibility](paint-visibility.md), and [terrain recovery](terrain-recovery.md).

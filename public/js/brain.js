@@ -330,6 +330,14 @@ function clearMap() {
   send({ type: 'brain_event', event: 'mapCleared' });
 }
 
+// Calibration changes the mapping frame; do not carry drive/follow intent across it.
+function stopForCalibration() {
+  follower.stop(vslam);
+  vslam.clearGoal();
+  sendControl(0, 0);
+  st.drive = null; st.driving = false;
+}
+
 function onCommand(msg) {
   if (st.opPacket?.estop && ['goto', 'explore', 'follow'].includes(msg.cmd)) return;
   switch (msg.cmd) {
@@ -351,16 +359,17 @@ function onCommand(msg) {
     case 'cameraCalibration': {
       const cal = normalizeCameraCal(msg.cal);
       if (!cal) { send({ type:'brain_event', event:'cameraCalibration', ok:false }); break; }
+      stopForCalibration();
       let persisted = true;
       try { saveCameraCal(cal); } catch { persisted = false; }
       setCameraCalOverride(cal);
-      sendControl(0, 0); st.drive = null; st.driving = false;
       clearMap();
       send({ type:'brain_event', event:'cameraCalibration', ok:true, persisted });
       break;
     }
     case 'tofCalibration': {
       if (!validTofCalibration(msg.cal)) break;
+      stopForCalibration();
       const { yawDeg, pitchDeg, offsetMm, fovDeg } = msg.cal;
       const cal = { yawDeg, pitchDeg, offsetMm, fovDeg, autoFov: msg.cal.autoFov === true };
       vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov;

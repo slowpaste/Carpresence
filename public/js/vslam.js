@@ -1303,7 +1303,9 @@ export class MonocularIMUVSLAM {
   projectToFZones(tofZones, vehiclePitch = 0, vehicleRoll = 0) {
     this._syncCameraModel();
     if (!tofZones || tofZones.length === 0) {
-      if (this._clockS - this._tofOverlayAt > 0.3) this.projectedTofZones = [];
+      // An explicit empty measurement invalidates old zones; a missing tick may hold
+      // the last frame briefly between 5 Hz measurements. Replicas do not advance this clock.
+      if (tofZones || this._clockS - this._tofOverlayAt > 0.3) this.projectedTofZones = [];
       return [];
     }
     this._tofOverlayAt = this._clockS;
