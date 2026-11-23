@@ -57,9 +57,9 @@ class Accum {
     this._grow(4096);
   }
 
-  _grow(cap) {
-    const f64 = (old) => { const a = new Float64Array(cap); if (old) a.set(old); return a; };
-    const i32 = (old) => { const a = new Int32Array(cap); if (old) a.set(old); return a; };
+  _grow(cap, preserve = true) {
+    const f64 = (old) => { const a = new Float64Array(cap); if (preserve && old) a.set(old); return a; };
+    const i32 = (old) => { const a = new Int32Array(cap); if (preserve && old) a.set(old); return a; };
     this.lx = f64(this.lx); this.ly = f64(this.ly); this.z = f64(this.z);
     this.r = f64(this.r); this.g = f64(this.g); this.b = f64(this.b); this.w = f64(this.w);
     this.anchor = i32(this.anchor);
@@ -105,7 +105,12 @@ class Accum {
     return key;
   }
 
-  clear() { this.version++; this.index.clear(); this.n = 0; this.w.fill(0); this.lx.fill(0); this.ly.fill(0); this.z.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); }
+  clear() {
+    this.version++; this.index.clear(); this.n = 0;
+    // A reset has no observations to preserve; release buffers grown for old history.
+    if (this.cap > 4096) this._grow(4096, false);
+    else for (const arr of [this.lx,this.ly,this.z,this.r,this.g,this.b,this.w]) arr.fill(0);
+  }
 
   retain(keep) {
     let n = 0;
@@ -165,6 +170,8 @@ export class SplatCapture {
     this._pendingSources = [];
     this._pendingAt = undefined;
     this.points.clear();
+    this._worldCache = null;
+    this._kfArr = null;
     this.keyframes = [];
     this._anchors = [];
     this._anchorOf = new Map();

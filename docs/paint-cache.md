@@ -41,3 +41,33 @@ visibility, occupied-object occlusion, height-specific voxel color lookup and ro
 invalidation. The cache fixture proves exact output at up to 200,000 stored points; it is not an
 end-to-end long-session memory or sustained phone-runtime qualification. Total capture history
 and rendering many visible points remain separate costs.
+
+## Reset memory
+
+A separate reset test found that clearing a 200,000-point capture left 20,528,640 bytes
+(20.5 MB) of accumulator/world-cache buffers owned by the capture, despite zero stored points.
+Its old keyframe-array reference also remained until another update. Clearing now drops the
+world-point cache and old keyframe-array reference, and shrinks a grown accumulator to its
+initial 4,096-slot buffers. The accumulator object stays stable for existing callers.
+
+Three repeated 200,000-point cycles return owned buffers to 245,760 bytes (0.246 MB) after each
+clear. All 200,000 active points remain displayable before clear, sampled XYZ/RGB survive
+buffer growth, and fresh extended-coordinate insertion works afterwards. Real image updates
+resume correctly after both explicit clear and replacement of the source keyframe array;
+there is no redundant extra reset on the next image.
+
+```sh
+node tests/paint_reset_memory_browser.cjs http://127.0.0.1:18081
+```
+
+The test records exact capture-owned typed-buffer sizes and Chrome heap diagnostics after
+forced collection. Those diagnostics are not process RSS or a promise that the OS immediately
+reclaims memory; external references and asynchronous work can retain their own objects.
+Desktop reset timing is near the timer's resolution and is not a phone-performance claim.
+This fix releases history that was already explicitly cleared. It does not cap active capture
+history or discard valid observations to meet a budget. Long-session active-history memory,
+actual phone performance and user preference remain separate acceptance items.
+
+Renderer cache invalidation, height-specific retirement, loop continuity, packed/fallback cell
+identity, the test-only independent color-weight variant and single-cockpit painting checks
+pass after this change.

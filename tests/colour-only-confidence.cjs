@@ -16,7 +16,7 @@ module.exports=function colourOnlyConfidence(source){
  // Color history must decay, compact and clear together with the geometry history.
  source=source.replaceAll('this.b, this.w]', 'this.b, this.w, this.cw]')
    .replaceAll('this.b,this.w,this.anchor]', 'this.b,this.w,this.cw,this.anchor]');
- replace('this.b.fill(0); }','this.b.fill(0); this.cw.fill(0); }');
+ replace('this.b,this.w]) arr.fill(0);','this.b,this.w,this.cw]) arr.fill(0);');
  replace('c[0], c[1], c[2], c[3]);','c[0], c[1], c[2], c[3], c[4]);');
  replace('return [...rgb, w];','return [...rgb, w, imageColourConfidence(img,u,v)];');
  return source;
