@@ -72,8 +72,16 @@ class Accum {
     const ix = Math.round(lx / res) + 1024;
     const iy = Math.round(ly / res) + 1024;
     const iz = Math.round(z / res) + 128;
-    if (ix < 0 || ix > 2047 || iy < 0 || iy > 2047 || iz < 0 || iz > 255) return;
-    const key = ((a * 2048 + ix) * 2048 + iy) * 256 + iz;
+    if (!Number.isInteger(a) || a < 0 || a > 0x7fffffff) return;
+    let key;
+    if (ix >= 0 && ix <= 2047 && iy >= 0 && iy <= 2047 && iz >= 0 && iz <= 255 && a <= 0x7fffff) {
+      key = ((a * 2048 + ix) * 2048 + iy) * 256 + iz;
+    } else {
+      // Live painting uses a fixed world anchor. Keep far-away measured points
+      // without allowing out-of-range digits to alias another packed cell/anchor.
+      if (![ix, iy, iz].every(Number.isSafeInteger)) return;
+      key = `${a}:${ix}:${iy}:${iz}`;
+    }
     this.version++;
     let i = this.index.get(key);
     if (i === undefined) {
@@ -94,6 +102,7 @@ class Accum {
     }
     this.lx[i] += lx * w; this.ly[i] += ly * w; this.z[i] += z * w;
     this.r[i] += r * w; this.g[i] += g * w; this.b[i] += b * w; this.w[i] += w;
+    return key;
   }
 
   clear() { this.version++; this.index.clear(); this.n = 0; this.w.fill(0); this.lx.fill(0); this.ly.fill(0); this.z.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); }

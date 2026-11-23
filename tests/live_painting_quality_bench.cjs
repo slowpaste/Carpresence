@@ -245,10 +245,9 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
           capture.points.add = (anchor, lx, ly, z, r, g, b, w, ...extra) => {
             if(extra.length){confidenceObservations++;qualitySum+=extra[0];}
             added.push({ anchor, lx, ly, z, r, g, b });
-            add(anchor, lx, ly, z, r, g, b, w, ...extra);
-            const res=capture.points.res;
-            const key=((anchor*2048+Math.round(lx/res)+1024)*2048+Math.round(ly/res)+1024)*256+Math.round(z/res)+128;
-            observationReferences.set(key,{ref:currentReference,raw:[lx,ly,z],rgb:[r,g,b]});
+            const key=add(anchor, lx, ly, z, r, g, b, w, ...extra);
+            if(key!==undefined)observationReferences.set(key,{ref:currentReference,raw:[lx,ly,z],rgb:[r,g,b]});
+            return key;
           };
           const feed = new LiveColourFeed({
             clear: () => capture.clear(),
