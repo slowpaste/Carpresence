@@ -275,3 +275,12 @@ reaches 11/11 with two contacts; new full runs reach 10/11 then 11/11, both with
 The corner goal passes in isolation with both versions. Preserve these failures and unchanged
 arrival/clearance gates; next work must address sequence-dependent parking and unseen low
 obstacles rather than claim navigation is solved by the localization gain.
+
+Recovery/known simulator reposition now clears the cached visual-motion hint as well as
+image pairing. The navigation repeat reaches 11/11 with three contacts, but the corner still
+needs four corrections. A new empty-flat MuJoCo diagnostic identifies a larger model mismatch:
+the declared body pose is at the wheelbase midpoint while current bicycle integration assumes
+the rear axle. Measured near-90-degree physical turns miss by 8-9 cm under the current equations,
+versus 1.6-2.4 cm with the known midpoint offset. Next align the shared primitive/connector,
+tracking/latency, VIO and fallback equations before claiming the parking issue is fixed. Keep
+all normal fixtures and clearance/arrival gates; the empty world is an additional diagnostic.

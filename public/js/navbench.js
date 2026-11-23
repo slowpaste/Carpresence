@@ -415,6 +415,8 @@ async function run() {
     // Teleport (sim + SLAM pose), then let SLAM settle for 0.5 s
     vslam.clearGoal();
     cameraQueue.length = 0; cameraFrame = null; vslam.visualFrames.previous = null;
+    // The known pose was discontinuously replaced; old velocity evidence is unrelated.
+    vslam.lastVisualMotion = null;
     const [sx, sy, sDeg] = task.start;
     Object.assign(sim.vehicle, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0, omega: 0, steerAngle: 0, collision: false });
     poseHistory.length = 0; motionHistory.s.length = 0;

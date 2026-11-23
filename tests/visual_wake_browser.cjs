@@ -15,6 +15,9 @@ const {chromium}=require('playwright');
         return {wakes,v:s.pose.v,x:s.pose.x,theta:s.pose.theta,bias:s.pose.bOmega};
       };
       const good={accepted:true,velocity:.03,sigma:.005,atS:.9};
+      const recovered=new MonocularIMUVSLAM();recovered._clockS=1;recovered.lastVisualMotion=good;
+      recovered.levelFromImu({accel:{x:0,y:0,z:9.81}});
+      const recoveryWake=recovered._hasRecentVisualMotion();
       const scan=Array.from({length:450},(_,i)=>{const a=i*Math.PI*2/450;
         return {relAngle:a,distM:1/Math.max(Math.abs(Math.cos(a)),Math.abs(Math.sin(a))),hit:true};});
       const matcher=new MonocularIMUVSLAM();matcher.reset({x:0,y:0,theta:0});
@@ -40,7 +43,7 @@ const {chromium}=require('playwright');
           {v:0,omega:0},1/30,null,{id:Math.floor(i/2),clock:'sensor',timeMs:Math.floor(i/2)*2000/30,ageMs:i%2*1000/30});
         maxDrift=Math.max(maxDrift,Math.hypot(parked.pose.x,parked.pose.y));maxTracks=Math.max(maxTracks,parked.trackedCount);
       }
-      return {parkedMatch,awakeMatch,parkedImage:{maxDrift,maxTracks,bias:parked.pose.bOmega,wakes:parked._hasRecentVisualMotion()},
+      return {recoveryWake,parkedMatch,awakeMatch,parkedImage:{maxDrift,maxTracks,bias:parked.pose.bOmega,wakes:parked._hasRecentVisualMotion()},
         forward:run(good),reverse:run({...good,velocity:-.03}),
         parked:run(null),stale:run({...good,atS:.7}),future:run({...good,atS:2}),
         uncertain:run({...good,sigma:.025}),local:run({...good,accepted:false}),
@@ -59,6 +62,7 @@ const {chromium}=require('playwright');
     assert(r.parkedImage.maxDrift<.002&&!r.parkedImage.wakes,'fresh static images must settle after the previous motion expires');
     assert(Math.abs(r.parkedImage.bias-.005)<.0001,'stationary gyro calibration must recover');
     assert(!r.parkedMatch&&r.awakeMatch,'fresh visual movement must wake real lidar scan matching despite zero prior speed');
+    assert(!r.recoveryWake,'recovery must discard motion evidence from before a fall/reposition');
     console.log('PASS visual wake: fresh confidence prevents false ZUPT; parked/stale/local/uncertain/disabled observations retain stationary behavior');
   }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

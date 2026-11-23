@@ -838,3 +838,40 @@ truth gate or correction limit was relaxed. The navigation bench accepts diagnos
 desktop command call is 7.8 ms, mean SLAM work 0.61 ms. Real cockpit click/cancel/E-STOP and
 declared-loss paint controls pass after the final source change. Keep this draft: stress
 localization/painting gains are substantial, but contacts and parking robustness remain open.
+
+## Recovery reset and physical kinematic-reference diagnosis
+
+Recovery now clears lastVisualMotion together with image tracking. Otherwise a fresh-looking
+hint from before a fall/reposition could wake mapping or suppress stationary calibration for
+up to 250 ms at the replacement pose. The navigation bench already discarded queued images
+and the previous image pairing on its known pose teleport; it now discards that motion hint
+too. The recovery control in visual_wake_browser verifies that the old hint cannot wake after
+levelFromImu. No ordinary valid motion is discarded on goal cancellation.
+
+The full camera/lidar physical navigation repeat after this reset change reaches 11/11 goals,
+9/11 contact-free, mean true final error 4.5 cm; three contacts total 0.69 s. The corner still
+uses four corrections, so this does not establish robust parking. Its adjusted target stays
+fixed through the correction sequence. Planned versus next-stop lateral errors are around
+4-6 cm, pointing beyond target-selection jitter. No arrival, correction or clearance gate
+was changed. The artifact is runs/navigation-motion-reset-full.json.
+
+Code inspection identifies a frame mismatch to resolve: vehicle-spec declares the ground
+point under the wheelbase midpoint as the body origin, and MuJoCo state returns the chassis
+root there. navigation.js integrates a rear-axle bicycle model (also named as such in its
+footprint comment); VIO prediction and kinematic simulation use the same longitudinal-only
+translation. A turning midpoint also has lateral velocity. Treating it as the rear axle
+can create position error even with exact forward speed and yaw.
+
+tests/kinematic_reference_browser.cjs isolates this on a separate flat, empty MuJoCo fixture.
+It removes terrain/contacts only for this diagnostic, leaving all normal room tests intact.
+For both gears and steering directions, it integrates the same measured physical forward
+speed and yaw twice: longitudinal-only, then with the known 49.5 mm midpoint/rear-axle offset.
+Over 85-88 degree turns, the former misses by 7.83-8.97 cm; offset-aware integration misses by
+1.57-2.39 cm. Every run has zero wall/rock contact. Remaining error reflects physical
+effects/integration not captured by that simple model; this is not a proof of exact Ackermann
+motion or of physical-device calibration. The output is runs/kinematic-reference.json.
+
+The diagnostic and recovery check pass. The shared production model has not yet been changed:
+planner primitive/goal-connector integration, controller reference/latency compensation, VIO
+prediction and kinematic fallback must be aligned consistently, then revalidated with the
+unchanged clearance and navigation gates. This is the next substantial parking/mapping task.

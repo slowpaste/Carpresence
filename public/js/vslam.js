@@ -387,6 +387,7 @@ export class MonocularIMUVSLAM {
    * as a big motion and turns the heading).
    */
   levelFromImu(imu) {
+    this.lastVisualMotion = null;
     this.prevGray = null;
     this.visualFrames.previous = null;
     this._cameraFresh = false;
