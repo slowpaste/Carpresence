@@ -384,6 +384,7 @@ function setSeg(activeBtn, ...others) {
 let camNav = null;
 
 function setMode(mode) {
+  if (state.tofFloorCal) cancelTofFloorCal('view mode changed; start again');
   state.mode = mode;
   // Nothing painted in one mode carries into the other: the simulator's camera colours and last
   // picture must not land on the real truck's map (or the other way round)
@@ -644,22 +645,67 @@ btnResetCalib.addEventListener('click', (e) => {
 
 // Floor calibration: truck still on flat, open floor; ~3 s of 8x8 frames set Pitch and Height trim
 function setTofCalStatus(text, kind = '') { tofCalStatus.textContent = text; tofCalStatus.className = `tof-cal-status ${kind}`; }
-function feedTofFloorCal(zones) {
+function tofCalibrationObservation() {
+  const live = state.mode === 'live', now = performance.now();
+  if (live && (!aids.brain || now - state.brainLastMs > 500)) return { error: 'waiting for current vehicle motion data' };
+  // Read the authoritative phone snapshot: the cockpit's replica command fields
+  // can be overwritten by its own idle input between publications.
+  const s = live ? aids.brain : vslam, att = s.attitude, speed = s.pose?.v, throttle = s.lastCmdThrottle;
+  if (live && !Number.isFinite(s.sensorTimeMs)) return { error: 'waiting for the vehicle sensor clock' };
+  if (![att?.pitch, att?.roll, speed, throttle].every(Number.isFinite)) return { error: 'vehicle motion or attitude is unknown' };
+  const esc = live && now - (state.liveTelemetryMs ?? -1e9) < 350 ? state.liveTelemetry?.escPwmUs : null;
+  const moving = s.autonomyActive || (live ? s.follow?.active : follower.active) || Math.abs(speed) > .015 ||
+    Math.abs(throttle) > .05 || Math.abs(s.assist?.vAllowed || 0) > .015 || (Number.isFinite(esc) && Math.abs(esc - 1500) > 15);
+  if (moving) return { error: 'stop driving and navigation before calibrating' };
+  if (Math.hypot(att.pitch, att.roll) > 6 * Math.PI / 180) return { error: 'the truck is tilted; set it on flat floor' };
+  return { live, attitude: { pitch: att.pitch, roll: att.roll }, frame: live ? s.mapFrame : vslam.mapRevision,
+    calibration: { ...s.tofCalibration }, sensorMs: s.sensorTimeMs };
+}
+function cancelTofFloorCal(reason) {
+  const run = state.tofFloorCal;
+  if (run) clearTimeout(run.timer);
+  state.tofFloorCal = null; btnTofFloorCal.disabled = false;
+  setTofCalStatus(`Not calibrated: ${reason}.`, 'bad');
+}
+function validateTofFloorCal(run) {
+  const obs = tofCalibrationObservation();
+  const changed = !obs.error && (obs.live !== run.live || obs.frame !== run.frame ||
+    JSON.stringify(obs.calibration) !== JSON.stringify(run.calibration));
+  const tilted = !obs.error && Math.hypot(obs.attitude.pitch - run.attitude.pitch, obs.attitude.roll - run.attitude.roll) > .5 * Math.PI / 180;
+  const error = obs.error || (changed ? 'the mapping frame or alignment changed; start again' : tilted ? 'body attitude changed; hold the truck still and start again' : null);
+  if (error) { cancelTofFloorCal(error); return null; }
+  return obs;
+}
+function feedTofFloorCal(zones, stamp = null) {
   const run = state.tofFloorCal;
   if (!run) return;
+  const obs = validateTofFloorCal(run);
+  if (!obs) return;
+  if (performance.now() - run.startedMs < 300) return;
+  if (obs.live) {
+    // Raw delivery can repeat a frame. Its identity and acquisition time must
+    // advance; a repeated picture is not another independent floor measurement.
+    const t = stamp?.t, ref = obs.sensorMs / 1000;
+    if (!Number.isFinite(t) || !Number.isFinite(ref) || t < run.sensorMs / 1000 + .3 || ref - t > .6 || t - ref > .2 || t <= run.lastT) return;
+    const key = Number.isFinite(stamp.xiaoMs) && Number.isFinite(stamp.seq) ? `${stamp.xiaoMs}:${stamp.seq}` : `t:${t}`;
+    if (run.keys.has(key)) return;
+    run.keys.add(key); run.lastT = t;
+  }
+  run.pitchSum += obs.attitude.pitch; run.rollSum += obs.attitude.roll;
   run.cal.add(zones);
   setTofCalStatus(`Measuring the floor… ${run.cal.frames}/${run.cal.target}: keep the truck still`);
   if (run.cal.done) finishTofFloorCal();
 }
 function finishTofFloorCal() {
   const run = state.tofFloorCal;
+  if (!run || !validateTofFloorCal(run)) return;
   state.tofFloorCal = null; clearTimeout(run.timer); btnTofFloorCal.disabled = false;
   // Pitch and roll of the body (IMU; from the phone's brain when live): the fit is done level, as
   // the mapping is, so the body sitting nose-down on its suspension isn't taken for sensor tilt
-  const att = { pitch: vslam.attitude?.pitch || 0, roll: vslam.attitude?.roll || 0 };
+  const att = { pitch: run.pitchSum / run.cal.frames, roll: run.rollSum / run.cal.frames };
   const tiltDeg = Math.hypot(att.pitch, att.roll) * 180 / Math.PI;
   if (tiltDeg > 6) { setTofCalStatus(`Not calibrated: the truck is tilted ${tiltDeg.toFixed(0)}°; set it on flat floor.`, 'bad'); return; }
-  const res = run.cal.solve(vslam.tofCalibration, { attitude: att });
+  const res = run.cal.solve(run.calibration, { attitude: att });
   if (!res.ok) { setTofCalStatus(`Not calibrated: ${res.reason}.`, 'bad'); return; }
   const inRange = (el, v) => v >= parseFloat(el.min) && v <= parseFloat(el.max);
   if (!inRange(sliderTofPitch, res.pitchDeg) || !inRange(sliderTofOffset, res.offsetMm)) {
@@ -673,7 +719,7 @@ function finishTofFloorCal() {
   capture.clear(); liveColour.reset();
   if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: false } });
   const sign = (v) => (v > 0 ? '+' : '') + v;
-  setTofCalStatus(`Calibrated from ${res.floorZones} floor zones (fit ±${res.rmsMm} mm): pitch ${sign(res.pitchDeg)}° (was ${sign(was.pitchDeg)}°), ` +
+  setTofCalStatus(`Calibrated from ${res.floorZones} floor zones (fit ±${res.rmsMm} mm): pitch ${sign(vslam.tofCalibration.pitchDeg)}° (was ${sign(was.pitchDeg)}°), ` +
     `sensor ${res.heightMm} mm above the floor (height trim ${sign(res.offsetMm)} mm, was ${sign(was.offsetMm)}). Yaw is unchanged.` +
     (res.warnings.length ? ` Note: ${res.warnings.join('; ')}.` : ''), res.warnings.length ? 'bad' : 'ok');
 }
@@ -687,9 +733,11 @@ btnTofFloorCal.addEventListener('click', (e) => {
   if (!live && !vslam.sensorConfig.frontTof8x8) {
     setTofCalStatus('Turn on the 8×8 ToF in the sensor loadout first.', 'bad'); return;
   }
+  const obs = tofCalibrationObservation();
+  if (obs.error) { cancelTofFloorCal(obs.error); return; }
   const cal = new Tof8FloorCalibration({ frames: 15 });
   state.tofFloorCal = {
-    cal,
+    cal, ...obs, startedMs: performance.now(), keys: new Set(), lastT: -Infinity, pitchSum: 0, rollSum: 0,
     timer: setTimeout(() => {
       if (state.tofFloorCal?.cal !== cal) return;
       state.tofFloorCal = null; btnTofFloorCal.disabled = false;
@@ -1087,7 +1135,7 @@ function connectLiveRelay() {
       if (msg.type === 'tof8x8' && msg.data) {
         const zones = validTofZones(msg.data);
         vslam.projectToFZones(zones, 0, 0); state.liveTof8Ms = performance.now();
-        feedTofFloorCal(zones);
+        feedTofFloorCal(zones, msg.data);
         return;
       }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
@@ -1106,6 +1154,7 @@ function connectLiveRelay() {
         state.liveImu = msg.data;
       } else if (msg.type === 'ble_telemetry' && msg.data) {
         state.liveTelemetry = msg.data;
+        state.liveTelemetryMs = performance.now();
         aids.obstacles.setToF(tofFromTelemetry(msg.data), vslam.pose, performance.now());
       } else if (msg.type === 'lidar') {
         // Only sent while no brain maps: this cockpit then maps with it itself

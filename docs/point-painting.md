@@ -401,7 +401,9 @@ floor that doesn't fit a plane (over ±10 mm), and warns if the sensor leans sid
 synthetic frames (`python3 tests/mapping_bench.py --page tof8caltest.html`). On the real truck these settings are sent to the
 phone, persisted there and applied after clearing the map. Reset restores automatic sensor FoV.
 Set the actual mount position in `vehicle-spec.js`. The physical driver, board orientation and
-calibration still need bench verification. The [Android debug build](android-build-verification.md)
+calibration still need bench verification. The [stationary collection checks](live-tof-calibration.md#stationary-floor-calibration-collection)
+also reject reported motion during capture, changing body attitude, stale phone state and
+replayed frames; a rejected run preserves the previous calibration. The [Android debug build](android-build-verification.md)
 is verified; physical firmware behavior remains part of the vehicle trial.
 
 

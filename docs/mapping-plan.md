@@ -6,6 +6,10 @@ The phone remains the only live SLAM/navigation process. Simulator truth is for 
 Live range validation also rejects [replayed, out-of-order and expired lidar frames](lidar-frame-freshness.md)
 before they can add map/paint evidence or refresh autonomous sensor health.
 
+Automatic floor calibration now checks [stationary collection and distinct frames](live-tof-calibration.md#stationary-floor-calibration-collection)
+through the real cockpit/phone path. Synthetic flat-floor constancy alone cannot certify that
+the vehicle stopped; motion, attitude, stale-state and map/mode transitions abort the fit.
+
 Latest implementation and matched synthetic results: [live range-loss stop](autonomy-range-loss.md), [Android build verification](android-build-verification.md), [paint world extent](paint-world-extent.md), [consistent-loop paint continuity](paint-loop-continuity.md), [live depth calibration](live-tof-calibration.md), [delayed/sparse camera navigation](navigation-delay.md), [color-cache cost](paint-cache.md), [paint visibility](paint-visibility.md),
 [IMU terrain retreat](terrain-recovery.md) and [observed clearance and trusted traversal](clearance-confidence.md). The new terrain
 response addresses a camera/lidar rollover in the tested room. Broader low-object observation,
