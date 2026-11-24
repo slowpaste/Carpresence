@@ -20,6 +20,8 @@ const sourceSnapshot = () => {
   const url = target.href;
   const output = process.argv[3] || 'runs/bench-result.json';
   const timeout = Number(process.argv[4]) || 1200000;
+  const idleScanFitGated=process.argv.includes('--idle-scan-fit-gated');
+  const candidate=idleScanFitGated?require('./idle-scan-fit.cjs')(fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8'),{gated:true}):null;
   const listener = new WebSocket(url.replace(/^http/, 'ws').replace(/\/[^/]*$/, '/ws?role=listener'));
   listener.addEventListener('message', (e) => {
     try {
@@ -44,6 +46,7 @@ const sourceSnapshot = () => {
   });
   try {
     const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } });
+    if(candidate)await page.route('**/js/vslam.js',r=>r.fulfill({contentType:'application/javascript',body:candidate}));
     page.on('pageerror', (e) => console.log('PAGE ERROR', e.message));
     await page.goto(url);
     await page.waitForFunction(
@@ -54,6 +57,7 @@ const sourceSnapshot = () => {
     );
     const result = await page.evaluate(() => window.__BENCH_RESULT__);
     if (!result) throw Error(await page.locator('#out').innerText());
+    if(candidate)result.experimental={idleScanFitGated:true,moduleSha256:createHash('sha256').update(candidate).digest('hex')};
     if (sourceBefore) {
       const after = sourceSnapshot();
       const changed = [...new Set([...Object.keys(sourceBefore),...Object.keys(after)])]

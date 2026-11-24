@@ -41,6 +41,8 @@ for a genuinely parked vehicle, partial scans, match loss and CPU cost. Such pro
 must not introduce parked-map jitter or make tracking-loss recovery less conservative.
 Do not change production thresholds solely to fit this kinematic collision behavior;
 validate any candidate with the phone-input MuJoCo navigation suites too.
+The [idle scan-probe experiment](idle-scan-probes.md) now compares unconditional
+and correction-gated variants, including genuine parked controls.
 
 Artifact: `runs/live-paint-quality-camera-vo-heldout-range-audit.json`. The diagnostic
 uses the installed sensor model and independent scorer geometry, but retains the
