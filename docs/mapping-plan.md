@@ -14,6 +14,10 @@ The [camera timing stress replay](painting-timing.md) extends measured-layout pa
 to slower/delayed observations. At 5 Hz / 150 ms, color remains useful but geometry
 and coverage worsen; the 250 ms case loses visual tracking to the preserved freshness
 guard and fails the evidence gate. Displaced wall returns remain an open quality issue.
+The [gated idle scan probes](idle-scan-probes.md) now reduce late low-speed wall
+scatter while preserving parked poses. Camera-on/off rest controls and both fitted-sensor
+navigation suites pass; the matched one-lap comparison retains the same tight rock
+clearance episode. Physical runtime, broader geometry and user preference remain open.
 
 The [measured truck simulation](measured-truck-simulation.md) now uses the November 23
 camera calibration, 53 mm / 6.9° front-depth mount and three perimeter ToFs. Current-layout

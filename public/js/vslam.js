@@ -1733,7 +1733,8 @@ export class MonocularIMUVSLAM {
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
       Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
     this.scanMatch.attempted = false;
-    if (moving && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
+    if ((moving || this._clockS - (this._idleScanProbeS ?? -Infinity) >= .5) && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
+      this._idleScanProbeS = this._clockS;
       const even = this.mapConfig.matchEven !== false;
       if (even) nm = this._evenMatchPoints(mp, nm);
       const vm0 = this.voxelMap;
@@ -1757,7 +1758,7 @@ export class MonocularIMUVSLAM {
         if (ok) kfm.matchOk++;
         this.scanMatch.score = m ? m.score : 0;
         this.scanMatch.inlierFrac = m ? m.inlierFrac : 0;
-        if (ok) {
+        if (ok && (moving || Math.hypot(m.x-pred.x,m.y-pred.y) > .03 || Math.abs(wrapAngle(m.theta-pred.theta)) > .0261)) {
           // Information-weighted fusion: correct fully along well-constrained directions, barely
           // along degenerate ones (e.g. a forward-only 8x8 view of a flat wall).
           const H = m.hessian;

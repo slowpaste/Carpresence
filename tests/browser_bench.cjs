@@ -21,7 +21,8 @@ const sourceSnapshot = () => {
   const output = process.argv[3] || 'runs/bench-result.json';
   const timeout = Number(process.argv[4]) || 1200000;
   const idleScanFitGated=process.argv.includes('--idle-scan-fit-gated');
-  const candidate=idleScanFitGated?require('./idle-scan-fit.cjs')(fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8'),{gated:true}):null;
+  const legacyIdleScanFit=process.argv.includes('--legacy-idle-scan-fit');
+  const candidate=idleScanFitGated||legacyIdleScanFit?require('./idle-scan-fit.cjs')(fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8'),{gated:true,legacy:legacyIdleScanFit}):null;
   const listener = new WebSocket(url.replace(/^http/, 'ws').replace(/\/[^/]*$/, '/ws?role=listener'));
   listener.addEventListener('message', (e) => {
     try {
@@ -57,7 +58,7 @@ const sourceSnapshot = () => {
     );
     const result = await page.evaluate(() => window.__BENCH_RESULT__);
     if (!result) throw Error(await page.locator('#out').innerText());
-    if(candidate)result.experimental={idleScanFitGated:true,moduleSha256:createHash('sha256').update(candidate).digest('hex')};
+    if(candidate)result.experimental={idleScanFitGated:!legacyIdleScanFit,legacyIdleScanFit,moduleSha256:createHash('sha256').update(candidate).digest('hex')};
     if (sourceBefore) {
       const after = sourceSnapshot();
       const changed = [...new Set([...Object.keys(sourceBefore),...Object.keys(after)])]

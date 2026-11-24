@@ -36,13 +36,14 @@ The mapping scheduler skips scan fitting below its speed/turn thresholds unless
 confident visual motion contradicts them. It can retain a previous successful-fit
 flag during this low-speed displacement and insert new returns at a drifting pose.
 
-Next evaluate periodic low-rate scan-fit probes during apparent rest, with controls
+The follow-up evaluates periodic low-rate scan-fit probes during apparent rest, with controls
 for a genuinely parked vehicle, partial scans, match loss and CPU cost. Such probes
 must not introduce parked-map jitter or make tracking-loss recovery less conservative.
 Do not change production thresholds solely to fit this kinematic collision behavior;
 validate any candidate with the phone-input MuJoCo navigation suites too.
-The [idle scan-probe experiment](idle-scan-probes.md) now compares unconditional
-and correction-gated variants, including genuine parked controls.
+The [idle scan-probe follow-up](idle-scan-probes.md) compares unconditional and
+correction-gated variants, including genuine parked controls. The gated variant is
+now production after the matched navigation baseline and loss/control checks.
 
 Artifact: `runs/live-paint-quality-camera-vo-heldout-range-audit.json`. The diagnostic
 uses the installed sensor model and independent scorer geometry, but retains the

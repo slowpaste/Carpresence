@@ -10,7 +10,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     .update(fs.readFileSync(path.join(__dirname,'../public/js',p))).digest('hex')]));
 (async () => {
   const flags=new Set(['--camera-vo','--lidar-only','--front-only','--screenshots','--keep-cleared-paint',
-    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop','--legacy-loop-clear','--consistent-loop','--range-audit','--idle-scan-fit','--idle-scan-fit-gated','--parked']);
+    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop','--legacy-loop-clear','--consistent-loop','--range-audit','--idle-scan-fit','--idle-scan-fit-gated','--legacy-idle-scan-fit','--parked']);
   for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg)||/^--camera-hz=(5|10|15|30)$/.test(arg)||/^--camera-delay-ms=(50|150|250)$/.test(arg),
     'unknown painting benchmark flag: '+arg);
   const cameraHz=Number(process.argv.find(a=>a.startsWith('--camera-hz='))?.split('=')[1]||10);
@@ -18,6 +18,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
   const rangeAudit=process.argv.includes('--range-audit');
   const idleGate=process.argv.includes('--idle-scan-fit-gated');
   const idleScanFit=process.argv.includes('--idle-scan-fit')||idleGate,parked=process.argv.includes('--parked');
+  const legacyIdleScanFit=process.argv.includes('--legacy-idle-scan-fit');
   const sourceBefore=sourceSnapshot();
   const testSourceSnapshot=()=>Object.fromEntries(['live_painting_quality_bench.cjs','surface-score.mjs','measured-floor.mjs','paint-confidence.mjs','render-paint-audit.mjs','colour-only-confidence.cjs','idle-scan-fit.cjs']
     .map(p=>[p,createHash('sha256').update(fs.readFileSync(path.join(__dirname,p))).digest('hex')]));
@@ -46,7 +47,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
   }
   const legacyFloor=process.argv.includes('--legacy-floor-backdrop');
   let renderSource=fs.readFileSync(path.join(__dirname,'../public/js/vslam.js'),'utf8');
-  if(idleScanFit)renderSource=require('./idle-scan-fit.cjs')(renderSource,{gated:idleGate});
+  if(idleScanFit||legacyIdleScanFit)renderSource=require('./idle-scan-fit.cjs')(renderSource,{gated:idleGate,legacy:legacyIdleScanFit});
   if(legacyFloor){
     const marker='zbuf.fill(1e9); // Free-floor backdrop is not measured occluding geometry.';
     assert(renderSource.includes(marker),'legacy floor control must intercept the actual depth reset');
@@ -62,7 +63,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     await page.route('**/js/range-paint-stream.js',route=>route.fulfill({contentType:'application/javascript',body:rangePaintSource}));
     await page.route('**/js/live-colour.js',route=>route.fulfill({contentType:'application/javascript',body:liveColourSource}));
     await page.route('**/js/splat-capture.js',route=>route.fulfill({contentType:'application/javascript',body:captureSource}));
-    if(legacyFloor||idleScanFit)await page.route('**/js/vslam.js',route=>route.fulfill({contentType:'application/javascript',body:renderSource}));
+    if(legacyFloor||idleScanFit||legacyIdleScanFit)await page.route('**/js/vslam.js',route=>route.fulfill({contentType:'application/javascript',body:renderSource}));
     await page.route('**/__test_render_paint_audit.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'render-paint-audit.mjs'),'utf8')}));
     await page.route('**/__test_paint_confidence.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'paint-confidence.mjs'),'utf8').replace("'../public/js/paint-depth.js'","'/js/paint-depth.js'")}));
     await page.route('**/__test_surface_score.mjs',route=>route.fulfill({contentType:'application/javascript',body:fs.readFileSync(path.join(__dirname,'surface-score.mjs'),'utf8')}));
@@ -571,7 +572,9 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       };
     }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs, rangeAudit, idleScanFit, parked});
     result.sampleWidth=sampleWidth;
-    result.idleCorrectionGate=idleGate;
+    result.idleScanFit=!legacyIdleScanFit;
+    result.idleCorrectionGate=!legacyIdleScanFit&&(idleGate||!process.argv.includes('--idle-scan-fit'));
+    result.legacyIdleScanFit=legacyIdleScanFit;
     result.imageConfidence=confidence;
     result.colourOnlyConfidence=colourOnly;
     result.legacyFloorBackdrop=legacyFloor;
@@ -590,7 +593,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       liveColourModuleSha256:createHash('sha256').update(liveColourSource).digest('hex'),testSha256:testSourceBefore};
     result.validBaseline=changed.length===0;
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}${cameraHz!==10||cameraDelayMs!==50?'-hz'+cameraHz+'-delay'+cameraDelayMs:''}${rangeAudit?'-range-audit':''}${idleScanFit?'-idle-scan-fit':''}${idleGate?'-gated':''}${parked?'-parked':''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}${cameraHz!==10||cameraDelayMs!==50?'-hz'+cameraHz+'-delay'+cameraDelayMs:''}${rangeAudit?'-range-audit':''}${idleScanFit?'-idle-scan-fit':''}${idleGate?'-gated':''}${legacyIdleScanFit?'-legacy-idle-scan-fit':''}${parked?'-parked':''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
