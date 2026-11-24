@@ -109,10 +109,15 @@ export class Tof8FloorCalibration {
         if (n[0] * upDir[0] + n[1] * upDir[1] + n[2] * upDir[2] < Math.cos(25 * DEG)) continue;
         const off = -(n[0] * A[0] + n[1] * A[1] + n[2] * A[2]); // sensor's height above this plane
         if (off < 0.01) continue;
-        let count = 0;
-        for (const q of pts) if (Math.abs(n[0] * q.p[0] + n[1] * q.p[1] + n[2] * q.p[2] + off) < tol) count++;
-        // More zones wins; on a tie the lower plane (the floor, not a step or box top)
-        if (!best || count > best.count || (count === best.count && off > best.off)) best = { count, off, n };
+        // MSAC: each zone costs its squared distance, capped at tol² (so outliers cost the same),
+        // which prefers a tight fit to the floor over a slanted plane catching box edges too
+        let count = 0, cost = 0;
+        for (const q of pts) {
+          const r = Math.abs(n[0] * q.p[0] + n[1] * q.p[1] + n[2] * q.p[2] + off);
+          if (r < tol) { count++; cost += r * r; } else cost += tol * tol;
+        }
+        // Lower cost wins; on a tie the lower plane (the floor, not a step or box top)
+        if (!best || cost < best.cost - 1e-12 || (Math.abs(cost - best.cost) <= 1e-12 && off > best.off)) best = { count, cost, off, n };
       }
       return best;
     };

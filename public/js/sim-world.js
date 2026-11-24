@@ -13,6 +13,7 @@
  */
 
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
+import { simCameraCal, forFrame, pixelToNormalised, mountAxes } from './camera-model.js';
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
 import { TriangleScene } from './ray-scene.js';
 import { advanceMidpoint } from './vehicle-kinematics.js';
@@ -30,7 +31,7 @@ export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // 45° hood mirror: loo
 export const CAM_OFFSET_Y = LAYOUT.camera[1];           // driving camera on the centreline
 export const TOF8X8_PITCH_DOWN = LAYOUT.tof8x8PitchDownRad;
 export const CAM_FOV_H_DEG = SPEC.cameraHfovDeg;
-export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
+export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for the 3x TOF400C VL53L1X
 export const TOF8X8_MOUNT_Z = LAYOUT.tof8x8Z; // on the hood in front of the NX1
 export const D500_MOUNT_Z = LAYOUT.d500ScanZ; // D500 scan plane, lidar on the cab roof
 
@@ -676,6 +677,10 @@ export class SyntheticSCX30World {
   constructor() {
     this.rng = seededRandom(42069);
     this.time = 0;
+    // Driving camera: 'ideal' = the vehicle-spec.js estimates as a plain pinhole (what the benches'
+    // ground truth assumes); 'real' = the truck's calibration (CAMERA_CAL: mount angles, focal
+    // length, off-centre lens and distortion). simCameraCal(world.cameraModel) describes either.
+    this.cameraModel = 'ideal';
 
     // Ground-truth obstacles (impassable photogrammetry rock boulders + low rocks)
     this.obstacles = [
@@ -1596,6 +1601,7 @@ export class SyntheticSCX30World {
    * Renders the first-person Bluefox NX1 camera view via WebGL2 PBR + Shadows.
    */
   renderOnboardCamera(ctx, w, h, { groundTruth = false, referenceFloorOnly = false } = {}) {
+    if (this.cameraModel === 'real') return this._renderRealCamera(ctx, w, h, { groundTruth, referenceFloorOnly });
     // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
     // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
     const Rb = this._bodyFrame();
@@ -1614,6 +1620,68 @@ export class SyntheticSCX30World {
 
     if (groundTruth && rendered) ctx.putImageData(new ImageData(rendered.pixels,w,h),0,0);
     else ctx.drawImage(this.glCanvas, 0, 0, w, h);
+  }
+
+  /**
+   * The truck's camera as calibrated: placed and turned by the measured mount (the same
+   * mountAxes() the mapping uses), then a wider pinhole render warped through the real lens:
+   * focal length, off-centre principal point and distortion. Each output pixel looks up where its
+   * ray (undistorted with the calibration) falls in the pinhole render (bilinear).
+   */
+  _renderRealCamera(ctx, w, h, { groundTruth, referenceFloorOnly }) {
+    const cal = simCameraCal('real');
+    const warp = this._realCameraWarp(cal, w, h);
+    const Rb = this._bodyFrame();
+    const m = cal.mount, ax = mountAxes(m);
+    const eye = this._toWorldPt(Rb, m.x, m.y, m.z);
+    const f = this._toWorldDir(Rb, ...ax.fwd), up = this._toWorldDir(Rb, ...ax.up);
+    const rendered = this._renderWebGLScene(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], up, warp.fovHDeg, w / h,
+      { drawCar: false, groundTruth, referenceFloorOnly, truthWidth: w, truthHeight: h });
+    let src;
+    if (groundTruth && rendered) src = rendered.pixels;
+    else {
+      if (!this._warpCanvas || this._warpCanvas.width !== w || this._warpCanvas.height !== h) {
+        this._warpCanvas = document.createElement('canvas'); this._warpCanvas.width = w; this._warpCanvas.height = h;
+        this._warpCtx = this._warpCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      this._warpCtx.drawImage(this.glCanvas, 0, 0, w, h);
+      src = this._warpCtx.getImageData(0, 0, w, h).data;
+    }
+    const out = new ImageData(w, h), dst = out.data, { i0, fx, fy } = warp;
+    const row = w * 4;
+    for (let p = 0; p < w * h; p++) {
+      const i = i0[p], o = p * 4;
+      if (i < 0) { dst[o + 3] = 255; continue; }
+      const ax_ = fx[p], ay = fy[p];
+      const w00 = (1 - ax_) * (1 - ay), w10 = ax_ * (1 - ay), w01 = (1 - ax_) * ay, w11 = ax_ * ay;
+      for (let c = 0; c < 3; c++) {
+        dst[o + c] = src[i + c] * w00 + src[i + 4 + c] * w10 + src[i + row + c] * w01 + src[i + row + 4 + c] * w11;
+      }
+      dst[o + 3] = 255;
+    }
+    ctx.putImageData(out, 0, 0);
+  }
+
+  _realCameraWarp(cal, w, h) {
+    const key = `${cal.source}|${w}x${h}`;
+    if (this._warp?.key === key) return this._warp;
+    const k = forFrame(cal, w, h), aspect = w / h;
+    // Widest ray at the image border sets the pinhole render's field of view (3 % margin)
+    let mx = 0, my = 0;
+    const edge = (u, v) => { const [x, y] = pixelToNormalised(u, v, k); mx = Math.max(mx, Math.abs(x)); my = Math.max(my, Math.abs(y)); };
+    for (let u = 0; u < w; u++) { edge(u, 0); edge(u, h - 1); }
+    for (let v = 0; v < h; v++) { edge(0, v); edge(w - 1, v); }
+    const tx = Math.max(mx, my * aspect) * 1.03, ty = tx / aspect;
+    const i0 = new Int32Array(w * h), fx = new Float32Array(w * h), fy = new Float32Array(w * h);
+    for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
+      const [x, y] = pixelToNormalised(u, v, k), p = v * w + u;
+      const ur = (x / tx + 1) * 0.5 * w - 0.5, vr = (y / ty + 1) * 0.5 * h - 0.5;
+      const iu = Math.floor(ur), iv = Math.floor(vr);
+      if (iu < 0 || iv < 0 || iu >= w - 1 || iv >= h - 1) { i0[p] = -1; continue; }
+      i0[p] = (iv * w + iu) * 4; fx[p] = ur - iu; fy[p] = vr - iv;
+    }
+    this._warp = { key, fovHDeg: (2 * Math.atan(tx) * 180) / Math.PI, i0, fx, fy };
+    return this._warp;
   }
 
   /**
@@ -1870,16 +1938,15 @@ export class SyntheticSCX30World {
   }
 
   /**
-   * Simulates the 4x TOF400C (VL53L1X 4m) perimeter laser sensors wired to the XIAO ESP32-C6
-   * at mounting height z = 40mm (TOF400C_MOUNT_Z):
-   *   - Front-Low (I2C 0x33, XSHUT D8): angled 0 deg (front bumper lower skid)
+   * Simulates the 3x TOF400C (VL53L1X 4m) perimeter laser sensors wired to the XIAO ESP32-C6
+   * at mounting height z = 40mm (TOF400C_MOUNT_Z); the front one was replaced by the 8x8:
    *   - Left      (I2C 0x30, XSHUT D3): angled +60 deg (measured)
    *   - Right     (I2C 0x31, XSHUT D6): angled -60 deg (measured)
    *   - Rear      (I2C 0x32, XSHUT D7): angled 180 deg (rear bumper center)
    */
   samplePerimeterToF3() {
     const v = this.vehicle;
-    const sensorSpecs = ['front', 'left', 'right', 'rear'].map((id) => {
+    const sensorSpecs = Object.keys(LAYOUT.tofs).map((id) => {
       const m = LAYOUT.tofs[id]; // measured (vehicle-spec.js)
       return { id, relAngle: m.yawRad, lx: m.x, ly: m.y };
     });

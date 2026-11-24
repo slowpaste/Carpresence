@@ -149,6 +149,9 @@ const onboardCtx = onboardCanvas.getContext('2d');
 
 // Core subsystems
 const simWorld = new SyntheticSCX30World();
+// The simulator's driving camera copies the truck's (calibrated mount, lens and distortion);
+// ?simlens=ideal gives the old plain pinhole of the vehicle-spec.js estimates
+simWorld.cameraModel = new URLSearchParams(location.search).get('simlens') === 'ideal' ? 'ideal' : 'real';
 simWorld.sensorGeometry = simWorld.gl ? 'mesh' : 'analytic';
 const simSensors = new SimSensorStream(simWorld);
 // The rigid-body MuJoCo truck takes over once its WASM has loaded (kinematic model until then)
@@ -500,13 +503,14 @@ btnPipBadgeMap.addEventListener('click', (e) => { e.stopPropagation(); setPrimar
 // Capture menu: camera colours + splat dataset (splat-capture.js), where this cockpit runs SLAM
 const capture = new SplatCapture();
 vslam.colorCloud = capture;
-// The simulator renders the estimated camera; a real calibration saved in this browser is for live
+// The simulator renders its own camera (simWorld.cameraModel); a real calibration saved in this browser is for live
 let calMode = null;
 setInterval(() => {
   if (calMode === state.mode) return;
   calMode = state.mode;
   // ?simcam=1 (tests): live frames that come from a simulator acting as the truck
-  setCameraCalOverride(state.mode === 'sim' || new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : (state.phoneCameraCalibration || null));
+  setCameraCalOverride(state.mode === 'sim' ? simCameraCal(simWorld.cameraModel)
+    : new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : (state.phoneCameraCalibration || null));
 }, 250);
 const captureUi = wireCaptureUi({
   capture,
@@ -579,7 +583,7 @@ document.addEventListener('pointerdown', (e) => {
 // Sensors
 const SENSOR_BUDGET = {
   d500Lidar360: { g: 45, ma: 290, tag: 'D500' },
-  tof400c3x: { g: 5, ma: 72, tag: '4×ToF' },
+  tof400c3x: { g: 4, ma: 54, tag: '3×ToF' },
   frontTof8x8: { g: 2, ma: 35, tag: '8×8' },
   nx1Camera: { g: 0, ma: 0, tag: 'cam' },
   nx1Imu: { g: 0, ma: 0, tag: 'IMU' },

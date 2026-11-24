@@ -22,8 +22,12 @@ import { SPEC, LAYOUT, CAMERA_CAL } from './vehicle-spec.js';
 export const CAL_KEY = 'teleplisence.cameraCal.v1';
 export const CAMERA_MODEL_VERSION = 'opencv-pixel-centres-v2';
 
-/** The simulator's camera (what sim-world.js renders): the vehicle-spec.js estimates, no distortion. */
-export function simCameraCal() { return { ...defaultCal(), source: 'simulator camera' }; }
+/** The simulator's camera (what sim-world.js renders for world.cameraModel): 'ideal' = the
+ * vehicle-spec.js estimates, no distortion; 'real' = the truck's calibration (CAMERA_CAL). */
+export function simCameraCal(model = 'ideal') {
+  if (model === 'real' && CAMERA_CAL) return { ...normalizeCameraCal(CAMERA_CAL), source: `simulator camera (${CAMERA_CAL.source})` };
+  return { ...defaultCal(), source: 'simulator camera' };
+}
 
 function defaultCal() {
   const w = 640;

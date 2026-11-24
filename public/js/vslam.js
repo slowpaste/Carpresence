@@ -4,7 +4,7 @@
  * Pipeline per frame:
  *   1. 160x120 grayscale + KLT optical flow (Bluefox NX1 camera, optional)
  *   2. Visual-inertial EKF prediction [x, y, theta, v, b_omega] + compass yaw + attitude (pitch/roll, z)
- *   3. Range tick (20 Hz): every sensor return becomes a 3D ray (D500, 4x TOF400C, 8x8 ToF, camera fallback)
+ *   3. Range tick (20 Hz): every sensor return becomes a 3D ray (D500, 3x TOF400C, 8x8 ToF, camera fallback)
  *        -> scan-to-map matching against a likelihood field of the current map (pose correction)
  *        -> 3D DDA ray casting into a log-odds voxel map; the 2D navigation grid is derived from it
  *   4. Keyframes (~0.3 m) keep their deduplicated rays; geometric loop closures feed an SE(2) pose graph,
@@ -1487,9 +1487,9 @@ export class MonocularIMUVSLAM {
       }
     }
 
-    // 4x TOF400C perimeter beams (40 mm)
+    // TOF400C perimeter beams (40 mm): whichever are fitted (vehicle-spec.js LAYOUT.tofs)
     if (this.sensorConfig?.tof400c3x && perimeterToF) {
-      for (const key of ['front', 'left', 'right', 'rear']) {
+      for (const key of Object.keys(TOF400C_MOUNTS)) {
         const beam = perimeterToF[key];
         if (!beam) continue;
         const m = TOF400C_MOUNTS[key];
