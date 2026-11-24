@@ -39,3 +39,22 @@ body roll/pitch are 10° / 5.7°. Artifact: `runs/measured-truck-full-seed4.json
 This replay used the preceding source revision before this camera/clock patch. Navigation
 and mapping algorithms are unchanged by this patch. It is one modeled room with a scripted
 survey and known-pose task initialization, not evidence of broad physical reliability.
+
+After publishing VR/Fused parity, the unchanged production source also passes all six
+held-out routes with seed 5 and the same installed sensor model. The run uses one scripted
+mapping lap, MuJoCo mesh ranges, realistic D500, camera at 15 Hz / 150 ms delay and phone
+ESC-prior inputs without true-speed/contact feedback. All six arrivals are contact-free;
+mean/worst final errors are 4.9/9.5 cm, minimum geometric clearance is 8.8 cm, and task
+time totals 95.4 s. Maximum body roll/pitch are 0.6/0.7 degrees. Mapping finishes all
+20 waypoints without counted contact; source hashes remain unchanged throughout.
+Artifact: `runs/measured-truck-heldout-seed5-current.json`, `validBaseline=true`.
+
+Reproduce against the local simulator server:
+
+```sh
+node tests/browser_bench.cjs "http://127.0.0.1:18081/navbench.html?physics=1&lidarReal=1&geometry=mesh&sensors=d500,tof4,tof8&laps=1&timeout=75&suite=heldout&camera=1&cameraHz=15&cameraDelay=150&trace=1&inputs=phone&seed=5" runs/measured-truck-heldout-seed5-current.json 900000
+```
+
+This adds route/noise evidence in the same modeled room, with known-pose task
+initialization. It does not establish unseen-room performance, phone runtime costs,
+physical calibration, headset performance or users' preference for painted points.
