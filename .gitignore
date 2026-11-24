@@ -7,6 +7,7 @@ public/sounds/honks/*
 runs/*
 # Runs committed as shared test data (tests/replay_run.py runs/<run>.zip)
 !runs/run-20261123-213717.zip
+!runs/run-20261123-224844.zip
 public/replays/
 android/.kotlin/
 # Brush's device-specific autotuning cache
