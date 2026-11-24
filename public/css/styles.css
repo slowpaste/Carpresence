@@ -841,3 +841,10 @@ body:not(.mode-live) .live-only { display: none !important; }
 .map-projection-btn:hover { color: var(--text-main); border-color: var(--accent); }
 .map-projection-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 body.mobile .map-projection-btn { bottom: max(10px, env(safe-area-inset-bottom)); }
+
+/* VR presents the same cockpit, connection and map. */
+#vr-view:not([hidden]) { position:fixed; inset:0; z-index:1000; background:#05080f; color:#e2e8f0; }
+#vr-stage, #vr-stage canvas { position:absolute; inset:0; width:100%; height:100%; touch-action:none; }
+.vr-toolbar { position:absolute; top:max(12px,env(safe-area-inset-top)); left:12px; right:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+.vr-help { position:absolute; bottom:12px; left:12px; color:#94a3b8; pointer-events:none; background:#05080fcc; padding:6px; }
+body.in-vr #rollover-overlay { visibility:hidden; }

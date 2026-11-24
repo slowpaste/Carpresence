@@ -5,17 +5,18 @@ const {startServer}=require('./isolated_server.cjs'),{pathToFileURL}=require('no
  phone=new WebSocket(server.url.replace('http','ws')+'/ws?role=phone');await once(phone,'open');
  browser=await chromium.launch({channel:'chrome',headless:true,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader']});
  const page=await browser.newPage(),errors=[];page.on('pageerror',e=>errors.push(e.message));
- await page.goto(server.url+'/vr.html?test=1');await page.waitForFunction(()=>window.__VR__?.link.state==='open');
+ await page.goto(server.url+'/?test=1');await page.click('#btn-mode-live');await page.click('#btn-open-vr');await page.waitForFunction(()=>window.__VR__?.link.state==='open');
  const {bytes,cal}=await page.evaluate(async()=>{
   const {cameraCal,normalizeCameraCal}=await import('/js/camera-model.js');const cal=normalizeCameraCal(cameraCal());
   cal.source='VR synthetic calibration';cal.K.fx*=1.1;
   const c=document.createElement('canvas');c.width=240;c.height=150;c.getContext('2d').fillStyle='#ff0000';c.getContext('2d').fillRect(0,0,240,150);
   return{cal,bytes:Array.from(new Uint8Array(await(await new Promise(r=>c.toBlob(r,'image/jpeg'))).arrayBuffer()))};
  });
+ const baseline=await page.evaluate(async()=>{const {brainStateSnapshot}=await import('/js/brain-link.js');return brainStateSnapshot(window.__SCX30_APP__.vslam);});
  const send=(type,data)=>phone.send(JSON.stringify({type,data}));
  let seq=0;
- const state=(sensorTimeMs,x,extra={})=>send('brain_state',{sensorTimeMs,pose:{x,y:0,z:0,theta:0},attitude:{pitch:0,roll:0},
-  mapFrame:'a',mapRevision:0,loopClosureCount:0,cameraCalibration:cal,paintScans:[],...extra});
+ const state=(sensorTimeMs,x,extra={})=>send('brain_state',{...baseline,sensorTimeMs,pose:{x,y:0,z:0,theta:0},attitude:{pitch:0,roll:0},
+  mapFrame:'a',mapRevision:0,loopClosureCount:0,cameraCalibration:cal,paintScans:[],features:[],...extra});
  const frame=(time,sequence)=>phone.send(stampJpeg(Uint8Array.from(bytes),{seq:sequence,sensorMs:time,epochMs:Date.now()}));
  state(1000,0);state(1200,.04,{paintScans:[{seq:++seq,ageMs:100,sensorTimeMs:1100,points:[1.05,0,.07,2,0]}]});frame(1100,1);
  await page.waitForFunction(()=>window.__VR__.link.frames.length>0);

@@ -25,7 +25,15 @@ export const FRAME_POSE_LAG_MS = 40;
 const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 
 export class VrLink {
-  constructor({ url } = {}) {
+  constructor({ url, shared } = {}) {
+    if (shared) {
+      Object.assign(this, shared);
+      this.shared=true; this.hist=[]; this.frames=[]; this.mapSeq=0;
+      this.last={state:-1e9,map:-1e9,frame:-1e9,open:performance.now()};
+      this.counts={states:0,maps:0,frames:0,msgs:0,reconnects:0};
+      this.state='open'; this.brain=null;
+      return;
+    }
     const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
     this.url = url || `${proto}//${location.host}/ws?role=operator`;
     this.vslam = new MonocularIMUVSLAM();
@@ -53,6 +61,32 @@ export class VrLink {
       const real = this.brain && !this.brain.sim && performance.now() - this.last.state < 3000;
       if (ws && ws.readyState === WebSocket.OPEN && !real) ws.send(JSON.stringify({ type: 'sim_watch' }));
     }, 2000);
+  }
+
+  // The cockpit owns the map, painter, decoder and the only control connection.
+  pushState(data, now = performance.now()) {
+    const previous=this.brain;
+    if(previous && (data.sim!==previous.sim || data.mapFrame!==previous.mapFrame
+      || data.mapRevision!==previous.mapRevision || data.sensorTimeMs<previous.sensorTimeMs-100)) {
+      this._clearFrames();this.hist.length=0;
+    }
+    const p=data.pose,a=data.attitude||{},prev=this.hist.at(-1);
+    if(!p)return;
+    this.hist.push({t:now,sensorMs:data.sensorTimeMs,x:p.x,y:p.y,z:p.z||0,
+      theta:prev?prev.theta+wrap(p.theta-prev.theta):p.theta,pitch:a.pitch||0,roll:a.roll||0});
+    if(this.hist.length>HISTORY_N)this.hist.shift();
+    this.brain=data;this.cameraCalibration=data.cameraCalibration;this.heightRange=data.heightRange;
+    this.last.state=now;this.counts.states++;
+  }
+
+  // Copy app-owned frames into bounded display buffers; never close the app's image.
+  pushSharedFrame(source, now, stamp = null, pose = null) {
+    const bmp=document.createElement('canvas');bmp.width=source.videoWidth||source.width;bmp.height=source.videoHeight||source.height;
+    if(!bmp.width||!bmp.height)return;
+    bmp.getContext('2d').drawImage(source,0,0);
+    this.frames.push({t:now,stamp,bmp,w:bmp.width,h:bmp.height,pose,seq:++this.counts.frames});
+    while(this.frames.length>FRAMES_N)this.frames.shift();
+    this.last.frame=performance.now();
   }
 
   _connect() {
@@ -166,6 +200,7 @@ export class VrLink {
 
   poseForFrame(frame) {
     if(this.brain?.mapLost||this.brain?.rollover||performance.now()-this.last.state>1500)return null;
+    if(frame.pose)return frame.pose;
     return frame.stamp?.exposure ? this.sample(frame.stamp.sensorMs,'sensorMs',false)
       : this.sample(frame.t+FRAME_POSE_LAG_MS);
   }
@@ -204,7 +239,7 @@ export class VrLink {
       if (now - this.last.map > 5000) issues.push(this.counts.maps ? `map stale (${age(this.last.map)})` : 'no map yet');
     }
     const level = this.state !== 'open' ? 'bad' : issues.length ? 'warn' : 'ok';
-    const live = this.brain?.sim ? 'live · simulator (shared by a cockpit)' : 'live';
+    const live = this.brain?.sim ? (this.shared?'live · simulator':'live · simulator (shared by a cockpit)') : 'live';
     return { level, text: issues.length ? issues.join(' · ') : live, ages: { state: age(this.last.state), map: age(this.last.map), frame: age(this.last.frame) } };
   }
 }

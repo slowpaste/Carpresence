@@ -8,5 +8,5 @@ const {startServer}=require('./isolated_server.cjs');
  const result=await page.evaluate(()=>{const {shots,...rest}=window.__VR_SHARE_RESULT__;return rest;});
  fs.writeFileSync('runs/vr-share-result.json',JSON.stringify(result,null,2));
  assert(!result.error,result.error);assert(result.result.allPass,JSON.stringify(result.result.pass));
- console.log('PASS VR synthetic XR controllers, simulator sharing, gestures, goals and E-STOP',JSON.stringify(result.result.pass));
+ console.log('PASS integrated VR synthetic XR controllers, gestures, goals and E-STOP',JSON.stringify(result.result.pass));
 }finally{await browser?.close();await server.close();}})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -82,7 +82,7 @@ export class GamepadController {
     return (sign * (Math.abs(val) - this.deadzone)) / (1 - this.deadzone);
   }
 
-  poll() {
+  poll({ gamepads = true } = {}) {
     const actions = this._queuedActions.splice(0, this._queuedActions.length);
 
     let gpSteer = 0;
@@ -92,7 +92,7 @@ export class GamepadController {
     const look = { x: 0, y: 0 }; // right stick: map orbit
     let zoomDir = 0;             // +1 hold R1 (zoom in), -1 hold L1 (zoom out)
 
-    const pads = navigator.getGamepads ? navigator.getGamepads() : [];
+    const pads = gamepads && navigator.getGamepads ? navigator.getGamepads() : [];
     let activePad = null;
     if (this.gamepadIndex !== null && pads[this.gamepadIndex]) {
       activePad = pads[this.gamepadIndex];

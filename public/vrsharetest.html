@@ -2,19 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>VR Share Test</title>
+  <title>Integrated VR controller test</title>
   <style>
     html, body { margin: 0; background: #000; }
     iframe { width: 960px; height: 800px; border: 0; }
   </style>
 </head>
 <body>
-  <!-- Headless end-to-end test of simulator sharing (sim-share.js): the cockpit runs the simulator
-       with no phone and no brain on the link; vr.html must get its pose, map and camera, drive it
-       with (synthetic) controllers and send it a laser goal.
-       Run: python3 tests/mapping_bench.py --page vrsharetest.html --window 2000,900 [--save-shots DIR] -->
+  <!-- Headless end-to-end test of integrated VR: one cockpit runs the simulator,
+       mapping and XR controls. No second tab, websocket or simulator sharing. -->
   <iframe id="cockpit" src="/"></iframe>
-  <iframe id="vr"></iframe>
   <script>
     const errors = [];
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -28,7 +25,7 @@
       const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
       ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
     }
-    const cf = document.getElementById('cockpit'), vf = document.getElementById('vr');
+    const cf = document.getElementById('cockpit');
     cf.addEventListener('load', async () => {
       const cw = cf.contentWindow;
       watch(cw, 'cockpit');
@@ -38,9 +35,8 @@
         Object.defineProperty(cw.navigator, 'getGamepads', { configurable: true, value: () => [] });
         cw.document.getElementById('btn-skip-arm').click();
         const idleInfo = cw.document.getElementById('sim-share-info').textContent;
-        vf.src = '/vr.html';
-        await new Promise((r) => vf.addEventListener('load', r, { once: true }));
-        const vw = vf.contentWindow;
+        await app.vr.open();
+        const vw = cw;
         watch(vw, 'vr');
         await sleep(9000);
         const VR = vw.__VR__;
@@ -220,9 +216,9 @@
         const espEstop = app.espEmulator ? Boolean(app.espEmulator.estopLatched ?? app.espEmulator.state?.estop) : null;
         T.testXr.on = false;
         cR.userData.source = null; cL.userData.source = null;
-        // Viewer gone: the cockpit stops publishing within ~5 s
+        // Closing VR pauses its renderer while the cockpit continues
         const statesAt = VR.link.counts.states;
-        vf.src = 'about:blank';
+        await app.vr.close();
         await sleep(6500);
         const stillPublishing = cw.document.getElementById('sim-share-info').textContent;
 
@@ -249,7 +245,7 @@
           stickThrowsFurther: arcCtl.far > arcCtl.near + 0.3 && arcCtl.speedFar > arcCtl.speedNear,
           laserGoalOnCockpit: cockpitGoal.planEndErrM !== null && cockpitGoal.planEndErrM < 0.15,
           vrEstopStops: vE < 0.03,
-          stopsWithoutViewer: /no VR viewer/.test(stillPublishing),
+          stopsWithoutViewer: !app.vr.active && cw.document.getElementById('vr-view').hidden,
           noErrors: errors.length === 0,
         };
         send({ result: { pass, allPass: Object.values(pass).every(Boolean), ...result }, shots });

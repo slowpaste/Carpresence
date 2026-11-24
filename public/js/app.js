@@ -202,7 +202,7 @@ const rolloverUi = (() => {
   const course = $('rollover-course');
   const resume = $('rollover-resume');
   const note = $('rollover-note');
-  let phase = 'OK';
+  let phase = 'OK', acknowledged=false;
   const render = (acked) => {
     const live = state.mode === 'live';
     box.hidden = !live || phase === 'OK';
@@ -237,6 +237,12 @@ const rolloverUi = (() => {
     note.textContent = 'Sending…';
   });
   return {
+    get phase(){return phase;},
+    status(){return phase==='OK'?'Vehicle upright':phase==='FALLEN'?'Fallen: set upright and steady':acknowledged?'Release throttle to continue':note.textContent||'Upright: choose Continue after fall';},
+    resume(){
+      if(phase==='OK'||phase==='FALLEN'||acknowledged)return false;
+      course.checked=true;resume.disabled=false;resume.click();return true;
+    },
     fromPhone(s, acked) {
       if (typeof s !== 'string') return;
       if (s !== phase) {
@@ -244,7 +250,7 @@ const rolloverUi = (() => {
         note.textContent = '';
         phase = s;
       }
-      render(Boolean(acked));
+      acknowledged=Boolean(acked);render(acknowledged);
     },
     ackResult(ok) {
       note.textContent = ok ? '' : 'Not yet: it has to stay flat and steady first.';
@@ -254,6 +260,70 @@ const rolloverUi = (() => {
 })();
 
 window.__SCX30_APP__.rolloverUi = rolloverUi;
+
+// VR is another presentation of this cockpit, never a second control client.
+let vrView=null, vrLink=null, vrActive=false, vrOpening=false;
+let vrIntent={steering:0,throttle:0,source:'idle',t:-Infinity};
+const clearVrHistory=()=>{if(vrLink){vrLink._clearFrames();vrLink.hist.length=0;vrLink.mapSeq++;}};
+async function openVrView(){
+  if(vrOpening)return;
+  vrOpening=true;
+  const host=$('vr-view');host.hidden=false;
+  try {
+    if(!vrView){
+      const [{mountVR},{VrLink}]=await Promise.all([import('./vr.js'),import('./vr-data.js')]);
+      vrLink=new VrLink({shared:{vslam,capture,colourFeed:liveColour}});
+      const driver={
+        enabled:true,aids,input:vrIntent,lastGoal:null,sent:{goals:0},
+        get estop(){return state.estop;},
+        get crawl(){return state.crawlMode;},set crawl(on){setCrawlMode(on);},
+        get label(){return state.estop?'E-STOP':vslam.navigationResult|| (vslam.autonomyActive?'Autonomy':this.input.source==='idle'?'Idle':'Manual · VR');},
+        brainCmd(cmd){if(cmd.cmd!=='config')sendBrain(cmd);},
+        toggleEstop, honk,
+        explore(){btnAutoExplore.click();},follow(){btnFollow.click();},
+        stopAutonomy(){this.lastGoal=null;btnClearGoal.click();},
+        goTo(x,y){
+          if(state.estop||!Number.isFinite(x)||!Number.isFinite(y))return false;
+          follower.stop(vslam);this.lastGoal={x,y,t:performance.now()};this.sent.goals++;
+          if(remoteBrain())sendBrain({cmd:'goto',x,y});
+          else {vslam.autoExplore=false;vslam.planPathTo(x,y);}
+          return true;
+        },
+        tick(now,steering,throttle,source){
+          steering=this.enabled?steering:0;throttle=this.enabled?throttle:0;
+          vrIntent={steering,throttle,source:steering||throttle?source:'idle',t:now};this.input=vrIntent;
+        },
+      };
+      vrView=mountVR({host:$('vr-stage'),enterId:'btn-enter-vr',statusId:'vr-status',
+        link:vrLink,driver,pad:gamepad,
+        onXRFrame:runFrameStep,
+        clearMap:()=>btnResetVslam.click(),
+        recovery:{
+          needed:()=>rolloverUi.phase!=='OK',
+          status:()=>rolloverUi.status(),
+          label:()=>rolloverUi.phase==='FALLEN'?'Fallen: set upright':rolloverUi.phase==='OK'?'Vehicle upright':'Continue after fall',
+          resume:()=>rolloverUi.resume(),
+        },
+      });
+    }
+    vrActive=true;document.body.classList.add('in-vr');
+    gamepad.keys.clear();gamepad.clearVirtualStick();
+    await vrView.setActive(true);
+    $('btn-close-vr').focus();
+  } catch(err){
+    $('vr-status').textContent=`VR could not load: ${err.message}`;
+  } finally {vrOpening=false;}
+}
+async function closeVrView(){
+  await vrView?.setActive(false);
+  vrActive=false;vrIntent={steering:0,throttle:0,source:'idle',t:-Infinity};
+  gamepad.keys.clear();gamepad.clearVirtualStick();
+  $('vr-view').hidden=true;document.body.classList.remove('in-vr');
+  $('btn-open-vr').focus();
+}
+$('btn-open-vr').addEventListener('click',openVrView);
+$('btn-close-vr').addEventListener('click',closeVrView);
+window.__SCX30_APP__.vr={open:openVrView,close:closeVrView,get active(){return vrActive;},get view(){return vrView;}};
 
 // --- Run log: a raw sensor recording on the phone (RunRecorder.kt), started / ended here ------
 const runLog = (() => {
@@ -393,6 +463,7 @@ const projectedCameraCtx = projectedCameraCanvas.getContext('2d');
 function setMode(mode) {
   if (state.tofFloorCal) cancelTofFloorCal('view mode changed; start again');
   state.mode = mode;
+  clearVrHistory();
   // Nothing painted in one mode carries into the other: the simulator's camera colours and last
   // picture must not land on the real truck's map (or the other way round)
   camNav = null;
@@ -468,6 +539,7 @@ function adjustTrim(deltaUs) {
 }
 
 function resetSimulation() {
+  clearVrHistory();
   simWorld.reset();
   simSensors.reset();
   vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
@@ -506,7 +578,7 @@ const captureUi = wireCaptureUi({
 const liveColour = new LiveColourFeed(capture);
 Object.assign(window.__SCX30_APP__, { capture, liveColour });
 
-// Share the simulator directly with VR viewers; no separate mapping process.
+// Optional remote simulator subscribers. Integrated VR uses the local map directly.
 const simShare = new SimShare({
   onCommand: (msg) => {
     if (state.mode !== 'sim') return;
@@ -533,7 +605,7 @@ const simShareInfo = $('sim-share-info');
 setInterval(() => {
   simShare.setEnabled(chkSimShare.checked && state.mode === 'sim');
   simShareInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only (a real truck shares itself).'
-      : chkSimShare.checked ? `${simShare.status()} · open ${location.origin}/vr.html` : 'Off.';
+      : chkSimShare.checked ? `${simShare.status()} · optional remote subscribers; VR view works directly` : 'Off.';
 }, 500);
 
 // Layers menu
@@ -843,6 +915,7 @@ btnResetVslam.addEventListener('click', () => {
     ? { x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta }
     : { x: 0, y: 0, theta: 0 };
   vslam.reset(pose);
+  capture.clear();liveColour.reset();clearVrHistory();
   simSensors.reset();
 });
 btnResetWorld.addEventListener('click', resetSimulation);
@@ -1071,15 +1144,18 @@ function connectLiveRelay() {
     if (event.data instanceof ArrayBuffer) {
       // Binary: the brain's map, or one JPEG camera frame from the phone app
       if (isBrainMap(event.data)) {
+        if(vrLink){vrLink.mapSeq++;vrLink.counts.maps++;vrLink.last.map=performance.now();}
         makeReplica(vslam);
         applyBrainMap(vslam, event.data);
       } else if (!state.decodingFrame) {
         state.decodingFrame = true;
-        const arrivedMs = performance.now();
+        const arrivedMs = performance.now(), vrGeneration=vrLink?._streamGeneration;
         createImageBitmap(new Blob([event.data], { type: 'image/jpeg' }))
           .then((bmp) => {
             if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp, readFrameStamp(event.data));
             state.liveImgFallback?.close?.();
+            if(vrActive && vrGeneration===vrLink?._streamGeneration && !(liveVideo.readyState>=2 && liveVideo.videoWidth>0))
+              vrLink?.pushSharedFrame(bmp,arrivedMs,readFrameStamp(event.data));
             state.liveImgFallback = bmp; state.liveFrameId = (state.liveFrameId || 0) + 1; state.liveFrameMs = arrivedMs;
           })
           .catch(() => {})
@@ -1100,7 +1176,7 @@ function connectLiveRelay() {
         if (cameraKey && cameraKey !== state.phoneCameraCalKey) {
           state.phoneCameraCalKey = cameraKey; state.phoneCameraCalibration = camera;
           if (state.mode === 'live' && new URLSearchParams(location.search).get('simcam') !== '1') {
-            setCameraCalOverride(camera); capture.clear(); liveColour.reset();
+            setCameraCalOverride(camera); capture.clear(); liveColour.reset();clearVrHistory();
           }
         }
         const cal = msg.data.tofCalibration;
@@ -1111,6 +1187,7 @@ function connectLiveRelay() {
           syncTofCalibrationFromSliders();
         }
         liveColour.onState(performance.now(), msg.data);
+        vrLink?.pushState(msg.data);
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
         state.brainFollow = msg.data.follow || null;
@@ -1120,8 +1197,8 @@ function connectLiveRelay() {
       }
       if (msg.type === 'rollover') { rolloverUi.fromPhone(msg.state, msg.acked); return; }
       if (msg.type === 'rollover_ack_result') { rolloverUi.ackResult(msg.ok); return; }
-      if (msg.type === 'brain_event' && msg.event === 'rollover') { liveColour.onRollover(); return; }
-      if (msg.type === 'brain_event' && msg.event === 'mapCleared') { capture.clear(); liveColour.reset(); return; }
+      if (msg.type === 'brain_event' && msg.event === 'rollover') { clearVrHistory();liveColour.onRollover(); return; }
+      if (msg.type === 'brain_event' && msg.event === 'mapCleared') { clearVrHistory();capture.clear(); liveColour.reset(); return; }
       if (msg.type === 'run_state') { runLog.fromPhone(msg); return; }
       // The phone's 8x8 frames: project the valid zones into the camera picture with the current
       // alignment, for the camera overlay (the brain on the phone does the mapping)
@@ -1130,13 +1207,14 @@ function connectLiveRelay() {
         if (!liveDepthFrames.accept(msg.data, clocks.length ? Math.max(...clocks) : null)) return;
         const zones = validTofZones(msg.data);
         vslam.projectToFZones(zones, 0, 0); state.liveTof8Ms = performance.now();
+        if(vrLink)vrLink.tofAt=state.liveTof8Ms;
         feedTofFloorCal(zones, msg.data);
         return;
       }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
-        capture.clear(); liveColour.reset();
+        clearVrHistory();capture.clear(); liveColour.reset();
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
         mapStats.dataset.flashUntil = String(performance.now() + 4000);
         return;
@@ -1489,27 +1567,35 @@ function updateLagChip(nowMs) {
   }, 1000);
 }
 
+function runFrameStep(nowMs) {
+  try { frameStep(nowMs); }
+  catch (err) { if(frameErrorsLogged++<5)console.error('frame error',err); }
+}
 function frameLoop(nowMs) {
-  try {
-    frameStep(nowMs);
-  } catch (err) {
-    if (frameErrorsLogged++ < 5) console.error('frame error', err);
-  }
+  if(!vrView?.presenting)runFrameStep(nowMs);
   requestAnimationFrame(frameLoop);
 }
 
 function frameStep(nowMs) {
+  if(vrLink && state.mode==='live')vrLink.state=state.wsConnected?'open':'down';
   const dt = clamp((nowMs - state.lastFrameMs) / 1000, 0.005, 0.05);
   state.lastFrameMs = nowMs;
 
   // 1. Input
-  const input = gamepad.poll();
+  const xr=vrActive&&vrView?.presenting;
+  const input=gamepad.poll({gamepads:!xr});
+  if(xr){input.steering=0;input.throttle=0;input.source='VR';input.manualOverride=false;}
+  if(xr && performance.now()-vrIntent.t<150){
+    input.steering=vrIntent.steering;input.throttle=vrIntent.throttle;
+    input.manualOverride=Boolean(input.steering||input.throttle);
+  }
+  if(vrActive && window.__VR__?.driver.enabled===false){input.steering=0;input.throttle=0;input.manualOverride=false;}
   for (const act of input.actions) {
     if (act === 'toggleCrawl') setCrawlMode(!state.crawlMode);
     if (act === 'estop') toggleEstop();
     if (act === 'resetVslam') btnResetVslam.click();
     if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
-    if (act === 'swapPip') setCockpitView(state.viewMode === 'map' ? 'split' : 'map');
+    if (act === 'swapPip' && !vrActive) setCockpitView(state.viewMode === 'map' ? 'split' : 'map');
     if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
     if (act === 'toggleMapOrient') {
       // Right-stick click: re-centres the chase camera when it is the main view, else map/car lock
@@ -1678,6 +1764,14 @@ function frameStep(nowMs) {
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
     simShare.tick(nowMs, { vslam, camera: onboardCanvas,follow:follower.showing?follower.summary():null });
+    if(vrActive&&vrLink){
+      const data={sim:true,pose:{...vslam.pose},attitude:{...vslam.attitude},
+        cameraCalibration:simCameraCal(simWorld.cameraModel),autoExplore:vslam.autoExplore,autonomyActive:vslam.autonomyActive,
+        navigationResult:vslam.navigationResult,follow:followNow(),tof:espEmulator.tofMm};
+      vrLink.pushState(data,nowMs);vrLink.tofAt=nowMs;
+      if(nowMs-vrLink.last.frame>65)vrLink.pushSharedFrame(onboardCanvas,nowMs,null,{...data.pose,...data.attitude});
+      vrLink.mapSeq++;vrLink.counts.maps++;vrLink.last.map=nowMs;
+    }
     aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
     if (espSnap.reflex && input.manualOverride) driveLabel = `Reflex stop (${espSnap.reflex}) · ${driveLabel}`;
@@ -1722,6 +1816,8 @@ function frameStep(nowMs) {
     const upView = truckCall.upOn ? $('call-up-view') : null;
     const topCam = Boolean(upView && upView.readyState >= 2 && upView.videoWidth > 0);
     const frameT = frameSource === liveVideo && Number.isFinite(state.videoFrameT) && nowMs - state.videoFrameT < 2000 ? state.videoFrameT : null;
+    if(vrActive && vrLink && frameSource===liveVideo && !topCam && nowMs-vrLink.last.frame>65)
+      vrLink.pushSharedFrame(liveVideo,frameT??nowMs);
     const shift = frameSource && !topCam ? aids.pictureShift(W, frameT) : 0;
     if (remoteBrain()) {
       if (frameSource && !topCam) drawShifted(cameraCtx, W, H, shift, () => {
@@ -1960,3 +2056,5 @@ function pollStatus() {
 }
 pollStatus();
 requestAnimationFrame(frameLoop);
+
+if(new URLSearchParams(location.search).get('view')==='vr')openVrView();

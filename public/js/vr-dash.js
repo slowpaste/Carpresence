@@ -155,7 +155,7 @@ export class Dashboard {
       c.fillText('FUSED VIEW',r.x+r.w/2,r.y+110);
       c.fillStyle='#94a3b8';c.font='24px system-ui, sans-serif';
       c.fillText('Camera projected into the world',r.x+r.w/2,r.y+165);
-      c.fillText('Choose Split for a separate camera view',r.x+r.w/2,r.y+210);
+      c.fillText(I.recovery || 'Point at the ground to choose a destination',r.x+r.w/2,r.y+210,r.w-24);
     } else if (!I.hasFrame) {
       c.fillStyle = '#64748b';
       c.font = '600 30px system-ui, sans-serif';

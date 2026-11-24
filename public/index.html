@@ -8,6 +8,7 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="/manifest.webmanifest">
   <title>SCX30 Cockpit</title>
+  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
 <body class="mview-map">
@@ -41,7 +42,7 @@
       </div>
 
       <a class="btn btn-ghost" href="/phone.html" target="_blank" rel="noopener">Phone bridge ↗</a>
-      <a class="btn btn-ghost" href="/vr.html" target="_blank" rel="noopener" title="3D point cloud, camera projection and driver view, in a VR headset (WebXR) or this browser">VR view ↗</a>
+      <button id="btn-open-vr" class="btn btn-ghost" type="button" title="Fused map in VR or tabletop view">VR view</button>
       <span id="call-controls" class="call-controls">
         <button id="btn-call-speaker" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="The truck's microphone on your speakers" aria-label="Truck sound"></button>
         <button id="btn-call-mic" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="Your microphone on the truck's speaker" aria-label="Microphone"></button>
@@ -125,8 +126,8 @@
             <p id="run-log-info" class="menu-note live-only">Saved on the phone; download below on the truck's Wi-Fi.</p>
             <div id="run-log-list" class="run-log-list live-only"></div>
             <p id="capture-info" class="menu-note">Colours measured lidar and ToF points. The phone runs SLAM; this cockpit uses its camera and published poses. No separate computer is needed.</p>
-            <div class="menu-heading sim-only">VR view</div>
-            <label class="check sim-only" title="While simulating with no phone on the link, publish the simulated truck (pose, map, camera) to VR viewers on the same login, and let them drive it and set goals."><input id="chk-sim-share" type="checkbox" checked> Share the simulator with VR viewers</label>
+            <div class="menu-heading sim-only">Remote simulator sharing</div>
+            <label class="check sim-only" title="While simulating with no phone on the link, publish the simulated truck (pose, map, camera) to VR viewers on the same login, and let them drive it and set goals."><input id="chk-sim-share" type="checkbox"> Share the simulator with remote subscribers</label>
             <p id="sim-share-info" class="menu-note sim-only"></p>
           </div>
         </details>
@@ -331,5 +332,14 @@
   </div>
 
   <script type="module" src="/js/app.js"></script>
+  <section id="vr-view" hidden aria-label="VR fused map">
+    <div id="vr-stage"></div>
+    <div class="vr-toolbar">
+      <button id="btn-close-vr" class="btn" type="button">Back to cockpit</button>
+      <button id="btn-enter-vr" class="btn" type="button" disabled>Enter VR</button>
+      <span id="vr-status" role="status">Loading VR…</span><span id="vr-note"></span>
+    </div>
+    <p class="vr-help">Drag to look around · V tabletop/driver · R reset view · M crawl · Space E-STOP · Shift+click ground to drive</p>
+  </section>
 </body>
 </html>
