@@ -59,3 +59,29 @@ legacy full cloud and still stops uploading when nobody watches. No second mappe
 Screenshots: `runs/vr-parity-map.png` and `runs/vr-parity-driver-split.png`.
 The browser fallback and synthetic controller paths are tested; an actual immersive
 headset, its comfort/performance and physical vehicle operation still require device testing.
+
+## Dense cloud update cost
+
+VR now retains dynamic position/color/size attributes between updates instead of replacing
+large JavaScript arrays and GPU geometries at each rebuild. The draw range contains only
+live points; a major shrink or reset reclaims oversized buffers. Point selection, voxel
+association, colors, sizes and the 300,000 measured-point cap are unchanged.
+
+`tests/vr_cloud_buffers_browser.cjs` checks attribute reuse, empty-map draw ranges,
+capacity reclamation and exact regrowth. It optionally accepts a prior `vr-cloud.js` file
+for an alternating paired profile and exact comparison of every live attribute and count.
+The accepted desktop Chrome run compares the preceding published implementation with the
+new buffers at 5,000, 50,000 and 200,000 occupied voxels plus matching colored returns:
+
+| Occupied voxels | Rendered points | Previous median / p95 | Retained median / p95 |
+| --- | --- | --- | --- |
+| 5,000 | 10,000 | 0.7 / 1.9 ms | 0.6 / 1.0 ms |
+| 50,000 | 100,000 | 8.8 / 11.8 ms | 6.0 / 13.9 ms |
+| 200,000 | 300,000 | 43.5 / 65.8 ms | 29.2 / 36.0 ms |
+
+The middle cohort's tail is worse in this sample; no universal latency improvement is
+claimed. These timings measure CPU rebuild work with a synthetic dense cloud, not GPU
+frame rate or headset/phone performance. All live attributes match the previous output
+exactly. After the largest cohort, clearing the map reduces measured capacity from
+300,000 to 1,024 and draws zero points. Artifact: `runs/vr-cloud-buffers.json`, with both
+source hashes. The full VR parity regression and Android APK asset/build check pass.

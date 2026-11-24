@@ -10,6 +10,36 @@ void main(){vec4 mv=modelViewMatrix*vec4(position,1.0);gl_Position=projectionMat
 gl_PointSize=clamp(aScale*uSize*uWorldScale*projectionMatrix[1][1]*uPxScale/max(-mv.z,1e-3),1.5,26.0);vColor=aColor;}`;
 const FS = `varying vec3 vColor; void main(){vec2 q=gl_PointCoord-.5;if(dot(q,q)>.25)discard;gl_FragColor=vec4(vColor,1.0);}`;
 
+// Reuse CPU/GPU attributes between map updates. Replacing large JS arrays and
+// geometries four times a second otherwise creates pauses on dense painted maps.
+class CloudBuffer {
+  constructor(){this.capacity=0;this.n=0;this.resize(0);}
+  resize(capacity){
+    const p=new Float32Array(capacity*3),c=new Float32Array(capacity*3),s=new Float32Array(capacity);
+    if(this.p){const n=Math.min(this.n,capacity);p.set(this.p.subarray(0,n*3));c.set(this.c.subarray(0,n*3));s.set(this.s.subarray(0,n));}
+    this.p=p;this.c=c;this.s=s;this.capacity=capacity;
+  }
+  add(x,y,z,r,g,b,scale){
+    if(this.n>=this.capacity)this.resize(Math.min(MAX_POINTS,Math.max(1024,this.capacity*2)));
+    const i=this.n*3;this.p[i]=x;this.p[i+1]=y;this.p[i+2]=z;
+    this.c[i]=r;this.c[i+1]=g;this.c[i+2]=b;this.s[this.n++]=scale;
+  }
+  upload(points){
+    // Reclaim a previous large map after a reset or major retirement.
+    if(this.capacity>4096&&this.n<this.capacity/4)this.resize(Math.max(1024,this.n*2));
+    let g=points.geometry;
+    if(g.getAttribute('position')?.array!==this.p){
+      g.dispose();g=new THREE.BufferGeometry();points.geometry=g;
+      for(const [name,array,size] of [['position',this.p,3],['aColor',this.c,3],['aScale',this.s,1]])
+        g.setAttribute(name,new THREE.BufferAttribute(array,size).setUsage(THREE.DynamicDrawUsage));
+    }
+    g.setDrawRange(0,this.n);
+    for(const [name,size] of [['position',3],['aColor',3],['aScale',1]]){
+      const a=g.getAttribute(name);a.clearUpdateRanges();if(this.n)a.addUpdateRange(0,this.n*size);a.needsUpdate=true;
+    }
+  }
+}
+
 export class PointCloud {
   constructor() {
     this.uniforms={uSize:{value:.045},uPxScale:{value:500},uWorldScale:{value:1}};
@@ -20,10 +50,12 @@ export class PointCloud {
     this.floorPoints=new THREE.Points(new THREE.BufferGeometry(),this.floorMaterial);
     this.floorPoints.renderOrder=-1;
     this.points.frustumCulled=this.floorPoints.frustumCulled=false;
+    this._measured=new CloudBuffer();this._floor=new CloudBuffer();
     this.n=this.nVox=this.nFloor=this.coloured=0;this.bounds=null;
   }
   rebuild(vslam,{floor=true,heightRange=null,colours=null}={}) {
-    const vm=vslam.voxelMap,pos=[],rgb=[],sizes=[],fp=[],fc=[],fs=[];
+    const vm=vslam.voxelMap,measured=this._measured,background=this._floor;
+    measured.n=background.n=0;
     const lookup=new Map(),paint=[];
     // Match cockpit voxel lookup, including anisotropic vertical addresses and
     // choosing the measured sample nearest the voxel center.
@@ -44,15 +76,14 @@ export class PointCloud {
     vm.forEachOccupied(-1e9,-1e9,1e9,1e9,(x,y,z,l,isFloor,cell)=>{
       if(this.nVox>=MAX_POINTS)return;
       const c=lookup.get(cell??surfaceCell(vm,x,y,z)),k=heightIndex(z,lo,hi)*3;
-      pos.push(x,y,z);sizes.push(1);
-      if(c){rgb.push(c.r,c.g,c.b);this.coloured++;}
-      else if(colours)rgb.push(120/255,140/255,164/255);
-      else rgb.push(HEIGHT_LUT_RGB[k]/255,HEIGHT_LUT_RGB[k+1]/255,HEIGHT_LUT_RGB[k+2]/255);
+      if(c){measured.add(x,y,z,c.r,c.g,c.b,1);this.coloured++;}
+      else if(colours)measured.add(x,y,z,120/255,140/255,164/255,1);
+      else measured.add(x,y,z,HEIGHT_LUT_RGB[k]/255,HEIGHT_LUT_RGB[k+1]/255,HEIGHT_LUT_RGB[k+2]/255,1);
       this.nVox++;bounds(x,y);
     });
     this.directPaint=0;
-    for(let i=0;i<paint.length&&pos.length/3<MAX_POINTS;i+=6){
-      pos.push(paint[i],paint[i+1],paint[i+2]);rgb.push(paint[i+3],paint[i+4],paint[i+5]);sizes.push(.58);
+    for(let i=0;i<paint.length&&measured.n<MAX_POINTS;i+=6){
+      measured.add(paint[i],paint[i+1],paint[i+2],paint[i+3],paint[i+4],paint[i+5],.58);
       bounds(paint[i],paint[i+1]);this.directPaint++;
     }
     this.coloured+=this.directPaint;
@@ -60,19 +91,15 @@ export class PointCloud {
       const b=vslam.exploredBounds,toG=(w,o)=>Math.floor((w-o+MAP_HALF_M)/GRID_RES_M);
       const x0=Math.max(0,toG(b.minX-.5,vslam.gridOriginX)),x1=Math.min(GRID_DIM-1,toG(b.maxX+.5,vslam.gridOriginX));
       const y0=Math.max(0,toG(b.minY-.5,vslam.gridOriginY)),y1=Math.min(GRID_DIM-1,toG(b.maxY+.5,vslam.gridOriginY));
-      for(let gy=y0;gy<=y1;gy++)for(let gx=x0;gx<=x1&&fp.length/3<MAX_POINTS;gx++){
+      for(let gy=y0;gy<=y1;gy++)for(let gx=x0;gx<=x1&&background.n<MAX_POINTS;gx++){
         const col=gy*GRID_DIM+gx;if(vslam.logOdds[col]>=-.3)continue;
         const x=vslam.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,y=vslam.gridOriginY-MAP_HALF_M+(gy+.5)*GRID_RES_M;
-        fp.push(x,y,vm.groundAt(col)-.005);fc.push(.24,.29,.36);fs.push(.6);bounds(x,y);
+        background.add(x,y,vm.groundAt(col)-.005,.24,.29,.36,.6);bounds(x,y);
       }
     }
-    this.nFloor=fp.length/3;this.n=pos.length/3+this.nFloor;
+    this.nFloor=background.n;this.n=measured.n+this.nFloor;
     this.bounds=this.n?{minX,maxX,minY,maxY}:null;
-    for(const [points,p,c,s] of [[this.points,pos,rgb,sizes],[this.floorPoints,fp,fc,fs]]){
-      const g=new THREE.BufferGeometry();g.setAttribute('position',new THREE.Float32BufferAttribute(p,3));
-      g.setAttribute('aColor',new THREE.Float32BufferAttribute(c,3));g.setAttribute('aScale',new THREE.Float32BufferAttribute(s,1));
-      points.geometry.dispose();points.geometry=g;
-    }
-    this.pos=this.points.geometry.attributes.position.array;
+    measured.upload(this.points);background.upload(this.floorPoints);
+    this.pos=measured.p.subarray(0,measured.n*3);
   }
 }
