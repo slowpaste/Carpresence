@@ -363,6 +363,13 @@ Investigate supported local depth shape/coverage and floor-noise controls before
 that threshold. The real vehicle source currently times out, so continue synthetic work
 without claiming hardware validation.
 
+The [local floor-plane diagnostic](depth-plane-diagnostic.md) now tests that hypothesis.
+A fresh current-source phone-input replay reaches all three targeted goals but still rolls
+9.7° on the rock route. A depth-only plane improves some shallow-return detection, yet
+retains false floor obstacles and can accept an entirely raised patch as floor. Its more
+favorable historical result did not transfer cleanly to the fresh route. Keep this feature
+experimental; production ground/obstacle thresholds and painting remain unchanged.
+
 A distinct painting fix aligns renderer colour lookup to the map's actual 5x5x4 cm addresses,
 including stored-height rounding and rolling-origin cache invalidation. Independent pixel
 controls reproduce the old height-layer leak and pass after correction; map geometry and
