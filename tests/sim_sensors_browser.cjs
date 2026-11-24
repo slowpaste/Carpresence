@@ -12,7 +12,7 @@ const assert = require('node:assert/strict');
     page.on('pageerror', (e) => errors.push(e.message));
     await page.goto(process.argv[2] || 'http://127.0.0.1:18081/');
     await page.waitForFunction(() => window.__SCX30_APP__?.simSensors);
-    await page.locator('label:has(#sw-tof8x8)').click();
+    await page.locator('#sw-tof8x8').check();
     const first = await page.evaluate(() => ({
       t: performance.now(),
       stats: { ...window.__SCX30_APP__.simSensors.stats },

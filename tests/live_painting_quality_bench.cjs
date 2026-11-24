@@ -73,7 +73,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     const legacyStationary = process.argv.includes('--legacy-stationary');
     const legacyReference = process.argv.includes('--legacy-reference');
     const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop }) => {
-      const { SyntheticSCX30World, SIM_TRUTH_VERSION, CAM_FOV_H_DEG } = await import('/js/sim-world.js');
+      const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
       const { TriangleScene } = await import('/js/ray-scene.js');
@@ -86,8 +86,9 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       const { LiveColourFeed } = await import('/js/live-colour.js');
       const { SplatCapture, cameraPose, cameraIntrinsics } = await import('/js/splat-capture.js');
       const { brainStateSnapshot, encodeBrainMap, applyBrainMap, applyBrainState, makeReplica } = await import('/js/brain-link.js');
-      const { setCameraCalOverride, simCameraCal, distortToPixel, CAMERA_MODEL_VERSION } = await import('/js/camera-model.js');
-      setCameraCalOverride(simCameraCal());
+      const { setCameraCalOverride, simCameraCal, forFrame, distortToPixel, CAMERA_MODEL_VERSION } = await import('/js/camera-model.js');
+      const calibration = simCameraCal('real');
+      setCameraCalOverride(calibration);
       const W = 320,
         H = 200,
         DT = 1 / 30,
@@ -95,6 +96,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         sim = new SyntheticSCX30World(),
         slam = new MonocularIMUVSLAM();
       sim.sensorGeometry = 'mesh';
+      sim.cameraModel = 'real';
       if(legacyReference)slam.vehicle.referenceOffsetM=0;
       if(legacyStationary)slam._hasRecentVisualMotion=()=>false;
       const scoreScene=new TriangleScene([{...sim.batchFloor,kind:'floor'},{...sim.batchRug,kind:'floor'},
@@ -121,8 +123,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       let loopFixtureAt=null;
       let lastMapVoxels=0;
       const references = new Map(),
-        K = {fx:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),fy:W/2/Math.tan(CAM_FOV_H_DEG*Math.PI/360),
-          cx:(W-1)/2,cy:(H-1)/2,k1:0,k2:0,k3:0,p1:0,p2:0},
+        K = forFrame(calibration, W, H),
         nextStates = phases.slice();
       let nextCamera = 0,
         nextMap = 0,
@@ -499,6 +500,8 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         retainedScoringVersion: 'latest-observation-plus-nearest-surface-v1',
         displayedScoringVersion: 'weight-0.4-and-final-point-pixels-v1',
         cameraModelVersion: CAMERA_MODEL_VERSION,
+        cameraModel: sim.cameraModel,
+        cameraCalibration: calibration,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
         cameraVO,
         smoothFloor,

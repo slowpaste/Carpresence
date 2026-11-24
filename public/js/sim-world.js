@@ -1654,6 +1654,18 @@ export class SyntheticSCX30World {
       if (i < 0) { dst[o + 3] = 255; continue; }
       const ax_ = fx[p], ay = fy[p];
       const w00 = (1 - ax_) * (1 - ay), w10 = ax_ * (1 - ay), w01 = (1 - ax_) * ay, w11 = ax_ * ay;
+      if (groundTruth) {
+        // Truth packs millimetres into two bytes. Filtering those bytes as RGB corrupts
+        // depth at every 256 mm carry and blends floor labels across object edges.
+        const ids = [i, i + 4, i + row, i + row + 4];
+        const depths = ids.map(j => src[j + 1] * 256 + src[j + 2]);
+        const nearest = ids[(ay >= .5 ? 2 : 0) + (ax_ >= .5 ? 1 : 0)];
+        const smooth = ids.every(j => src[j] === src[nearest]) && Math.max(...depths) - Math.min(...depths) < 50;
+        const mm = smooth ? Math.round(depths[0]*w00 + depths[1]*w10 + depths[2]*w01 + depths[3]*w11)
+          : src[nearest + 1]*256 + src[nearest + 2];
+        dst[o] = src[nearest]; dst[o + 1] = mm >> 8; dst[o + 2] = mm & 255; dst[o + 3] = 255;
+        continue;
+      }
       for (let c = 0; c < 3; c++) {
         dst[o + c] = src[i + c] * w00 + src[i + 4 + c] * w10 + src[i + row + c] * w01 + src[i + row + 4 + c] * w11;
       }
@@ -1948,7 +1960,7 @@ export class SyntheticSCX30World {
     const v = this.vehicle;
     const sensorSpecs = Object.keys(LAYOUT.tofs).map((id) => {
       const m = LAYOUT.tofs[id]; // measured (vehicle-spec.js)
-      return { id, relAngle: m.yawRad, lx: m.x, ly: m.y };
+      return { id, relAngle: m.yawRad, lx: m.x, ly: m.y, z: m.z };
     });
 
     const cosT = Math.cos(v.theta);
@@ -1961,12 +1973,12 @@ export class SyntheticSCX30World {
     const Rb = this._bodyFrame();
     for (const sp of sensorSpecs) {
       // Mount point and beam both move with the body
-      const [sx, sy, sz] = this._toWorldPt(Rb, sp.lx, sp.ly, TOF400C_MOUNT_Z);
+      const [sx, sy, sz] = this._toWorldPt(Rb, sp.lx, sp.ly, sp.z);
       const [rdx, rdy, rdz] = this._toWorldDir(Rb, Math.cos(sp.relAngle), Math.sin(sp.relAngle), 0);
       if(this.sensorGeometry==='mesh'){
         const hit=this._traceSensorMesh([sx,sy,sz],[rdx,rdy,rdz],maxRange);
         const distance=hit?.distance??maxRange;
-        result[sp.id]={distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:TOF400C_MOUNT_Z,
+        result[sp.id]={distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:sp.z,
           worldZ:sz+distance*rdz,sx,sy,sz,ex:sx+distance*rdx,ey:sy+distance*rdy,relAngle:sp.relAngle};continue;
       }
 
@@ -2031,7 +2043,7 @@ export class SyntheticSCX30World {
         distM: bestT,
         hit: bestT < maxRange - 0.05,
         hitType,
-        mountZ: TOF400C_MOUNT_Z,
+        mountZ: sp.z,
         worldZ: hitZ,
         sx,
         sy,

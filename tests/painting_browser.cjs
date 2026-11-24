@@ -14,7 +14,7 @@ const assert = require('node:assert/strict');
     page.on('pageerror', (e) => errors.push(e.message));
     await page.goto(base);
     await page.waitForFunction(() => window.__SCX30_APP__?.capture);
-    await page.locator('label:has(#sw-tof8x8)').click();
+    await page.locator('#sw-tof8x8').check();
     await page.locator('#btn-auto-explore').click();
     await page.waitForFunction(() => window.__SCX30_APP__.capture.points.n > 100, {}, { timeout: 45000 });
     const live = await page.evaluate(() => ({

@@ -1,5 +1,9 @@
 # Measured point painting
 
+The cockpit and current navigation/painting benchmarks use the
+[installed truck geometry and calibrated camera](measured-truck-simulation.md).
+Fresh live depth is protected against [repeated and expired observations](tof-frame-freshness.md).
+
 The phone runs its built-in SLAM and navigation. The regular cockpit colours its published range
 returns from the camera stream; simulator mode paints locally in the same page. No desktop brain,
 GPU trainer, model service or second machine is required. Select Camera beside the 3D map.

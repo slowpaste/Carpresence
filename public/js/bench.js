@@ -196,6 +196,8 @@ async function run() {
   progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
   let frameNo = 0;
   const sim = new SyntheticSCX30World();
+  sim.cameraModel = params.get('simlens') === 'ideal' ? 'ideal' : 'real';
+  setCameraCalOverride(simCameraCal(sim.cameraModel));
   const vslam = new MonocularIMUVSLAM();
   if (params.get('seed')) {
     // Different noise realisation for both the bench perturbations and the simulator IMU
@@ -229,7 +231,7 @@ async function run() {
   cam.height = 300;
   const camCtx = cam.getContext('2d');
   const capture = USE_CAPTURE ? new SplatCapture() : null;
-  if (capture) { setCameraCalOverride(simCameraCal()); vslam.colorCloud = capture; capture.start(); }
+  if (capture) { vslam.colorCloud = capture; capture.start(); }
 
   let wp = 0;
   if (params.get('matchEven') === '0') vslam.mapConfig.matchEven = false;
@@ -439,6 +441,8 @@ async function run() {
     routeCompleted: wp >= ROUTE.length,
     waypointsReached: wp,
     camera: USE_CAMERA,
+    cameraModel: sim.cameraModel,
+    cameraCalibration: simCameraCal(sim.cameraModel),
     noise: USE_NOISE,
     wallMs: Math.round(performance.now() - t0),
     meanProcMs: +(procMs / Math.max(1, errN)).toFixed(3),

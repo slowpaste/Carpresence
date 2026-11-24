@@ -34,10 +34,11 @@ import { LiveColourFeed } from './live-colour.js';
 import { drawMapProjection } from './camera-nav.js';
 import { LegFollower } from './leg-follow.js';
 import { PeopleTracker } from './people.js';
-import { validTofZones } from './tof8x8.js';
+import { validTofZones, Tof8FrameGate } from './tof8x8.js';
 import { Tof8FloorCalibration } from './tof8-floor-cal.js';
 
 const $ = (id) => document.getElementById(id);
+const liveDepthFrames = new Tof8FrameGate();
 
 // Header
 const btnModeSim = $('btn-mode-sim');
@@ -157,6 +158,8 @@ const simSensors = new SimSensorStream(simWorld);
 // The rigid-body MuJoCo truck takes over once its WASM has loaded (kinematic model until then)
 simWorld.initPhysics().then((ok) => console.info(ok ? 'Sim physics: MuJoCo rigid-body truck' : 'Sim physics: kinematic fallback'));
 const vslam = new MonocularIMUVSLAM();
+// The installed VL53L7CX is part of the default simulated truck loadout.
+vslam.sensorConfig.frontTof8x8 = true;
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();
 const aids = new DrivingAids(vslam);
@@ -1137,6 +1140,8 @@ function connectLiveRelay() {
       // The phone's 8x8 frames: project the valid zones into the camera picture with the current
       // alignment, for the camera overlay (the brain on the phone does the mapping)
       if (msg.type === 'tof8x8' && msg.data) {
+        const clocks = [state.liveImu?.t, aids.brain?.sensorTimeMs / 1000].filter(t => Number.isFinite(t) && t > 0);
+        if (!liveDepthFrames.accept(msg.data, clocks.length ? Math.max(...clocks) : null)) return;
         const zones = validTofZones(msg.data);
         vslam.projectToFZones(zones, 0, 0); state.liveTof8Ms = performance.now();
         feedTofFloorCal(zones, msg.data);

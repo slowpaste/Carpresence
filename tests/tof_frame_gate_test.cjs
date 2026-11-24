@@ -1,0 +1,30 @@
+const assert=require('node:assert/strict'),path=require('node:path'),{pathToFileURL}=require('node:url');
+(async()=>{
+  const {Tof8FrameGate,prepareTof8}=await import(pathToFileURL(path.resolve(__dirname,'../public/js/tof8x8.js')));
+  const frame=(t,seq=0,xiaoMs=Math.round(t*1000))=>({t,seq,xiaoMs,distancesMm:Array(64).fill(500),status:Array(64).fill(5)});
+  const g=new Tof8FrameGate();
+  assert.equal(g.accept(frame(10),null),false);assert(g.accept(frame(10),10.01));
+  assert(g.accept(frame(10.1,1),10.11));
+  assert.equal(g.accept(frame(10),10.12),false,'non-consecutive replay cannot add evidence');
+  assert.equal(g.accept(frame(10.05,2),10.12),false,'new ID cannot make an old frame current');
+  assert.equal(g.accept(frame(10.2,1,10100),10.21),false,'a recomputed clock cannot make the same hardware frame new');
+  assert.equal(g.accept(frame(99,3),10.21),false);
+  assert(g.accept(frame(10.2,3),10.21),'rejected clocks and IDs do not poison recovery');
+  for(const t of [null,NaN,Infinity,-1,'10.3'])assert.equal(g.accept({...frame(10.3,4),t},10.31),false);
+  const old=frame(10.3,4);delete old.t;assert.equal(g.accept(old,10.31),false,'stamped source cannot drop its clock');
+  assert.equal(g.accept(frame(10.3,256),10.31),false);assert.equal(g.accept(frame(10.3,4,-1),10.31),false);
+  assert(g.accept(frame(10.3,0,1),10.31),'device reboot/raw counter restart is valid with advancing phone time and a new ID');
+  const bad=frame(10.4,5);bad.status=[];assert.equal(g.accept(bad,10.41),false);assert(g.accept(frame(10.4,5),10.41));
+  const invalid=frame(10.5,6);invalid.status.fill(255);assert(g.accept(invalid,10.51),'new all-invalid measurements remain distinct frames');
+  assert.equal(prepareTof8(invalid,{latest:10.51,relPose:()=>({x:0,y:0,th:0})}).length,0);
+  assert.equal(prepareTof8(frame(10),{latest:10.301}).length,0,'queued frame expires before preparation');
+  assert.equal(prepareTof8(frame(10),null).length,0,'supplied clocks cannot silently acquire arrival time');
+  const legacy=new Tof8FrameGate();
+  const a=frame(1,1);delete a.t;assert(legacy.accept(a,null));
+  const b=frame(1.2,2);delete b.t;assert(legacy.accept(b,null));assert.equal(legacy.accept(a,null),false);
+  for(let i=3;i<300;i++){const f=frame(i,i%256);delete f.t;assert(legacy.accept(f,null));}
+  assert.equal(legacy.ids.size,64);assert.equal(prepareTof8(a,null).length,64,'raw-ID legacy bridge remains supported');
+  const unidentified={distancesMm:Array(64).fill(500),status:Array(64).fill(5)};
+  assert.equal(new Tof8FrameGate().accept(unidentified,null),false,'legacy input needs an observation identity');
+  console.log('PASS ToF frame ordering/replay, hardware IDs/reboot/wrap, age/clock validation, queued expiry, invalid-zone and legacy controls');
+})().catch(e=>{console.error(e);process.exitCode=1;});

@@ -3,6 +3,13 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
+The [measured truck simulation](measured-truck-simulation.md) now uses the November 23
+camera calibration, 53 mm / 6.9° front-depth mount and three perimeter ToFs. Current-layout
+navigation reaches two of three targeted goals; between-rocks stops unreachable. Historical
+ideal-camera/old-mount scores below are not current-layout acceptance evidence.
+Live depth also enforces [frame identity and acquisition age](tof-frame-freshness.md),
+including nonconsecutive replay and queued-expiry controls.
+
 Live range validation also rejects [replayed, out-of-order and expired lidar frames](lidar-frame-freshness.md)
 before they can add map/paint evidence or refresh autonomous sensor health.
 

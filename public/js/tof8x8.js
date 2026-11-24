@@ -46,11 +46,44 @@ export function validTofZones(data) {
 export function prepareTof8(data, history) {
   const zones = validTofZones(data),
     latest = history?.latest;
-  if (Number.isFinite(data?.t) && Number.isFinite(latest)) {
-    const age = latest - data.t;
-    if (age > 0.3 || age < -0.05) return [];
+  if (data?.t !== undefined) {
+    if (!currentTof8Stamp(data.t, latest)) return [];
     const p = history.relPose(data.t, latest);
     zones.motion = { x: p.x, y: p.y, theta: p.th };
   }
   return zones;
+}
+
+export function currentTof8Stamp(t, sensorNow) {
+  return Number.isFinite(t) && t >= 0 && Number.isFinite(sensorNow) && sensorNow >= 0 &&
+    sensorNow - t <= .3 && sensorNow - t >= -.05;
+}
+
+/** One hardware depth observation may enter the live mapper once. Keep this gate
+ * across map resets. Phone timestamps order modern frames; a bounded raw-ID window
+ * also catches repeated hardware packets whose converted clock was recomputed.
+ * Older browser bridges omit t but retain the T8 xiaoMs/seq identity. */
+export class Tof8FrameGate {
+  constructor() { this.lastT = null; this.ids = new Set(); }
+  accept(data, sensorNow) {
+    if (!data || !Array.isArray(data.distancesMm) || data.distancesMm.length !== 64 ||
+      !Array.isArray(data.status) || data.status.length !== 64) return false;
+    const stamped = data.t !== undefined;
+    if (stamped) {
+      if (!currentTof8Stamp(data.t, sensorNow) || (this.lastT !== null && data.t <= this.lastT)) return false;
+    } else if (this.lastT !== null) return false;
+    let key = null;
+    if (data.xiaoMs !== undefined || data.seq !== undefined) {
+      if (!Number.isInteger(data.xiaoMs) || data.xiaoMs < 0 || data.xiaoMs > 0xffffffff ||
+        !Number.isInteger(data.seq) || data.seq < 0 || data.seq > 255) return false;
+      key = `${data.xiaoMs}:${data.seq}`;
+      if (this.ids.has(key)) return false;
+    } else if (!stamped) return false;
+    if (stamped) this.lastT = data.t;
+    if (key !== null) {
+      this.ids.add(key);
+      while (this.ids.size > 64) this.ids.delete(this.ids.values().next().value);
+    }
+    return true;
+  }
 }

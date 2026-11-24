@@ -26,6 +26,7 @@ import { ESP32C6Emulator, encodeControlPacket } from './protocol.js';
 import { MAPPING_ROUTE, gauss, gtCollisionClearance, perturbScans, realisticD500, rand, reseed } from './bench-common.js';
 import { MotionHistory, prepareD500 } from './lidar-prep.js';
 import { SpeedCurve } from './speed-curve.js';
+import { setCameraCalOverride, simCameraCal } from './camera-model.js';
 
 const params = new URLSearchParams(location.search);
 const USE_NOISE = params.get('noise') !== '0';
@@ -181,6 +182,8 @@ async function run() {
   }
   reseed(noiseSeeds.range);
   const sim = new SyntheticSCX30World();
+  sim.cameraModel = params.get('simlens') === 'ideal' ? 'ideal' : 'real';
+  setCameraCalOverride(simCameraCal(sim.cameraModel));
   sim.rng = SyntheticSCX30World.seededRandomFor(noiseSeeds.simulation);
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
@@ -217,7 +220,7 @@ async function run() {
   if (params.get('physics') !== '0' && !await sim.initPhysics()) throw Error('MuJoCo initialization failed');
   sim.reset();
   vslam.sensorConfig.nx1Camera = USE_CAMERA;
-  // Select explicitly: the user's currently described hardware is camera plus d500 only.
+  // Fitted truck sensors; explicit subsets remain useful diagnostic controls.
   const sensors = (new URLSearchParams(location.search).get('sensors') || 'd500,tof4,tof8').split(',');
   vslam.sensorConfig.d500Lidar360 = sensors.includes('d500');
   vslam.sensorConfig.tof400c3x = sensors.includes('tof4');
@@ -669,6 +672,9 @@ async function run() {
   };
   const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   result.legacyStationary = params.get('legacyStationary') === '1';
+  result.camera.model = sim.cameraModel;
+  result.camera.calibration = simCameraCal(sim.cameraModel);
+  result.sensors = { ...vslam.sensorConfig };
   result.noiseSeeds = noiseSeeds;
   result.lowClearanceCost = vslam.navigationClearanceCost();
   result.terrainRecovery = vslam.driveConfig.terrainRecovery !== false;

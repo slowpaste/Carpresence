@@ -17,7 +17,8 @@ import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
-import { validTofZones, prepareTof8, validTofCalibration } from './tof8x8.js';
+import { validTofZones, prepareTof8, validTofCalibration, Tof8FrameGate } from './tof8x8.js';
+import { loadTofCalibration, saveTofCalibration } from './tof-calibration-store.js';
 import { AssistDriver } from './assist.js';
 import { LAYOUT } from './vehicle-spec.js';
 import { RangePaintStream } from './range-paint-stream.js';
@@ -84,7 +85,7 @@ const assist = new AssistDriver(vslam.vehicle);
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
 try {
-  const cal = JSON.parse(localStorage.getItem('carpresence.tof8Cal.phone.v1'));
+  const cal = loadTofCalibration();
   if (validTofCalibration(cal)) { vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov !== false; }
 } catch { /* use sensor defaults */ }
 
@@ -92,6 +93,7 @@ try {
 // truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
 const motionHist = new MotionHistory(2);
 const lidarFrames = new LidarFrameGate();
+const depthFrames = new Tof8FrameGate();
 
 const st = {
   mapFrame: crypto.randomUUID(),
@@ -166,10 +168,11 @@ function connect() {
       }
       case 'tof8x8': {
         const data = msg.data;
-        const key = `${data?.xiaoMs}:${data?.seq}`;
-        if (key === st.tof8Key) break;
+        if (!depthFrames.accept(data, motionHist.latest)) {
+          st.rangeInput.received.depth++; st.rangeInput.rejected.depth++;
+          break;
+        }
         receivedRange('depth', st.tof8Fresh);
-        st.tof8Key = key;
         st.tof8Zones = validTofZones(data);
         st.tof8Data = data;
         vslam.tof8Stats = { valid: st.tof8Zones.length, received: (vslam.tof8Stats?.received || 0) + 1, at: performance.now() };
@@ -381,7 +384,7 @@ function onCommand(msg) {
       const { yawDeg, pitchDeg, offsetMm, fovDeg } = msg.cal;
       const cal = { yawDeg, pitchDeg, offsetMm, fovDeg, autoFov: msg.cal.autoFov === true };
       vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov;
-      try { localStorage.setItem('carpresence.tof8Cal.phone.v1', JSON.stringify(cal)); } catch { /* storage off */ }
+      try { saveTofCalibration(cal); } catch { /* storage off */ }
       clearMap();
       break;
     }
@@ -439,7 +442,7 @@ function tick() {
   st.tofFresh = false;
   vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
   const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
-  if (tofZones?.length) st.tof8UsableMs = now;
+  if (tofZones?.length) st.tof8UsableMs = now - (Number.isFinite(st.tof8Data.t) ? Math.max(0, motionHist.latest - st.tof8Data.t) * 1000 : 0);
   if (st.tof8Fresh && !tofZones?.length) st.rangeInput.rejected.depth++;
   st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
