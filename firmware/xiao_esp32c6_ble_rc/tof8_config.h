@@ -6,8 +6,10 @@
 #endif
 // Canonical output is top-left first, viewed looking out of the sensor. ST's example reverses
 // each raw row for the Rx lens. Verify left/right and top/bottom with a hand before mapping.
+// Checked on the truck (2026-11-23): a hand at the sensor's left showed in the left columns (column
+// flip right), but the floor showed in the top rows, nearest at the top (rows were upside down).
 #define TOF8_FLIP_COLUMNS 1
-#define TOF8_FLIP_ROWS 0
+#define TOF8_FLIP_ROWS 1
 #define TOF8_QUARTER_TURNS 0
 
 #if CARPRESENCE_TOF8_MODEL == 7
