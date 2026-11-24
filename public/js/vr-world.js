@@ -2,27 +2,12 @@
  * VR view world content, all in the robot's world frame (x forward, y left, z up, metres): the
  * caller parents everything under one group rotated into three.js's y-up frame.
  *
- *   PointCloud      map voxels + free floor as round points (one draw call), height or accumulated
- *                   camera colours, optional live projective painting from the current frame
- *   TruckModel      box body + wheels + nose, posed by pose + attitude like vslam does
- *   CameraProjection the camera frame on an image plane inside the camera's frustum (lens distortion
- *                   undone by placing a vertex grid on the undistorted rays), at the true camera pose
- *   CameraColours   per-voxel colours accumulated from frames (z-buffered at low resolution)
+ * Truck body, wheels, proximity beams, camera projection and path lines.
  */
 
 import * as THREE from 'three';
-import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { HEIGHT_LUT_RGB, heightIndex } from './mapping.js';
-import { forFrame, pixelToNormalised, distortToPixel } from './camera-model.js';
+import { pixelToNormalised } from './camera-model.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, footprintOutline, TOF_SENSORS, proximityWarning } from './truck-shape.js';
-
-export const MAX_POINTS = 300000;
-const FLOOR_RGB = [0.24, 0.29, 0.36];
-const FLOOR_SIZE = 0.6;            // floor points smaller than obstacle voxels (less clutter up close)
-const KEY_RES = 0.025;
-
-const keyOf = (x, y, z) =>
-  ((Math.round(x / KEY_RES) + 8192) * 16384 + (Math.round(y / KEY_RES) + 8192)) * 1024 + (Math.round(z / KEY_RES) + 512);
 
 /** Rotation body → world as vslam/splat-capture use it: Rz(theta) · Ry(-pitch) · Rx(roll). */
 export function attitudeQuaternion(theta, pitch, roll, out = new THREE.Quaternion()) {
@@ -30,260 +15,6 @@ export function attitudeQuaternion(theta, pitch, roll, out = new THREE.Quaternio
   const qy = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 1, 0), -pitch);
   const qx = new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(1, 0, 0), roll);
   return out.copy(qz).multiply(qy).multiply(qx);
-}
-
-/** World → OpenCV camera matrix (rows right, down, fwd) for a cameraPose() result. */
-export function worldToCamMatrix(cp, out = new THREE.Matrix4()) {
-  const [r, d, f, C] = [cp.right, cp.down, cp.fwd, cp.C];
-  const dot = (a) => a[0] * C[0] + a[1] * C[1] + a[2] * C[2];
-  return out.set(
-    r[0], r[1], r[2], -dot(r),
-    d[0], d[1], d[2], -dot(d),
-    f[0], f[1], f[2], -dot(f),
-    0, 0, 0, 1,
-  );
-}
-
-const POINT_VS = /* glsl */ `
-  attribute vec3 aColor;
-  attribute float aScale;
-  uniform float uSize, uPxScale, uWorldScale, uPaint, uMaxRange;
-  uniform mat4 uW2C;
-  uniform vec4 uK;      // fx, fy, cx, cy as fractions of the frame width / height
-  uniform vec4 uDist;   // k1, k2, p1, p2
-  uniform float uK3;
-  varying vec3 vColor;
-  varying vec2 vUv;
-  varying float vIn;
-  void main() {
-    vec4 mv = modelViewMatrix * vec4(position, 1.0);
-    gl_Position = projectionMatrix * mv;
-    gl_PointSize = clamp(aScale * uSize * uWorldScale * projectionMatrix[1][1] * uPxScale / max(-mv.z, 1e-3), 1.5, 26.0);
-    vColor = aColor;
-    vIn = 0.0;
-    vUv = vec2(0.0);
-    if (uPaint > 0.0) {
-      vec4 c = uW2C * vec4(position, 1.0);
-      if (c.z > 0.05 && c.z < uMaxRange) {
-        vec2 n = c.xy / c.z;
-        float r2 = dot(n, n);
-        if (r2 < 1.5) {
-          float rad = 1.0 + r2 * (uDist.x + r2 * (uDist.y + r2 * uK3));
-          vec2 d = n * rad + vec2(2.0 * uDist.z * n.x * n.y + uDist.w * (r2 + 2.0 * n.x * n.x),
-                                  uDist.z * (r2 + 2.0 * n.y * n.y) + 2.0 * uDist.w * n.x * n.y);
-          vec2 px = vec2(uK.x * d.x + uK.z, uK.y * d.y + uK.w);
-          if (px.x > 0.0 && px.x < 1.0 && px.y > 0.0 && px.y < 1.0) { vIn = 1.0; vUv = vec2(px.x, 1.0 - px.y); }
-        }
-      }
-    }
-  }`;
-
-const POINT_FS = /* glsl */ `
-  uniform sampler2D uTex;
-  uniform float uPaint;
-  varying vec3 vColor;
-  varying vec2 vUv;
-  varying float vIn;
-  void main() {
-    vec2 q = gl_PointCoord - 0.5;
-    if (dot(q, q) > 0.25) discard;
-    vec3 col = vColor;
-    if (vIn > 0.5) col = mix(col, texture2D(uTex, vUv).rgb, uPaint);
-    gl_FragColor = vec4(col, 1.0);
-  }`;
-
-export class PointCloud {
-  constructor(frameTexture) {
-    this.uniforms = {
-      uSize: { value: 0.045 }, uPxScale: { value: 500 }, uWorldScale: { value: 1 },
-      uPaint: { value: 0 }, uMaxRange: { value: 4 }, uW2C: { value: new THREE.Matrix4() },
-      uK: { value: new THREE.Vector4(1, 1, 0.5, 0.5) }, uDist: { value: new THREE.Vector4() }, uK3: { value: 0 },
-      uTex: { value: frameTexture },
-    };
-    this.material = new THREE.ShaderMaterial({ uniforms: this.uniforms, vertexShader: POINT_VS, fragmentShader: POINT_FS });
-    this.geometry = new THREE.BufferGeometry();
-    this.points = new THREE.Points(this.geometry, this.material);
-    this.points.frustumCulled = false;
-    this.n = 0;
-    this.nVox = 0;
-    this.nFloor = 0;
-    this.pos = new Float32Array(0);
-    this.base = new Float32Array(0);
-    this.keys = new Float64Array(0);
-    this.bounds = null;
-  }
-
-  /** Rebuild from the replica. opts: {floor, heightRange, colours (CameraColours|null)}. */
-  rebuild(vslam, { floor = true, heightRange = null, colours = null } = {}) {
-    const vm = vslam.voxelMap;
-    const pos = [], base = [];
-    let lo = heightRange?.lo, hi = heightRange?.hi;
-    if (!Number.isFinite(lo) || !Number.isFinite(hi) || hi - lo < 0.05) {
-      lo = Infinity; hi = -Infinity;
-      vm.forEachOccupied(-1e9, -1e9, 1e9, 1e9, (x, y, z, l, g) => { if (!g) { lo = Math.min(lo, z); hi = Math.max(hi, z); } });
-      if (!(hi > lo)) { lo = -0.02; hi = 0.3; }
-    }
-    const lut = HEIGHT_LUT_RGB;
-    let nVox = 0;
-    let bx0 = Infinity, bx1 = -Infinity, by0 = Infinity, by1 = -Infinity;
-    vm.forEachOccupied(-1e9, -1e9, 1e9, 1e9, (x, y, z, l, isFloor) => {
-      if (isFloor || nVox >= MAX_POINTS) return; // floor returns: the free-floor layer shows them
-      const k = heightIndex(z, lo, hi) * 3;
-      pos.push(x, y, z);
-      base.push(lut[k] / 255, lut[k + 1] / 255, lut[k + 2] / 255);
-      nVox++;
-      if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
-    });
-    let nFloor = 0;
-    if (floor && vslam.exploredBounds && vslam.logOdds) {
-      const b = vslam.exploredBounds;
-      const toG = (w, o) => Math.floor((w - o + MAP_HALF_M) / GRID_RES_M);
-      const gx0 = Math.max(0, toG(b.minX - 0.5, vslam.gridOriginX)), gx1 = Math.min(GRID_DIM - 1, toG(b.maxX + 0.5, vslam.gridOriginX));
-      const gy0 = Math.max(0, toG(b.minY - 0.5, vslam.gridOriginY)), gy1 = Math.min(GRID_DIM - 1, toG(b.maxY + 0.5, vslam.gridOriginY));
-      const x0w = vslam.gridOriginX - MAP_HALF_M, y0w = vslam.gridOriginY - MAP_HALF_M;
-      for (let gy = gy0; gy <= gy1; gy++) {
-        for (let gx = gx0; gx <= gx1; gx++) {
-          const col = gy * GRID_DIM + gx;
-          if (vslam.logOdds[col] >= -0.3) continue;
-          if (nVox + nFloor >= MAX_POINTS) break;
-          const x = x0w + (gx + 0.5) * GRID_RES_M, y = y0w + (gy + 0.5) * GRID_RES_M;
-          pos.push(x, y, vm.groundAt(col) - 0.005);
-          base.push(...FLOOR_RGB);
-          nFloor++;
-          if (x < bx0) bx0 = x; if (x > bx1) bx1 = x; if (y < by0) by0 = y; if (y > by1) by1 = y;
-        }
-      }
-    }
-    this.n = nVox + nFloor;
-    this.nVox = nVox;
-    this.nFloor = nFloor;
-    this.pos = new Float32Array(pos);
-    this.base = new Float32Array(base);
-    this.keys = new Float64Array(this.n);
-    for (let i = 0; i < this.n; i++) this.keys[i] = keyOf(this.pos[i * 3], this.pos[i * 3 + 1], this.pos[i * 3 + 2]);
-    this.bounds = this.n ? { minX: bx0, maxX: bx1, minY: by0, maxY: by1 } : null;
-    this.heightRange = { lo, hi };
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3));
-    g.setAttribute('aColor', new THREE.BufferAttribute(new Float32Array(this.n * 3), 3));
-    const sc = new Float32Array(this.n).fill(1);
-    sc.fill(FLOOR_SIZE, nVox);
-    g.setAttribute('aScale', new THREE.BufferAttribute(sc, 1));
-    this.geometry.dispose();
-    this.geometry = g;
-    this.points.geometry = g;
-    this.recolour(colours);
-  }
-
-  /** Height colours, or camera colours where the store has them (colours = CameraColours|null). */
-  recolour(colours) {
-    const attr = this.geometry.getAttribute('aColor');
-    if (!attr) return 0;
-    const c = attr.array;
-    c.set(this.base);
-    let hit = 0;
-    if (colours) {
-      for (let i = 0; i < this.n; i++) {
-        const rgb = colours.get(this.keys[i]);
-        if (rgb) { c[i * 3] = rgb[0]; c[i * 3 + 1] = rgb[1]; c[i * 3 + 2] = rgb[2]; hit++; }
-        else { c[i * 3] *= 0.45; c[i * 3 + 1] *= 0.45; c[i * 3 + 2] *= 0.45; }
-      }
-    }
-    attr.needsUpdate = true;
-    this.coloured = hit;
-    return hit;
-  }
-
-  /** Live projective painting from the frame shown (cp: cameraPose(), K: forFrame() of the frame). */
-  setPaint(mix, cp, K) {
-    this.uniforms.uPaint.value = cp && K ? mix : 0;
-    if (!cp || !K) return;
-    worldToCamMatrix(cp, this.uniforms.uW2C.value);
-    this.uniforms.uK.value.set(K.fx / K.w, K.fy / K.h, K.cx / K.w, K.cy / K.h);
-    this.uniforms.uDist.value.set(K.k1, K.k2, K.p1, K.p2);
-    this.uniforms.uK3.value = K.k3 || 0;
-  }
-}
-
-/**
- * Colours for map points from camera frames, keyed by 2.5 cm cell (so they survive map rebuilds).
- * Each accumulate() projects the current cloud into a small copy of the frame, keeps the nearest
- * point per pixel neighbourhood (occlusion) and averages the pixel colour into the visible points.
- */
-export class CameraColours {
-  constructor() {
-    this.index = new Map();
-    this.sum = new Float32Array(4 * 65536);
-    this.n = 0;
-    this.canvas = document.createElement('canvas');
-    this.canvas.width = 160;
-    this.canvas.height = 100;
-    this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
-  }
-
-  clear() { this.index.clear(); this.n = 0; this.sum.fill(0); }
-
-  get(key) {
-    const i = this.index.get(key);
-    if (i === undefined) return null;
-    const s = this.sum, w = s[i * 4 + 3];
-    return w > 0 ? [s[i * 4] / w, s[i * 4 + 1] / w, s[i * 4 + 2] / w] : null;
-  }
-
-  accumulate(cloud, bmp, cp, cal, maxRange = 3.5) {
-    const W = this.canvas.width, H = Math.max(1, Math.round(W * bmp.height / bmp.width));
-    if (this.canvas.height !== H) this.canvas.height = H;
-    this.ctx.drawImage(bmp, 0, 0, W, H);
-    const img = this.ctx.getImageData(0, 0, W, H).data;
-    const K = forFrame(cal, W, H);
-    const n = cloud.n, P = cloud.pos;
-    const [r, d, f, C] = [cp.right, cp.down, cp.fwd, cp.C];
-    const zbuf = new Float32Array(W * H).fill(1e9);
-    const pix = new Int32Array(n).fill(-1);
-    const depth = new Float32Array(n);
-    for (let i = 0; i < n; i++) {
-      const dx = P[i * 3] - C[0], dy = P[i * 3 + 1] - C[1], dz = P[i * 3 + 2] - C[2];
-      const zc = dx * f[0] + dy * f[1] + dz * f[2];
-      if (zc < 0.08 || zc > maxRange) continue;
-      const xn = (dx * r[0] + dy * r[1] + dz * r[2]) / zc, yn = (dx * d[0] + dy * d[1] + dz * d[2]) / zc;
-      if (xn * xn + yn * yn > 1.5) continue;
-      const [u, v] = distortToPixel(xn, yn, K);
-      const ui = Math.floor(u), vi = Math.floor(v);
-      if (ui < 0 || vi < 0 || ui >= W || vi >= H) continue;
-      pix[i] = vi * W + ui;
-      depth[i] = zc;
-      // Footprint about one 5 cm voxel wide, so nearer surfaces hide what is behind them
-      const rad = Math.min(3, Math.floor((0.025 * K.fx) / zc));
-      for (let yy = Math.max(0, vi - rad); yy <= Math.min(H - 1, vi + rad); yy++) {
-        for (let xx = Math.max(0, ui - rad); xx <= Math.min(W - 1, ui + rad); xx++) {
-          const j = yy * W + xx;
-          if (zc < zbuf[j]) zbuf[j] = zc;
-        }
-      }
-    }
-    let added = 0;
-    for (let i = 0; i < n; i++) {
-      const j = pix[i];
-      if (j < 0) continue;
-      const zc = depth[i];
-      if (zc > zbuf[j] + 0.04 + 0.03 * zc) continue;
-      const key = cloud.keys[i];
-      let k = this.index.get(key);
-      if (k === undefined) {
-        if (this.n * 4 >= this.sum.length) { const s = new Float32Array(this.sum.length * 2); s.set(this.sum); this.sum = s; }
-        k = this.n++;
-        this.index.set(key, k);
-      }
-      const w = 1 / (1 + zc);
-      const s = this.sum;
-      s[k * 4] += (img[j * 4] / 255) * w;
-      s[k * 4 + 1] += (img[j * 4 + 1] / 255) * w;
-      s[k * 4 + 2] += (img[j * 4 + 2] / 255) * w;
-      s[k * 4 + 3] += w;
-      added++;
-    }
-    return added;
-  }
 }
 
 export class TruckModel {
@@ -516,6 +247,13 @@ export class CameraProjection {
    */
   setSurface(mode, { groundUp = null, heightM = 0, radius = 3 } = {}) {
     if (!this._rays) return;
+    if (mode === 'sphere') {
+      const key=`sphere:${radius}`;if(this._surfaceKey===key)return;
+      this._surfaceKey=key;this.inner.scale.setScalar(1);
+      this._reshape((x,y,z,out)=>{const s=radius/Math.max(1e-9,Math.hypot(x,y,z));
+        out[0]=x*s;out[1]=y*s;out[2]=z*s;});
+      return;
+    }
     if (mode !== 'floor' || !groundUp) {
       if (this._surfaceKey === 'plane') return;
       this._surfaceKey = 'plane';

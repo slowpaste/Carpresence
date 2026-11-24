@@ -39,23 +39,29 @@ export class VrDriver {
   }
 
   /** Every message the link receives (pongs for the lag clock, brain_state for assist caps). */
-  onMessage(msg) { this.aids.onMessage(msg); }
+  onMessage(msg) {
+    this.aids.onMessage(msg);
+    if(msg.type==='brain_state'&&msg.data?.sim&&msg.data.pose)
+      this.aids.obstacles.setToF(msg.data.tof||{},msg.data.pose,performance.now());
+  }
 
   _ws() { const ws = this.link.ws; return ws && ws.readyState === WebSocket.OPEN ? ws : null; }
   _send(obj) { const ws = this._ws(); if (ws) ws.send(JSON.stringify(obj)); return Boolean(ws); }
 
   brainCmd(cmd) { this.sent.cmds++; return this._send({ type: 'brain_cmd', ...cmd }); }
   goTo(x, y) {
+    if(!Number.isFinite(x)||!Number.isFinite(y)||this.estop||!this._ws())return false;
     this.lastGoal = { x, y, t: performance.now() };
     this.sent.goals++;
     return this.brainCmd({ cmd: 'goto', x: +x.toFixed(3), y: +y.toFixed(3) });
   }
-  explore() { return this.brainCmd({ cmd: 'explore' }); }
+  explore() { return !this.estop && this.brainCmd({ cmd: 'explore' }); }
+  follow() { return !this.estop && this.brainCmd({cmd:'follow'}); }
   stopAutonomy() { this.lastGoal = null; return this.brainCmd({ cmd: 'clearGoal' }); }
   honk() { return this._send({ type: 'honk', seed: (Math.random() * 2 ** 31) | 0 }); }
   toggleEstop() {
     this.estop = !this.estop;
-    if (this.estop && this.link.vslam.autonomyActive) this.stopAutonomy();
+    if (this.estop && (this.link.vslam.autonomyActive||this.link.brain?.follow?.active)) this.stopAutonomy();
   }
 
   /** Once per rendered frame with the combined stick input (steering, throttle in −1..1). */
@@ -70,7 +76,7 @@ export class VrDriver {
     if (manual) this._lastActiveMs = nowMs;
 
     // Input cancels autonomy once per press
-    const autonomy = Boolean(this.link.brain?.autonomyActive ?? this.link.vslam.autonomyActive);
+    const autonomy = Boolean((this.link.brain?.autonomyActive ?? this.link.vslam.autonomyActive)||this.link.brain?.follow?.active);
     if (manual && autonomy && !this._cancelled) { this.stopAutonomy(); this._cancelled = true; }
     if (!manual) this._cancelled = false;
 
@@ -79,8 +85,11 @@ export class VrDriver {
     if (this.estop) this.label = 'E-STOP';
     else if (!this.enabled) this.label = 'driving off';
     else if (manual) this.label = `driving · ${source}${assist ? ' · assisted on truck' : ''}`;
-    else if (autonomy) this.label = this.link.brain?.autoExplore ? 'exploring' : 'driving to goal';
-    else this.label = 'idle';
+    else if (autonomy) this.label = this.link.brain?.follow?.active ? `Follow: ${this.link.brain.follow.message||this.link.brain.follow.state||'active'}` : this.link.brain?.autoExplore ? 'exploring' : 'driving to goal';
+    else this.label = ({'lidar-unavailable':'Lidar unavailable — stopped','depth-unavailable':'Front depth unavailable — stopped',
+      'localization-lost':'Tracking lost — stopped','planning-limit':'Route search limit — stopped',
+      'terrain-unsafe':'Unsafe tilt — stopped','stopped-short':'Stopped short','unreachable':'No feasible path',
+      'rejected':'Target rejected','arrived':'Arrived','arrived-adjusted':'Reached nearest clear point'}[this.link.brain?.navigationResult]||'idle');
     if (!ws || !live) return;
 
     if (assist) {
@@ -95,8 +104,17 @@ export class VrDriver {
     if (nowMs - this._lastPacketMs >= PACKET_MS) {
       this._lastPacketMs = nowMs;
       this.seq = (this.seq + 1) & 0xff;
+      // Real vehicles run assistance on the phone. A shared simulator has no phone
+      // process, so use the same AssistDriver here with fresh physical side sensors.
+      let cmdSteering=steering,cmdThrottle=throttle;
+      if(!this.estop&&this.link.brain?.sim&&this.aids.settings.assist){
+        const dt=Math.max(.005,Math.min(.05,(nowMs-(this._lastAssistMs??nowMs-20))/1000));
+        this._lastAssistMs=nowMs;
+        const out=this.aids.localAssist(this.aids.intent(steering,throttle,this.crawl),this.crawl,dt,nowMs);
+        cmdSteering=out.steering;cmdThrottle=out.throttle;
+      }
       const pkt = encodeControlPacket({
-        seq: this.seq, steering, throttle: this.estop ? 0 : throttle, armed: !this.estop,
+        seq: this.seq, steering:cmdSteering, throttle: this.estop ? 0 : cmdThrottle, armed: !this.estop,
         crawlMode: this.crawl, estop: this.estop, trim: 0,
       });
       ws.send(JSON.stringify(this.aids.stamp({ type: 'control', packet: Array.from(pkt) })));

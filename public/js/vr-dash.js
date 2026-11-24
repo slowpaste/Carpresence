@@ -150,7 +150,13 @@ export class Dashboard {
     const r = CAM_RECT;
     c.fillStyle = '#000';
     c.fillRect(r.x, r.y, r.w, r.h);
-    if (!I.hasFrame) {
+    if (I.showCamera === false) {
+      c.fillStyle='#7dd3fc';c.font='700 38px system-ui, sans-serif';c.textAlign='center';
+      c.fillText('FUSED VIEW',r.x+r.w/2,r.y+110);
+      c.fillStyle='#94a3b8';c.font='24px system-ui, sans-serif';
+      c.fillText('Camera projected into the world',r.x+r.w/2,r.y+165);
+      c.fillText('Choose Split for a separate camera view',r.x+r.w/2,r.y+210);
+    } else if (!I.hasFrame) {
       c.fillStyle = '#64748b';
       c.font = '600 30px system-ui, sans-serif';
       c.textAlign = 'center';

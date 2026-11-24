@@ -15,6 +15,9 @@
  */
 
 import { brainStateSnapshot, encodeBrainMap } from './brain-link.js';
+import { RangePaintStream } from './range-paint-stream.js';
+import { stampJpeg } from './frame-stamp.js';
+import { cameraCal, normalizeCameraCal } from './camera-model.js';
 
 const STATE_MS = 100;
 const MAP_MS = 1000;
@@ -33,6 +36,9 @@ export class SimShare {
     this.packetMs = -1e9;
     this._last = { state: -1e9, map: -1e9, jpeg: -1e9 };
     this._jpegBusy = false;
+    this.paintStream = new RangePaintStream();
+    this.mapFrame = `sim-${Date.now()}-${Math.random()}`;
+    this.frameSequence = 0;
     this.sent = { states: 0, maps: 0, frames: 0 };
     this.received = { controls: 0, cmds: 0 };
   }
@@ -79,16 +85,25 @@ export class SimShare {
   }
 
   /** Once per simulator frame. */
-  tick(nowMs, { vslam, camera, model }) {
+  tick(nowMs, { vslam, camera, model, follow = null }) {
     const ws = this.ws;
     if (!this.enabled || !ws || ws.readyState !== WebSocket.OPEN || !this.watched(nowMs)) return;
+    if(this.paintStream.keyframes && this.paintStream.keyframes!==vslam.keyframes)
+      this.mapFrame=`sim-${Date.now()}-${Math.random()}`;
+    this.paintStream.collect(vslam,nowMs,nowMs,this.mapFrame);
     if (nowMs - this._last.state >= STATE_MS) {
       this._last.state = nowMs;
       // Proximity as the brain on a phone publishes it (the cockpit sets vslam.proximity each frame)
       const pr = vslam.proximity;
       const fin = (d) => (Number.isFinite(d) ? +d.toFixed(3) : null);
       const prox = pr?.clear ? { front: fin(pr.clear.front), left: fin(pr.clear.left), right: fin(pr.clear.right), rear: fin(pr.clear.rear) } : null;
-      ws.send(JSON.stringify({ type: 'brain_state', data: brainStateSnapshot(vslam, { t: Date.now(), sim: true, caps: [], prox, tof: pr?.tof || null }) }));
+      ws.send(JSON.stringify({ type: 'brain_state', data: brainStateSnapshot(vslam, {
+        t: Date.now(), sim: true, caps: [], prox, tof: pr?.tof || null,
+        sensorTimeMs:nowMs,mapFrame:this.mapFrame,paintScans:this.paintStream.snapshot(vslam,nowMs,this.mapFrame),
+        cameraCalibration:normalizeCameraCal(cameraCal()),tofCalibration:vslam.tofCalibration,
+        projectedTofZones:vslam.projectedTofZones || [],
+        follow,lastScanWorld:[], // New viewers consume the bounded sequenced clouds, not a duplicate full cloud.
+      }) }));
       this.sent.states++;
       if (model && this.sent.states % 50 === 1) ws.send(JSON.stringify({ type: 'brain_model', ...model }));
     }
@@ -103,7 +118,9 @@ export class SimShare {
       camera.toBlob((blob) => {
         this._jpegBusy = false;
         if (!blob || ws.readyState !== WebSocket.OPEN) return;
-        blob.arrayBuffer().then((buf) => { if (ws.readyState === WebSocket.OPEN) { ws.send(buf); this.sent.frames++; } });
+        blob.arrayBuffer().then((buf) => { if (ws.readyState === WebSocket.OPEN) {
+          ws.send(stampJpeg(buf,{seq:++this.frameSequence,sensorMs:nowMs,epochMs:Date.now()}));this.sent.frames++;
+        } });
       }, 'image/jpeg', 0.7);
     }
   }

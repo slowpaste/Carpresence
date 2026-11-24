@@ -1,11 +1,11 @@
-# Map and split views
+# Fused and split views
 
-Desktop and mobile share the Map / Split selector. Map is the initial view, with the
+Desktop and mobile share the Fused / Split selector. Fused is the initial view, with the
 camera picture on a sphere and no separate camera thumbnail. Split places the camera
 beside the map, or above it on portrait screens. Split initially omits the sphere; the
 projection-cone button at the map's lower-right corner toggles it and exposes its pressed
-state and action through accessible labels. This preference survives a switch to Map
-and back. Map always restores the sphere. V and gamepad Select toggle the same two views.
+state and action through accessible labels. This preference survives a switch to Fused
+and back. Fused always restores the sphere. V and gamepad Select toggle the same two views.
 
 Sphere opacity is 85%, up from 45%. The existing projection-distance slider remains under
 Layers. The sphere is a camera reference and does not add painted map geometry.
@@ -30,13 +30,13 @@ is about 70% down the canvas, leaving more room for the road ahead. Perspective,
 height and screen aspect determine the offset. Close zoom and shallow orbit angles limit
 the shift to keep the truck's rear upper corners beyond the near clipping plane. The
 camera target moves in world space, so navigation picking uses the same projection.
-Map-heading Follow remains centered and manual panning remains free.
+North-up Follow remains centered and manual panning remains free.
 `tests/follow_camera_browser.cjs` exercises gamepad profile selection, 27 combinations of
 screen shape, zoom and pitch, 2D headings, near-plane clearance and projection/picking
 round trips. Screenshot: `runs/follow-camera-ahead.png`.
 
 `tests/cockpit_views_browser.cjs` checks real desktop, landscape-phone and portrait-phone
-layouts, no camera thumbnail in Map, split geometry, projected defaults, corner toggling,
+layouts, no camera thumbnail in Fused, split geometry, projected defaults, corner toggling,
 no drive goal from the toggle, remembered split preference, keyboard switching and close
 zoom. Screenshots under `runs/view-*-*.png` were visually inspected. Existing cockpit
 painting and navigation click/cancel/E-STOP checks also pass.

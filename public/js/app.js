@@ -512,12 +512,18 @@ const simShare = new SimShare({
     if (state.mode !== 'sim') return;
     if (state.estop && ['goto', 'explore', 'follow'].includes(msg.cmd)) return;
     if (msg.cmd === 'goto' && Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
+      follower.stop(vslam);
       vslam.autoExplore = false;
       vslam.planPathTo(msg.x, msg.y);
     } else if (msg.cmd === 'explore') {
+      follower.stop(vslam);
       if (vslam.autoExplore) vslam.clearGoal();
       else vslam.startAutoExplore();
-    } else if (msg.cmd === 'clearGoal') vslam.clearGoal();
+    } else if (msg.cmd === 'clearGoal') {follower.stop(vslam);vslam.clearGoal();}
+    else if (msg.cmd === 'follow') {
+      if(follower.active)follower.stop(vslam);
+      else {vslam.clearGoal();follower.start(performance.now()/1000);}
+    }
     else if (msg.cmd === 'config' && typeof msg.crawl === 'boolean') setCrawlMode(msg.crawl);
   },
   onHonk: () => honk(),
@@ -1671,7 +1677,7 @@ function frameStep(nowMs) {
     const perim = simSensors.perimeter || {};
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
-    simShare.tick(nowMs, { vslam, camera: onboardCanvas });
+    simShare.tick(nowMs, { vslam, camera: onboardCanvas,follow:follower.showing?follower.summary():null });
     aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
     if (espSnap.reflex && input.manualOverride) driveLabel = `Reflex stop (${espSnap.reflex}) · ${driveLabel}`;

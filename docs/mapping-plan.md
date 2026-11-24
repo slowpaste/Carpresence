@@ -3,10 +3,12 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
-The [shared Map / Split cockpit](cockpit-views.md) now defaults to a more opaque camera
+The [shared Fused / Split cockpit](cockpit-views.md) now defaults to a more opaque camera
 sphere without a thumbnail and supports close truck inspection. Its ToF circles encode
 distance by size. [Gentle side steering assistance](side-steering-assist.md) helps manual
 wall approaches while preserving counter-steer and full-lock authority.
+The [VR cockpit parity update](vr-parity.md) brings measured painting, calibrated exposure
+matching, Fused/Split, sphere/ToF layers, Follow and driving assistance into the headset view.
 
 The [measured truck simulation](measured-truck-simulation.md) now uses the November 23
 camera calibration, 53 mm / 6.9° front-depth mount and three perimeter ToFs. Current-layout

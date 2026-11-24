@@ -9,6 +9,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=r
    page.on('pageerror',e=>errors.push(e.message));
    await page.goto(base+'/?mobile='+(mobile?'1':'0'));
    await page.waitForFunction(()=>window.__SCX30_APP__?.camNav?.()?.frame);
+   assert.equal((await page.locator('#btn-mview-map').innerText()).trim(),'Fused');
    const state=()=>page.evaluate(()=>{
     const a=window.__SCX30_APP__,rect=id=>{const e=document.getElementById(id),r=e.getBoundingClientRect();return {x:r.x,y:r.y,w:r.width,h:r.height,visible:!!(r.width&&r.height)&&getComputedStyle(e).display!=='none'}};
     return {mode:a.state.viewMode,projection:a.state.mapLayers.camProject,camera:rect('view-camera-box'),map:rect('view-map-box'),
