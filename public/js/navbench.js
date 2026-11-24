@@ -75,6 +75,13 @@ const FURNITURE_TASKS = TASKS.map(task => ({ ...task,
 }));
 
 // Routes held out from the original controller tuning, in the same room geometry.
+const CRAWLER_TASKS = [
+  {id:'wood-rug',start:[-.9,-1.25,90],goal:[-.9,-.55]},
+  {id:'thick-rug',start:[-1.3,2.1,90],goal:[-1.3,3.13]},
+  {id:'threshold',start:[-.95,1.65,90],goal:[-.95,2.3]},
+  {id:'ramp-up-down',start:[-1.4,3.02,90],goal:[-1.4,4.4]},
+  {id:'ramp-return',start:[-1.4,4.4,-90],goal:[-1.4,3.15]},
+];
 const HELDOUT_TASKS = [
   { id:'reverse-diagonal', start:[1.4,-1.55,120], goal:[0.5,-1.5] },
   { id:'doorway-east', start:[1.45,1.5,135], goal:[-0.8,3.4] },
@@ -181,16 +188,25 @@ async function run() {
     noiseSeeds.range = (seed ^ 0x9e3779b9) >>> 0;
   }
   reseed(noiseSeeds.range);
-  const sim = new SyntheticSCX30World();
+  const sim = new SyntheticSCX30World({terrain:params.get('terrain')!=='legacy'});
   sim.cameraModel = params.get('simlens') === 'ideal' ? 'ideal' : 'real';
   setCameraCalOverride(simCameraCal(sim.cameraModel));
   sim.rng = SyntheticSCX30World.seededRandomFor(noiseSeeds.simulation);
   sim.sensorGeometry = params.get('geometry') === 'mesh' ? 'mesh' : 'analytic';
   const vslam = new MonocularIMUVSLAM();
+  if (params.has('crawlerAssist')) vslam.driveConfig.crawlerAssist = params.get('crawlerAssist') !== '0';
   if (params.has('terrainRecovery')) vslam.driveConfig.terrainRecovery = params.get('terrainRecovery') !== '0';
   const lowClearanceCost = Number(params.get('lowClearanceCost'));
   if (params.has('lowClearanceCost') && Number.isFinite(lowClearanceCost) && lowClearanceCost >= 0)
     vslam.driveConfig.lowClearanceCost = lowClearanceCost;
+  const terrainEvents=[];
+  const checkTilt=vslam._checkTerrainTilt.bind(vslam);
+  vslam._checkTerrainTilt=(dt,imu)=>{
+    const supported=vslam._crawlerSupport.expectedContact(vslam.pose,vslam._clockS);
+    const hit=checkTilt(dt,imu);
+    if(hit&&params.get('suite')==='crawler')terrainEvents.push({t,pose:{...vslam.pose},attitude:{...vslam.attitude},supported,actual:{x:sim.vehicle.x,y:sim.vehicle.y,z:sim.vehicle.z,pitch:sim.vehicle.pitch,roll:sim.vehicle.roll}});
+    return hit;
+  };
   let depthInput = null;
   if (params.get('depthTrace') === '1') {
     const collect = vslam._collectRays.bind(vslam);
@@ -467,7 +483,7 @@ async function run() {
   // Phase 2: goal chain
   const only = params.get('tasks') ? params.get('tasks').split(',') : null;
   const results = [];
-  const taskSuite = params.get('suite') === 'heldout' ? HELDOUT_TASKS : params.get('suite') === 'furniture' ? FURNITURE_TASKS : TASKS;
+  const taskSuite = params.get('suite') === 'crawler' ? CRAWLER_TASKS : params.get('suite') === 'heldout' ? HELDOUT_TASKS : params.get('suite') === 'furniture' ? FURNITURE_TASKS : TASKS;
   for (const task of taskSuite) {
     if (only && !only.includes(task.id)) continue;
     const [gx, gy] = task.goal;
@@ -477,6 +493,12 @@ async function run() {
     // The known pose was discontinuously replaced; old velocity evidence is unrelated.
     vslam.lastVisualMotion = null;
     const [sx, sy, sDeg] = task.start;
+    if(params.get('suite')==='crawler') {
+      // Independent fixtures: a previous task's fall, map or actuator slew must
+      // not contaminate the next crossing. No truth is injected during driving.
+      sim.reset();vslam.reset({x:sx,y:sy,theta:sDeg*Math.PI/180});esp.reset(t*1000);
+      nextCamera=t;
+    }
     Object.assign(sim.vehicle, { x: sx, y: sy, theta: (sDeg * Math.PI) / 180, v: 0, omega: 0, steerAngle: 0, collision: false });
     poseHistory.length = 0; motionHistory.s.length = 0;
     nextLidar = nextDepth = nextPerimeter = t;
@@ -486,6 +508,7 @@ async function run() {
     vslam._lastMatchPose = null;
     vslam._lastGoodMatchS = null;
     vslam._frontRangeHits.clear();
+    vslam._crawlerSupport.clear();
     vslam._navRangeChanged = false;
     vslam._matchFailStreak = 0;
     vslam._lostSince = null;
@@ -580,6 +603,9 @@ async function run() {
       if (params.get('trace') === '1' && frames % 30 === 0) {
         estimatorTrace.push({ t: +(t - t0).toFixed(2), pose: {...vslam.pose},
           prior: {...vslam.lastControlPrior}, attitude: {...vslam.attitude},
+          crawler: params.get('suite')==='crawler' ? {stats:vslam._crawlerSupport.stats,cells:vslam._crawlerSupport.cells.size,
+            expected:vslam._crawlerSupport.expectedContact(vslam.pose,vslam._clockS),
+            blocked:[...vslam._frontRangeHits.values()].filter(p=>vslam._clockS-p.t<.8&&!vslam._crawlerCanCross(p.x,p.y,p.z)).slice(0,16)} : undefined,
           actual: {x:v.x,y:v.y,z:v.z,theta:v.theta,v:v.v,pitch:v.pitch,roll:v.roll,R:v.R?.slice()},
           mapLost: vslam.mapLost, match: {...vslam.scanMatch},
           matchFailures: vslam._matchFailStreak, visual: {...vslam.lastVisualMotion} });
@@ -602,6 +628,7 @@ async function run() {
     const ctrlErr = Math.hypot(vslam.pose.x - gx, vslam.pose.y - gy); // where the truck *believes* it stopped
     results.push({
       id: task.id,
+      terrainEvents: params.get('suite')==='crawler' ? terrainEvents.splice(0) : undefined,
       startClearCm,
       requestedGoalClearCm: +(gtCollisionClearance(sim, gx, gy) * 100).toFixed(1),
       goalFixtureWarning: gtCollisionClearance(sim, gx, gy) < 0 ? 'requested footprint overlaps collision proxy' : undefined,
@@ -670,7 +697,7 @@ async function run() {
     maxCmdMs: Math.max(...results.map((r) => r.maxCmdMs)),
     meanSlamMs: +(procMs / Math.max(1, frames)).toFixed(2),
   };
-  const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
+  const result = { camera: { enabled: USE_CAMERA, hz: CAMERA_HZ, delayMs: CAMERA_DELAY_MS, captured: cameraSequence, stats: { ...vslam.visualFrames.stats }, motionDecisions: { ...vslam.visualMotionCounts } }, fixtureVersion: sim.terrainFixtures.length ? 'crawler-transitions-v1' : 'room-solids-v2', validBaseline: !PREMAP || phase.mapLapComplete === true, suite: params.get('suite') || 'original', physics: Boolean(sim.physics), phase, premap: PREMAP, crawl: CRAWL, noise: USE_NOISE, geometry:sim.sensorGeometry, realisticSensors, lidarTurns, mapLapSeconds, vehicleRadius: VEHICLE_RADIUS, summary, results };
   result.legacyStationary = params.get('legacyStationary') === '1';
   result.camera.model = sim.cameraModel;
   result.camera.calibration = simCameraCal(sim.cameraModel);

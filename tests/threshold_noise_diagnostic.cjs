@@ -1,7 +1,7 @@
-// Synthetic depth-only threshold/noise diagnostic. No production policy is changed.
+// Synthetic depth-only threshold/noise diagnostic, without tyre/body contact physics.
 const {chromium}=require('playwright'),fs=require('node:fs'),crypto=require('node:crypto'),assert=require('node:assert/strict');
 (async()=>{const base=process.argv[2]||'http://127.0.0.1:18081',sources={};
-for(const name of ['vslam.js','mapping.js','sim-world.js','vehicle-spec.js']){const local=fs.readFileSync('public/js/'+name),served=Buffer.from(await(await fetch(base+'/js/'+name)).arrayBuffer());assert(local.equals(served),'served/local source mismatch: '+name);sources[name]=crypto.createHash('sha256').update(local).digest('hex');}
+for(const name of ['vslam.js','mapping.js','sim-world.js','vehicle-spec.js','crawler-traversability.js']){const local=fs.readFileSync('public/js/'+name),served=Buffer.from(await(await fetch(base+'/js/'+name)).arrayBuffer());assert(local.equals(served),'served/local source mismatch: '+name);sources[name]=crypto.createHash('sha256').update(local).digest('hex');}
 const b=await chromium.launch({channel:'chrome',headless:true});try{const p=await b.newPage();await p.goto(base+'/brain.html');const result=await p.evaluate(async()=>{
  const {MonocularIMUVSLAM}=await import('/js/vslam.js');const {TOF8X8_MOUNT_Z}=await import('/js/sim-world.js');const {LAYOUT}=await import('/js/vehicle-spec.js');
  const cases=[];

@@ -12,6 +12,7 @@
  *   5. Inflated A* + string pulling + Pure Pursuit with reverse manoeuvres
  */
 
+import { CrawlerTraversability } from './crawler-traversability.js';
 import { clamp } from './protocol.js';
 import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import { VisualFrames } from './visual-frames.js';
@@ -209,6 +210,7 @@ export class MonocularIMUVSLAM {
     this.scanMatch = { attempted: false, ok: false, score: 0, inlierFrac: 0, corrCm: 0 };
     this._lastMatchPose = null;
     this._lastGoodMatchS = null;
+    this._scanCoastSince = null;
     this._rangeTimer = RANGE_PERIOD_S;
     this.odomScale = 1.0;
     this._odomAcc = { pred: 0, true: 0 };
@@ -216,6 +218,7 @@ export class MonocularIMUVSLAM {
     this.rangeRateStats = { windows: 0, rejected: 0 };
     this.attitude = { pitch: 0, roll: 0, prevV: 0, aLin: 0 };
     this.pose.z = 0;
+    this._heightOnRaisedSurface = false;
     this.exploredBounds = {
       minX: initialPose.x - 1.0,
       maxX: initialPose.x + 1.0,
@@ -268,6 +271,7 @@ export class MonocularIMUVSLAM {
 
     // Autonomy, Collision & Reverse Maneuver state
     this._frontRangeHits = new Map();
+    this._crawlerSupport = new CrawlerTraversability();
     this._terrainHazards = [];
     this._terrainEvidenceS = 0;
     this._terrainLevelS = 0;
@@ -407,6 +411,7 @@ export class MonocularIMUVSLAM {
    */
   levelFromImu(imu) {
     this._frontRangeHits.clear();
+    this._crawlerSupport.clear();
     this._terrainHazards = [];
     this._terrainEvidenceS = 0;
     this._terrainLevelS = 0;
@@ -1451,9 +1456,29 @@ export class MonocularIMUVSLAM {
     const rollRate = gx - (gy * sR + omega * cR) * Math.tan(att.pitch);
     att.pitch = (1 - kp) * (att.pitch + pitchRate * dt) + kp * pitchAcc;
     att.roll = (1 - kr) * (att.roll + rollRate * dt) + kr * rollAcc;
-    // Integrate height along the pitched heading; leak toward 0 (indoor floors are level on average)
-    // so a small accelerometer bias cannot walk the whole map up or down.
-    this.pose.z += this.pose.v * Math.sin(att.pitch) * dt - (this.pose.z / Z_LEAK_TAU_S) * dt;
+    // Integrate height along the pitched heading. Anchor slow drift to measured
+    // ground now under the truck, rather than pulling an elevated rug/platform
+    // back down to world zero. Unknown ground supplies no height correction.
+    const ground=[];
+    const col=this.voxelMap.worldToCol(this.pose.x,this.pose.y);
+    if(col>=0) {
+      const gx=col%GRID_DIM,gy=Math.floor(col/GRID_DIM);
+      for(let dy=-1;dy<=1;dy++)for(let dx=-1;dx<=1;dx++) {
+        if(gx+dx<0||gx+dx>=GRID_DIM||gy+dy<0||gy+dy>=GRID_DIM)continue;
+        const z=this.voxelMap.groundZ[(gy+dy)*GRID_DIM+gx+dx];
+        if(Number.isFinite(z))ground.push(z);
+      }
+    }
+    ground.sort((a,b)=>a-b);
+    // Retain the established origin-level bias correction for the low-floor
+    // envelope. Switch to measured support only after climbing above it, with
+    // hysteresis so small bumps/noise cannot create a self-reinforcing Z drift.
+    this._heightOnRaisedSurface=Math.abs(this.pose.z)>.035||this._heightOnRaisedSurface&&Math.abs(this.pose.z)>.02;
+    const anchor=this._heightOnRaisedSurface
+      ? ground.length>=3&&ground.at(-1)-ground[0]<.025 ? ground[Math.floor(ground.length/2)] : this.pose.z
+      : 0;
+    const correction=this._heightOnRaisedSurface?clamp(anchor-this.pose.z,-.025,.025):anchor-this.pose.z;
+    this.pose.z += this.pose.v * Math.sin(att.pitch) * dt + correction*dt/Z_LEAK_TAU_S;
   }
 
   /**
@@ -1768,7 +1793,23 @@ export class MonocularIMUVSLAM {
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
       Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
     this.scanMatch.attempted = false;
-    if ((moving || this._clockS - (this._idleScanProbeS ?? -Infinity) >= .5) && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
+    // A tilted scan cuts a different slice of ramps/furniture. A 2D match can
+    // look confident while pulling the pose along that new slice. Keep mapping
+    // the 3D rays, but coast on camera/IMU/control motion until level again.
+    const measuredCrossing=this.sensorConfig.frontTof8x8&&this.driveConfig.crawlerAssist!==false&&
+      this._crawlerSupport.expectedContact(this.pose,this._clockS);
+    const crossingCoast=measuredCrossing||this._scanCoastSince!=null&&this._clockS-this._scanCoastSince<3;
+    const stableScanPlane=!crossingCoast||Math.abs(vehiclePitch)<.087&&Math.abs(vehicleRoll)<.087;
+    if(stableScanPlane)this._scanCoastSince=null;
+    else if(this._scanCoastSince==null)this._scanCoastSince=this._clockS;
+    const scanCoasting=!stableScanPlane&&this._clockS-this._scanCoastSince<3;
+    this.scanMatch.coasting=scanCoasting;
+    if(scanCoasting) {this.scanMatch.ok=false;this.scanMatch.score=0;this.scanMatch.inlierFrac=0;}
+    if(!stableScanPlane) {
+      this._lastMatchPose=null;
+      this._odomAcc.pred=0;this._odomAcc.true=0;
+    }
+    if (stableScanPlane && (moving || this._clockS - (this._idleScanProbeS ?? -Infinity) >= .5) && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
       this._idleScanProbeS = this._clockS;
       const even = this.mapConfig.matchEven !== false;
       if (even) nm = this._evenMatchPoints(mp, nm);
@@ -1776,7 +1817,10 @@ export class MonocularIMUVSLAM {
       this.likelihood.buildFromGridCentroids(
         this.logOdds, vm0.colFx, vm0.colFy, GRID_DIM,
         this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M, GRID_RES_M,
-        this.pose.x, this.pose.y, 0.6, 0.045
+        this.pose.x, this.pose.y, 0.6, 0.045,
+        // Match the flat scanner to surfaces at its own height. A retained
+        // 3 cm threshold/ramp endpoint is not a lidar-height landmark.
+        col => vm0.hasOccupiedHeight(col,this.pose.z+D500_MOUNT_Z-.025,this.pose.z+D500_MOUNT_Z+.025)
       );
       if (this.likelihood.occupiedCount >= 25) {
         this.scanMatch.attempted = true;
@@ -1862,7 +1906,7 @@ export class MonocularIMUVSLAM {
     // localization update. Count it once, after matching was established, rather
     // than leaving an old `ok` flag active while dead reckoning keeps moving.
     // ToF-only ticks and intentionally partial revolutions are not failed matches.
-    if (moving && d500Scan?.length && !this._d500Partial && !this.scanMatch.attempted) {
+    if (moving && d500Scan?.length && !this._d500Partial && !this.scanMatch.attempted && !scanCoasting) {
       this.scanMatch.ok = false;
       this.scanMatch.score = 0;
       this.scanMatch.inlierFrac = 0;
@@ -1899,6 +1943,16 @@ export class MonocularIMUVSLAM {
     if (lost) this.mapStats.lostFrames++;
     this.mapLost = lost;
     if (lost) vm.defaultGround = previousGround;
+    if (!lost && this.driveConfig.crawlerAssist !== false && this.sensorConfig.frontTof8x8 && tofZones?.length) {
+      const points=[];
+      for(let i=0;i<n;i++) {
+        const o=i*RAY_STRIDE,k=i-this._tofRayIndex;
+        if(buf[o+7]!==SRC_TOF8||buf[o+6]<=0||cls[i]===CLS_REJECT||!tofZones[k])continue;
+        points.push({x:this.pose.x+buf[o+3]*c-buf[o+4]*s,y:this.pose.y+buf[o+3]*s+buf[o+4]*c,
+          z:this.pose.z+buf[o+5],row:tofZones[k].row,col:tofZones[k].col});
+      }
+      this._crawlerSupport.observe(points,this.pose,vehiclePitch,vehicleRoll,this._clockS,GRID_RES_M);
+    }
     for (let i = 0; i < n; i++) {
       const o = i * RAY_STRIDE;
       if (cls[i] === CLS_REJECT) continue;
@@ -1910,7 +1964,10 @@ export class MonocularIMUVSLAM {
       const ez = this.pose.z + buf[o + 5];
       const hit = buf[o + 6] > 0;
       const src = buf[o + 7];
-      if (!lost && hit && cls[i] === CLS_BAND && src === SRC_TOF8 && this.driveConfig.frontRangeGuard !== false) {
+      const supportHeight=supportNx*buf[o+3]+supportNy*buf[o+4]+supportNz*buf[o+5];
+      if (!lost && hit && src === SRC_TOF8 && this.driveConfig.frontRangeGuard !== false &&
+          (cls[i] === CLS_BAND || supportHeight>.045 && supportHeight<=BAND_HI ||
+           this.driveConfig.crawlerAssist !== false && this._crawlerSupport.blocks(ex,ey,GRID_RES_M))) {
         const key = `${Math.floor(ex / GRID_RES_M)},${Math.floor(ey / GRID_RES_M)}`;
         const previous = this._frontRangeHits.get(key);
         if (!previous || this._clockS - previous.t > .8) this._navRangeChanged = true;
@@ -2285,6 +2342,7 @@ export class MonocularIMUVSLAM {
     this.pose.y = np.y;
     this.pose.theta = np.theta;
     this._frontRangeHits.clear();
+    this._crawlerSupport.clear();
     this._terrainHazards = [];
     this._navRangeChanged = false;
     this._lastMatchPose = { x: np.x, y: np.y };
@@ -2660,7 +2718,7 @@ export class MonocularIMUVSLAM {
       if (this._clockS - p.t > .8) { this._frontRangeHits.delete(key); continue; }
       if (this.driveConfig.frontRangeGuard === false) continue;
       const { gx, gy, inBounds } = this._worldToGrid(p.x, p.y);
-      if (inBounds) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
+      if (inBounds && !this._crawlerCanCross(p.x,p.y,p.z)) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
     }
     // IMU contact evidence identifies unsafe terrain, not a measured 3D surface.
     // Keep it out of occupancy/paint and bound its lifetime in this map frame.
@@ -2669,11 +2727,20 @@ export class MonocularIMUVSLAM {
       const {gx, gy, inBounds} = this._worldToGrid(p.x, p.y);
       if (inBounds) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
     }
-    // Note: filtering out "low" cells by mapped height (to drive over 2-3 cm mounds) was tried and
-    // removed: ground-height estimates drift by a few cm, so real 7-8 cm rocks also read as low.
-    this._navField.build(tmp ? (i) => lo[i] > 0.75 || tmp.has(i) : (i) => lo[i] > 0.75, this.gridOriginX - MAP_HALF_M, this.gridOriginY - MAP_HALF_M);
+    const ox=this.gridOriginX-MAP_HALF_M,oy=this.gridOriginY-MAP_HALF_M;
+    this._navField.build(i => {
+      if(tmp?.has(i)) return true;
+      if(lo[i]<=.75)return false;
+      const x=ox+(i%GRID_DIM+.5)*GRID_RES_M,y=oy+(Math.floor(i/GRID_DIM)+.5)*GRID_RES_M;
+      return !this._crawlerCanCross(x,y,this.voxelMap.maxZ[i]);
+    },ox,oy);
     this._navFieldT = this._navTime || 0;
     return this._navField;
+  }
+
+  _crawlerCanCross(x,y,z) {
+    return this.driveConfig.crawlerAssist !== false && this.sensorConfig.frontTof8x8 &&
+      this._crawlerSupport.permits(x,y,z,this.pose,this.attitude.pitch,this.attitude.roll,this._clockS,GRID_RES_M);
   }
 
   _navRequiredClearance() {
@@ -2913,13 +2980,15 @@ export class MonocularIMUVSLAM {
     for(let gy=Math.max(0,cell.gy-n);gy<=Math.min(GRID_DIM-1,cell.gy+n);gy++)
       for(let gx=Math.max(0,cell.gx-n);gx<=Math.min(GRID_DIM-1,cell.gx+n);gx++) {
         const col=gy*GRID_DIM+gx;
-        if(this.logOdds[col]<=.75)continue;
+        if(this.logOdds[col]<=.75||this._crawlerCanCross(
+          this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
+          this.gridOriginY-MAP_HALF_M+(gy+.5)*GRID_RES_M,vm.maxZ[col]))continue;
         add(this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
           this.gridOriginY-MAP_HALF_M+(gy+.5)*GRID_RES_M,'voxel',
           {ground:round(vm.groundAt(col)),groundKnown:Number.isFinite(vm.groundZ[col]),
             minZ:round(vm.minZ[col]),maxZ:round(vm.maxZ[col]),odds:round(this.logOdds[col])});
       }
-    for(const p of this._frontRangeHits.values())if(this.driveConfig.frontRangeGuard!==false && this._clockS-p.t<=.8)
+    for(const p of this._frontRangeHits.values())if(this.driveConfig.frontRangeGuard!==false && this._clockS-p.t<=.8 && !this._crawlerCanCross(p.x,p.y,p.z))
       add(p.x,p.y,'front-depth',{z:round(p.z),ageMs:Math.round((this._clockS-p.t)*1000)});
     for(const p of this._terrainHazards)if(this._clockS-p.t<=30)add(p.x,p.y,'terrain');
     if(this._clockS-(this._peopleClock??-1e9)<PEOPLE_KEEP_S)
@@ -3342,8 +3411,15 @@ export class MonocularIMUVSLAM {
     const rollRate = imu.gyro.x - (imu.gyro.y * Math.sin(roll) + omega * Math.cos(roll)) * Math.tan(pitch);
     const rising = (angle, rate, low, projected) => Math.abs(angle) > low && angle * rate > 0 &&
       Math.abs(angle + .12 * rate) > projected;
-    const candidate = Math.abs(roll) > .21 || Math.abs(pitch) > .28 ||
-      rising(roll, rollRate, .07, .18) || rising(pitch, pitchRate, .10, .24);
+    // A measured low edge causes a brief pitch/roll impulse as a whole tyre
+    // grips it. Keep the normal early retreat for unobserved/tall obstacles,
+    // but allow this bounded articulation before treating it as a tip-over.
+    const supported = this.driveConfig.crawlerAssist !== false && this.sensorConfig.frontTof8x8 &&
+      this._crawlerSupport.expectedContact(this.pose,this._clockS);
+    const candidate = supported
+      ? Math.abs(roll) > .26 || Math.abs(pitch) > .40
+      : Math.abs(roll) > .21 || rising(roll,rollRate,.07,.18) ||
+        Math.abs(pitch) > .28 || rising(pitch,pitchRate,.10,.24);
     this._terrainLevelS = Math.abs(roll) < .07 && Math.abs(pitch) < .10 ? this._terrainLevelS + dt : 0;
     if (this._terrainLevelS >= .25) this._terrainArmed = true;
     this._terrainEvidenceS = candidate ? this._terrainEvidenceS + dt : 0;

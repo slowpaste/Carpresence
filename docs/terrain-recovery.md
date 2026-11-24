@@ -9,6 +9,12 @@ The new navigation response attempts to retreat earlier while the vehicle can st
 
 ## Behavior
 
+The thresholds below remain the response for unobserved terrain. A spatially
+supported 8×8 low crossing now uses a separate, bounded articulation profile,
+with a stricter sideways limit than fore/aft pitch; see
+[crawler terrain](crawler-terrain.md). The extreme-angle stop and bounded retreat
+still apply in both cases.
+
 Only active autonomy with a goal and enabled IMU can trigger terrain retreat. The guard uses
 the existing fused pitch/roll and body gyro rates, never simulator pose, contact or mesh data.
 It requires finite 3-axis gyro and acceleration. Timestamped duplicate/out-of-order samples

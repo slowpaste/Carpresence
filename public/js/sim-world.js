@@ -17,6 +17,7 @@ import { simCameraCal, forFrame, pixelToNormalised, mountAxes } from './camera-m
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
 import { TriangleScene } from './ray-scene.js';
 import { advanceMidpoint } from './vehicle-kinematics.js';
+import { crawlerTerrain, terrainHeight, prismVertices, PRISM_FACES, TERRAIN_VERSION, traceTerrain } from './sim-terrain.js';
 import { roomSolids, groundRoomSolids, roomBoxClearance } from './sim-room.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
@@ -24,7 +25,7 @@ export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y =
 export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y = +2.0m)
 export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
-export const SIM_TRUTH_VERSION = 'native-single-sample-v2';
+export const SIM_TRUTH_VERSION = 'native-single-sample-v3-' + TERRAIN_VERSION;
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
 export const CAM_HEIGHT = LAYOUT.camera[2]; // the driving camera (vehicle-spec.js)
 export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // 45° hood mirror: looking straight ahead [est]
@@ -674,7 +675,7 @@ void main() {
 export class SyntheticSCX30World {
   static seededRandomFor(seed) { return seededRandom(seed); }
 
-  constructor() {
+  constructor({ terrain = true } = {}) {
     this.rng = seededRandom(42069);
     this.time = 0;
     // Driving camera: 'ideal' = the vehicle-spec.js estimates as a plain pinhole (what the benches'
@@ -703,6 +704,9 @@ export class SyntheticSCX30World {
       { x: 0.72, y: -0.15, radius: 0.26, height: 0.024 },
       { x: -0.55, y: 1.18, radius: 0.30, height: 0.026 },
     ];
+
+    this.terrainFixtures = terrain ? crawlerTerrain() : [];
+    if (terrain) this.terrainBumps = [];
 
     this.dims = { arenaHalf: ARENA_HALF_SIZE, annexNorthY: ANNEX_NORTH_Y, doorXMin: DOORWAY_X_MIN, doorXMax: DOORWAY_X_MAX };
     this.roomSolids = roomSolids(this.dims);
@@ -896,10 +900,10 @@ export class SyntheticSCX30World {
         const y0 = yMin + (iy / divY) * (yMax - yMin);
         const y1 = yMin + ((iy + 1) / divY) * (yMax - yMin);
 
-        const z00 = this.getGroundElevation(x0, y0);
-        const z10 = this.getGroundElevation(x1, y0);
-        const z11 = this.getGroundElevation(x1, y1);
-        const z01 = this.getGroundElevation(x0, y1);
+        const z00 = this.getBaseElevation(x0, y0);
+        const z10 = this.getBaseElevation(x1, y0);
+        const z11 = this.getBaseElevation(x1, y1);
+        const z01 = this.getBaseElevation(x0, y1);
 
         const u0 = (x0 + S) * 1.4, u1 = (x1 + S) * 1.4;
         const v0 = (y0 + S) * 1.4, v1 = (y1 + S) * 1.4;
@@ -917,6 +921,17 @@ export class SyntheticSCX30World {
       castShadow: false,
     });
 
+    // Physical rug and timber prisms: exact same faces as range and contact meshes.
+    const rugB = new MeshBuilder(), terrainB = new MeshBuilder();
+    for (const p of this.terrainFixtures) {
+      const v = prismVertices(p), mesh = p.rug ? rugB : terrainB;
+      for (const face of PRISM_FACES) mesh.addQuad(...face.map(i=>v[i]),
+        (p.x1-p.x0)*2, (p.y1-p.y0)*2);
+    }
+    this.batchRug = this._uploadMeshBatch(gl, rugB, {texture:this.texRug,roughness:.88,castShadow:false});
+    this.batchTerrain = this._uploadMeshBatch(gl, terrainB, {texture:this.texWood,roughness:.55,castShadow:false});
+
+    if (!this.terrainFixtures.length) {
     // 2. Woven Living-Room Area Rug (center of room, great visual texture for KLT)
     const rugB = new MeshBuilder();
     const rDiv = 24;
@@ -940,6 +955,8 @@ export class SyntheticSCX30World {
       roughness: 0.88,
       castShadow: false,
     });
+
+    }
 
     // 3. Room Walls, Open North Doorway into Annex Room, Baseboards, Window, Door & Furniture
     const roomB = new MeshBuilder();
@@ -1069,6 +1086,10 @@ export class SyntheticSCX30World {
   }
 
   getGroundElevation(x, y) {
+    return Math.max(this.getBaseElevation(x,y), terrainHeight(this.terrainFixtures,x,y));
+  }
+
+  getBaseElevation(x, y) {
     let z = 0;
     for (const b of this.terrainBumps) {
       const dx = x - b.x;
@@ -1472,7 +1493,7 @@ export class SyntheticSCX30World {
     const lightVP = mat4Multiply(lightProj, lightView);
 
     // Assemble active batches
-    const batches = [this.batchFloor, this.batchRug, this.batchRoom, this.batchRocks];
+    const batches = [this.batchFloor, this.batchRug, this.batchTerrain, this.batchRoom, this.batchRocks];
 
     // Evaluation-only render: semantic floor label + camera-space depth, with the exact
     // meshes and depth test of the camera image. Never supplied to a mapping algorithm.
@@ -1516,7 +1537,7 @@ export class SyntheticSCX30World {
       for (const b of batches) {
         if (b.cull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
         gl.uniformMatrix4fv(gl.getUniformLocation(this._truthProg, 'mvp'), false, mat4Multiply(vp, b.model));
-        gl.uniform1f(gl.getUniformLocation(this._truthProg, 'ground'), b === this.batchFloor || b === this.batchRug ? 1 : 0);
+        gl.uniform1f(gl.getUniformLocation(this._truthProg, 'ground'), b === this.batchFloor || b === this.batchRug || b === this.batchTerrain ? 1 : 0);
         gl.bindVertexArray(b.vao);
         gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
       }
@@ -1576,7 +1597,7 @@ export class SyntheticSCX30World {
     for (const b of batches) {
       // Evaluation-only: reveal the real floor texture behind objects, retaining their shadows.
       // This reference is generated after inference and never supplied to the mapper.
-      if (referenceFloorOnly && b !== this.batchFloor && b !== this.batchRug) continue;
+      if (referenceFloorOnly && b !== this.batchFloor && b !== this.batchRug && b !== this.batchTerrain) continue;
       if (b.cull) gl.enable(gl.CULL_FACE);
       else gl.disable(gl.CULL_FACE);
 
@@ -1801,7 +1822,7 @@ export class SyntheticSCX30World {
    */
   _traceSensorMesh(origin,direction,maximum,minimum=.03) {
     if(!this._sensorScene)this._sensorScene=new TriangleScene([
-      {...this.batchFloor,kind:'floor'},{...this.batchRug,kind:'floor'},
+      {...this.batchFloor,kind:'floor'},{...this.batchRug,kind:'floor'},{...this.batchTerrain,kind:'floor'},
       {...this.batchRoom,kind:'wall'},{...this.batchRocks,kind:'rock'},
     ]);
     let hit = this._sensorScene.trace(origin,direction,maximum,minimum);
@@ -1859,8 +1880,9 @@ export class SyntheticSCX30World {
           zones.push({row:r,col:c,distM:hit?.distance??maxRange,hitType:hit?.kind??'max'});continue;
         }
 
-        let bestT = maxRange;
-        let hitType = 'max';
+        const terrainHit=traceTerrain(this.terrainFixtures,[tofX,tofY,tofZ],[rdx,rdy,rdz],maxRange,.05);
+        let bestT = terrainHit?.distance ?? maxRange;
+        let hitType = terrainHit?.kind ?? 'max';
 
         // 1. Ground plane intersection (z = 0)
         if (rdz < -0.01) {
@@ -1982,8 +2004,9 @@ export class SyntheticSCX30World {
           worldZ:sz+distance*rdz,sx,sy,sz,ex:sx+distance*rdx,ey:sy+distance*rdy,relAngle:sp.relAngle};continue;
       }
 
-      let bestT = maxRange;
-      let hitType = 'max';
+      const terrainHit=traceTerrain(this.terrainFixtures,[sx,sy,sz],[rdx,rdy,rdz],maxRange);
+      let bestT = terrainHit?.distance ?? maxRange;
+      let hitType = terrainHit?.kind ?? 'max';
 
       // 1. Outer walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
       if (Math.abs(rdx) > 1e-4) {
@@ -2084,8 +2107,9 @@ export class SyntheticSCX30World {
         rays.push({relAngle,distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:D500_MOUNT_Z,worldZ:sz+distance*rdz});continue;
       }
 
-      let bestT = maxRange;
-      let hitType = 'max';
+      const terrainHit=traceTerrain(this.terrainFixtures,[sx,sy,sz],[rdx,rdy,rdz],maxRange);
+      let bestT = terrainHit?.distance ?? maxRange;
+      let hitType = terrainHit?.kind ?? 'max';
 
       // 1. Room walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
       if (Math.abs(rdx) > 1e-4) {

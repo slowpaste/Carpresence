@@ -335,6 +335,21 @@ export class VoxelMap {
     this.version++;
   }
 
+  /** Measured occupied interval, independent of the estimated floor/navigation band. */
+  hasOccupiedHeight(col, low, high) {
+    const first=Math.max(0,Math.floor((low-Z_MIN)/Z_RES));
+    const last=Math.min(Z_DIM-1,Math.floor((high-Z_MIN)/Z_RES));
+    for(let l=first;l<=last;l++) {
+      const i=col*Z_DIM+l;
+      if(this.lo[i]<=OCC_Q)continue;
+      const span=this.heightSpan[i],measured=this.hits[i]>0;
+      const zLow=Z_MIN+(l+(measured?(span&255)/255:.5))*Z_RES;
+      const zHigh=Z_MIN+(l+(measured?(span>>>8)/255:.5))*Z_RES;
+      if(zHigh>=low&&zLow<=high)return true;
+    }
+    return false;
+  }
+
   _updateColumn(col) {
     const base = col * Z_DIM;
     const g = this.groundAt(col);
@@ -578,7 +593,7 @@ export class LikelihoodField {
    * Builds the field from occupied 2D cells placed at their sub-cell hit centroids, so the field
    * can be finer than the map grid (no half-cell bias in scan matching).
    */
-  buildFromGridCentroids(logOdds, fx, fy, gridDim, gridX0, gridY0, gridRes, cx, cy, occThresh = 0.6, sigmaM = 0.05) {
+  buildFromGridCentroids(logOdds, fx, fy, gridDim, gridX0, gridY0, gridRes, cx, cy, occThresh = 0.6, sigmaM = 0.05, acceptColumn = null) {
     this._beginGrid(cx, cy);
     const halfW = (this.size * this.res) / 2;
     const gx0 = Math.max(0, Math.floor((cx - halfW - gridX0) / gridRes));
@@ -588,7 +603,7 @@ export class LikelihoodField {
     for (let gy = gy0; gy <= gy1; gy++) {
       for (let gx = gx0; gx <= gx1; gx++) {
         const col = gy * gridDim + gx;
-        if (logOdds[col] <= occThresh) continue;
+        if (logOdds[col] <= occThresh || acceptColumn && !acceptColumn(col)) continue;
         this._markWorld(gridX0 + (gx + fx[col] / 255) * gridRes, gridY0 + (gy + fy[col] / 255) * gridRes);
       }
     }
