@@ -10,6 +10,11 @@ wall approaches while preserving counter-steer and full-lock authority.
 The [VR cockpit parity update](vr-parity.md) brings measured painting, calibrated exposure
 matching, Fused/Split, sphere/ToF layers, Follow and driving assistance into the headset view.
 
+The [camera timing stress replay](painting-timing.md) extends measured-layout painting
+to slower/delayed observations. At 5 Hz / 150 ms, color remains useful but geometry
+and coverage worsen; the 250 ms case loses visual tracking to the preserved freshness
+guard and fails the evidence gate. Displaced wall returns remain an open quality issue.
+
 The [measured truck simulation](measured-truck-simulation.md) now uses the November 23
 camera calibration, 53 mm / 6.9° front-depth mount and three perimeter ToFs. Current-layout
 navigation initially reached two of three targeted goals; between-rocks stopped unreachable.

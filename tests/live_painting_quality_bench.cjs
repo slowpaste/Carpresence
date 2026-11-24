@@ -11,8 +11,10 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
 (async () => {
   const flags=new Set(['--camera-vo','--lidar-only','--front-only','--screenshots','--keep-cleared-paint',
     '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop','--legacy-loop-clear','--consistent-loop']);
-  for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg),
+  for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg)||/^--camera-hz=(5|10|15|30)$/.test(arg)||/^--camera-delay-ms=(50|150|250)$/.test(arg),
     'unknown painting benchmark flag: '+arg);
+  const cameraHz=Number(process.argv.find(a=>a.startsWith('--camera-hz='))?.split('=')[1]||10);
+  const cameraDelayMs=Number(process.argv.find(a=>a.startsWith('--camera-delay-ms='))?.split('=')[1]||50);
   const sourceBefore=sourceSnapshot();
   const testSourceSnapshot=()=>Object.fromEntries(['live_painting_quality_bench.cjs','surface-score.mjs','measured-floor.mjs','paint-confidence.mjs','render-paint-audit.mjs','colour-only-confidence.cjs']
     .map(p=>[p,createHash('sha256').update(fs.readFileSync(path.join(__dirname,p))).digest('hex')]));
@@ -72,7 +74,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     const heldout = process.argv.includes('--heldout');
     const legacyStationary = process.argv.includes('--legacy-stationary');
     const legacyReference = process.argv.includes('--legacy-reference');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop }) => {
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -156,7 +158,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         const data = sensors.sample(t, slam.sensorConfig);
         if (cameraVO && t + 1e-8 >= nextCamera) {
           sim.renderOnboardCamera(ic, W, H);
-          cameraQueue.push({ at: t+.05, seq: frameId, timeMs: step.imu.t*1000, rgb: ic.getImageData(0,0,W,H) });
+          cameraQueue.push({ at: t+cameraDelayMs/1000, seq: frameId, timeMs: step.imu.t*1000, rgb: ic.getImageData(0,0,W,H) });
         }
         while (cameraQueue.length && cameraQueue[0].at <= t) {
           latestTracking = cameraQueue.shift();
@@ -183,7 +185,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
           pitchErrorDeg:(slam.attitude.pitch-v.pitch)*180/Math.PI,rollErrorDeg:(slam.attitude.roll-v.roll)*180/Math.PI,
           mapLost:Boolean(slam.mapLost),match:{...slam.scanMatch},visual:slam.lastVisualMotion?{...slam.lastVisualMotion}:null});
         if (t + 1e-8 >= nextCamera) {
-          nextCamera += 0.1;
+          nextCamera += 1/cameraHz;
           sim.renderOnboardCamera(ic, W, H);
           const rgb = ic.getImageData(0, 0, W, H).data;
           const camera = cameraPose(v, { pitch: v.pitch, roll: v.roll }),
@@ -193,7 +195,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
           references.set(frameId, { rgb, labels, camera });
           lastFrameArrival = Math.max(
             lastFrameArrival + 1,
-            t * 1000 + 80 + rand() * 120 + (frameId % 37 === 0 ? 150 : 0),
+            t * 1000 + 80 + (cameraDelayMs-50) + rand() * 120 + (frameId % 37 === 0 ? 150 : 0),
           );
           events.push({ at: lastFrameArrival, kind: 'frame', id: frameId++, stamp });
         }
@@ -502,7 +504,8 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         cameraModelVersion: CAMERA_MODEL_VERSION,
         cameraModel: sim.cameraModel,
         cameraCalibration: calibration,
-        note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Optional camera VO uses the 10 Hz images with 50–66 ms tracking delay.',
+        note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Camera timing is recorded separately; frame publication adds deterministic jitter to the selected delay.',
+        cameraTiming:{hz:cameraHz,trackingDelayMs:cameraDelayMs,publicationBaseMs:80+(cameraDelayMs-50),publicationJitterMs:120,occasionalExtraMs:150},
         cameraVO,
         smoothFloor,
         heldout,
@@ -526,7 +529,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop});
+    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs});
     result.sampleWidth=sampleWidth;
     result.imageConfidence=confidence;
     result.colourOnlyConfidence=colourOnly;
@@ -546,14 +549,14 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       liveColourModuleSha256:createHash('sha256').update(liveColourSource).digest('hex'),testSha256:testSourceBefore};
     result.validBaseline=changed.length===0;
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}${cameraHz!==10||cameraDelayMs!==50?'-hz'+cameraHz+'-delay'+cameraDelayMs:''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
     assert.equal(changed.length,0,'source changed while painting benchmark was running');
     if (cameraVO) {
-      assert(result.source.visual.frames > 200, 'camera-enabled paint scoring needs real tracked observations');
-      assert(result.source.motionDecisions.accepted > 100, 'confidence filtering must retain useful visual motion');
+      assert(result.source.visual.frames > Math.min(200,cameraHz*30*.7), 'camera-enabled paint scoring needs real tracked observations');
+      assert(result.source.motionDecisions.accepted > Math.min(100,cameraHz*30*.35), 'confidence filtering must retain useful visual motion');
     } else assert.equal(result.source.visual.frames, 0, 'range-only control must not consume camera images');
     if (lidarOnly) {
       assert.equal(result.source.mapped.depth, 0, 'current hardware must not map prospective front depth');
