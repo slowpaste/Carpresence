@@ -21,6 +21,8 @@ including nonconsecutive replay and queued-expiry controls.
 
 Live range validation also rejects [replayed, out-of-order and expired lidar frames](lidar-frame-freshness.md)
 before they can add map/paint evidence or refresh autonomous sensor health.
+The [camera replay/order checks](camera-replay.md) now keep nonconsecutive JPEG replays
+and earlier exposures from adding duplicate colors or reseeding visual motion.
 
 Automatic floor calibration now checks [stationary collection and distinct frames](live-tof-calibration.md#stationary-floor-calibration-collection)
 through the real cockpit/phone path. Synthetic flat-floor constancy alone cannot certify that

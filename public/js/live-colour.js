@@ -34,6 +34,9 @@ export class LiveColourFeed {
     this._lastScanKey = '';
     this._paintSeen = new Set();
     this._frameId = 0;
+    this._frameSeen = new Set();
+    this._lastPaintedExposureMs = -Infinity;
+    this._lastStateSensorMs = null;
     this._revisionKnown = null;
     this.stats = {
       frames: 0,
@@ -44,6 +47,8 @@ export class LiveColourFeed {
       tipped: 0,
       exposureMatched: 0,
       unmatched: 0,
+      repeated: 0,
+      outOfOrder: 0,
     };
     this.paused = false;
   }
@@ -66,6 +71,14 @@ export class LiveColourFeed {
   /** brain_state data as it arrives. */
   onState(nowMs, d) {
     if (!d?.pose) return;
+    const sensorMs = Number.isFinite(d.sensorTimeMs) ? d.sensorTimeMs : null;
+    if (sensorMs !== null && this._lastStateSensorMs !== null && this._lastStateSensorMs > sensorMs + 100) {
+      this.capture.clear();
+      this.reset(); // phone restarted: do not mix sensor clock epochs
+      this._frameSeen.clear();
+      this._lastPaintedExposureMs = -Infinity;
+    }
+    if (sensorMs !== null) this._lastStateSensorMs = sensorMs;
     if (typeof d.mapFrame === 'string' && d.mapFrame !== this._mapFrame) {
       const firstState = this._mapFrame === undefined && this.hist.length === 0;
       this._mapFrame = d.mapFrame;
@@ -101,12 +114,6 @@ export class LiveColourFeed {
       this.reset();
     } // Fresh history after recovery; the old poses may no longer align.
     const a = d.attitude || {};
-    const sensorMs = Number.isFinite(d.sensorTimeMs) ? d.sensorTimeMs : null;
-    const last = this.hist[this.hist.length - 1];
-    if (last?.sensorMs !== null && sensorMs !== null && last?.sensorMs > sensorMs + 100) {
-      this.capture.clear();
-      this.reset(); // phone restarted: do not mix sensor clock epochs
-    }
     const prev = this.hist[this.hist.length - 1];
     let th = d.pose.theta;
     if (prev) th = prev.theta + Math.atan2(Math.sin(th - prev.theta), Math.cos(th - prev.theta));
@@ -196,6 +203,19 @@ export class LiveColourFeed {
     const w = bmp.width,
       h = bmp.height;
     if (!w || !h) return;
+    const id = stamp ? `${stamp.seq}:${stamp.sensorMs}` : ++this._frameId;
+    if (stamp && this._frameSeen.has(id)) {
+      this.stats.repeated++;
+      return;
+    }
+    if (stamp?.exposure && stamp.sensorMs <= this._lastPaintedExposureMs) {
+      this.stats.outOfOrder++;
+      return;
+    }
+    if (stamp) {
+      this._frameSeen.add(id);
+      while (this._frameSeen.size > 128) this._frameSeen.delete(this._frameSeen.values().next().value);
+    }
     let c = this._pool.pop();
     if (!c) c = document.createElement('canvas');
     if (c.width !== w || c.height !== h) {
@@ -203,7 +223,7 @@ export class LiveColourFeed {
       c.height = h;
     }
     c.getContext('2d').drawImage(bmp, 0, 0);
-    this.frames.push({ t: nowMs, id: stamp ? `${stamp.seq}:${stamp.sensorMs}` : ++this._frameId, stamp, canvas: c });
+    this.frames.push({ t: nowMs, id, stamp, canvas: c });
     this.stats.frames++;
     while (this.frames.length > FRAMES_N) {
       this._pool.push(this.frames.shift().canvas);
@@ -227,14 +247,23 @@ export class LiveColourFeed {
   tick(nowMs, vslam) {
     while (this.frames.length && nowMs - this.frames[0].t >= DELAY_MS) {
       const f = this.frames.shift();
+      const clock = f.stamp?.exposure ? 'sensorMs' : 't';
+      const target = clock === 'sensorMs' ? f.stamp.sensorMs : f.t + FRAME_POSE_LAG_MS;
+      if (clock === 'sensorMs' && target <= this._lastPaintedExposureMs) {
+        this.stats.outOfOrder++;
+        this._pool.push(f.canvas);
+        continue;
+      }
       // Behind (a slow cockpit frame): only the newest due frame is worth colouring
-      if (this.frames.length && nowMs - this.frames[0].t >= DELAY_MS) {
+      // An older/future unmatched exposure must not displace a usable newer image.
+      const nextDue = this.frames[0];
+      const newerUsable = clock !== 'sensorMs' || (nextDue?.stamp?.exposure
+        && nextDue.stamp.sensorMs > target && this._poseAt(nextDue.stamp.sensorMs, clock));
+      if (nextDue && nowMs - nextDue.t >= DELAY_MS && newerUsable) {
         this._pool.push(f.canvas);
         this.stats.skipped++;
         continue;
       }
-      const clock = f.stamp?.exposure ? 'sensorMs' : 't';
-      const target = clock === 'sensorMs' ? f.stamp.sensorMs : f.t + FRAME_POSE_LAG_MS;
       const p = this._poseAt(target, clock);
       // Leaning (tipping, two wheels up) around the frame's time: skip it
       const tipped = this.hist.some((h) => Math.abs(h[clock] - target) < 250 && h.tilt > MAX_TILT_DEG);
@@ -258,6 +287,7 @@ export class LiveColourFeed {
         v.lastScanWorld = scan || [];
         try {
           this.capture.update(f.canvas, v, { t: f.t / 1000, scanFresh: Boolean(scan), frameId: f.id });
+          if (clock === 'sensorMs') this._lastPaintedExposureMs = target;
           this.stats.coloured++;
           if (clock === 'sensorMs') this.stats.exposureMatched++;
         } catch (err) {

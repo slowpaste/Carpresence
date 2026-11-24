@@ -72,6 +72,19 @@ const path = require('node:path');
   assert(Math.abs(samples[1].previousAttitude.pitch - 0.025) < 1e-10);
   assert(Math.abs(samples[1].attitude.pitch - 0.075) < 1e-10);
   assert(Math.abs(samples[1].attitude.roll + 0.03) < 1e-10);
+  const ordered = new VisualFrames();
+  const take = (id, timeMs, imuT = 20.15, ageMs = 0) => ordered.take(true, true,
+    {t:imuT,gyro:{z:0}}, .02, 0, {id,timeMs,clock:'sensor',ageMs});
+  assert(take(1,20000).fresh);
+  assert(take(2,20100).fresh);
+  assert(!take(1,20000).fresh, 'nonconsecutive replay must not reseed KLT');
+  assert(!take(3,20050).fresh, 'different IDs cannot move exposure time backwards');
+  assert(!take(4,20900,20.15,-750).fresh, 'future stamp must not advance the watermark');
+  assert(take(5,20150).fresh, 'valid images resume after a bad future stamp');
+  ordered.take(true,false,{t:20.16,gyro:{z:0}},.02,0);
+  assert(!take(6,20100,20.17).fresh, 'camera toggle cannot legitimize an older exposure');
+  assert(take(1,1000,1).fresh, 'IMU clock restart permits a new exposure epoch');
+  assert.equal(ordered.stats.outOfOrder,3);
   console.log(
     'PASS visual observations: 15 Hz on 60 Hz control, duplicate suppression, exposure intervals, integrated yaw, stale/missing frames and reseeding',
   );

@@ -3,6 +3,7 @@
 The cockpit and current navigation/painting benchmarks use the
 [installed truck geometry and calibrated camera](measured-truck-simulation.md).
 Fresh live depth is protected against [repeated and expired observations](tof-frame-freshness.md).
+Stamped camera images are also protected against [replay and backwards exposure times](camera-replay.md).
 
 The phone runs its built-in SLAM and navigation. The regular cockpit colours its published range
 returns from the camera stream; simulator mode paints locally in the same page. No desktop brain,
@@ -31,7 +32,8 @@ legacy JPEG and WebRTC sources use decoded/presented frame identity and approxim
 Between images, IMU prediction, range ingestion and navigation continue. KLT buffers change only
 for a fresh image; visual velocity uses the image-to-image interval and yaw integrated over that
 interval. Stale images (over 250 ms), clock changes and long gaps cannot become large visual
-motions: tracking is reseeded. Map reset drops the old decoded image and any pre-reset decode.
+motions: tracking is reseeded. Backwards or repeated exposure times are rejected without
+replacing KLT's current image. Map reset drops the old decoded image and any pre-reset decode.
 Speculative camera rays are inserted only with a fresh image, never repeatedly at newer poses.
 
 `tests/visual_frames_test.cjs` covers 15 Hz images on 60 Hz control, exposure intervals,

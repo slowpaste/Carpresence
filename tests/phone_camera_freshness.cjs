@@ -87,6 +87,14 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
     await page.waitForFunction(() => window.__BRAIN__.vslam.visualFrames.stats.frames === 2);
     const interval = await page.evaluate(() => window.__BRAIN__.vslam.visualFrames.stats.intervalMs);
     assert(Math.abs(interval - (secondTime - firstTime)) < 0.001, 'use JPEG exposure interval, not the 33 ms tick');
+    phone.send(bytes); // Replay frame 1 after frame 2, while it is still within the age bound.
+    await delay(50);
+    phone.send(stampJpeg(jpeg,{seq:99,sensorMs:secondTime-20,epochMs:Date.now()}));
+    await page.waitForFunction(()=>window.__BRAIN__.vslam.visualFrames.stats.outOfOrder>0);
+    await delay(50);
+    const ordered=await page.evaluate(()=>({frames:window.__BRAIN__.vslam.visualFrames.stats.frames,klt:window.__kltCalls}));
+    assert.equal(ordered.frames,2,'replayed/backwards JPEGs must not become visual observations');
+    assert.equal(ordered.klt,2,'replayed/backwards JPEGs must not reseed KLT');
     phone.send(stampJpeg(jpeg, { seq: 3, sensorMs: time() * 1000 - 600, epochMs: Date.now() - 600 }));
     await page.waitForFunction(() => window.__BRAIN__.vslam.visualFrames.stats.stale > 0);
     assert.equal(await page.evaluate(() => window.__BRAIN__.vslam.visualFrames.stats.frames), 2);

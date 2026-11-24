@@ -8,11 +8,12 @@ export class VisualFrames {
   reset() {
     this.time = 0;
     this.previous = null;
+    this.lastSensorFrameTime = null;
     this.processMotion = new MotionHistory(1);
     this.sensorMotion = new MotionHistory(1);
     this.processAttitude = [];
     this.sensorAttitude = [];
-    this.stats = { frames: 0, repeated: 0, missing: 0, stale: 0, reseeded: 0, intervalMs: 0 };
+    this.stats = { frames: 0, repeated: 0, missing: 0, stale: 0, outOfOrder: 0, reseeded: 0, intervalMs: 0 };
   }
   take(available, enabled, imu, dt, bias, metadata = null, attitude = null) {
     this.time += dt;
@@ -23,6 +24,7 @@ export class VisualFrames {
         this.sensorMotion.s.length = 0;
         this.sensorAttitude.length = 0;
         this.previous = null;
+        this.lastSensorFrameTime = null;
       }
       this.sensorMotion.push(imu.t, omega, 0);
     }
@@ -53,6 +55,12 @@ export class VisualFrames {
     }
     const clock = metadata?.clock || 'processed';
     const time = Number.isFinite(metadata?.timeMs) ? metadata.timeMs / 1000 : this.time;
+    // A different sequence ID does not make an earlier exposure new evidence.
+    // Only the authoritative IMU clock restart above permits another sensor epoch.
+    if (clock === 'sensor' && this.lastSensorFrameTime !== null && time <= this.lastSensorFrameTime) {
+      this.stats.outOfOrder++;
+      return { fresh: false };
+    }
     const at = clock === 'sensor' ? time : this.time - Math.max(0, age) / 1000;
     const history = clock === 'sensor' ? this.sensorMotion : this.processMotion;
     const previous = this.previous;
@@ -76,6 +84,7 @@ export class VisualFrames {
     }
     const sampledAttitude = { pitch: sample.pitch, roll: sample.roll };
     this.previous = { id, clock, time, at, attitude: sampledAttitude };
+    if (clock === 'sensor') this.lastSensorFrameTime = time;
     this.stats.frames++;
     this.stats.reseeded += Number(reset);
     this.stats.intervalMs = reset ? 0 : interval * 1000;
