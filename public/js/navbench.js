@@ -37,6 +37,7 @@ const CRAWL = params.get('crawl') !== '0';
 const TASK_TIMEOUT = parseFloat(params.get('timeout') || '60');
 const ODOM_SCALE_ERR = parseFloat(params.get('odomScale') || '1.12');
 const PHONE_INPUTS = params.get('inputs') === 'phone';
+const COCKPIT_INPUTS = params.get('inputs') === 'cockpit';
 const USE_CAMERA = params.get('camera') === '1';
 const CAMERA_HZ = Math.max(1, Math.min(60, Number(params.get('cameraHz')) || 15));
 const CAMERA_DELAY_MS = Math.max(0, Math.min(250, Number(params.get('cameraDelay')) || 0));
@@ -82,6 +83,11 @@ const CRAWLER_TASKS = [
   {id:'ramp-up-down',start:[-1.4,3.02,90],goal:[-1.4,4.4]},
   {id:'ramp-return',start:[-1.4,4.4,-90],goal:[-1.4,3.15]},
 ];
+if(params.get('approaches')==='1') CRAWLER_TASKS.push(
+  {id:'threshold-oblique-left',start:[-1.25,1.55,55],goal:[-.70,2.30]},
+  {id:'threshold-oblique-right',start:[-.65,1.55,125],goal:[-1.2,2.30]},
+  {id:'threshold-close',start:[-.95,1.82,90],goal:[-.95,2.30]},
+);
 const HELDOUT_TASKS = [
   { id:'reverse-diagonal', start:[1.4,-1.55,120], goal:[0.5,-1.5] },
   { id:'doorway-east', start:[1.45,1.5,135], goal:[-0.8,3.4] },
@@ -310,7 +316,7 @@ async function run() {
       step.imu,
       PHONE_INPUTS
         ? { v: speedCurve.speed(snap.escPwmUs), omega: step.imu.gyro.z }
-        : { v: step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
+        : { v: COCKPIT_INPUTS ? step.vehicle.v : step.vehicle.v * ODOM_SCALE_ERR + (USE_NOISE ? gauss() * 0.03 : 0), omega: step.vehicle.omega },
       DT,
       // Phone has range/IMU data and ESC telemetry, but no measured speed or contact switch.
       PHONE_INPUTS ? { tofZones, perimeterToF, d500Scan, d500Partial }
@@ -705,7 +711,7 @@ async function run() {
   result.noiseSeeds = noiseSeeds;
   result.lowClearanceCost = vslam.navigationClearanceCost();
   result.terrainRecovery = vslam.driveConfig.terrainRecovery !== false;
-  result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : 'measured-speed-contact-control';
+  result.inputs = PHONE_INPUTS ? 'phone-esc-prior-no-contact' : COCKPIT_INPUTS ? 'cockpit-exact-speed-contact-control' : 'measured-speed-contact-control';
   result.frontRangeGuard = vslam.driveConfig.frontRangeGuard !== false;
   result.speedCurve = speedCurve?.summary() ?? null;
   result.maxAutoYawRate = vslam.driveConfig.maxAutoYawRate ?? .65;

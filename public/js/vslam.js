@@ -3417,14 +3417,14 @@ export class MonocularIMUVSLAM {
     const supported = this.driveConfig.crawlerAssist !== false && this.sensorConfig.frontTof8x8 &&
       this._crawlerSupport.expectedContact(this.pose,this._clockS);
     const candidate = supported
-      ? Math.abs(roll) > .26 || Math.abs(pitch) > .40
+      ? Math.abs(roll) > .40 || Math.abs(pitch) > .49
       : Math.abs(roll) > .21 || rising(roll,rollRate,.07,.18) ||
         Math.abs(pitch) > .28 || rising(pitch,pitchRate,.10,.24);
     this._terrainLevelS = Math.abs(roll) < .07 && Math.abs(pitch) < .10 ? this._terrainLevelS + dt : 0;
     if (this._terrainLevelS >= .25) this._terrainArmed = true;
     this._terrainEvidenceS = candidate ? this._terrainEvidenceS + dt : 0;
     if (!this._terrainArmed || this.maneuverState === 'COLLISION_REVERSE' ||
-        Math.abs(this.lastCmdThrottle) <= .05 || this._terrainEvidenceS < .03) return false;
+        Math.abs(this.lastCmdThrottle) <= .05 || this._terrainEvidenceS < (supported ? .12 : .03)) return false;
     this._terrainArmed = false;
     this._terrainEvidenceS = 0;
     this.terrainRecoveries++;
@@ -3709,6 +3709,17 @@ export class MonocularIMUVSLAM {
       const referenceX=cp.x-offset*Math.cos(cp.th),referenceY=cp.y-offset*Math.sin(cp.th);
       const lateralError = -(referenceX - rearX) * Math.sin(referenceTh) + (referenceY - rearY) * Math.cos(referenceTh);
       kappa = referenceK + dir * 10 * headingError + 25 * lateralError;
+    }
+    const articulating=dir>0&&this.driveConfig.crawlerAssist!==false&&this.sensorConfig.frontTof8x8&&
+      Math.abs(this.attitude.roll)>.07&&
+      this._crawlerSupport.expectedContact(this.pose,this._clockS);
+    if(articulating) {
+      // As with holding forward manually, let the tyres finish climbing before
+      // chasing lateral path corrections. Only straighten into verified clearance.
+      const field=this._refreshNavField(),need=this._navRequiredClearance();
+      let clear=true;
+      for(let d=.025;d<=.15;d+=.025)if(field.at(px+d*Math.cos(pth),py+d*Math.sin(pth))<need){clear=false;break;}
+      if(clear)kappa=0;
     }
     const steering = steeringForCurvature(kappa, veh);
 

@@ -16,7 +16,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict');
     if(supported)a._crawlerSupport.observe(grid(.02),pose,0,0,0,.05);
     a.autonomyActive=true;a.goal={x:1,y:0};a.lastCmdThrottle=.4;a.maneuverState='FORWARD';
     a.attitude.roll=roll;a.attitude.pitch=pitch;let hit=false;
-    for(let i=0;i<3;i++)hit=a._checkTerrainTilt(.02,{gyro:{x:roll?1:0,y:pitch?-1:0,z:0},accel:{x:0,y:0,z:9.81}})||hit;
+    for(let i=0;i<8;i++)hit=a._checkTerrainTilt(.02,{gyro:{x:roll?1:0,y:pitch?-1:0,z:0},accel:{x:0,y:0,z:9.81}})||hit;
     return hit;
   };
   const top=.02,low=check(grid(top),top),ramp=check(grid(-.015,.15),.01875);
@@ -37,11 +37,11 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict');
   return {low,ramp,sparse:check(grid(top).slice(0,3),top),tall:check(grid(.08),.08),
     steep:check(grid(0,.6),.135),higherMap:check(grid(top),.09),expired:check(grid(top),top,10.1),
     disabled:off._crawlerCanCross(.225,.025,top),platformHeight:s.pose.z,
-    rollSupported:tilt(.28,0,true),rollUnobserved:tilt(.11,0,false),
-    pitchSupported:tilt(0,.25,true),pitchUnobserved:tilt(0,.25,false),pitchExcessive:tilt(0,.43,true),
+    rollSupported:tilt(.43,0,true),rollArticulation:tilt(.30,0,true),rollUnobserved:tilt(.11,0,false),
+    pitchSupported:tilt(0,.25,true),pitchUnobserved:tilt(0,.25,false),pitchExcessive:tilt(0,.52,true),
     boundedCoast,coastExpires:coast.mapLost&&!coast.scanMatch.coasting};
  });
- assert(r.low&&r.ramp);for(const k of ['sparse','tall','steep','higherMap','expired','disabled','pitchSupported'])assert.equal(r[k],false,k);
+ assert(r.low&&r.ramp);for(const k of ['sparse','tall','steep','higherMap','expired','disabled','pitchSupported','rollArticulation'])assert.equal(r[k],false,k);
  for(const k of ['rollSupported','rollUnobserved','pitchUnobserved','pitchExcessive'])assert.equal(r[k],true,k);
  assert(Math.abs(r.platformHeight-.06)<.001);console.log('PASS coherent low terrain, grade/height/expiry controls, stricter sideways guard, bounded pitch allowance and platform height',r);
  assert(r.boundedCoast&&r.coastExpires,'coasting is explicitly unlocalized and cannot suppress loss indefinitely');

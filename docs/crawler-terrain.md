@@ -50,10 +50,22 @@ navigation permission uses only calibrated front 8×8 ranges, estimated pose and
   and existing range-availability stops still apply.
 
 The supported crossing profile treats sideways and fore/aft tilt differently:
-roll above 14.9° or pitch above 22.9° persisting for 30 ms requests the existing
+roll above 22.9° or pitch above 28.1° persisting for 120 ms requests the existing
 bounded retreat. Unobserved terrain keeps the earlier predictive response.
 The independent extreme-angle stop remains 30° roll / 35° pitch. These are control
 settings, not measured stability limits for the physical vehicle.
+
+Measured approach support survives a brief loss of the near floor while the front
+axle climbs: at most three seconds and 300 mm of travel. Tall returns and vertical
+faces still block navigation immediately; they do not erase the recent evidence of
+ground under the tyres and reinstate the unknown-terrain tilt trigger mid-climb.
+During a small edge crossing, traversability
+adds the approach support plane as low-step evidence instead of treating the tilted
+chassis as a new ground plane. This hold is limited to 35 mm of elevation change;
+the existing body-plane and measured-grade permissions remain available throughout.
+When the body articulates, the path follower can straighten the wheels temporarily
+if the full forward footprint corridor has normal clearance. Obstacle avoidance
+retains priority. There is no extra speed cap or artificial climbing force.
 
 For elevation above 35 mm, height drift is anchored to coherent measured ground
 under the truck, with 20 mm hysteresis on descent. Near origin level the existing
@@ -71,6 +83,9 @@ node tests/crawler_terrain_browser.cjs http://127.0.0.1:18081
 node tests/crawler_traversability_browser.cjs http://127.0.0.1:18081
 node tests/crawler_threshold_noise.cjs http://127.0.0.1:18081
 node tests/crawler_navigation.cjs http://127.0.0.1:18081
+node tests/crawler_approaches.cjs http://127.0.0.1:18081
+node tests/crawler_cockpit_browser.cjs http://127.0.0.1:18081
+node tests/crawler_articulation_browser.cjs http://127.0.0.1:18081
 ```
 
 The navigation suite independently initializes five known starting poses and drives
@@ -87,7 +102,24 @@ tested noise and prior-ground biases; this is not a general guarantee for all
 sensor noise or irregular obstacles. The 60 mm vertical-face controls must stay blocked for all 60 frames.
 Neither experiment establishes real-world traction or external pose accuracy.
 
-## Checked results (2026-11-24)
+## Threshold articulation follow-up (2026-11-24)
+
+The original five fixtures all start lined up with the edge. The follow-up adds
+approaches at 55° and 125° plus a close straight-on start. All 18 crossings passed
+with no terrain retreats for seeds 1, 7 and 29, using both the phone ESC prior and
+the cockpit's exact simulator velocity/contact input. The actual interactive app
+loop is tested separately through `SimSensorStream`, without manual override.
+The previous code reproduced the oblique retreat/replan failure.
+
+The full five-fixture regression currently exposes ramp-descent pose drift: the
+controller can announce arrival with its actual centre still on the ramp. A paired
+seed-1 run of the previous committed controller also reproduced this (17.1 cm
+actual goal error); the follow-up run had 13.6 cm error. The stricter physical
+crossing assertion remains failing. The earlier 15/15 result above should not be
+read as repeatable validation of ramp descent. This follow-up fixes the tested
+threshold behavior and does not establish accurate ramp localization.
+
+## Initial transition results (2026-11-24, before articulation follow-up)
 
 | Noise seed | Arrivals | Mean goal error | Peak roll / pitch | Terrain retreats | Wall/rock contact time |
 | --- | --- | --- | --- | --- | --- |
