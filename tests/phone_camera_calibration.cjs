@@ -8,6 +8,7 @@ const { startServer } = require('./isolated_server.cjs');
 (async () => {
   const server = await startServer();
   let browser, operator, phone;
+  let sensorTimer;
   try {
     const { decodeControlPacket } = await import(pathToFileURL(path.resolve(__dirname, '../public/js/protocol.js')));
     const cal = {
@@ -59,6 +60,15 @@ const { startServer } = require('./isolated_server.cjs');
     for (const p of [brain, cockpit, calibration]) p.on('pageerror', (e) => errors.push(e.message));
     await brain.goto(server.url + '/brain.html');
     await brain.waitForFunction(() => window.__BRAIN__?.st.ws?.readyState === 1);
+    // Calibration cancellation must be tested during range-supported autonomy,
+    // rather than an already stopped missing-sensor goal.
+    sensorTimer = setInterval(() => {
+      const t = 1000 + performance.now() / 1000;
+      phone.send(JSON.stringify({ type: 'imu', data: { t, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 } } }));
+      phone.send(JSON.stringify({ type: 'lidar', t, dur: .1,
+        a: Array.from({ length: 450 }, (_, i) => i * 80), d: Array(450).fill(1000), i: Array(450).fill(220) }));
+    }, 100);
+    await brain.waitForFunction(() => window.__BRAIN__.st.lidarUsableMs !== null);
     await cockpit.goto(server.url + '/');
     await cockpit.locator('#btn-mode-live').click();
     await cockpit.waitForFunction(() => window.__SCX30_APP__?.state.phoneCameraCalibration);
@@ -72,7 +82,7 @@ const { startServer } = require('./isolated_server.cjs');
     await calibration.locator('.step[data-step="result"]').click();
     await calibration.waitForFunction(() => !document.getElementById('res-apply-phone').disabled);
     operator.send(JSON.stringify({ type: 'brain_cmd', cmd: 'goto', x: 0.4, y: 0 }));
-    await brain.waitForFunction(() => window.__BRAIN__.vslam.autonomyActive);
+    await brain.waitForFunction(() => window.__BRAIN__.vslam.autonomyActive && window.__BRAIN__.vslam.lastCmdThrottle > .02);
     const beforeControls = controls.length;
     await calibration.locator('#res-apply-phone').click();
     await brain.waitForFunction(
@@ -121,6 +131,7 @@ const { startServer } = require('./isolated_server.cjs');
       }),
     );
   } finally {
+    clearInterval(sensorTimer);
     operator?.close();
     phone?.close();
     await browser?.close();

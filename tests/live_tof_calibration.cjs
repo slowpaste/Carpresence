@@ -4,7 +4,7 @@ const {startServer}=require('./isolated_server.cjs');
 const fs=require('node:fs');
 const delay=ms=>new Promise(r=>setTimeout(r,ms));
 (async()=>{
- const server=await startServer();let browser,phone,operator,imuTimer;
+ const server=await startServer();let browser,phone,operator,imuTimer,lidarTimer;
  try{
   const states=[],controls=[],errors=[];
   operator=new WebSocket(server.url.replace('http','ws')+'/ws?role=operator');await once(operator,'open');
@@ -32,6 +32,8 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   for(const p of [brain,cockpit])p.on('pageerror',e=>errors.push(e.message));
   await brain.goto(server.url+'/brain.html');await brain.waitForFunction(()=>window.__BRAIN__?.st.ws?.readyState===1);
   imuTimer=setInterval(()=>send({type:'imu',data:{t:1000+performance.now()/1000,gyro:{x:0,y:0,z:0},accel:{x:0,y:0,z:9.81}}}),16);
+  lidarTimer=setInterval(()=>send({type:'lidar',t:1000+performance.now()/1000,dur:.1,
+    a:Array.from({length:450},(_,i)=>i*80),d:Array(450).fill(1000),i:Array(450).fill(220)}),100);
   await cockpit.goto(server.url+'/');await cockpit.locator('#btn-mode-live').click();
   await cockpit.waitForFunction(()=>window.__SCX30_APP__?.state.phoneTofCalKey);
   await cockpit.locator('details:has(#slider-tof-yaw) > summary').click();
@@ -60,6 +62,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   const saved=await brain.evaluate(()=>JSON.parse(localStorage.getItem('carpresence.tof8Cal.phone.v1')));
   assert.equal(saved.yawDeg,yaw);assert.equal(saved.autoFov,false);
   await brain.reload();await brain.waitForFunction(()=>window.__BRAIN__?.st.ws?.readyState===1);
+  await brain.waitForFunction(()=>window.__BRAIN__.st.lidarUsableMs!==null);
   assert.equal(await brain.evaluate(()=>window.__BRAIN__.vslam.tofCalibration.yawDeg),yaw);
   // Follow must not resume into a freshly reset map after either kind of calibration.
   for(const kind of ['tofCalibration','cameraCalibration']){
@@ -82,5 +85,5 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
   });
   assert(absent.held&&absent.expired,'missing inter-frame ticks retain the existing bounded hold');
   assert.deepEqual(errors,[]);console.log('PASS live ToF alignment, invalid-zone clearing, neutral/reset, follow cancellation, sync and persistence');
- }finally{clearInterval(imuTimer);operator?.close();phone?.close();await browser?.close();await server.close();}
+ }finally{clearInterval(imuTimer);clearInterval(lidarTimer);operator?.close();phone?.close();await browser?.close();await server.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

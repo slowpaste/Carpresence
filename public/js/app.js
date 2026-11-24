@@ -1255,6 +1255,10 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.textContent = 'Vehicle tilted — stopped';
     valAutonomy.style.color = '#f59e0b';
     subAutonomy.textContent = 'check vehicle before choosing a new goal';
+  } else if (['lidar-unavailable', 'depth-unavailable'].includes(vslam.navigationResult)) {
+    valAutonomy.textContent = vslam.navigationResult === 'lidar-unavailable' ? 'Lidar unavailable — stopped' : 'Front depth unavailable — stopped';
+    valAutonomy.style.color = '#f59e0b';
+    subAutonomy.textContent = 'restore sensor readings, then choose a new goal';
   } else if (vslam.collisionDetected) {
     valAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'Uneven terrain' : 'Collision';
     valAutonomy.style.color = '#f43f5e';

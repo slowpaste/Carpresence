@@ -3300,7 +3300,7 @@ export class MonocularIMUVSLAM {
   }
 
   _navStop(result) {
-    if (['recovery-interrupted', 'recovery-failed', 'localization-lost', 'terrain-unsafe'].includes(result)) this.autoExplore = false;
+    if (['recovery-interrupted', 'recovery-failed', 'localization-lost', 'terrain-unsafe', 'lidar-unavailable', 'depth-unavailable'].includes(result)) this.autoExplore = false;
     this._navSearch = null;
     this._navRetryBig = false;
     this.autonomyActive = false;
@@ -3321,7 +3321,7 @@ export class MonocularIMUVSLAM {
       return this._navHold(0);
     }
     this._explorePending = false;
-    this.maneuverState = result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
+    this.maneuverState = ['lidar-unavailable', 'depth-unavailable'].includes(result) ? 'RANGE_UNAVAILABLE' : result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 

@@ -28,6 +28,10 @@ const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
 const MAP_MS = 1000;          // binary map to operators
 const TELEMETRY_FRESH_MS = 300;
+// Autonomous pose fitting requires a usable surround scan. Once front depth has
+// worked in this phone session, silently losing it must not downgrade navigation.
+const AUTONOMY_LIDAR_FRESH_MS = 1000;
+const AUTONOMY_DEPTH_FRESH_MS = 600;
 const OPERATOR_PACKET_FRESH_MS = 300;
 // Assisted-manual intents: ride through Wi-Fi gaps (consistent movement first). The last intent is
 // held in full for DRIVE_HOLD_MS, its throttle fades to 0 by DRIVE_FRESH_MS, steering held.
@@ -98,6 +102,7 @@ const st = {
   lastImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 }, compassHeadingRad: null, compassAccuracyDeg: 15 },
   telemetry: null, telemetryMs: 0,
   lidarScan: null, lidarMs: 0, lidarFresh: false,
+  lidarUsableMs: null, tof8UsableMs: null,
   opPacket: null, opPacketMs: 0,
   drive: null, driveMs: 0, driveStale: 0, driving: false,
   operators: 0,
@@ -317,6 +322,8 @@ function rolloverStep(now, imu) {
 }
 
 function clearMap() {
+  // Keep usable-range times: map reset cannot turn a missing fitted sensor into
+  // an optional sensor or certify a new reading that has not arrived.
   rangePaint.clear();
   st.frame?.close?.(); st.frame = null; st.frameStamp = null;
   st.mapFrame = crypto.randomUUID();
@@ -431,12 +438,14 @@ function tick() {
   st.tofFresh = false;
   vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
   const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
+  if (tofZones?.length) st.tof8UsableMs = now;
   if (st.tof8Fresh && !tofZones?.length) st.rangeInput.rejected.depth++;
   st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
   let d500 = null;
   if (st.lidarFresh) {
     const prep = prepareD500(st.lidarScan, motionHist, { tScan: st.lidarScan.t, typicalCount: st.lidarTypical || 0 });
+    if (!prep.partial && prep.rays.length >= 10) st.lidarUsableMs = now;
     if (!prep.rays.length) st.rangeInput.rejected.lidar++;
     d500 = prep;
     const L = st.lidarStats || (st.lidarStats = { n: 0, weak: 0, ghost: 0, stray: 0, partial: 0, lagMs: 0 });
@@ -455,6 +464,20 @@ function tick() {
   } : { id: st.frameSeq, clock: 'arrival', timeMs: st.frameMs, ageMs: now - st.frameMs };
   vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors, cameraFrame);
   rangePaint.collect(vslam, now, imu.t > 0 ? imu.t * 1000 : null, st.mapFrame);
+  if (vslam.autonomyActive || follower.active) {
+    const failure = st.lidarUsableMs === null || now - st.lidarUsableMs > AUTONOMY_LIDAR_FRESH_MS
+      ? 'lidar-unavailable'
+      : st.tof8UsableMs !== null && now - st.tof8UsableMs > AUTONOMY_DEPTH_FRESH_MS
+        ? 'depth-unavailable' : null;
+    if (failure) {
+      follower.stop(vslam);
+      vslam._navStop(failure);
+      // A pre-goal manual intent must not take over in the same tick as this stop.
+      st.drive = null; st.driving = false;
+      sendControl(0, 0);
+      log(failure === 'lidar-unavailable' ? 'lidar unavailable: autonomy stopped' : 'front depth unavailable: autonomy stopped');
+    }
+  }
   if (follower.active) {
     const was = follower.state;
     follower.step(vslam, sensors?.d500Scan || null, now / 1000);
