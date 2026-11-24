@@ -41,10 +41,24 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict');
  const touch=(type,points)=>cdp.send('Input.dispatchTouchEvent',{type,touchPoints:points.map(([id,x,y])=>({id,x,y}))});
  await reset();await touch('touchStart',[[1,x,y]]);await touch('touchMove',[[1,x+55,y+25]]);await touch('touchEnd',[]);
  a=await state();assert(Math.hypot(a.cx,a.cy)>.05,'one finger pans');assert.equal(a.orbitYaw,-.4);assert.equal(a.taps,0);
+ for(const [dx,dy] of [[40,0],[30,35]]){
+  await reset();await touch('touchStart',[[1,x-40,y],[2,x+40,y]]);
+  await touch('touchMove',[[1,x-40+dx,y+dy],[2,x+40+dx,y+dy]]);
+  await touch('touchEnd',[]);a=await state();
+  assert(Math.hypot(a.cx,a.cy)>.05,'two-finger horizontal/diagonal slide pans');
+  assert.equal(a.orbitYaw,-.4);assert.equal(a.orbitPitch,.7);assert.equal(a.spanM,3);assert.equal(a.taps,0);
+ }
+ await reset();await touch('touchStart',[[1,x-40,y],[2,x+40,y]]);
+ await touch('touchMove',[[1,x-65,y+35],[2,x+65,y+35]]);await touch('touchEnd',[]);
+ a=await state();assert(a.spanM<2.5,'moving pinch zooms');assert.equal(a.orbitPitch,.7,'moving pinch must not tilt');
+ assert(Math.hypot(a.cx,a.cy)>.05,'moving pinch pans');
  await reset();await touch('touchStart',[[1,x-40,y],[2,x+40,y]]);
  await touch('touchMove',[[1,x-40,y+35],[2,x+40,y+35]]);
  await p.waitForFunction(()=>window.__SCX30_APP__.vslam.mapView.orbitPitch>.8);
  a=await state();assert(a.orbitPitch>.8,'parallel two-finger drag tilts');assert(Math.hypot(a.cx,a.cy)<1e-6,'two-finger orbit does not pan');
+ await touch('touchMove',[[1,x-10,y+35],[2,x+70,y+35]]);
+ await p.waitForFunction(()=>Math.hypot(window.__SCX30_APP__.vslam.mapView.cx,window.__SCX30_APP__.vslam.mapView.cy)>.03);
+ a=await state();assert.equal(a.orbitYaw,-.4,'horizontal slide after tilt pans without yaw orbit');
  await touch('touchMove',[[1,x-65,y+20],[2,x+65,y+50]]);
  await p.waitForFunction(()=>window.__SCX30_APP__.vslam.mapView.spanM<2.5);
  a=await state();assert(a.spanM<2.5,'pinch zoom');assert(Math.abs(a.orbitYaw+.4)>.1,'twist rotates');
