@@ -3,7 +3,7 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
-Latest implementation and matched synthetic results: [paint world extent](paint-world-extent.md), [consistent-loop paint continuity](paint-loop-continuity.md), [live depth calibration](live-tof-calibration.md), [delayed/sparse camera navigation](navigation-delay.md), [color-cache cost](paint-cache.md), [paint visibility](paint-visibility.md),
+Latest implementation and matched synthetic results: [Android build verification](android-build-verification.md), [paint world extent](paint-world-extent.md), [consistent-loop paint continuity](paint-loop-continuity.md), [live depth calibration](live-tof-calibration.md), [delayed/sparse camera navigation](navigation-delay.md), [color-cache cost](paint-cache.md), [paint visibility](paint-visibility.md),
 [IMU terrain retreat](terrain-recovery.md) and [observed clearance and trusted traversal](clearance-confidence.md). The new terrain
 response addresses a camera/lidar rollover in the tested room. Broader low-object observation,
 localization, physical validation and user preference remain open.
@@ -146,7 +146,8 @@ has been fixed and has a silhouette-preservation regression test.
   Walking people remain range-only models, not complete camera/physics actors.
 - Exposure-stamped JPEGs, shared sensor-clock interpolation, map-frame/clock restart handling
   and legacy compatibility have browser regressions. The Kotlin JPEG encoder passes JVM
-  tests. A full Android build and hardware timing/calibration still need device evidence.
+  tests. The [full Android debug build and 41 JVM tests](android-build-verification.md) now pass;
+  hardware timing/calibration still need device evidence.
 - Measured paint depth consistency is 93.2%, with 1.47 cm pose RMSE and RGB MAE 4.25/255;
   the matched exact-pose diagnostic scores 99.0%. Geometry/cache regressions pass.
 - Historical v1 paired live-publication replay on the corrected survey route retains 4,908–4,912 coloured

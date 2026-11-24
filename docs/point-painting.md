@@ -130,8 +130,8 @@ poses change. Navigation geometry remains visible when camera colouring is selec
 
 Protocol/renderer checks: `tests/frame_timing_browser.cjs`, `tests/map_render_browser.cjs` and
 `tests/painting_browser.cjs` (Playwright + Chrome). `FrameStampTest.kt` covers the phone encoder.
-Its JVM tests were compiled and run with JDK 21/Kotlin 2.0.21; a full Android SDK build is still
-required to validate the app as a whole.
+The [full Android debug build and all 41 JVM tests](android-build-verification.md) now pass
+with JDK 21/Kotlin 2.0.21. Installation and actual hardware timing remain unverified.
 
 ## Scene-level evaluation
 
@@ -393,7 +393,8 @@ Use the cockpit's **8x8 ToF alignment** controls while holding the truck still a
 They adjust yaw, pitch, height trim and FoV. On the real truck these settings are sent to the
 phone, persisted there and applied after clearing the map. Reset restores automatic sensor FoV.
 Set the actual mount position in `vehicle-spec.js`. The physical driver, board orientation and
-calibration still need bench verification; Android and firmware SDKs are unavailable here.
+calibration still need bench verification. The [Android debug build](android-build-verification.md)
+is verified; physical firmware behavior remains part of the vehicle trial.
 
 
 ### Fractional tracking and floor evidence diagnostic

@@ -7,12 +7,29 @@ import java.nio.ByteOrder
 
 class FrameStampTest {
     @Test fun ordinaryJpegDecoderAcceptsStampedImage() {
-        val image = java.awt.image.BufferedImage(80, 50, java.awt.image.BufferedImage.TYPE_INT_RGB)
-        val buffer = java.io.ByteArrayOutputStream()
-        javax.imageio.ImageIO.write(image, "jpeg", buffer)
-        val stamped = FrameStamp.encode(buffer.toByteArray(), 1_000_000_000, 1080.0, 2000.0, 1)
-        val decoded = javax.imageio.ImageIO.read(java.io.ByteArrayInputStream(stamped))
-        assertEquals(80, decoded.width); assertEquals(50, decoded.height)
+        // Android's unit-test compile classpath has no AWT/ImageIO types. Use a
+        // fixed valid JPEG and reflectively invoke the host-only JDK decoder.
+        val jpeg = java.util.Base64.getMimeDecoder().decode("""
+/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0a
+HBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIy
+MjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAyAFADASIA
+AhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQA
+AAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3
+ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWm
+p6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEA
+AwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSEx
+BhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElK
+U1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3
+uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD5/ooo
+oAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiigAooooAKKKKACiiig
+AooooAKKKKACiiigAooooAKKKKAP/9k=
+        """)
+        val stamped = FrameStamp.encode(jpeg, 1_000_000_000, 1080.0, 2000.0, 1)
+        val decoder = Class.forName("javax.imageio.ImageIO")
+        val decoded = requireNotNull(decoder.getMethod("read", java.io.InputStream::class.java)
+            .invoke(null, java.io.ByteArrayInputStream(stamped)))
+        assertEquals(80, decoded.javaClass.getMethod("getWidth").invoke(decoded) as Int)
+        assertEquals(50, decoded.javaClass.getMethod("getHeight").invoke(decoded) as Int)
     }
     @Test fun preservesJpegAndUsesExposureTime() {
         val jpeg = byteArrayOf(-1, -40, 11, 12, -1, -39)

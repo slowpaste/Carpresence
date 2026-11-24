@@ -237,8 +237,8 @@ there is no separate desktop brain or live GPU training service.
   receive colour. The optional floating camera picture is disabled by default and has no depth.
 - **Capture** keeps posed images and measured points for folder/zip export (COLMAP and nerfstudio).
 - See [Measured point painting and VL53L7CX setup](docs/point-painting.md) for filtering, timing,
-  sensor protocol, build dependencies and limitations. Android and physical sensor verification
-  are still required; no firmware has been flashed by this change.
+  sensor protocol, build dependencies and limitations. The [Android debug build and 41 JVM tests](docs/android-build-verification.md)
+  pass; physical sensor calibration and phone runtime still need vehicle testing.
 - Run `node tests/painting_browser.cjs http://127.0.0.1:8080` with Playwright and Chrome available
   to check the single-page simulator, measured-point filtering and camera visibility.
 
