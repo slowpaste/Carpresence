@@ -183,7 +183,8 @@ export function sweepOffsets(n, durS) {
  * The whole preparation for one revolution: filter, then move every point to the body frame at
  * `tRef` (s, the motion history's clock). `tScan` = when its last point was measured; without one
  * (older phone app) the scan is taken as measured at tRef and only the sweep is corrected.
- * A scan time that doesn't fit the history (clocks disagree) falls back the same way.
+ * Legacy callers may fall back when clocks disagree. Live ingestion validates supplied
+ * stamps with currentLidarStamp before calling this function; it must not take that fallback.
  */
 export function prepareD500(rays, history, { tScan = null, tRef = null, typicalCount = 0, deskew = true, filter = {} } = {}) {
   const f = filterScan(rays, { typicalCount, ...filter });
@@ -195,4 +196,33 @@ export function prepareD500(rays, history, { tScan = null, tRef = null, typicalC
   f.stats.lagMs = Math.round((ref - ts) * 1000);
   f.rays = deskewScan(f.rays, history, ts, ref);
   return f;
+}
+
+/** A supplied scan stamp is on the phone IMU clock. Missing stamps are legacy;
+ * invalid/expired supplied stamps must never be silently replaced with arrival time. */
+export function currentLidarStamp(t, sensorNow) {
+  return Number.isFinite(t) && t>=0 && Number.isFinite(sensorNow) && sensorNow>=0 && sensorNow-t > -.05 && sensorNow-t < .6;
+}
+
+/** Live ingestion only; retain across map reset so old observations cannot re-enter.
+ * Stamped producers can restart sequence numbers: time, not seq, orders those scans.
+ * Legacy seq-only producers use a bounded replay window. Unidentified legacy frames
+ * necessarily retain arrival-time semantics; identical geometry is not a frame ID. */
+export class LidarFrameGate {
+  constructor() { this.lastT=null; this.legacySeq=new Set(); }
+  accept(msg, sensorNow) {
+    if(msg.t !== undefined) {
+      if(!currentLidarStamp(msg.t,sensorNow) || (this.lastT!==null && msg.t<=this.lastT)) return false;
+      this.lastT=msg.t;
+      return true;
+    }
+    // Once this producer supplies a clock, losing the field cannot bypass its gate.
+    if(this.lastT!==null) return false;
+    if(msg.seq !== undefined && msg.seq !== null) {
+      if(!Number.isSafeInteger(msg.seq) || this.legacySeq.has(msg.seq)) return false;
+      this.legacySeq.add(msg.seq);
+      while(this.legacySeq.size>64)this.legacySeq.delete(this.legacySeq.values().next().value);
+    }
+    return true;
+  }
 }

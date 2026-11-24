@@ -12,7 +12,7 @@ import { encodeControlPacket, decodeControlPacket } from './protocol.js';
 import { MonocularIMUVSLAM } from './vslam.js';
 import { brainStateSnapshot, encodeBrainMap, lidarToScan } from './brain-link.js';
 import { LegFollower } from './leg-follow.js';
-import { MotionHistory, prepareD500 } from './lidar-prep.js';
+import { MotionHistory, prepareD500, LidarFrameGate, currentLidarStamp } from './lidar-prep.js';
 import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
@@ -91,6 +91,7 @@ try {
 // Gyro + speed over the last 2 s (phone sensor clock), to move each lidar point to where the
 // truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
 const motionHist = new MotionHistory(2);
+const lidarFrames = new LidarFrameGate();
 
 const st = {
   mapFrame: crypto.randomUUID(),
@@ -155,7 +156,7 @@ function connect() {
         break;
       case 'lidar': {
         const scan = lidarToScan(msg);
-        if (scan) {
+        if (scan && lidarFrames.accept(msg, motionHist.latest)) {
           receivedRange('lidar', st.lidarFresh);
           // Typical point count per turn, to spot revolutions cut short by lost batches
           st.lidarTypical = st.lidarTypical ? st.lidarTypical * 0.95 + scan.count * 0.05 : scan.count;
@@ -443,9 +444,12 @@ function tick() {
   st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
   let d500 = null;
-  if (st.lidarFresh) {
+  if (st.lidarFresh && st.lidarScan.t !== null && !currentLidarStamp(st.lidarScan.t, motionHist.latest)) {
+    // A queued scan may expire between receipt and the WebView processing tick.
+    st.rangeInput.rejected.lidar++;
+  } else if (st.lidarFresh) {
     const prep = prepareD500(st.lidarScan, motionHist, { tScan: st.lidarScan.t, typicalCount: st.lidarTypical || 0 });
-    if (!prep.partial && prep.rays.length >= 10) st.lidarUsableMs = now;
+    if (!prep.partial && prep.rays.length >= 10) st.lidarUsableMs = now - Math.max(0, prep.stats.lagMs || 0);
     if (!prep.rays.length) st.rangeInput.rejected.lidar++;
     d500 = prep;
     const L = st.lidarStats || (st.lidarStats = { n: 0, weak: 0, ghost: 0, stray: 0, partial: 0, lagMs: 0 });

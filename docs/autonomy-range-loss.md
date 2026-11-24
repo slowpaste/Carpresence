@@ -19,8 +19,10 @@ These are processed receipt times on the phone's monotonic clock, not evidence o
 correct calibration, sufficient angular coverage, successful localization, or an
 obstacle-free path. Thresholds allow several missing packets at the expected 10 Hz lidar
 and 5 Hz depth rates. A delayed WebView tick can delay the response; this does not replace
-the firmware control timeout or establish physical stopping distance. Lidar packet age
-and identity validation are still bounded by the existing ingestion/preparation behavior.
+the firmware control timeout or establish physical stopping distance. Subsequent
+[lidar frame gating](lidar-frame-freshness.md) rejects repeated/out-of-order and expired
+stamped scans before live mapping, rechecks queued age, and subtracts scan lag from the
+usable-lidar timer. Unstamped legacy input still has arrival-time limitations.
 
 The guard executes before follow or the autonomy controller can issue a command, including
 pending searches, reverse recovery and exploration. It stops follow/exploration, cancels
