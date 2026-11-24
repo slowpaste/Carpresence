@@ -3,6 +3,12 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
+The [relay painting worker foundation](relay-painting.md) now processes the real
+recording in an isolated renderer with the same outputs as the cockpit painter.
+Live relay/client integration and failure isolation remain to be implemented.
+The recording also shows two actual coordinate revisions clearing almost all
+accumulated paint; correction-aware color continuity is now a concrete priority.
+
 The [shared Fused / Split cockpit](cockpit-views.md) now defaults to a more opaque camera
 sphere without a thumbnail and supports close truck inspection. Its ToF circles encode
 distance by size. [Gentle side steering assistance](side-steering-assist.md) helps manual
