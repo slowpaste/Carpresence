@@ -1191,7 +1191,7 @@ export class MonocularIMUVSLAM {
     const oldSpan = this.mapView.spanM;
     const newSpan = clamp(oldSpan * factor, MAP_MIN_SPAN_M, MAP_MAX_SPAN_M);
     this.mapView.spanTarget = null; // manual zoom overrides any zoom animation
-    if (!this.mapView.is3D && anchorCanvasX !== null && anchorCanvasY !== null) {
+    if (anchorCanvasX !== null && anchorCanvasY !== null) {
       const worldBefore = this.canvasToWorld(anchorCanvasX, anchorCanvasY, width, height);
       this.mapView.spanM = newSpan;
       const worldAfter = this.canvasToWorld(anchorCanvasX, anchorCanvasY, width, height);
@@ -1202,18 +1202,21 @@ export class MonocularIMUVSLAM {
     }
   }
 
-  panMapByPixels(dPx, dPy, width = 520, height = 520) {
+  panMapByPixels(dPx, dPy, width = 520, height = 520, anchorX=width/2, anchorY=height/2) {
     this.mapView.mode = 'manual';
     const size = Math.min(width, height);
     const scale = size / this.mapView.spanM;
     if (this.mapView.is3D) {
-      // Pan along the 3D camera's ground-plane right and forward axes
-      const cosY = Math.cos(this.mapView.orbitYaw);
-      const sinY = Math.sin(this.mapView.orbitYaw);
-      const dxScreen = -dPx / scale;
-      const dyScreen = dPy / scale;
-      this.mapView.cx += dxScreen * cosY - dyScreen * sinY;
-      this.mapView.cy += dxScreen * sinY + dyScreen * cosY;
+      // Grab the ground under the pointer, including perspective foreshortening.
+      // Sky drags use the centre instead of an unstable intersection at the horizon.
+      const cam=this._get3DCameraParams(width,height);
+      const ground=y=>cam.sinP+(y-height*.5)/cam.focalPx*cam.cosP>.08;
+      if(!ground(anchorY)||!ground(anchorY-dPy)){anchorX=width/2;anchorY=height/2;}
+      if(!ground(anchorY-dPy))return;
+      const before=this.canvasToWorld(anchorX-dPx,anchorY-dPy,width,height);
+      const after=this.canvasToWorld(anchorX,anchorY,width,height);
+      this.mapView.cx+=before.x-after.x;
+      this.mapView.cy+=before.y-after.y;
     } else {
       // Screen delta (y-up) rotated into the world by the view rotation
       const r = this.mapView.rot2D || 0;

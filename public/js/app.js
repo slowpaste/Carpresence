@@ -930,10 +930,10 @@ function syncMapCamButtons() {
   else if (mode === 'follow') setSeg(btnMapFollow, btnMapAutofit, btnMapFree);
   else setSeg(btnMapFree, btnMapAutofit, btnMapFollow);
   mapHintChip.textContent = document.body.classList.contains('mobile')
-    ? (is3D ? 'Tap: drive here · Drag: orbit · Pinch: zoom · Twist: turn · Two fingers: pan' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
+    ? (is3D ? 'Tap: drive here · Drag: pan · Two fingers: tilt / turn · Pinch: zoom' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
     : is3D
-      ? 'Drag: orbit · Shift+drag: pan · Wheel: zoom · Click: drive here'
-      : 'Click: drive here · Drag: pan · Wheel: zoom';
+      ? 'Drag: pan · Right-drag / Shift+drag: orbit · Wheel: zoom · Click: drive here'
+      : 'Click: drive here · Drag: pan · Right-drag / Shift+drag: turn · Wheel: zoom';
 }
 
 function syncCompass() {
@@ -989,20 +989,23 @@ btnMapZoomOut.addEventListener('click', stop(() => {
 
 mapCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
+  if(!e.deltaY)return;
   applyInputProfile('desk');
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
   if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
-  vslam.zoomMap(e.deltaY > 0 ? 1.15 : 0.87, cx, cy, mapCanvas.width, mapCanvas.height);
+  const unit=e.deltaMode===1?16:e.deltaMode===2?rect.height:1;
+  vslam.zoomMap(Math.exp(clamp(e.deltaY*unit*.0015,-.7,.7)),cx,cy,mapCanvas.width,mapCanvas.height);
   syncMapCamButtons();
 }, { passive: false });
 
 let mapDragState = null;
-// Touch: two fingers pinch to zoom, twist to rotate and drag to pan (one finger: pan / orbit, tap:
-// drive there). While two are down, the single-finger drag is dropped so nothing jumps.
+// Maps-style gestures: one finger / left mouse pans, two fingers orbit and pinch.
+// A multi-touch sequence can never become a drive tap, even after one finger lifts.
 const mapTouches = new Map();
 let mapPinch = null;
+let mapPinchFrame=null;
 const pinchOf = () => {
   const [a, b] = [...mapTouches.values()];
   return { d: Math.max(10, Math.hypot(b.x - a.x, b.y - a.y)), ang: Math.atan2(b.y - a.y, b.x - a.x), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
@@ -1016,19 +1019,35 @@ function mapPinchMove() {
   let dA = p.ang - q.ang;
   dA = Math.atan2(Math.sin(dA), Math.cos(dA));
   if (Math.abs(dA) > 1e-3) vslam.rotateMap(dA);
-  vslam.panMapByPixels((p.cx - q.cx) * sx, (p.cy - q.cy) * sy, mapCanvas.width, mapCanvas.height);
+  if(vslam.mapView.is3D)vslam.orbit3DMapByPixels(p.cx-q.cx,p.cy-q.cy);
+  else vslam.panMapByPixels((p.cx-q.cx)*sx,(p.cy-q.cy)*sy,mapCanvas.width,mapCanvas.height,
+    (p.cx-rect.left)*sx,(p.cy-rect.top)*sy);
   mapPinch = p;
   syncMapCamButtons();
 }
+function flushMapPinch(){
+  if(mapPinchFrame===null)return;
+  cancelAnimationFrame(mapPinchFrame);mapPinchFrame=null;
+  if(mapPinch&&mapTouches.size===2)mapPinchMove();
+}
 const mapTouchEnd = (e) => {
-  mapTouches.delete(e.pointerId);
-  if (mapTouches.size < 2) mapPinch = null;
+  flushMapPinch();
+  if(!mapTouches.delete(e.pointerId))return;
+  mapPinch=mapTouches.size===2?pinchOf():null;
+  if(mapTouches.size===1){
+    const [pointerId,p]=[...mapTouches][0];
+    mapDragState={pointerId,startX:p.x,startY:p.y,lastX:p.x,lastY:p.y,moved:true,canTap:false,orbit:false};
+  }
 };
+mapCanvas.addEventListener('contextmenu',e=>e.preventDefault());
 mapCanvas.addEventListener('pointerdown', (e) => {
+  if(e.pointerType!=='touch'&&![0,1,2].includes(e.button))return;
+  e.preventDefault();
+  try { mapCanvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   if (e.pointerType === 'touch') {
+    flushMapPinch();
     mapTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (mapTouches.size === 2) { mapPinch = pinchOf(); mapDragState = null; return; }
-    if (mapTouches.size > 2) return;
+    if(mapTouches.size>=2){mapPinch=mapTouches.size===2?pinchOf():null;mapDragState=null;return;}
   } else applyInputProfile('desk');
   mapDragState = {
     pointerId: e.pointerId,
@@ -1037,14 +1056,22 @@ mapCanvas.addEventListener('pointerdown', (e) => {
     lastX: e.clientX,
     lastY: e.clientY,
     moved: false,
+    canTap:e.button===0&&!e.shiftKey,
+    orbit:e.pointerType!=='touch'&&(e.button===2||e.shiftKey),
   };
-  try { mapCanvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
 });
 
 mapCanvas.addEventListener('pointermove', (e) => {
   if (mapTouches.has(e.pointerId)) {
     mapTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (mapPinch && mapTouches.size === 2) { mapPinchMove(); return; }
+    if (mapPinch && mapTouches.size === 2) {
+      // Both pointer events from a touch frame must arrive before interpreting
+      // the pair; otherwise a parallel drag briefly looks like a pinch/twist.
+      if(mapPinchFrame===null)mapPinchFrame=requestAnimationFrame(()=>{
+        mapPinchFrame=null;if(mapPinch&&mapTouches.size===2)mapPinchMove();
+      });
+      return;
+    }
   }
   if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
   if (Math.hypot(e.clientX - mapDragState.startX, e.clientY - mapDragState.startY) > 5) {
@@ -1056,20 +1083,21 @@ mapCanvas.addEventListener('pointermove', (e) => {
   const dPy = (e.clientY - mapDragState.lastY) * (mapCanvas.height / Math.max(1, rect.height));
   mapDragState.lastX = e.clientX;
   mapDragState.lastY = e.clientY;
-  if (vslam.mapView.is3D && !e.shiftKey) {
-    vslam.orbit3DMapByPixels(dPx, dPy);
+  if (mapDragState.orbit) {
+    if(vslam.mapView.is3D)vslam.orbit3DMapByPixels(dPx*rect.width/mapCanvas.width,dPy*rect.height/mapCanvas.height);
+    else vslam.rotateMap(-dPx*rect.width/mapCanvas.width*.0085);
   } else {
-    vslam.panMapByPixels(dPx, dPy, mapCanvas.width, mapCanvas.height);
+    vslam.panMapByPixels(dPx,dPy,mapCanvas.width,mapCanvas.height,
+      (e.clientX-rect.left)*mapCanvas.width/rect.width,(e.clientY-rect.top)*mapCanvas.height/rect.height);
   }
   syncMapCamButtons();
 });
 
 mapCanvas.addEventListener('pointerup', (e) => {
+  const drag=mapDragState?.pointerId===e.pointerId?mapDragState:null;
   mapTouchEnd(e);
-  if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
-  const wasDrag = mapDragState.moved;
-  mapDragState = null;
-  if (wasDrag) return;
+  if(mapDragState?.pointerId===e.pointerId)mapDragState=null;
+  if(!drag||drag.moved||!drag.canTap||e.button!==0)return;
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
@@ -1085,7 +1113,12 @@ mapCanvas.addEventListener('pointerup', (e) => {
   vslam.planPathTo(worldPt.x, worldPt.y);
 });
 
-mapCanvas.addEventListener('pointercancel', (e) => { mapTouchEnd(e); mapDragState = null; });
+const cancelMapPointer=e=>{
+  mapTouchEnd(e);
+  if(mapDragState?.pointerId===e.pointerId)mapDragState=null;
+};
+mapCanvas.addEventListener('pointercancel',cancelMapPointer);
+mapCanvas.addEventListener('lostpointercapture',cancelMapPointer);
 
 window.__SCX30_APP__.camNav = () => camNav;
 /** Remembers the picture being drawn and its pose. */
