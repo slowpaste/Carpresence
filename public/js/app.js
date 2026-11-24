@@ -35,6 +35,7 @@ import { drawMapProjection } from './camera-nav.js';
 import { LegFollower } from './leg-follow.js';
 import { PeopleTracker } from './people.js';
 import { validTofZones } from './tof8x8.js';
+import { Tof8FloorCalibration } from './tof8-floor-cal.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -125,6 +126,8 @@ const valCalibPitch = $('val-calib-pitch');
 const valCalibOffset = $('val-calib-offset');
 const valCalibFov = $('val-calib-fov');
 const btnResetCalib = $('btn-reset-calib');
+const btnTofFloorCal = $('btn-tof-floor-cal');
+const tofCalStatus = $('tof-cal-status');
 const escPwmText = $('esc-pwm-text');
 const escPwmFill = $('esc-pwm-fill');
 const servoPwmText = $('servo-pwm-text');
@@ -639,6 +642,64 @@ btnResetCalib.addEventListener('click', (e) => {
   if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: true } });
 });
 
+// Floor calibration: truck still on flat, open floor; ~3 s of 8x8 frames set Pitch and Height trim
+function setTofCalStatus(text, kind = '') { tofCalStatus.textContent = text; tofCalStatus.className = `tof-cal-status ${kind}`; }
+function feedTofFloorCal(zones) {
+  const run = state.tofFloorCal;
+  if (!run) return;
+  run.cal.add(zones);
+  setTofCalStatus(`Measuring the floor… ${run.cal.frames}/${run.cal.target}: keep the truck still`);
+  if (run.cal.done) finishTofFloorCal();
+}
+function finishTofFloorCal() {
+  const run = state.tofFloorCal;
+  state.tofFloorCal = null; clearTimeout(run.timer); btnTofFloorCal.disabled = false;
+  // Pitch and roll of the body (IMU; from the phone's brain when live): the fit is done level, as
+  // the mapping is, so the body sitting nose-down on its suspension isn't taken for sensor tilt
+  const att = { pitch: vslam.attitude?.pitch || 0, roll: vslam.attitude?.roll || 0 };
+  const tiltDeg = Math.hypot(att.pitch, att.roll) * 180 / Math.PI;
+  if (tiltDeg > 6) { setTofCalStatus(`Not calibrated: the truck is tilted ${tiltDeg.toFixed(0)}°; set it on flat floor.`, 'bad'); return; }
+  const res = run.cal.solve(vslam.tofCalibration, { attitude: att });
+  if (!res.ok) { setTofCalStatus(`Not calibrated: ${res.reason}.`, 'bad'); return; }
+  const inRange = (el, v) => v >= parseFloat(el.min) && v <= parseFloat(el.max);
+  if (!inRange(sliderTofPitch, res.pitchDeg) || !inRange(sliderTofOffset, res.offsetMm)) {
+    setTofCalStatus(`Not calibrated: measured pitch ${res.pitchDeg}° and height trim ${res.offsetMm} mm, beyond what the sliders allow. Check the mount, or the mount angle and height in vehicle-spec.js.`, 'bad');
+    return;
+  }
+  const was = { ...vslam.tofCalibration };
+  sliderTofPitch.value = String(res.pitchDeg);
+  sliderTofOffset.value = String(res.offsetMm);
+  syncTofCalibrationFromSliders();
+  capture.clear(); liveColour.reset();
+  if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: false } });
+  const sign = (v) => (v > 0 ? '+' : '') + v;
+  setTofCalStatus(`Calibrated from ${res.floorZones} floor zones (fit ±${res.rmsMm} mm): pitch ${sign(res.pitchDeg)}° (was ${sign(was.pitchDeg)}°), ` +
+    `sensor ${res.heightMm} mm above the floor (height trim ${sign(res.offsetMm)} mm, was ${sign(was.offsetMm)}). Yaw is unchanged.` +
+    (res.warnings.length ? ` Note: ${res.warnings.join('; ')}.` : ''), res.warnings.length ? 'bad' : 'ok');
+}
+btnTofFloorCal.addEventListener('click', (e) => {
+  e.preventDefault(); // don't toggle the <details>
+  if (state.tofFloorCal) return;
+  const live = state.mode === 'live';
+  if (live && !(performance.now() - (state.liveTof8Ms ?? -1e9) < 1500)) {
+    setTofCalStatus('No 8×8 frames from the truck: is it on and connected?', 'bad'); return;
+  }
+  if (!live && !vslam.sensorConfig.frontTof8x8) {
+    setTofCalStatus('Turn on the 8×8 ToF in the sensor loadout first.', 'bad'); return;
+  }
+  const cal = new Tof8FloorCalibration({ frames: 15 });
+  state.tofFloorCal = {
+    cal,
+    timer: setTimeout(() => {
+      if (state.tofFloorCal?.cal !== cal) return;
+      state.tofFloorCal = null; btnTofFloorCal.disabled = false;
+      setTofCalStatus(`Not calibrated: the 8×8 frames stopped (${cal.frames}/${cal.target}).`, 'bad');
+    }, 8000),
+  };
+  btnTofFloorCal.disabled = true;
+  setTofCalStatus('Measuring the floor… keep the truck still');
+});
+
 btnTrimLeft.addEventListener('click', () => adjustTrim(-5));
 btnTrimRight.addEventListener('click', () => adjustTrim(5));
 
@@ -1023,7 +1084,12 @@ function connectLiveRelay() {
       if (msg.type === 'run_state') { runLog.fromPhone(msg); return; }
       // The phone's 8x8 frames: project the valid zones into the camera picture with the current
       // alignment, for the camera overlay (the brain on the phone does the mapping)
-      if (msg.type === 'tof8x8' && msg.data) { vslam.projectToFZones(validTofZones(msg.data), 0, 0); state.liveTof8Ms = performance.now(); return; }
+      if (msg.type === 'tof8x8' && msg.data) {
+        const zones = validTofZones(msg.data);
+        vslam.projectToFZones(zones, 0, 0); state.liveTof8Ms = performance.now();
+        feedTofFloorCal(zones);
+        return;
+      }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
@@ -1572,6 +1638,7 @@ function frameStep(nowMs) {
     simWorld.renderOnboardCamera(onboardCtx, onboardCanvas.width, onboardCanvas.height);
     const samples = simSensors.sample(nowMs / 1000, vslam.sensorConfig);
     const { tofZones, perimeterToF, d500Scan, d500Partial } = samples;
+    if (tofZones) feedTofFloorCal(tofZones.filter((z) => z.hitType !== 'max'));
     // Flag people's legs on each fresh 450-point revolution before mapping it.
     if (d500Scan) {
       if (simWorld.walkers?.length) {

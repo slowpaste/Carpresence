@@ -390,7 +390,15 @@ current attitude estimate. Valid zone points then enter SLAM and measured point 
 The same path is supported by the simulator and recorded-run replay.
 
 Use the cockpit's **8x8 ToF alignment** controls while holding the truck still at a flat target.
-They adjust yaw, pitch, height trim and FoV. On the real truck these settings are sent to the
+They adjust yaw, pitch, height trim and FoV. **Calibrate** sets pitch and height trim by itself:
+with the truck still on flat, open floor it collects 15 frames (3 s), takes each zone's median,
+finds the floor as the plane through the most zones (facing up within 25°), and searches the pitch
+that makes those zones flattest in the levelled frame the mapping uses (the body's IMU pitch and
+roll applied, so a body sitting nose-down on its suspension isn't read as sensor tilt). The height
+trim follows. It refuses a moving truck, a tilted one (over 6°), too few floor zones or rows, and a
+floor that doesn't fit a plane (over ±10 mm), and warns if the sensor leans sideways by more than 2°
+(not modelled). Yaw can't be seen in a floor and stays manual. `tof8caltest.html` checks it on
+synthetic frames (`python3 tests/mapping_bench.py --page tof8caltest.html`). On the real truck these settings are sent to the
 phone, persisted there and applied after clearing the map. Reset restores automatic sensor FoV.
 Set the actual mount position in `vehicle-spec.js`. The physical driver, board orientation and
 calibration still need bench verification. The [Android debug build](android-build-verification.md)

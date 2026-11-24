@@ -262,25 +262,26 @@
       </details>
 
       <details class="section">
-        <summary><span>8×8 ToF alignment</span><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></summary>
+        <summary><span>8×8 ToF alignment</span><span class="inline-buttons"><button id="btn-tof-floor-cal" class="btn btn-small" type="button" title="Set the truck on flat, open floor, hold it still, then press: measures the pitch and height of the 8×8 from the floor">Calibrate</button><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></span></summary>
         <div class="calib-grid">
           <label class="calib-row">
             <span class="calib-label">Yaw <strong id="val-calib-yaw">0.0°</strong></span>
-            <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.5" value="0">
+            <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.1" value="0">
           </label>
           <label class="calib-row">
             <span class="calib-label">Pitch <strong id="val-calib-pitch">0.0°</strong></span>
-            <input id="slider-tof-pitch" type="range" min="-12" max="12" step="0.5" value="0">
+            <input id="slider-tof-pitch" type="range" min="-30" max="30" step="0.1" value="0">
           </label>
           <label class="calib-row">
             <span class="calib-label">Height trim <strong id="val-calib-offset">0 mm</strong></span>
-            <input id="slider-tof-offset" type="range" min="-35" max="35" step="1" value="0">
+            <input id="slider-tof-offset" type="range" min="-35" max="60" step="1" value="0">
           </label>
           <label class="calib-row">
             <span class="calib-label">FOV <strong id="val-calib-fov">45°</strong></span>
             <input id="slider-tof-fov" type="range" min="20" max="100" step="1" value="60">
           </label>
         </div>
+        <div id="tof-cal-status" class="tof-cal-status" aria-live="polite"></div>
       </details>
 
       <details class="section">

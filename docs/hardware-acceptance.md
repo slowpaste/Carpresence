@@ -11,8 +11,10 @@ verify the installed sensor, firmware build, phone performance or physical calib
 2. With the vehicle stationary, confirm fresh `tof8x8` packets with 64 distances and statuses.
    Move a hand across the field of view: left/right and top/bottom must match the displayed
    grid. Check invalid/no-return zones are rejected rather than drawn as nearby surfaces.
-3. Use the cockpit's **8x8 ToF alignment** controls with a flat target, then verify a second
-   distance and an object edge. Save calibration, reconnect and confirm it persists.
+3. Set the truck still on flat, open floor (run the app's **Calibrate level** first, on the same
+   floor) and press **Calibrate** in the cockpit's **8x8 ToF alignment** panel: it measures the
+   8x8's pitch and height from the floor and sets them. Set yaw by hand against an object edge in
+   the camera overlay, then verify a second distance. Reconnect and confirm it persists.
 4. Record a short manual loop past a wall, a box and textured floor. Stop, turn, and revisit
    the starting view. Colors should remain on measured surfaces, object colors should not
    streak over the floor, and stale depth should not keep painting after disconnect/loss.

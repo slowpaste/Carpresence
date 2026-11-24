@@ -536,6 +536,10 @@ body.mode-live .sim-only { display: none !important; }
 .calib-label { display: flex; justify-content: space-between; font-size: 0.75rem; color: var(--text-muted); }
 .calib-label strong { color: var(--text-main); font-family: var(--font-mono); }
 .calib-row input[type='range'] { width: 100%; accent-color: var(--accent-strong); }
+.tof-cal-status { margin-top: 8px; font-size: 0.75rem; line-height: 1.4; color: var(--text-muted); }
+.tof-cal-status:empty { display: none; }
+.tof-cal-status.ok { color: var(--text-main); }
+.tof-cal-status.bad { color: #fca5a5; }
 
 /* PWM */
 .pwm-row { margin-top: 8px; }
