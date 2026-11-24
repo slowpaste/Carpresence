@@ -27,7 +27,7 @@ class TruckService : LifecycleService() {
 
     private lateinit var hub: Hub
     private lateinit var recorder: RunRecorder
-    private val xiaoClock = ClockSync()
+    private val xiaoClock = ClockSync(wrapMs = 1L shl 32)
     private lateinit var ble: BleLink
     private lateinit var imu: ImuSource
     private lateinit var camera: CameraSource
@@ -144,7 +144,7 @@ class TruckService : LifecycleService() {
                 frame.put("t", xiaoClock.toLocal(frame.getLong("xiaoMs"), arrival) / 1000.0)
                 hub.broadcast(org.json.JSONObject().put("type", "tof8x8").put("data", frame).toString(), droppable = true)
             }
-        })
+        }, onConnected = { xiaoClock.reset() })
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
         imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { a, g ->
             surroundings.onAccel(a[0], a[1], a[2])

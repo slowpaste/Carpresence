@@ -1218,7 +1218,7 @@ export class MonocularIMUVSLAM {
     }
   }
 
-  _updateMapCamera() {
+  _updateMapCamera(width = 1, height = 1) {
     this._recomputeExploredBounds();
     const mv = this.mapView;
     const now = typeof performance !== 'undefined' ? performance.now() : Date.now();
@@ -1264,11 +1264,28 @@ export class MonocularIMUVSLAM {
     if (mv.is3D && !carLocked && mv.rot2D !== 0) mv.rot2D = 0;
 
     if (mv.mode === 'follow') {
-      // Position spring; when car-locked, look a little ahead of the bonnet
+      // Aim ahead in car view so the body sits below center. Moving the actual
+      // camera target keeps rendering and click-to-world projection in agreement.
       const W_POS = 4.5;
-      const ahead = carLocked ? mv.spanM * 0.16 : 0;
-      const tx = this.pose.x + Math.cos(this.pose.theta) * ahead;
-      const ty = this.pose.y + Math.sin(this.pose.theta) * ahead;
+      let ahead = 0;
+      const yaw = mv.is3D ? mv.orbitYaw : mv.rot2D;
+      if (carLocked) {
+        if (mv.is3D) {
+          const cam = this._get3DCameraParams(width, height);
+          // Put the body's center (6 cm high) at 70% of screen height when
+          // perspective allows it. At close zoom / shallow pitch, keep the
+          // rear upper corners of the 16.2 cm truck beyond the near plane.
+          const q = 0.20 * height / cam.focalPx;
+          const desired = (q * (cam.dist - .06 * cam.sinP) + .06 * cam.cosP)
+            / (cam.sinP + q * cam.cosP);
+          const safe = (cam.dist - .16 - .12 * cam.sinP) / cam.cosP - .09;
+          ahead = Math.max(0, Math.min(desired, safe));
+        } else {
+          ahead = mv.spanM * .20 * height / Math.min(width, height);
+        }
+      }
+      const tx = this.pose.x - Math.sin(yaw) * ahead;
+      const ty = this.pose.y + Math.cos(yaw) * ahead;
       mv.velX += (W_POS * W_POS * (tx - mv.cx) - 2 * W_POS * mv.velX) * dt;
       mv.velY += (W_POS * W_POS * (ty - mv.cy) - 2 * W_POS * mv.velY) * dt;
       mv.cx += mv.velX * dt;
@@ -3709,7 +3726,7 @@ export class MonocularIMUVSLAM {
    * layers: { trajectory, keyframes, scan, loops }
    */
   renderTopDownMap(ctx, width, height, { layers = {} } = {}) {
-    this._updateMapCamera();
+    this._updateMapCamera(width, height);
     this._updateHeightRange();
     const L = { trajectory: true, keyframes: false, scan: true, loops: true, ...layers };
 

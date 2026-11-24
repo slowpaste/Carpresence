@@ -20,4 +20,21 @@ class ClockSyncTest {
         val t = c.toLocal(10, 50_020.0) // wrapped: 20 ms later
         assertEquals(50_020.0, t, 0.5)
     }
+
+    @Test fun rebootedXiaoUsesTheNewConnectionClock() {
+        val c = ClockSync(wrapMs = 1L shl 32)
+        c.toLocal(600_000, 900_000.0)
+        c.reset() // BLE reconnect after a warm reset, with no five-second silence
+        assertEquals(901_000.0, c.toLocal(100, 901_000.0), 0.01)
+        assertEquals(901_200.0, c.toLocal(300, 901_200.0), 0.01)
+    }
+
+    @Test fun interleavedNotificationsAcrossMillisRolloverDoNotWrapTwice() {
+        val wrap = 1L shl 32
+        val c = ClockSync(wrapMs = wrap)
+        c.toLocal(wrap - 10, 50_000.0)
+        assertEquals(50_020.0, c.toLocal(10, 50_020.0), 0.01)
+        assertEquals(49_995.0, c.toLocal(wrap - 15, 50_025.0), 0.01)
+        assertEquals(50_040.0, c.toLocal(30, 50_040.0), 0.01)
+    }
 }

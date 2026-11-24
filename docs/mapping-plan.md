@@ -12,7 +12,9 @@ The [measured truck simulation](measured-truck-simulation.md) now uses the Novem
 camera calibration, 53 mm / 6.9° front-depth mount and three perimeter ToFs. Current-layout
 navigation initially reached two of three targeted goals; between-rocks stopped unreachable.
 The [bounded-search follow-up](navigation-search-effort.md) finds a valid path in its captured
-map and the combined current replay reaches all three; broader reliability remains open. Historical
+map and the combined current replay reaches all three. A subsequent full measured-layout,
+phone-input seed-4 replay reaches 11/11 with zero counted contacts (2.9 cm mean final
+error); broader reliability remains open. See [sensor compatibility](sensor-install-compatibility.md). Historical
 ideal-camera/old-mount scores below are not current-layout acceptance evidence.
 Live depth also enforces [frame identity and acquisition age](tof-frame-freshness.md),
 including nonconsecutive replay and queued-expiry controls.
@@ -32,8 +34,8 @@ localization, physical validation and user preference remain open.
 ## Acceptance evidence
 
 - Navigation: run the full existing goal suite through SLAM, planner, firmware emulator and
-  physics, with noisy sensors, current camera/lidar and prospective camera/lidar/front VL53L7CX.
-  Do not assume perimeter sensors when evaluating the user's described hardware.
+  physics, with noisy sensors and the installed camera, D500, front VL53L7CX and three
+  perimeter sensors. Keep camera/lidar-only loss/ablation checks separately labelled.
   Reach feasible goals within 15 cm, stop without sustained contact, and reject unsafe goals.
   Also exercise actual cockpit click selection, cancellation, E-STOP and changes while moving.
 - Mapping: score surface precision, missing coverage, ghosts, loop correction and pose error

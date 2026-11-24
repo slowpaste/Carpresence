@@ -32,6 +32,7 @@ class BleLink(
     private val onTelemetry: (ByteArray) -> Unit,
     private val onLidar: (ByteArray) -> Unit = {},
     private val onTof8: (ByteArray) -> Unit = {},
+    private val onConnected: () -> Unit = {},
 ) {
 
     enum class State { OFF, SCANNING, CONNECTING, READY }
@@ -159,6 +160,7 @@ class BleLink(
     private val gattCb = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
             if (newState == BluetoothProfile.STATE_CONNECTED) {
+                onConnected()
                 g.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH) // ~7.5 ms interval
                 // Large packets first (the lidar stream needs 213-byte notifications), then services
                 mtu = 23

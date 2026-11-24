@@ -15,7 +15,7 @@ rendering evidence and coverage-aware color experiments are in [paint visibility
 
 Only D500 and physical ToF return positions receive colour. Camera-derived obstacle estimates and
 unmeasured floor are excluded. Unknown camera-space depth is rejected. A floating camera picture
-is an optional visual reference, disabled by default; it is not mapped geometry.
+is a visual reference enabled by default in Map, and optional in Split; it is not mapped geometry.
 
 Painting is capped at 10 Hz on 240-pixel-wide images. Colours use bilinear samples, sparse depth
 occlusion tests and bounded observation weights. Repeated/stale images and queued range returns

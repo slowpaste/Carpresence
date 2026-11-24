@@ -25,6 +25,16 @@ following view keeps its existing wider span. At minimum zoom, the modeled truck
 about 39% of the shorter canvas dimension at the default orbit angle. A sphere 1.5 m away
 can naturally lie outside the frame at this close zoom.
 
+Car-heading Follow (including the gamepad profile) now aims ahead so the body's center
+is about 70% down the canvas, leaving more room for the road ahead. Perspective, body
+height and screen aspect determine the offset. Close zoom and shallow orbit angles limit
+the shift to keep the truck's rear upper corners beyond the near clipping plane. The
+camera target moves in world space, so navigation picking uses the same projection.
+Map-heading Follow remains centered and manual panning remains free.
+`tests/follow_camera_browser.cjs` exercises gamepad profile selection, 27 combinations of
+screen shape, zoom and pitch, 2D headings, near-plane clearance and projection/picking
+round trips. Screenshot: `runs/follow-camera-ahead.png`.
+
 `tests/cockpit_views_browser.cjs` checks real desktop, landscape-phone and portrait-phone
 layouts, no camera thumbnail in Map, split geometry, projected defaults, corner toggling,
 no drive goal from the toggle, remembered split preference, keyboard switching and close
