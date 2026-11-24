@@ -1914,7 +1914,7 @@ export class MonocularIMUVSLAM {
         const key = `${Math.floor(ex / GRID_RES_M)},${Math.floor(ey / GRID_RES_M)}`;
         const previous = this._frontRangeHits.get(key);
         if (!previous || this._clockS - previous.t > .8) this._navRangeChanged = true;
-        this._frontRangeHits.set(key, { x: ex, y: ey, t: this._clockS });
+        this._frontRangeHits.set(key, { x: ex, y: ey, z: ez, t: this._clockS });
         while (this._frontRangeHits.size > 512) this._frontRangeHits.delete(this._frontRangeHits.keys().next().value);
       }
       if (hit) this.lastScanWorld.push(ex, ey, ez, cls[i], src);
@@ -2717,6 +2717,7 @@ export class MonocularIMUVSLAM {
       this._navNoMotionTries = 0;
       this._navFails = 0;
     }
+    this.navStats.lastReason=reason;
     this.navStats.replanReasons[reason] = (this.navStats.replanReasons[reason] || 0) + 1;
     if (reason !== 'follow') this.followSpeed = null;
 
@@ -2725,6 +2726,9 @@ export class MonocularIMUVSLAM {
     // A goal inside an obstacle (or too close to a wall for the chassis) moves to the nearest spot that fits
     const target = nearestFeasible(field, this.goal, rReq + 0.005, 0.6);
     if (!target) {
+      this.navStats.lastFailure={reason:'no-clear-goal',pose:{...this.pose},target:{...this.goal},
+        startEvidence:this._navBlockEvidence(this.pose.x,this.pose.y),
+        targetEvidence:this._navBlockEvidence(this.goal.x,this.goal.y)};
       this.navTarget = null;
       this._navStop('rejected');
       return [];
@@ -2852,7 +2856,9 @@ export class MonocularIMUVSLAM {
       return;
     }
     this.navStats.failures++;
-    this.navStats.lastFailure = { reason: job.reason, ...job.out, pose: { ...job.start }, target: { ...job.target } };
+    this.navStats.lastFailure = { reason: job.reason, ...job.out, pose: { ...job.start }, target: { ...job.target },
+      startEvidence:this._navBlockEvidence(job.start.x,job.start.y),
+      targetEvidence:this._navBlockEvidence(job.target.x,job.target.y) };
     const limited = job.out.timedOut || job.out.exhausted === 'limit';
     if (limited && job.budgetMs < 1200) {
       this.navStats.timeouts = (this.navStats.timeouts || 0) + 1;
@@ -2894,6 +2900,34 @@ export class MonocularIMUVSLAM {
     this.maneuverState = Math.abs(this.pose.v || 0) < 0.025 ? 'PRESTEER' : plan.segments[0].dir > 0 ? 'FORWARD' : 'REVERSE';
   }
 
+  /** Bounded diagnostic samples of the evidence that built the clearance field.
+   * Captured only on an actual blocked path/search, never used to change navigation.
+   */
+  _navBlockEvidence(x,y,r=.25) {
+    const evidence=[],vm=this.voxelMap,round=v=>Number.isFinite(v)?+v.toFixed(3):null;
+    const add=(px,py,kind,extra={})=>{
+      const d=Math.hypot(px-x,py-y);
+      if(d<=r+GRID_RES_M+(extra.radius||0))evidence.push({kind,x:round(px),y:round(py),d:round(d),...extra});
+    };
+    const cell=this._worldToGrid(x,y),n=Math.ceil(r/GRID_RES_M)+1;
+    for(let gy=Math.max(0,cell.gy-n);gy<=Math.min(GRID_DIM-1,cell.gy+n);gy++)
+      for(let gx=Math.max(0,cell.gx-n);gx<=Math.min(GRID_DIM-1,cell.gx+n);gx++) {
+        const col=gy*GRID_DIM+gx;
+        if(this.logOdds[col]<=.75)continue;
+        add(this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
+          this.gridOriginY-MAP_HALF_M+(gy+.5)*GRID_RES_M,'voxel',
+          {ground:round(vm.groundAt(col)),groundKnown:Number.isFinite(vm.groundZ[col]),
+            minZ:round(vm.minZ[col]),maxZ:round(vm.maxZ[col]),odds:round(this.logOdds[col])});
+      }
+    for(const p of this._frontRangeHits.values())if(this.driveConfig.frontRangeGuard!==false && this._clockS-p.t<=.8)
+      add(p.x,p.y,'front-depth',{z:round(p.z),ageMs:Math.round((this._clockS-p.t)*1000)});
+    for(const p of this._terrainHazards)if(this._clockS-p.t<=30)add(p.x,p.y,'terrain');
+    if(this._clockS-(this._peopleClock??-1e9)<PEOPLE_KEEP_S)
+      for(const p of this._people||[])if(!this.followPerson||Math.hypot(p.x-this.followPerson.x,p.y-this.followPerson.y)>=.45)
+        add(p.x,p.y,'person',{radius:PERSON_R_M});
+    return evidence.sort((a,b)=>a.d-b.d).slice(0,8);
+  }
+
   /** True if the remaining path (next ~1.2 m) still clears the footprint on the latest map. */
   _navPathStillClear() {
     if (!this.navPlan) return false;
@@ -2909,7 +2943,8 @@ export class MonocularIMUVSLAM {
         const allowed = seg.clr ? Math.min(need, seg.clr[i] - 0.012) : need;
         if (from > 0.08 && field.at(seg.pts[i].x, seg.pts[i].y) < allowed) {
           this.navStats.lastBlock = { x: +seg.pts[i].x.toFixed(2), y: +seg.pts[i].y.toFixed(2), ahead: +from.toFixed(2),
-            now: +field.at(seg.pts[i].x, seg.pts[i].y).toFixed(3), planned: seg.clr ? +seg.clr[i].toFixed(3) : null, need: +need.toFixed(3) };
+            now: +field.at(seg.pts[i].x, seg.pts[i].y).toFixed(3), planned: seg.clr ? +seg.clr[i].toFixed(3) : null, need: +need.toFixed(3), allowed:+allowed.toFixed(3), atS: this._clockS,
+            evidence: this._navBlockEvidence(seg.pts[i].x,seg.pts[i].y,need) };
           const bl = (this.navStats.blocks ||= []);
           bl.push(this.navStats.lastBlock);
           if (bl.length > 20) bl.shift();

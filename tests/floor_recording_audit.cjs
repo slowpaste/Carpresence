@@ -4,6 +4,7 @@ const {execFileSync}=require('node:child_process'),assert=require('node:assert/s
 const hash=s=>crypto.createHash('sha256').update(s).digest('hex');
 const base=process.argv[2]||'http://127.0.0.1:18081',output=process.argv[3]||'runs/floor-recording-audit.json';
 const flag=process.argv.indexOf('--baseline-ref'),ref=flag>=0?process.argv[flag+1]:null;
+const runFlag=process.argv.indexOf('--run'),runName=runFlag>=0?process.argv[runFlag+1]:'run-20261123-213717';
 (async()=>{
  const names=['vslam.js','mapping.js','replay.js'];
  const sources=Object.fromEntries(names.map(n=>[n,ref&&n!=='replay.js'?execFileSync('git',['show',`${ref}:public/js/${n}`]):fs.readFileSync('public/js/'+n)]));
@@ -13,7 +14,7 @@ const flag=process.argv.indexOf('--baseline-ref'),ref=flag>=0?process.argv[flag+
   const page=await browser.newPage();
   for(const n of names)await page.route('**/js/'+n,r=>r.fulfill({contentType:'application/javascript',body:sources[n]}));
   await page.goto(base+'/brain.html');
-  const result=await page.evaluate(async()=>{
+  const result=await page.evaluate(async(runName)=>{
    const {replayRun,drawGrid}=await import('/js/replay.js');
    const {MonocularIMUVSLAM}=await import('/js/vslam.js');
    const {VoxelMap,Z_DIM,Z_MIN,Z_RES,OCC_Q,BAND_LO,BAND_HI}=await import('/js/mapping.js');
@@ -30,7 +31,7 @@ const flag=process.argv.indexOf('--baseline-ref'),ref=flag>=0?process.argv[flag+
     }
     return setGround.call(this,x,y,z,blend);
    };
-   const events=(await(await fetch('/replays/run-20261123-213717/events.jsonl')).text()).trim().split('\n').map(JSON.parse);
+   const events=(await(await fetch('/replays/'+runName+'/events.jsonl')).text()).trim().split('\n').map(JSON.parse);
    const {vslam,score}=await replayRun(events,async()=>null,{camera:false});
    const vm=vslam.voxelMap,g=[...vm.groundZ].filter(Number.isFinite).sort((a,b)=>a-b);
    let occupied=0,centroidMismatch=0;
@@ -46,12 +47,12 @@ const flag=process.argv.indexOf('--baseline-ref'),ref=flag>=0?process.argv[flag+
    return{groundUpdates,belowSupportUpdates,below50mm,minResidual,rejected:vslam.mapStats.tofBelowSupport||0,
     groundCells:g.length,groundPercentiles:[0,.1,.5,.9,1].map(q=>g[Math.floor((g.length-1)*q)]),
     occupied,centroidMismatch,score,image:drawGrid(vslam)};
-  });
+  },runName);
   for(const n of names)assert.equal(hash(fs.readFileSync('public/js/'+n)),disk[n],'sources changed during replay');
   if(!ref)assert.equal(result.belowSupportUpdates,0,'deep below-support points must not establish ground');
   fs.writeFileSync(output.replace(/\.json$/,'.png'),Buffer.from(result.image.split(',')[1],'base64'));delete result.image;
   result.baselineRef=ref;result.sources=Object.fromEntries(names.map(n=>[n,hash(sources[n])]));
-  result.eventsSha256=hash(fs.readFileSync('public/replays/run-20261123-213717/events.jsonl'));
+  result.eventsSha256=hash(fs.readFileSync('public/replays/'+runName+'/events.jsonl'));
   fs.writeFileSync(output,JSON.stringify(result,null,2)+'\n');console.log(JSON.stringify(result));
  }finally{await browser.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});
