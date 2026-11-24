@@ -61,6 +61,9 @@ export class VoxelMap {
     this.lo = new Int8Array(nVox);
     this.hits = new Uint8Array(nVox);
     this.frac = new Uint8Array(nVox); // mean hit height inside voxel (0..255 of Z_RES)
+    // Observed height interval, independent of the rendering centroid. A floor return
+    // must not become a 4 cm tall obstacle, nor may averaging hide a thin raised edge.
+    this.heightSpan = new Uint16Array(nVox); // low byte min fraction, high byte max fraction
 
     // Derived 2D layers (aliased by the VSLAM as logOdds / maxHeightGrid / minHeightGrid)
     this.logOdds2D = new Float32Array(nCol);
@@ -88,6 +91,7 @@ export class VoxelMap {
     this.lo.fill(0);
     this.hits.fill(0);
     this.frac.fill(0);
+    this.heightSpan.fill(0);
     this.logOdds2D.fill(0);
     this.maxZ.fill(0);
     this.minZ.fill(99);
@@ -233,10 +237,16 @@ export class VoxelMap {
     if (gx < 0 || gy < 0 || gx >= this.dim || gy >= this.dim || gz < 0 || gz >= Z_DIM) return;
     const col = gy * this.dim + gx;
     const v = col * Z_DIM + gz;
-    const nv = this.lo[v] + q;
+    const previousLo = this.lo[v];
+    const nv = previousLo + q;
     this.lo[v] = nv > Q_MAX ? Q_MAX : nv;
     const fr = Math.round((zc - gz) * 255);
     const h = this.hits[v];
+    const low = Math.floor((zc - gz) * 255), high = Math.ceil((zc - gz) * 255);
+    const span = this.heightSpan[v];
+    // Several free-space observations retire the old interval along with its surface.
+    this.heightSpan[v] = h === 0 || previousLo <= -12 ? low | (high << 8)
+      : Math.min(span & 255, low) | (Math.max(span >>> 8, high) << 8);
     if (h === 0) {
       this.frac[v] = fr;
     } else {
@@ -272,9 +282,12 @@ export class VoxelMap {
       const zc = Z_MIN + (l + 0.5) * Z_RES;
       if (zc < g + BAND_LO || zc > g + 0.10) continue;
       const v = col * Z_DIM + l;
+      const span = this.heightSpan[v], reset = this.hits[v] === 0 || this.lo[v] <= -12;
       const nv = this.lo[v] + Math.round(Q_HIT * strength);
       this.lo[v] = nv > Q_MAX ? Q_MAX : nv;
       if (this.hits[v] === 0) this.frac[v] = 128;
+      this.heightSpan[v] = reset ? 128 | (128 << 8)
+        : Math.min(span & 255, 128) | (Math.max(span >>> 8, 128) << 8);
       if (this.hits[v] < 255) this.hits[v]++;
     }
     this._markDirty(col);
@@ -349,13 +362,19 @@ export class VoxelMap {
       if (q === 0) continue;
       if (q > OCC_Q) {
         occCount++;
-        if (zc >= bandLo) {
-          const z = Z_MIN + (l + this.frac[base + l] / 255) * Z_RES;
-          if (z > topZ) topZ = z;
-          if (z < botZ) botZ = z;
+        const span = this.heightSpan[base + l];
+        const zLo = this.hits[base + l] ? Z_MIN + (l + (span & 255) / 255) * Z_RES : zc;
+        const zHi = this.hits[base + l] ? Z_MIN + (l + (span >>> 8) / 255) * Z_RES : zc;
+        if (zHi >= bandLo) {
+          if (zHi > topZ) topZ = zHi;
+          if (Math.max(zLo, bandLo) < botZ) botZ = Math.max(zLo, bandLo);
         }
-      }
-      if (zc >= bandLo && zc <= bandHi) {
+        if (zHi >= bandLo && zLo <= bandHi) {
+          known = true;
+          if (q > maxBand) maxBand = q;
+          if (q < minBand) minBand = q;
+        }
+      } else if (zc >= bandLo && zc <= bandHi) {
         known = true;
         if (q > maxBand) maxBand = q;
         if (q < minBand) minBand = q;
@@ -398,6 +417,7 @@ export class VoxelMap {
     this.lo = shiftArr(this.lo, Z_DIM, 0);
     this.hits = shiftArr(this.hits, Z_DIM, 0);
     this.frac = shiftArr(this.frac, Z_DIM, 0);
+    this.heightSpan = shiftArr(this.heightSpan, Z_DIM, 0);
     this.logOdds2D = shiftArr(this.logOdds2D, 1, 0);
     this.maxZ = shiftArr(this.maxZ, 1, 0);
     this.minZ = shiftArr(this.minZ, 1, 99);

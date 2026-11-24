@@ -105,6 +105,7 @@ const CLS_NONE = 0;
 const CLS_FLOOR = 1;
 const CLS_BAND = 2;
 const CLS_OVER = 3;
+const CLS_REJECT = 4; // outside the calibrated local support-plane model; not free space
 
 // TOF400C mount points in the vehicle frame (m, x forward / y left)
 const TOF400C_MOUNTS = LAYOUT.tofs; // measured (vehicle-spec.js)
@@ -1677,17 +1678,50 @@ export class MonocularIMUVSLAM {
     let c = Math.cos(this.pose.theta);
     let s = Math.sin(this.pose.theta);
     const cls = this._rayClass;
+    // Normal of the vehicle's local support plane in the levelled ray frame.
+    // This follows a ramp with body pitch/roll rather than assuming a horizontal world.
+    const supportNx = -Math.sin(vehiclePitch) * Math.cos(vehicleRoll);
+    const supportNy = -Math.sin(vehicleRoll);
+    const supportNz = Math.cos(vehiclePitch) * Math.cos(vehicleRoll);
+    // Tilt alone can mean the truck is climbing a rock. Use that tangent as new
+    // ground only when a spatially broad set of measured zones agrees with it.
+    let supportCount = 0, supportMinX = Infinity, supportMaxX = -Infinity;
+    let supportMinY = Infinity, supportMaxY = -Infinity;
+    const supportRows = new Set(), supportCols = new Set();
+    if (this._tofRayIndex >= 0) for (let k = 0; k < tofZones.length; k++) {
+      const o = (this._tofRayIndex + k) * RAY_STRIDE;
+      if (o >= n * RAY_STRIDE || !buf[o + 6]) continue;
+      const residual = supportNx * buf[o + 3] + supportNy * buf[o + 4] + supportNz * buf[o + 5];
+      if (Math.abs(residual) > .008) continue;
+      supportCount++; supportRows.add(tofZones[k].row); supportCols.add(tofZones[k].col);
+      supportMinX = Math.min(supportMinX, buf[o + 3]); supportMaxX = Math.max(supportMaxX, buf[o + 3]);
+      supportMinY = Math.min(supportMinY, buf[o + 4]); supportMaxY = Math.max(supportMaxY, buf[o + 4]);
+    }
+    const supportGround = supportCount >= 12 && supportRows.size >= 2 && supportCols.size >= 4 &&
+      supportMaxX - supportMinX >= .04 && supportMaxY - supportMinY >= .08;
     let nm = 0;
     const mp = this._matchPts;
     for (let i = 0; i < n; i++) {
       const o = i * RAY_STRIDE;
       cls[i] = CLS_NONE;
       if (!buf[o + 6]) continue;
+      if (buf[o + 7] === SRC_TOF8 &&
+          supportNx * buf[o + 3] + supportNy * buf[o + 4] + supportNz * buf[o + 5] < -BAND_LO) {
+        // A wide zone can return a distant surface despite its centre ray pointing
+        // into nearby floor. It is not evidence for lowering ground under that ray.
+        cls[i] = CLS_REJECT;
+        this.mapStats.tofBelowSupport = (this.mapStats.tofBelowSupport || 0) + 1;
+        continue;
+      }
       const wx = this.pose.x + buf[o + 3] * c - buf[o + 4] * s;
       const wy = this.pose.y + buf[o + 3] * s + buf[o + 4] * c;
       const wz = this.pose.z + buf[o + 5];
       const col = vm.worldToCol(wx, wy);
-      const g = col >= 0 ? vm.groundAt(col) : this.pose.z;
+      const knownGround = col >= 0 && Number.isFinite(vm.groundZ[col]);
+      // Unobserved front-depth ground follows the body's local tangent, not a
+      // horizontal world plane. Measured local ground takes precedence.
+      const supportZ = this.pose.z - (supportNx * buf[o + 3] + supportNy * buf[o + 4]) / Math.max(.25, supportNz);
+      const g = knownGround ? vm.groundAt(col) : buf[o + 7] === SRC_TOF8 && supportGround ? supportZ : this.pose.z;
       const zRel = wz - g;
       if (buf[o + 7] === SRC_D500 && buf[o + 5] < buf[o + 2]) {
         const len = Math.hypot(buf[o + 3] - buf[o], buf[o + 4] - buf[o + 1], buf[o + 5] - buf[o + 2]);
@@ -1722,6 +1756,7 @@ export class MonocularIMUVSLAM {
       for (let k = 0; k < projZones.length; k++) {
         const ci = cls[this._tofRayIndex + k];
         projZones[k].isObstacle = ci === CLS_BAND || ci === CLS_OVER;
+        projZones[k].rejected = ci === CLS_REJECT;
       }
     }
 
@@ -1866,6 +1901,7 @@ export class MonocularIMUVSLAM {
     if (lost) vm.defaultGround = previousGround;
     for (let i = 0; i < n; i++) {
       const o = i * RAY_STRIDE;
+      if (cls[i] === CLS_REJECT) continue;
       const ox = this.pose.x + buf[o] * c - buf[o + 1] * s;
       const oy = this.pose.y + buf[o] * s + buf[o + 1] * c;
       const oz = this.pose.z + buf[o + 2];

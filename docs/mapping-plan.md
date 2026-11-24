@@ -3,6 +3,12 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
+The [ground/obstacle classification fix](ground-obstacle-classification.md) addresses
+below-support front-depth returns lowering ground estimates and voxel-center
+rounding turning floor into obstacles. Inclined local ground requires broad measured
+support; aligned slope tests pass. Ramp entry/crests, physical validation and the
+tighter clearance seen in navigation replay remain open.
+
 The [relay painting worker foundation](relay-painting.md) now processes the real
 recording in an isolated renderer with the same outputs as the cockpit painter.
 Live relay/client integration and failure isolation remain to be implemented.
