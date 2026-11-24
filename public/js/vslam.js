@@ -1125,7 +1125,13 @@ export class MonocularIMUVSLAM {
   }
 
   setMapViewMode(mode) {
-    this.mapView.mode = mode;
+    const mv = this.mapView;
+    mv.mode = mode;
+    mv.velX = mv.velY = mv.rotVel = 0;
+    if (mode === 'follow') {
+      mv.followRight = mv.followAhead = 0;
+      mv.carYawOffset = 0;
+    }
   }
 
   setMap3DMode(enabled) {
@@ -1168,7 +1174,7 @@ export class MonocularIMUVSLAM {
   rotateMap(dRad) {
     const mv = this.mapView;
     if (mv.is3D) { this.orbitMapBy(dRad, 0); return; }
-    if (mv.orient === 'car') { this.setMapOrientation('map'); mv.userRot2D = mv.rot2D || 0; }
+    if (mv.orient === 'car') mv.carYawOffset = wrapAngle((mv.carYawOffset || 0) + dRad);
     mv.userRot2D = wrapAngle((mv.userRot2D || 0) + dRad);
     mv.rot2D = wrapAngle((mv.rot2D || 0) + dRad);
     mv.rotVel = 0;
@@ -1191,7 +1197,8 @@ export class MonocularIMUVSLAM {
     const oldSpan = this.mapView.spanM;
     const newSpan = clamp(oldSpan * factor, MAP_MIN_SPAN_M, MAP_MAX_SPAN_M);
     this.mapView.spanTarget = null; // manual zoom overrides any zoom animation
-    if (anchorCanvasX !== null && anchorCanvasY !== null) {
+    // Follow zooms around the chosen truck framing; cursor anchoring would fight tracking.
+    if (this.mapView.mode !== 'follow' && anchorCanvasX !== null && anchorCanvasY !== null) {
       const worldBefore = this.canvasToWorld(anchorCanvasX, anchorCanvasY, width, height);
       this.mapView.spanM = newSpan;
       const worldAfter = this.canvasToWorld(anchorCanvasX, anchorCanvasY, width, height);
@@ -1203,7 +1210,8 @@ export class MonocularIMUVSLAM {
   }
 
   panMapByPixels(dPx, dPy, width = 520, height = 520, anchorX=width/2, anchorY=height/2) {
-    this.mapView.mode = 'manual';
+    if (this.mapView.mode === 'auto_fit') this.setMapViewMode('manual');
+    const oldX = this.mapView.cx, oldY = this.mapView.cy;
     const size = Math.min(width, height);
     const scale = size / this.mapView.spanM;
     if (this.mapView.is3D) {
@@ -1225,6 +1233,14 @@ export class MonocularIMUVSLAM {
       this.mapView.cx += sx * Math.cos(r) - sy * Math.sin(r);
       this.mapView.cy += sx * Math.sin(r) + sy * Math.cos(r);
     }
+    const mv = this.mapView;
+    if (mv.mode === 'follow') {
+      // Store framing in view axes so heading-up framing turns with the truck.
+      const yaw = this.getMapViewYaw(), dx = mv.cx - oldX, dy = mv.cy - oldY;
+      mv.followRight = (mv.followRight || 0) + dx * Math.cos(yaw) + dy * Math.sin(yaw);
+      mv.followAhead = (mv.followAhead || 0) - dx * Math.sin(yaw) + dy * Math.cos(yaw);
+      mv.velX = mv.velY = 0;
+    }
   }
 
   _updateMapCamera(width = 1, height = 1) {
@@ -1234,17 +1250,11 @@ export class MonocularIMUVSLAM {
     const dt = mv.lastT ? clamp((now - mv.lastT) / 1000, 0.001, 0.05) : 1 / 60;
     mv.lastT = now;
     const carLocked = mv.orient === 'car';
-    // Car-locked 3D: after 2 s without orbit input, ease the camera back behind the car
-    if (carLocked && mv.is3D && mv.carYawOffset !== 0 && now - (mv.lastOrbitT || 0) > 2000) {
-      mv.carYawOffset *= Math.exp(-1.6 * dt);
-      if (Math.abs(mv.carYawOffset) < 1e-3) mv.carYawOffset = 0;
-    }
-
     // Rotation spring (critically damped, ω = 3.2 rad/s → ~1 s to settle, no overshoot)
     const W_ROT = 3.2;
     let rotTarget = null;
-    if (carLocked) rotTarget = this.pose.theta - Math.PI / 2 + (mv.is3D ? mv.carYawOffset : 0);
-    else if (!mv.is3D) rotTarget = mv.userRot2D || 0;
+    if (carLocked && mv.mode !== 'manual') rotTarget = this.pose.theta - Math.PI / 2 + (mv.carYawOffset || 0);
+    else if (!carLocked && !mv.is3D) rotTarget = mv.userRot2D || 0;
     const rotKey = mv.is3D ? 'orbitYaw' : 'rot2D';
     if (!mv.is3D && !carLocked && Math.abs(mv.rot2D - (mv.userRot2D || 0)) < 1e-4 && Math.abs(mv.rotVel) < 1e-4) {
       mv.rot2D = mv.userRot2D || 0;
@@ -1293,8 +1303,10 @@ export class MonocularIMUVSLAM {
           ahead = mv.spanM * .20 * height / Math.min(width, height);
         }
       }
-      const tx = this.pose.x - Math.sin(yaw) * ahead;
-      const ty = this.pose.y + Math.cos(yaw) * ahead;
+      ahead += mv.followAhead || 0;
+      const right = mv.followRight || 0;
+      const tx = this.pose.x - Math.sin(yaw) * ahead + Math.cos(yaw) * right;
+      const ty = this.pose.y + Math.cos(yaw) * ahead + Math.sin(yaw) * right;
       mv.velX += (W_POS * W_POS * (tx - mv.cx) - 2 * W_POS * mv.velX) * dt;
       mv.velY += (W_POS * W_POS * (ty - mv.cy) - 2 * W_POS * mv.velY) * dt;
       mv.cx += mv.velX * dt;

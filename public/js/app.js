@@ -929,6 +929,8 @@ function syncMapCamButtons() {
   if (mode === 'auto_fit') setSeg(btnMapAutofit, btnMapFollow, btnMapFree);
   else if (mode === 'follow') setSeg(btnMapFollow, btnMapAutofit, btnMapFree);
   else setSeg(btnMapFree, btnMapAutofit, btnMapFollow);
+  btnMapFollow.title = 'Track the truck; drag to adjust framing. Click Follow to recenter.';
+  btnMapFree.title = 'Keep the view fixed over the map while the truck moves.';
   mapHintChip.textContent = document.body.classList.contains('mobile')
     ? (is3D ? 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn · Two-finger up/down: tilt' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
     : is3D
