@@ -32,7 +32,7 @@ const FAR_KF = 15;
 
 /**
  * events: parsed run lines ({t, m} | {t, k:'frame', f} | {t, k:'control', …}), in order.
- * frameAt(path) → Promise<ImageBitmap|null> (camera frames; null skips the camera).
+ * frameAt(path) → Promise<ImageBitmap|null> (owned by replay; null skips the camera).
  * cfg: {prep, deskew, ghosts, strays, minIntensity, lidarShiftMs, yawDeg, matchEven, matchCellM,
  *       camera, startS, endS}
  */
@@ -50,7 +50,7 @@ export async function replayRun(events, frameAt, cfg = {}) {
   const hist = new MotionHistory(2);
   const people = cfg.people === false ? null : new PeopleTracker();
   const st = { imuAcc: null, lastImu: null, telemetry: null, telemetryMs: -1e9, tofRaw: null, tofFresh: false,
-    lidarScan: null, lidarMs: -1e9, lidarFresh: false, lidarTypical: 0, frame: null, frameMs: -1e9 };
+    lidarScan: null, lidarMs: -1e9, lidarFresh: false, lidarTypical: 0, frame: null, frameMs: -1e9, frameRecord: null };
   const stats = { ticks: 0, scans: 0, partial: 0, weak: 0, ghost: 0, stray: 0, matchTry: 0, matchOk: 0, scoreSum: 0, procMs: 0 };
   const yaw = ((cfg.yawDeg || 0) * Math.PI) / 180;
   const shiftS = (cfg.lidarShiftMs || 0) / 1000;
@@ -59,12 +59,13 @@ export async function replayRun(events, frameAt, cfg = {}) {
   let i = 0, lastTick = null, pendingFrame = null;
   const trail = [];
 
+  try {
   for (let now = tStart; now < tEnd && i < events.length; now += TICK_MS) {
     // Everything that had arrived by this tick
     while (i < events.length && events[i].t <= now) {
       const e = events[i++];
       const m = e.m;
-      if (e.k === 'frame') { if (cfg.camera !== false) pendingFrame = e.f; continue; }
+      if (e.k === 'frame') { if (cfg.camera !== false) pendingFrame = e; continue; }
       if (!m) continue;
       if (m.type === 'imu') {
         const s = m.data;
@@ -89,9 +90,13 @@ export async function replayRun(events, frameAt, cfg = {}) {
       }
     }
     if (pendingFrame) {
-      const bmp = await frameAt(pendingFrame);
+      const record = pendingFrame;
       pendingFrame = null;
-      if (bmp) { st.frame = bmp; st.frameMs = now; }
+      const bmp = await frameAt(record.f);
+      if (bmp) {
+        if (st.frame !== bmp) st.frame?.close?.();
+        st.frame = bmp; st.frameMs = record.t; st.frameRecord = record;
+      }
     }
     if (!st.lastImu) { lastTick = now; continue; }
     const dt = lastTick === null ? TICK_MS / 1000 : Math.min(0.08, Math.max(0.005, (now - lastTick) / 1000));
@@ -135,7 +140,16 @@ export async function replayRun(events, frameAt, cfg = {}) {
     st.lidarFresh = false;
     const sensors = d500 || perimeterToF || tofZones ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}), ...(tofZones ? { tofZones } : {}) } : null;
     const p0 = performance.now();
-    vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
+    // RunRecorder's ts is the same sensor-clock exposure used by the live phone.
+    // Reusing the cached bitmap between ticks is not another camera observation.
+    const record = st.frameRecord;
+    const cameraFrame = record && Number.isFinite(record.ts) ? {
+      id: record.f, clock: 'sensor', timeMs: record.ts * 1000,
+      ageMs: imu.t * 1000 - record.ts * 1000,
+    } : record ? {
+      id: record.f, clock: 'arrival', timeMs: record.t, ageMs: now - record.t,
+    } : null;
+    vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors, cameraFrame);
     stats.procMs += performance.now() - p0;
     stats.ticks++;
     if (vslam.scanMatch?.attempted) { stats.matchTry++; if (vslam.scanMatch.ok) { stats.matchOk++; stats.scoreSum += vslam.scanMatch.score; } }
@@ -146,6 +160,10 @@ export async function replayRun(events, frameAt, cfg = {}) {
     // Let the page breathe now and then (headless runs time out a frozen page)
     if (stats.ticks % 600 === 0) await new Promise((r) => setTimeout(r, 0));
   }
+  } finally {
+    st.frame?.close?.();
+  }
+  stats.camera = { ...vslam.visualFrames.stats };
   if (people) stats.peopleLog = people.log;
   return { vslam, stats, trail, score: scoreMap(vslam, stats) };
 }
@@ -214,6 +232,7 @@ function scoreMap(vslam, stats) {
     if (nb === 0) lone++;
   }
   return {
+    camera: stats.camera,
     gridOcc: occ, gridLone: lone,
     crossCm: ds.length ? +(ds[ds.length >> 1] * 100).toFixed(2) : null,
     cross90Cm: ds.length ? +(ds[Math.floor(ds.length * 0.9)] * 100).toFixed(1) : null,
