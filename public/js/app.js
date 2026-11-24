@@ -36,6 +36,7 @@ import { LegFollower } from './leg-follow.js';
 import { PeopleTracker } from './people.js';
 import { validTofZones, Tof8FrameGate } from './tof8x8.js';
 import { Tof8FloorCalibration } from './tof8-floor-cal.js';
+import { drawTofZoneOverlay } from './tof-overlay.js';
 
 const $ = (id) => document.getElementById(id);
 const liveDepthFrames = new Tof8FrameGate();
@@ -53,8 +54,6 @@ const btnSpeedFull = $('btn-speed-full');
 const btnEstop = $('btn-estop');
 
 // Stage toolbar
-const btnPrimaryCamera = $('btn-primary-camera');
-const btnPrimaryMap = $('btn-primary-map');
 const btnCamOnboard = $('btn-cam-onboard');
 const btnCamChase = $('btn-cam-chase');
 const layersMenu = $('layers-menu');
@@ -68,8 +67,6 @@ const chkKeyframes = $('chk-keyframes');
 // Stage
 const viewCameraBox = $('view-camera-box');
 const viewMapBox = $('view-map-box');
-const btnPipBadgeCam = $('btn-pip-badge-cam');
-const btnPipBadgeMap = $('btn-pip-badge-map');
 const cameraCanvas = $('camera-canvas');
 const cameraCtx = cameraCanvas.getContext('2d');
 const liveVideo = $('live-video');
@@ -166,11 +163,13 @@ const aids = new DrivingAids(vslam);
 
 const state = {
   mode: 'sim',           // 'sim' | 'live'
-  primaryView: 'camera', // 'camera' | 'map'
+  primaryView: 'map',
+  viewMode: 'map', // 'map' | 'split'
+  splitProjection: false,
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, camProject: 'off', camProjectM: 1.5 },
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, camProject: 'sphere', camProjectM: 1.5 },
   crawlMode: true,
   estop: false,
   trimUs: 0,
@@ -388,6 +387,8 @@ function setSeg(activeBtn, ...others) {
 
 // The picture being drawn in the camera view and its pose (for the 3D map's projection)
 let camNav = null;
+const projectedCameraCanvas = document.createElement('canvas');
+const projectedCameraCtx = projectedCameraCanvas.getContext('2d');
 
 function setMode(mode) {
   if (state.tofFloorCal) cancelTofFloorCal('view mode changed; start again');
@@ -420,41 +421,26 @@ function setCameraView(view) {
   else setSeg(btnCamChase, btnCamOnboard);
 }
 
-function setPrimaryView(primary) {
-  state.primaryView = primary;
-  const camIsPrimary = primary === 'camera';
-  viewCameraBox.classList.toggle('primary-view', camIsPrimary);
-  viewCameraBox.classList.toggle('secondary-pip', !camIsPrimary);
-  viewMapBox.classList.toggle('primary-view', !camIsPrimary);
-  viewMapBox.classList.toggle('secondary-pip', camIsPrimary);
-  if (camIsPrimary) setSeg(btnPrimaryCamera, btnPrimaryMap);
-  else setSeg(btnPrimaryMap, btnPrimaryCamera);
-  syncCamPipMin();
+function syncProjectionControls() {
+  const on = state.viewMode === 'map' || state.splitProjection;
+  state.mapLayers.camProject = on ? 'sphere' : 'off';
+  const btn = $('btn-map-projection');
+  btn.hidden = state.viewMode !== 'split';
+  btn.classList.toggle('active', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.setAttribute('aria-label', on ? 'Hide camera projection' : 'Show camera projection');
+  btn.title = on ? 'Hide camera projection' : 'Show camera projection';
+  $('slider-cam-project').closest('label').hidden = !on;
 }
 
-// Desktop: with the map as the main view and the camera picture projected into it, the camera
-// window can be minimised to a small tab
-function syncCamPipMin() {
-  const can = state.primaryView === 'map' && state.mapLayers.camProject !== 'off' && !document.body.classList.contains('mobile');
-  const btn = $('btn-pip-min-cam');
-  btn.hidden = !can;
-  const min = can && Boolean(state.camPipMin);
-  viewCameraBox.classList.toggle('pip-min', min);
-  btn.textContent = min ? 'Camera ▴' : '–';
-  btn.title = min ? 'Show the camera window' : 'Minimise the camera window (its picture is in the map)';
-}
-
-// Phones: the stage fills the screen with one of two views. Map: the map alone, in 3D with the
-// camera picture projected into it. Split: map and camera side by side.
-function setMobileView(v) {
-  state.mobileView = v;
+// Shared desktop/mobile layout: Map has the camera projected; Split adds its own camera pane.
+function setCockpitView(v) {
+  state.viewMode = v;
   document.body.classList.toggle('mview-map', v === 'map');
   document.body.classList.toggle('mview-split', v === 'split');
   setSeg(...(v === 'map' ? [$('btn-mview-map'), $('btn-mview-split')] : [$('btn-mview-split'), $('btn-mview-map')]));
-  setPrimaryView('map');
-  if (v === 'map') {
-    if (!vslam.mapView.is3D) setMap3D(true);
-  }
+  if ((v === 'map' || state.splitProjection) && !vslam.mapView.is3D) setMap3D(true);
+  syncProjectionControls();
   syncMapCamButtons();
 }
 
@@ -496,12 +482,8 @@ btnSpeedCrawl.addEventListener('click', () => setCrawlMode(true));
 btnSpeedFull.addEventListener('click', () => setCrawlMode(false));
 btnEstop.addEventListener('click', () => toggleEstop());
 
-btnPrimaryCamera.addEventListener('click', () => setPrimaryView('camera'));
-btnPrimaryMap.addEventListener('click', () => setPrimaryView('map'));
 btnCamOnboard.addEventListener('click', () => setCameraView('onboard'));
 btnCamChase.addEventListener('click', () => setCameraView('chase'));
-btnPipBadgeCam.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('camera'); });
-btnPipBadgeMap.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('map'); });
 
 // Capture menu: camera colours + splat dataset (splat-capture.js), where this cockpit runs SLAM
 const capture = new SplatCapture();
@@ -566,11 +548,14 @@ chkTofOverlay.addEventListener('change', () => { state.showTofOverlay = chkTofOv
   setInterval(sync, 500);
   setTimeout(sync, 0);
 }
-$('sel-cam-project').addEventListener('change', (e) => { state.mapLayers.camProject = e.target.value; $('slider-cam-project').closest('label').hidden = e.target.value === 'off'; if (e.target.value !== 'off' && !vslam.mapView.is3D) setMap3D(true); });
-$('sel-cam-project').addEventListener('change', () => syncCamPipMin());
-$('btn-pip-min-cam').addEventListener('click', (e) => { e.stopPropagation(); state.camPipMin = !state.camPipMin; syncCamPipMin(); });
-$('btn-mview-map').addEventListener('click', () => setMobileView('map'));
-$('btn-mview-split').addEventListener('click', () => setMobileView('split'));
+$('btn-map-projection').addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.splitProjection = !state.splitProjection;
+  if (state.splitProjection && !vslam.mapView.is3D) setMap3D(true);
+  syncProjectionControls();
+});
+$('btn-mview-map').addEventListener('click', () => setCockpitView('map'));
+$('btn-mview-split').addEventListener('click', () => setCockpitView('split'));
 $('slider-cam-project').addEventListener('input', (e) => { state.mapLayers.camProjectM = +e.target.value; $('cam-project-dist-val').textContent = `${(+e.target.value).toFixed(1)} m`; });
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
@@ -1006,11 +991,6 @@ mapCanvas.addEventListener('pointerup', (e) => {
   const wasDrag = mapDragState.moved;
   mapDragState = null;
   if (wasDrag) return;
-  // A click on the map while it is the small PiP just enlarges it
-  if (state.primaryView !== 'map') {
-    setPrimaryView('map');
-    return;
-  }
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
@@ -1279,41 +1259,7 @@ function drawKltOverlay(ctx, vx, vy, vw, vh, pitchRad, rollRad) {
 function liveTof8Fresh(nowMs) { return state.showTofOverlay && nowMs - (state.liveTof8Ms ?? -1e9) < 600; }
 
 function drawToF8x8Overlay(ctx, vx, vy, vw, vh) {
-  const zones = vslam.projectedTofZones;
-  if (!zones || zones.length === 0) return;
-
-  ctx.save();
-  ctx.font = '600 9px "JetBrains Mono", monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-
-  // Each zone is a cone from the sensor, so its footprint in the camera image is round: one circle
-  // per zone, centred on the projected zone axis, sized to the zone's projected width.
-  for (const z of zones) {
-    const cx = vx + z.uNorm * vw;
-    const cy = vy + z.vNorm * vh;
-    const r = Math.max(9, 0.46 * Math.min(z.wNorm * vw, z.hNorm * vh));
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    if (z.isObstacle) {
-      ctx.fillStyle = 'rgba(249, 115, 22, 0.28)';
-      ctx.strokeStyle = 'rgba(251, 146, 60, 0.88)';
-      ctx.lineWidth = 1.5;
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#fed7aa';
-      ctx.fillText(`${z.distM.toFixed(2)}m`, cx, cy);
-    } else {
-      ctx.fillStyle = 'rgba(13, 148, 136, 0.07)';
-      ctx.strokeStyle = 'rgba(45, 212, 191, 0.32)';
-      ctx.lineWidth = 1;
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
-      ctx.fillText(`${z.distM.toFixed(2)}`, cx, cy);
-    }
-  }
-  ctx.restore();
+  drawTofZoneOverlay(ctx, vslam.projectedTofZones, vx, vy, vw, vh);
 }
 
 function updatePwmBar(fillEl, textEl, us, minUs, maxUs) {
@@ -1387,6 +1333,10 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'Uneven terrain' : 'Collision';
     valAutonomy.style.color = '#f43f5e';
     subAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'route temporarily avoided' : `bump marked on map (${vslam.collisionCount})`;
+  } else if (vslam.navigationResult === 'planning-limit') {
+    valAutonomy.textContent = 'Route search limit — stopped';
+    valAutonomy.style.color = '#f59e0b';
+    subAutonomy.textContent = 'choose a closer goal or another route';
   } else if (['stopped-short', 'rejected', 'unreachable', 'exploration-exhausted', 'recovery-interrupted', 'recovery-failed', 'localization-lost'].includes(vslam.navigationResult)) {
     valAutonomy.textContent = vslam.navigationResult === 'localization-lost' ? 'Tracking lost — stopped' : vslam.navigationResult === 'recovery-failed' ? 'Recovery failed — stopped' : vslam.navigationResult === 'recovery-interrupted' ? 'Pose changed during recovery' : vslam.navigationResult === 'exploration-exhausted' ? 'No exploration targets available' : vslam.navigationResult === 'stopped-short' ? 'Stopped short' : vslam.navigationResult === 'unreachable' ? 'No feasible path' : 'Target rejected';
     valAutonomy.style.color = '#f59e0b';
@@ -1553,11 +1503,11 @@ function frameStep(nowMs) {
     if (act === 'estop') toggleEstop();
     if (act === 'resetVslam') btnResetVslam.click();
     if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
-    if (act === 'swapPip') setPrimaryView(state.primaryView === 'camera' ? 'map' : 'camera');
+    if (act === 'swapPip') setCockpitView(state.viewMode === 'map' ? 'split' : 'map');
     if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
     if (act === 'toggleMapOrient') {
       // Right-stick click: re-centres the chase camera when it is the main view, else map/car lock
-      if (state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase') simWorld.resetChaseCamera();
+      if (state.mode === 'sim' && state.viewMode === 'split' && state.cameraView === 'chase') simWorld.resetChaseCamera();
       else toggleMapOrientation();
     }
     if (act === 'honk') honk();
@@ -1572,7 +1522,7 @@ function frameStep(nowMs) {
 
   // Gamepad view camera: right stick orbits, hold R1 / L1 to zoom in / out. With the sim chase
   // camera as the main view it moves that camera around the truck; otherwise the (3D) map.
-  const chaseCam = state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase';
+  const chaseCam = state.mode === 'sim' && state.viewMode === 'split' && state.cameraView === 'chase';
   if (chaseCam) {
     if (input.look.x || input.look.y || input.zoomDir) {
       simWorld.orbitChaseCamera(-input.look.x * 2.2 * dt, input.look.y * 1.3 * dt, Math.exp(-input.zoomDir * 1.4 * dt));
@@ -1864,7 +1814,19 @@ function frameStep(nowMs) {
     // The optional floating camera picture is a reference, never map geometry.
     const cam3 = vslam._get3DCameraParams(mapCanvas.width, mapCanvas.height);
     try {
-      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...camNav.frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: false, maxM: state.mapLayers.camProjectM });
+      let frame = camNav.frame;
+      const tofVisible = state.mode === 'live' ? liveTof8Fresh(nowMs) : state.showTofOverlay && vslam.sensorConfig.frontTof8x8;
+      if (tofVisible && vslam.projectedTofZones.length) {
+        // Composite only the display reference; the camera used for painting stays raw.
+        if (projectedCameraCanvas.width !== frame.sw || projectedCameraCanvas.height !== frame.sh) {
+          projectedCameraCanvas.width = frame.sw; projectedCameraCanvas.height = frame.sh;
+        }
+        projectedCameraCtx.clearRect(0,0,frame.sw,frame.sh);
+        projectedCameraCtx.drawImage(frame.src,0,0,frame.sw,frame.sh);
+        drawToF8x8Overlay(projectedCameraCtx,0,0,frame.sw,frame.sh);
+        frame = {...frame,src:projectedCameraCanvas};
+      }
+      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: false, maxM: state.mapLayers.camProjectM });
     } catch (err) { console.warn('camera projection', err); }
   }
   drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
@@ -1918,7 +1880,7 @@ vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehi
 syncSensorUI();
 // Default layout: expanded 3D map that follows the truck. Orientation comes from the input
 // profile (gamepad already connected → car heading-up; otherwise north/map-locked).
-setPrimaryView('map');
+setCockpitView('map');
 setMap3D(true);
 vslam.setMapViewMode('follow');
 {
@@ -1935,7 +1897,7 @@ syncCompass();
     : window.matchMedia?.('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 820;
   if (phone) {
     document.body.classList.add('mobile');
-    setMobileView(q.get('mview') === 'split' ? 'split' : 'map');
+    setCockpitView(q.get('mview') === 'split' ? 'split' : 'map');
     // The bars live in a drawer (the ▾ arrow); E-STOP floats on its own, always reachable
     btnEstop.classList.add('estop-float');
     document.body.appendChild(btnEstop);
@@ -1964,8 +1926,8 @@ syncCompass();
     };
     window.addEventListener('pointerdown', goFull, { once: true });
   }
-  if (q.get('view') === 'map') setPrimaryView('map');
-  if (q.get('view') === 'camera') setPrimaryView('camera');
+  if (q.get('view') === 'map') setCockpitView('map');
+  if (q.get('view') === 'camera' || q.get('view') === 'split' || q.get('mview') === 'split') setCockpitView('split');
   if (q.get('map') === '3d') setMap3D(true);
   if (q.get('map') === '2d') setMap3D(false);
   if (q.get('orient') === 'car') { vslam.setMapOrientation('car'); syncCompass(); syncMapCamButtons(); }

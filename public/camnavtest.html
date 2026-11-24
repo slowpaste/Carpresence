@@ -39,21 +39,21 @@
         await sleep(12000);
         app.vslam.clearGoal();
         await sleep(1500);
-        d.getElementById('btn-primary-camera').click();
+        d.getElementById('btn-mview-split').click();
         await sleep(600);
 
         const cv = d.getElementById('camera-canvas');
         const shots = { camnav_camera: cv.toDataURL('image/png') };
 
         // The camera picture laid into the 3D map
-        d.getElementById('btn-primary-map').click();
+        d.getElementById('btn-mview-map').click();
         d.getElementById('btn-map-3d')?.click();
         await sleep(300);
         app.vslam.zoomMap(0.35);
         await sleep(900);
-        const projOn = app.state.mapLayers.camProject === 'sphere' && d.getElementById('sel-cam-project').value === 'sphere' && Boolean(app.camNav()?.frame);
+        const projOn = app.state.mapLayers.camProject === 'sphere' && app.state.viewMode === 'map' && Boolean(app.camNav()?.frame);
         shots.camnav_map_projection = d.getElementById('map-canvas').toDataURL('image/png');
-        d.getElementById('btn-primary-camera').click();
+        d.getElementById('btn-mview-split').click();
         await sleep(300);
 
         // Parked with the left side 6 cm from the west wall: left ToF warns on the 3D map
@@ -61,7 +61,7 @@
         v.x = -1.90; v.y = -1.3; v.theta = Math.PI / 2; v.v = 0;
         await sleep(1500);
         const prox = app.vslam.proximity ? { clear: { ...app.vslam.proximity.clear }, tof: app.vslam.proximity.tof ? { ...app.vslam.proximity.tof } : null } : null;
-        d.getElementById('btn-primary-map').click();
+        d.getElementById('btn-mview-map').click();
         d.getElementById('btn-map-3d')?.click();
         await sleep(300);
         app.vslam.zoomMap(0.1);
@@ -71,7 +71,7 @@
         const result = {
           defaults, projOn, prox, errors,
           pass: {
-            heightColoursByDefault: !defaults.camColour && !defaults.camColourChk,
+            cameraColoursByDefault: defaults.camColour && defaults.camColourChk,
             mapProjectionSphereByDefault: projOn,
             leftToFWarns: Boolean(prox && prox.clear.left < 0.1 && prox.tof && prox.tof.left > 0 && prox.tof.left < 0.2),
             noErrors: errors.length === 0,

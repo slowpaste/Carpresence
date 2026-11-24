@@ -3,9 +3,16 @@
 Objective: capable click-to-drive navigation and point painting that users prefer to keep enabled.
 The phone remains the only live SLAM/navigation process. Simulator truth is for scoring only.
 
+The [shared Map / Split cockpit](cockpit-views.md) now defaults to a more opaque camera
+sphere without a thumbnail and supports close truck inspection. Its ToF circles encode
+distance by size. [Gentle side steering assistance](side-steering-assist.md) helps manual
+wall approaches while preserving counter-steer and full-lock authority.
+
 The [measured truck simulation](measured-truck-simulation.md) now uses the November 23
 camera calibration, 53 mm / 6.9° front-depth mount and three perimeter ToFs. Current-layout
-navigation reaches two of three targeted goals; between-rocks stops unreachable. Historical
+navigation initially reached two of three targeted goals; between-rocks stopped unreachable.
+The [bounded-search follow-up](navigation-search-effort.md) finds a valid path in its captured
+map and the combined current replay reaches all three; broader reliability remains open. Historical
 ideal-camera/old-mount scores below are not current-layout acceptance evidence.
 Live depth also enforces [frame identity and acquisition age](tof-frame-freshness.md),
 including nonconsecutive replay and queued-expiry controls.

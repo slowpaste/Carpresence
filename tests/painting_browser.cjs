@@ -20,12 +20,12 @@ const assert = require('node:assert/strict');
     const live = await page.evaluate(() => ({
       summary: window.__SCX30_APP__.capture.summary(),
       colour: document.getElementById('chk-cam-colour').checked,
-      projection: document.getElementById('sel-cam-project').value,
+      projection: window.__SCX30_APP__.state.mapLayers.camProject,
       desktopControl: !!document.getElementById('chk-sim-truck'),
     }));
     assert.equal(live.summary.floorCells, 0);
     assert(live.summary.tofHits > 0, JSON.stringify(live));
-    assert(live.colour && live.projection === 'off' && !live.desktopControl, JSON.stringify(live));
+    assert(live.colour && live.projection === 'sphere' && !live.desktopControl, JSON.stringify(live));
     const checks = await page.evaluate(async () => {
       const { PaintDepth } = await import('/js/paint-depth.js');
       const depth = new PaintDepth(20, 20);

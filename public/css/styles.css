@@ -299,22 +299,6 @@ body.mode-live .sim-only { display: none !important; }
   background: #050912;
 }
 
-.stage-view.secondary-pip {
-  position: absolute;
-  right: 12px;
-  bottom: 12px;
-  width: min(30%, 280px);
-  aspect-ratio: 1 / 1;
-  z-index: 10;
-  border: 1px solid var(--border-strong);
-  border-radius: 10px;
-  overflow: hidden;
-  background: #070b14;
-  box-shadow: 0 10px 30px rgba(2, 6, 23, 0.85);
-}
-
-.stage-view.secondary-pip:hover { border-color: var(--accent); }
-
 .stage-view canvas {
   width: 100%;
   height: 100%;
@@ -322,28 +306,6 @@ body.mode-live .sim-only { display: none !important; }
 }
 
 #view-camera-box canvas { object-fit: cover; }
-
-.pip-corner-badge {
-  position: absolute;
-  top: 6px;
-  left: 6px;
-  z-index: 15;
-  background: rgba(7, 11, 20, 0.85);
-  color: var(--text-main);
-  border: 1px solid var(--border-strong);
-  border-radius: 6px;
-  padding: 2px 8px;
-  font: 600 0.72rem var(--font-sans);
-  cursor: pointer;
-  display: none;
-}
-
-.pip-corner-badge:hover { background: var(--accent-strong); }
-.stage-view.secondary-pip .pip-corner-badge { display: inline-flex; }
-.stage-view.secondary-pip .hud-overlay-top,
-.stage-view.secondary-pip .map-overlay-bottom,
-.stage-view.secondary-pip .map-cam-controls,
-.stage-view.secondary-pip .map-compass { display: none; }
 
 .hud-overlay-top {
   position: absolute;
@@ -761,12 +723,6 @@ kbd {
 .cam-project-dist[hidden] { display: none; }
 .cam-project-dist input[type=range] { width: 110px; }
 
-/* ---------- Camera window minimised (desktop, map main view with the picture projected) ---------- */
-.pip-min-btn { position: absolute; top: 6px; right: 6px; z-index: 16; padding: 0 8px; height: 24px; border-radius: 6px; border: 1px solid var(--border-strong); background: rgba(2, 6, 23, 0.75); color: var(--text-main); font: 600 0.8rem var(--font-sans); cursor: pointer; }
-.pip-min-btn[hidden] { display: none; }
-.stage-view.secondary-pip.pip-min { width: auto; height: 30px; aspect-ratio: auto; min-width: 104px; }
-.stage-view.pip-min > :not(.pip-min-btn) { display: none !important; }
-.stage-view.pip-min .pip-min-btn { position: static; width: 100%; height: 100%; border: 0; border-radius: 0; }
 #map-canvas { touch-action: none; }
 
 /* ---------- Mobile (phones: body.mobile, set by app.js) ---------- */
@@ -783,7 +739,7 @@ body.mobile .stage-toolbar, body.mobile .action-bar { gap: 4px; }
 body.mobile .action-bar { padding-bottom: env(safe-area-inset-bottom); }
 body.mobile .btn { padding: 4px 8px; font-size: 0.78rem; }
 body.mobile .pip-stage { flex: 1; aspect-ratio: auto; max-height: none; min-height: 0; border-radius: 6px; }
-body.mobile .pip-corner-badge, body.mobile .pip-min-btn { display: none !important; }
+
 body.mobile .menu-panel { position: fixed; left: 8px; right: 8px; top: 56px; max-height: 65dvh; overflow: auto; min-width: 0; max-width: none; }
 /* Only the joystick of the side column, floating over the view */
 body.mobile .side-col { position: fixed; left: 10px; bottom: calc(56px + env(safe-area-inset-bottom)); z-index: 30; width: auto; pointer-events: none; }
@@ -792,15 +748,15 @@ body.mobile .stick-section { pointer-events: auto; background: transparent; bord
 body.mobile .stick-section > :not(.joystick-pad) { display: none !important; }
 body.mobile .joystick-pad { width: 118px; height: 118px; opacity: 0.85; }
 /* Map: the map alone (the camera picture is projected into it) */
-body.mobile.mview-map #view-camera-box { display: none !important; }
+body.mview-map #view-camera-box { display: none !important; }
 /* Split: map and camera side by side (stacked when the phone is upright) */
-body.mobile.mview-split .pip-stage { display: flex; flex-direction: row; }
-@media (orientation: portrait) { body.mobile.mview-split .pip-stage { flex-direction: column; } }
-body.mobile.mview-split .stage-view { position: relative !important; inset: auto !important; right: auto !important; bottom: auto !important;
+body.mview-split .pip-stage { display: flex; flex-direction: row; }
+@media (orientation: portrait) { body.mview-split .pip-stage { flex-direction: column; } }
+body.mview-split .stage-view { position: relative !important; inset: auto !important; right: auto !important; bottom: auto !important;
   width: auto !important; height: auto !important; aspect-ratio: auto !important; flex: 1 1 0; min-width: 0; min-height: 0;
   border: 0; border-radius: 0; box-shadow: none; }
-body.mobile.mview-split #view-camera-box { order: 0; }
-body.mobile.mview-split #view-map-box { order: 1; }
+body.mview-split #view-camera-box { order: 0; }
+body.mview-split #view-map-box { order: 1; }
 /* One row per bar on phones (scroll sideways for the rest), so the view keeps the height */
 body.mobile .topbar, body.mobile .topbar-controls, body.mobile .stage-toolbar, body.mobile .action-bar {
   flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; -webkit-overflow-scrolling: touch; }
@@ -874,3 +830,14 @@ body:not(.mode-live) .live-only { display: none !important; }
 .run-log-list .run-row span { color: var(--text-muted); }
 .run-log-list .run-row button { background: none; border: 0; color: var(--text-faint); cursor: pointer; padding: 0 4px; }
 .run-log-list .run-row button:hover { color: #f87171; }
+
+/* Shared map/split projection control. Never a drive-target gesture. */
+.map-projection-btn { position: absolute; right: 10px; bottom: 10px; z-index: 16;
+  display: flex; align-items: center; justify-content: center; width: 38px; height: 38px;
+  border: 1px solid var(--border-strong); border-radius: 8px; cursor: pointer;
+  background: rgba(2,6,23,.88); color: var(--text-muted); }
+.map-projection-btn[hidden] { display: none; }
+.map-projection-btn.active { color: #7dd3fc; border-color: #38bdf8; background: #0c3147; }
+.map-projection-btn:hover { color: var(--text-main); border-color: var(--accent); }
+.map-projection-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+body.mobile .map-projection-btn { bottom: max(10px, env(safe-area-inset-bottom)); }

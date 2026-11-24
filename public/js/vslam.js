@@ -117,7 +117,7 @@ function wrapAngle(a) {
 }
 
 // Map zoom limits (metres of floor across the shorter canvas side)
-const MAP_MIN_SPAN_M = 1.8;
+const MAP_MIN_SPAN_M = 0.35;
 const MAP_MAX_SPAN_M = 16.0;
 
 export class MonocularIMUVSLAM {
@@ -2725,6 +2725,7 @@ export class MonocularIMUVSLAM {
       job.iterator = planHybridAStarSteps(job.field, job.start, target, {
         vehicle: this.vehicle,
         budgetMs: job.budgetMs,
+        maxExpansions: job.budgetMs <= 90 ? 30000 : job.budgetMs <= 300 ? 100000 : 200000,
         sliceMs: 3,
         out: job.out,
         startDir: 0,
@@ -2754,6 +2755,7 @@ export class MonocularIMUVSLAM {
         stateResM: 0.03,
         goalTol: 0.03,
         budgetMs: job.budgetMs - job.computeMs,
+        maxExpansions: job.budgetMs <= 90 ? 30000 : job.budgetMs <= 300 ? 100000 : 200000,
         out: job.out,
       });
       return;
@@ -2797,11 +2799,13 @@ export class MonocularIMUVSLAM {
     }
     this.navStats.failures++;
     this.navStats.lastFailure = { reason: job.reason, ...job.out, pose: { ...job.start }, target: { ...job.target } };
-    if (job.out.timedOut && job.budgetMs < 300) {
+    const limited = job.out.timedOut || job.out.exhausted === 'limit';
+    if (limited && job.budgetMs < 1200) {
       this.navStats.timeouts = (this.navStats.timeouts || 0) + 1;
-      this._navRetryBig = true;
+      this._navRetryBig = job.budgetMs < 300 ? 300 : 1200;
       return;
     }
+    if (limited) { this._navStop('planning-limit'); return; }
     if (++this._navFails >= 3) this._navStop('unreachable');
   }
 
@@ -3313,7 +3317,7 @@ export class MonocularIMUVSLAM {
     this.lastCmdSteering = 0;
     // Defer target selection to the next control tick: synchronous rejection in
     // planPathTo must not recurse through a list of blocked exploration goals.
-    if (this.autoExplore && ['unreachable', 'rejected', 'stopped-short'].includes(result)) {
+    if (this.autoExplore && ['unreachable', 'rejected', 'stopped-short', 'planning-limit'].includes(result)) {
       this._excludeExploreTarget();
       this._explorePending = true;
       this.autonomyActive = true;
@@ -3321,7 +3325,7 @@ export class MonocularIMUVSLAM {
       return this._navHold(0);
     }
     this._explorePending = false;
-    this.maneuverState = ['lidar-unavailable', 'depth-unavailable'].includes(result) ? 'RANGE_UNAVAILABLE' : result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : 'REJECTED';
+    this.maneuverState = ['lidar-unavailable', 'depth-unavailable'].includes(result) ? 'RANGE_UNAVAILABLE' : result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : result === 'planning-limit' ? 'PLANNING_LIMIT' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
@@ -3383,7 +3387,7 @@ export class MonocularIMUVSLAM {
       return this._navHold(0);
     }
     if (this._navRetryBig && !this.navPlan) {
-      this.planPathTo(this.goal.x, this.goal.y, { reason: 'retry (timeout)', budgetMs: 300 });
+      this.planPathTo(this.goal.x, this.goal.y, { reason: 'retry (search limit)', budgetMs: this._navRetryBig });
     }
     if (!this.navPlan && !this._navSearch && this.autonomyActive && this._navTime - this._navLastPlanT >= 0.5)
       this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
@@ -3946,7 +3950,7 @@ export class MonocularIMUVSLAM {
       cx: this.mapView.cx,
       cy: this.mapView.cy,
       cz: 0,
-      dist: Math.max(1.6, spanM * 1.15),
+      dist: Math.max(0.35, spanM * 1.15),
       focalPx: Math.min(width, height) * 1.05,
       cosY: Math.cos(yaw),
       sinY: Math.sin(yaw),

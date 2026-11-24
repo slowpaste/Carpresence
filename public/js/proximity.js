@@ -10,6 +10,7 @@
  */
 
 import { SPEC, LAYOUT } from './vehicle-spec.js';
+import { advanceMidpoint, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
 
 export const BODY_HALF_LENGTH = SPEC.lengthM / 2;
 export const BODY_HALF_WIDTH = SPEC.widthM / 2;
@@ -147,6 +148,7 @@ export function clearances(points) {
  * into them, so the truck is never locked in place by something it is already brushing.
  */
 export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01) {
+  const nextPose = [0,0,0];
   const reach = maxDist + BODY_HALF_LENGTH + 0.1;
   const near = [];
   for (const p of points) {
@@ -157,9 +159,7 @@ export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, s
   for (let u = step; u <= maxDist + 1e-9; u += step) {
     const s = dir * u;
     const th = kappa * s;
-    let px;
-    let py;
-    if (Math.abs(kappa) < 1e-6) { px = s; py = 0; } else { px = Math.sin(th) / kappa; py = (1 - Math.cos(th)) / kappa; }
+    const [px,py] = advanceMidpoint(0,0,0,s,th,MIDPOINT_OFFSET_M,nextPose);
     const c = Math.cos(th);
     const sn = Math.sin(th);
     for (const [x, y, d0] of near) {
