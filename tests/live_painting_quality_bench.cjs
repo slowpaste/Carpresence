@@ -10,11 +10,12 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     .update(fs.readFileSync(path.join(__dirname,'../public/js',p))).digest('hex')]));
 (async () => {
   const flags=new Set(['--camera-vo','--lidar-only','--front-only','--screenshots','--keep-cleared-paint',
-    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop','--legacy-loop-clear','--consistent-loop']);
+    '--smooth-measured-floor','--heldout','--legacy-stationary','--legacy-reference','--image-confidence','--colour-only-confidence','--legacy-floor-backdrop','--legacy-loop-clear','--consistent-loop','--range-audit']);
   for(const arg of process.argv.slice(3))assert(flags.has(arg)||/^--sample-width=(160|240|320|480)$/.test(arg)||/^--camera-hz=(5|10|15|30)$/.test(arg)||/^--camera-delay-ms=(50|150|250)$/.test(arg),
     'unknown painting benchmark flag: '+arg);
   const cameraHz=Number(process.argv.find(a=>a.startsWith('--camera-hz='))?.split('=')[1]||10);
   const cameraDelayMs=Number(process.argv.find(a=>a.startsWith('--camera-delay-ms='))?.split('=')[1]||50);
+  const rangeAudit=process.argv.includes('--range-audit');
   const sourceBefore=sourceSnapshot();
   const testSourceSnapshot=()=>Object.fromEntries(['live_painting_quality_bench.cjs','surface-score.mjs','measured-floor.mjs','paint-confidence.mjs','render-paint-audit.mjs','colour-only-confidence.cjs']
     .map(p=>[p,createHash('sha256').update(fs.readFileSync(path.join(__dirname,p))).digest('hex')]));
@@ -74,7 +75,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
     const heldout = process.argv.includes('--heldout');
     const legacyStationary = process.argv.includes('--legacy-stationary');
     const legacyReference = process.argv.includes('--legacy-reference');
-    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs }) => {
+    const result = await page.evaluate(async ({ cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs, rangeAudit }) => {
       const { SyntheticSCX30World, SIM_TRUTH_VERSION } = await import('/js/sim-world.js');
       const { MonocularIMUVSLAM } = await import('/js/vslam.js');
       const { SimSensorStream } = await import('/js/sim-sensors.js');
@@ -103,6 +104,11 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       if(legacyStationary)slam._hasRecentVisualMotion=()=>false;
       const scoreScene=new TriangleScene([{...sim.batchFloor,kind:'floor'},{...sim.batchRug,kind:'floor'},
         {...sim.batchRoom,kind:'wall'},{...sim.batchRocks,kind:'rock'}]);
+      const rawRangeAudit={};let auditRayCount=0;
+      if(rangeAudit){
+        const collect=slam._collectRays.bind(slam);
+        slam._collectRays=(...args)=>(auditRayCount=collect(...args));
+      }
       slam.sensorConfig.nx1Camera = cameraVO;
       slam.sensorConfig.frontTof8x8 = !lidarOnly;
       slam.sensorConfig.tof400c3x = !lidarOnly&&!frontOnly;
@@ -164,10 +170,28 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
           latestTracking = cameraQueue.shift();
           trackingContext.putImageData(latestTracking.rgb,0,0);
         }
+        auditRayCount=0;
         slam.processFrame(latestTracking ? trackingImage : null, step.imu,
           { v: step.vehicle.v * 1.12, omega: step.vehicle.omega }, DT, data,
           latestTracking ? { id: latestTracking.seq, clock: 'sensor', timeMs: latestTracking.timeMs,
             ageMs: step.imu.t*1000-latestTracking.timeMs } : null);
+        if(rangeAudit){
+          // Scorer-only planar-pose substitution. Never alter the estimator,
+          // measured rays, map, input stream or paint clients using this truth.
+          const p=slam.pose,ec=Math.cos(p.theta),es=Math.sin(p.theta),tc=Math.cos(v.theta),ts=Math.sin(v.theta),r=slam._rays;
+          const seen={};
+          for(let j=0;j<auditRayCount;j++){
+            const o=j*8,src=r[o+7];if(!r[o+6])continue;
+            seen[src]=(seen[src]||0)+1;if(seen[src]%16!==1)continue;
+            const z=p.z+r[o+5];
+            const estimated=nearestSurface(scoreScene,[p.x+r[o+3]*ec-r[o+4]*es,p.y+r[o+3]*es+r[o+4]*ec,z]);
+            const planarTruth=nearestSurface(scoreScene,[v.x+r[o+3]*tc-r[o+4]*ts,v.y+r[o+3]*ts+r[o+4]*tc,z]);
+            const key=[Math.floor(t/5)*5,src,planarTruth.kind,slam._d500Partial?'partial':'full',slam.scanMatch.attempted?'matched':'no-fit'].join(':');
+            const a=rawRangeAudit[key]||=( {samples:0,estimated10cm:0,planarTruth10cm:0,estimatedSumCm:0,planarTruthSumCm:0} );
+            a.samples++;a.estimated10cm+=Number(estimated.distance>.1);a.planarTruth10cm+=Number(planarTruth.distance>.1);
+            a.estimatedSumCm+=estimated.distance*100;a.planarTruthSumCm+=planarTruth.distance*100;
+          }
+        }
         if(consistentLoop&&loopFixtureAt===null&&t>=DURATION/2){
           // Controlled bookkeeping notification, not a detected physical revisit.
           // No pose/edge/geometry is changed and no scorer truth is used.
@@ -506,6 +530,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         cameraCalibration: calibration,
         note: 'Both modes replay identical estimated poses, ordinary images, timestamped state and map events. Truth is scorer-only. Camera timing is recorded separately; frame publication adds deterministic jitter to the selected delay.',
         cameraTiming:{hz:cameraHz,trackingDelayMs:cameraDelayMs,publicationBaseMs:80+(cameraDelayMs-50),publicationJitterMs:120,occasionalExtraMs:150},
+        rawRangeAudit:rangeAudit?rawRangeAudit:null,
         cameraVO,
         smoothFloor,
         heldout,
@@ -529,7 +554,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
         results,
         shots,
       };
-    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs});
+    }, {cameraVO, lidarOnly, frontOnly, screenshots, keepCleared, smoothFloor, heldout, legacyStationary, legacyReference, confidence, consistentLoop, cameraHz, cameraDelayMs, rangeAudit});
     result.sampleWidth=sampleWidth;
     result.imageConfidence=confidence;
     result.colourOnlyConfidence=colourOnly;
@@ -549,11 +574,13 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
       liveColourModuleSha256:createHash('sha256').update(liveColourSource).digest('hex'),testSha256:testSourceBefore};
     result.validBaseline=changed.length===0;
     fs.mkdirSync('runs', { recursive: true });
-    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}${cameraHz!==10||cameraDelayMs!==50?'-hz'+cameraHz+'-delay'+cameraDelayMs:''}`;
+    const name=`runs/live-paint-quality${cameraVO ? '-camera-vo' : ''}${lidarOnly ? '-lidar-only' : frontOnly ? '-front-only' : ''}${keepCleared ? '-keep-cleared' : ''}${smoothFloor ? '-smooth-floor' : ''}${heldout ? '-heldout' : ''}${legacyStationary ? '-legacy-stationary' : ''}${legacyReference ? '-rear-reference' : ''}${sampleWidth!==Number(sampleConstant[1])?'-sample'+sampleWidth:''}${confidence?'-image-confidence':''}${colourOnly?'-colour-only-confidence':''}${legacyFloor?'-legacy-floor-backdrop':''}${consistentLoop?'-consistent-loop':''}${legacyLoop?'-legacy-loop-clear':''}${cameraHz!==10||cameraDelayMs!==50?'-hz'+cameraHz+'-delay'+cameraDelayMs:''}${rangeAudit?'-range-audit':''}`;
     for(const [key,url] of Object.entries(result.shots)) fs.writeFileSync(`${name}-${key}.png`,Buffer.from(url.split(',')[1],'base64'));
     delete result.shots;
     fs.writeFileSync(`${name}.json`, JSON.stringify(result, null, 2));
     assert.equal(changed.length,0,'source changed while painting benchmark was running');
+    if(rangeAudit)assert(Object.values(result.rawRangeAudit).reduce((n,a)=>n+a.samples,0)>1000,
+      'range audit must sample actual measured hit endpoints');
     if (cameraVO) {
       assert(result.source.visual.frames > Math.min(200,cameraHz*30*.7), 'camera-enabled paint scoring needs real tracked observations');
       assert(result.source.motionDecisions.accepted > Math.min(100,cameraHz*30*.35), 'confidence filtering must retain useful visual motion');

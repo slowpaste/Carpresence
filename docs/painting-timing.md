@@ -41,6 +41,8 @@ the outer wall scatter is a remaining localization/mapping issue. Rejecting stal
 visual input prevents using that image as new motion evidence, but cannot make
 range-only dead reckoning equally accurate. Next investigate the displaced wall
 returns and delayed motion fusion before changing paint smoothing or freshness limits.
+The [sampled range audit](wall-range-audit.md) isolates a late group of displaced
+wall returns to planar pose error during apparently low-speed motion.
 
 Artifacts are `runs/live-paint-quality-camera-vo-heldout.json` and the corresponding
 `-hz5-delay150.json` / `-hz5-delay250.json` files. All record unchanged production
