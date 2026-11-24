@@ -63,3 +63,40 @@ terrain/recovery, navigation outcomes and tracking-loss regression tests pass.
 Android assembly is checked with the packaged JS compared against tested bytes.
 No physical threshold fix is claimed. Another phone recording with this diagnostic
 build is needed to identify the exact obstacle/source that makes the planner stop.
+
+## Offline threshold/noise experiment
+
+`tests/threshold_noise_diagnostic.cjs` generates analytic 8×8 range observations of
+a step at 25 cm, using the configured sensor mount and lens directions. The
+production mapper receives only zone addresses and noisy ranges, not step labels.
+Each case has 60 frames at 5 Hz, a fixed noise seed, and either an accurate prior
+ground height or one 10 mm too low. Local/served source hashes accompany the output
+in `runs/threshold-noise-diagnostic.json`. This is a mapping/clearance experiment;
+it has no tyre/body physics and cannot establish successful vehicle crossing.
+
+The current code shows the following behavior with zero injected range noise:
+
+| Actual step | Prior ground reference | Frames with a blocked forward corridor |
+| --- | --- | ---: |
+| 20 mm | accurate | 0 / 60 |
+| 20 mm | 10 mm below physical ground | 60 / 60 |
+| 30 mm | accurate | 60 / 60 |
+
+The 20 mm step with the low reference also blocks 60/60 frames with uniform range
+noise of ±10 or ±20 mm. The corresponding correctly referenced cases stay clear.
+Level floor and the 10 mm step stay clear in these noise cases. Thus this
+experiment supports a ground-reference/capability mismatch, not a claim that
+range noise alone causes every observed false obstacle. The prior ground error
+is an imposed control, not a measured value at the real run's 93 s obstruction.
+
+Navigation currently treats occupied returns 25–165 mm above estimated local
+ground as blocking. The height palette shows measured world height on an
+automatically scaled Turbo gradient; blue is not a navigation classification.
+
+The 60 mm noiseless case also exposes a limitation: its obstacle can disappear
+as the per-column ground estimate changes. This prevents treating the test as a
+validated safety classifier, or solving the problem by simply raising the shared
+obstacle-band cutoff. Developing crawler-specific traversability requires
+separating measured surfaces from what the vehicle may cross, retaining reliable
+tall-obstacle/drop checks, and testing noisy/reference-biased floors and steps
+alongside the existing low-rock regressions. Production behavior is unchanged.
