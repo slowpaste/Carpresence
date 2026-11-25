@@ -1327,6 +1327,9 @@ class Server:
 
         if path == "/mcp":
             return await self.mcp(method, headers, body)
+        if path.startswith("/.well-known/"):
+            # No OAuth here (agents use a token): a clear 404 instead of the HTML login page
+            return response("404 Not Found", "application/json", b'{"error":"not found: /mcp uses an agent token (cockpit: Driving menu, AI mode)"}')
 
         who = self.auth(headers)
         if who and who["kind"] == "agent":
