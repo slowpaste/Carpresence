@@ -20,7 +20,8 @@ import kotlin.math.sin
  * centre (screen up = truck forward, screen right = truck right), black in the middle.
  *
  * Layers, lowest first:
- *  - link: green breathing = online, truck connected; blue comet = looking for the truck (BLE);
+ *  - link: blue breathing = online, truck connected; blue comet = looking for the truck (BLE). The blue is
+ *    the SCX30 Bronco's paint (hue 214°, sampled from Axial's AXI-2048T1 photo, brightened to glow);
  *    amber pulse = connecting to the server; dim red = no network; brighter while someone drives
  *  - 360° proximity: red toward anything within 25 cm of the body, flashing under 4 cm
  *  - tilt: amber on the downhill side from 10°, flashing red from 20°
@@ -90,12 +91,13 @@ class StatusRingView(ctx: Context) : View(ctx) {
             }
             // Link
             when (link) {
-                // A real green that clearly breathes (a steady dim tint just looked like a grey LCD black)
-                Link.READY -> mix(0, 220, 70, (if (driving) 0.45 else 0.10) + (if (driving) 0.10 else 0.22) * (0.5 + 0.5 * sin(t * 1.6)))
+                // The truck's blue (as the comet while looking for it), clearly breathing: a steady
+                // dim tint just looked like a grey LCD black
+                Link.READY -> mix(BRONCO_R, BRONCO_G, BRONCO_B, (if (driving) 0.45 else 0.10) + (if (driving) 0.10 else 0.22) * (0.5 + 0.5 * sin(t * 1.6)))
                 Link.NO_TRUCK -> {
                     val head = (t * 1.4) % (2 * PI)
                     var d = abs(alpha - head); if (d > PI) d = 2 * PI - d
-                    mix(59, 130, 246, 0.10 + 0.7 * exp(-d * d * 3))
+                    mix(BRONCO_R, BRONCO_G, BRONCO_B, 0.10 + 0.7 * exp(-d * d * 3))
                 }
                 Link.CONNECTING -> mix(245, 158, 11, 0.12 + 0.18 * (0.5 + 0.5 * sin(t * 4)))
                 Link.OFFLINE -> mix(185, 28, 28, 0.10 + 0.06 * sin(t * 1.2))
@@ -140,6 +142,8 @@ class StatusRingView(ctx: Context) : View(ctx) {
     }
 
     companion object {
+        // The truck's blue: #2674d9 (Axial SCX30 Ford Bronco, blue AXI-2048T1)
+        const val BRONCO_R = 38; const val BRONCO_G = 116; const val BRONCO_B = 217
         const val N = 96
         const val NEAR = 0.25   // m: starts glowing
         const val TOUCH = 0.04  // m: flashing

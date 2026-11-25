@@ -21,7 +21,7 @@ export const MOODS = ['neutral', 'happy', 'excited', 'curious', 'thinking', 'sur
 
 const MOOD = {
   //          colour       eyes        gaze [x,y]   hop amp, Hz   tilt   size  y shift
-  neutral:   { c: '#38bdf8', eyes: 'oval',   gaze: [0, 0],        hop: [0, 0],    tilt: 0,     size: 1.0,  dy: 0 },
+  neutral:   { c: '#2674d9',   /* the truck's blue (SCX30 Bronco, AXI-2048T1) */ eyes: 'oval',   gaze: [0, 0],        hop: [0, 0],    tilt: 0,     size: 1.0,  dy: 0 },
   happy:     { c: '#fbbf24', eyes: 'happy',  gaze: [0, 0],        hop: [7, 1.6],  tilt: 0,     size: 1.04, dy: 0 },
   excited:   { c: '#fb923c', eyes: 'happy',  gaze: [0, -0.2],     hop: [15, 2.4], tilt: 0,     size: 1.08, dy: 0 },
   curious:   { c: '#2dd4bf', eyes: 'curious', gaze: [0.5, -0.1],  hop: [0, 0],    tilt: 0.22,  size: 1.0,  dy: 0 },
