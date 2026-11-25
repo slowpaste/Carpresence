@@ -50,6 +50,7 @@ class WS:
             buf += d
         self.status = buf.split(b"\r\n", 1)[0].decode()
         self.buf = buf.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in buf else b""
+        self.s.settimeout(None)        # quiet spells are normal (e.g. while AI mode is off)
         self.lock = threading.Lock()
 
     @property
@@ -161,8 +162,10 @@ class Phone:
                         self.goal, self.arrive_at, self.follow = None, None, None
                     elif m.get("type") == "brain_cmd" and m.get("cmd") == "follow":
                         self.follow = None if self.follow else {"active": True, "state": "searching", "message": "looking for legs", "person": None}
-        except Exception:
-            pass
+        except Exception as e:  # noqa: BLE001
+            if self.alive:
+                import traceback
+                print("  fake phone reader died:", repr(e), traceback.format_exc().splitlines()[-3:], flush=True)
 
     def ticker(self):
         n = 0
@@ -195,6 +198,32 @@ class Phone:
 
 
 # --- HTTP / MCP helpers -----------------------------------------------------------------------
+
+def browser_login(user, password):
+    """A cockpit login: the session cookie from POST /login."""
+    import http.client
+    c = http.client.HTTPConnection("127.0.0.1", PORT, timeout=10)
+    c.request("POST", "/login", body=f"user={user}&password={password}&next=/",
+              headers={"Content-Type": "application/x-www-form-urlencoded"})
+    r = c.getresponse()
+    r.read()
+    ck = r.getheader("Set-Cookie") or ""
+    return ck.split(";", 1)[0] if ck.startswith("cp_session=") else None
+
+
+def ai_api(cookie, data=None, origin=None):
+    req = urllib.request.Request(BASE + "/api/ai", data=json.dumps(data).encode() if data is not None else None,
+                                 method="POST" if data is not None else "GET")
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Cookie", cookie)
+    if origin:
+        req.add_header("Origin", origin)
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return e.code, e.read()
+
 
 def http(path, data=None, token=None, method=None):
     req = urllib.request.Request(BASE + path, data=json.dumps(data).encode() if data is not None else None,
@@ -268,6 +297,25 @@ def main():
         check(names == ["get_status", "get_camera_frame", "get_map", "go_to", "go_relative", "follow_person", "stop", "wait_for_arrival", "honk",
                        "say", "think", "set_mood", "listen"], f"tools/list {names}")
         check(rpc(agent, "nope").get("error", {}).get("code") == -32601, "unknown method → -32601")
+
+        print("AI mode (cockpit switch)")
+        r, txt = call(agent, "get_status")
+        check(r["isError"] and "AI mode is off" in txt, "tools refused while AI mode is off")
+        cookie = browser_login("truck", "truck-password-1")
+        check(bool(cookie), "cockpit login")
+        code, st = ai_api(cookie)
+        check(code == 200 and st["enabled"] is False and "tester" in st["agents"], f"AI mode starts off, agents listed {st}")
+        check(ai_api(cookie, {"enabled": True}, origin="https://evil.example")[0] == 403, "cross-site switch refused")
+        check(ai_api(f"cp_session={device}", {"enabled": True})[0] == 403, "phone token can't switch AI mode")
+        code, st = ai_api(cookie, {"enabled": True}, origin=f"http://127.0.0.1:{PORT}")
+        check(code == 200 and st["enabled"] is True, "a logged-in person turns AI mode on")
+        code, st = ai_api(cookie, {"newToken": "cockpit-made"})
+        made = st.get("token") if code == 200 else None
+        check(bool(made) and "cockpit-made" in st["agents"], "token issued from the cockpit")
+        check(rpc(made, "tools/list")["result"]["tools"], "cockpit-made token works on /mcp")
+        code, st = ai_api(cookie, {"remove": "cockpit-made"})
+        check(code == 200 and "cockpit-made" not in st["agents"] and http("/mcp", {"jsonrpc": "2.0", "id": 5, "method": "ping"}, made)[0] == 401,
+              "token removed from the cockpit stops working")
 
         print("truck offline")
         r, txt = call(agent, "get_status")
@@ -377,6 +425,17 @@ def main():
         check(not r["isError"], "non-motion tools still work")
         human.close()
 
+        print("AI mode off ends sessions")
+        call(agent, "honk")
+        time.sleep(0.3)
+        n0 = len(phone.cmds)
+        code, st = ai_api(cookie, {"enabled": False})
+        time.sleep(0.4)
+        check(code == 200 and any(m.get("type") == "_leave" for _, m in phone.cmds[n0:]), "switching AI mode off disconnects the agent")
+        r, txt = call(agent, "honk")
+        check(r["isError"] and "AI mode is off" in txt, "and refuses its tools")
+        ai_api(cookie, {"enabled": True})
+
         print("dead-man rule")
         time.sleep(5.5)          # let the person's priority lapse; agent idle too → disconnected
         check(any(m.get("type") == "_leave" for _, m in phone.cmds), "idle agent's operator left the phone")
@@ -387,7 +446,7 @@ def main():
         time.sleep(4.5)          # no calls: idle 3 s
         tail = phone.cmds[n0:]
         check(any(m.get("cmd") == "clearGoal" for _, m in tail) and any(m.get("type") == "_leave" for _, m in tail),
-              "idle agent: goal cancelled and operator left")
+              f"idle agent: goal cancelled and operator left {[m.get('cmd') or m.get('type') for _, m in tail]}")
 
         print("revoking")
         subprocess.run(relay + ["agent", "remove", "tester"], text=True, env=env, check=True, capture_output=True)

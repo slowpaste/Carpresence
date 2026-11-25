@@ -39,7 +39,9 @@ Browsers get credentials that expire in a day, renewed by the relay as needed; t
 
 An AI can drive the truck through `https://<host>/mcp`, an [MCP](https://modelcontextprotocol.io) endpoint (streamable HTTP, JSON replies). It gives goals and the phone's brain does the driving, the same way click-to-navigate works in the cockpit.
 
-**Give an agent a token** (on the NAS; the token is shown once):
+**AI mode.** Agents only act while AI mode is on. It starts off; a person logged in with a user (not a scan-to-drive guest) switches it in the cockpit: **Driving** menu → **AI mode**. There you also see which agents have tokens and which are connected, make a new token (shown once, with a ready `claude mcp add` command) and remove one. With AI mode off, agents can connect and list tools but every action is refused; switching it off cancels a running agent's goal and disconnects it. The state is kept in `/data/agents.json`.
+
+**Give an agent a token** in the cockpit (above), or on the NAS (the token is shown once):
 
     sudo docker exec -it teleplisence-relay python /app/relay.py agent add <name>    # --days N, default 90
 

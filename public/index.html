@@ -111,6 +111,22 @@
               </form>
               <p id="wifi-status" class="menu-note" aria-live="polite"></p>
             </div>
+            <!-- AI mode: relay only, for people logged in with a user (not guests); shown once /api/ai answers -->
+            <div id="ai-box" hidden>
+              <div class="menu-heading">AI mode <button id="btn-ai-toggle" class="btn btn-small ai-toggle" type="button" aria-pressed="false">Off</button></div>
+              <p id="ai-info" class="menu-note">Lets AI agents (MCP, with a token) drive the truck by goals, talk on its screen and listen. Off: they can connect but every action is refused, and any running one is stopped.</p>
+              <div id="ai-list" class="run-log-list"></div>
+              <form id="ai-token-form" class="wifi-form" autocomplete="off">
+                <input id="ai-name" type="text" value="claude" maxlength="40" pattern="[A-Za-z0-9._\-]+" autocapitalize="off" spellcheck="false" required title="Letters, digits, - _ .">
+                <button id="btn-ai-token" class="btn" type="submit">New token</button>
+              </form>
+              <div id="ai-token-out" class="ai-token-out" hidden>
+                <p class="menu-note">Shown only now. Run this on the computer with Claude Code (a new token for the same name replaces the old one):</p>
+                <textarea id="ai-cmd" readonly rows="4" spellcheck="false"></textarea>
+                <div><button id="btn-ai-copy" class="btn btn-small" type="button">Copy command</button> <button id="btn-ai-copy-token" class="btn btn-small" type="button">Copy token only</button></div>
+              </div>
+              <p id="ai-status" class="menu-note" aria-live="polite"></p>
+            </div>
           </div>
         </details>
 

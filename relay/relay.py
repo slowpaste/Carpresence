@@ -429,6 +429,7 @@ class Relay:
 # rule: no tool call for AGENT_IDLE_S and the relay cancels the agent's goal and disconnects it.
 
 AGENT_PREFIX = "agent:"                         # users.json key of an agent (no password login)
+AGENTS_FILE = DATA_DIR / "agents.json"          # {"enabled": bool}: AI mode, switched in the cockpit
 AGENT_SESSION_DAYS = 90
 AGENT_IDLE_S = float(os.environ.get("RELAY_AGENT_IDLE_S", "15"))
 AGENT_RATE = (6, 10.0)                          # at most 6 motion commands per 10 s
@@ -554,6 +555,10 @@ class Agents:
     def __init__(self, relay: "Relay"):
         self.relay = relay
         self.sessions: dict[str, AgentSession] = {}
+        try:
+            self.enabled = bool(json.loads(AGENTS_FILE.read_text()).get("enabled"))
+        except Exception:
+            self.enabled = False                     # AI mode starts off: a person turns it on
         self.human_drive_t = 0.0
         self.human_estop_t = 0.0
         self.human_goal_t = 0.0
@@ -584,6 +589,30 @@ class Agents:
             self.human_goal_t = now
             for s in self.sessions.values():
                 s.goal = None        # a person's goal replaces the agent's
+
+    def set_enabled(self, on: bool, by: str):
+        """AI mode on/off (cockpit). Off ends every agent's session: goal cancelled, disconnected."""
+        self.enabled = bool(on)
+        try:
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+            AGENTS_FILE.write_text(json.dumps({"enabled": self.enabled}))
+        except OSError as e:
+            print(f"[relay] couldn't save AI mode: {e}", flush=True)
+        print(f"[relay] AI mode {'on' if on else 'off'} ({by})", flush=True)
+        if not on:
+            for s in self.sessions.values():
+                self.end(s, "AI mode off")
+
+    def overview(self) -> dict:
+        """For the cockpit: AI mode, agents with tokens, which are connected and what they do."""
+        names = sorted(u[len(AGENT_PREFIX):] for u in load_users() if u.startswith(AGENT_PREFIX))
+        now = time.time()
+        active = []
+        for s in self.sessions.values():
+            if s.oid is not None:
+                active.append({"name": s.name, "secondsSinceCall": round(now - s.last_call),
+                               "driving": s.goal is not None})
+        return {"enabled": self.enabled, "agents": names, "active": active}
 
     def humans(self) -> int:
         return sum(1 for k in self.relay.op_kinds.values() if k != "agent")
@@ -706,6 +735,8 @@ class Agents:
             tool, args = params.get("name"), params.get("arguments") or {}
             if not any(t["name"] == tool for t in self.TOOLS):
                 raise ValueError(-32602, f"unknown tool {tool}")
+            if not self.enabled:
+                return {"content": [{"type": "text", "text": "AI mode is off on this truck: a person turns it on in the cockpit (Driving menu → AI mode)."}], "isError": True}
             try:
                 content = await getattr(self, "tool_" + tool)(self.session(name), args)
                 return {"content": content, "isError": False}
@@ -1313,6 +1344,40 @@ class Server:
             d = PUBLIC_DIR / "sounds" / "honks"
             names = sorted(p.name for p in d.iterdir() if p.suffix.lower() in (".wav", ".mp3", ".ogg", ".m4a", ".webm")) if d.is_dir() else []
             return response("200 OK", "application/json", json.dumps([f"/sounds/honks/{n}" for n in names]).encode())
+        if path == "/api/ai":
+            # AI mode for people logged in with a password (not scan-to-drive guests)
+            if who["kind"] != "browser":
+                return response("403 Forbidden", "application/json", b'{"error":"log in with a user to manage AI mode"}')
+            if method == "POST":
+                origin = headers.get("origin")
+                if origin and urlparse(origin).netloc != headers.get("host"):
+                    return response("403 Forbidden", "application/json", b'{"error":"cross-site request"}')
+                try:
+                    req = json.loads(body or b"{}")
+                except Exception:
+                    req = {}
+                out = {}
+                if "enabled" in req:
+                    self.agents.set_enabled(bool(req["enabled"]), who["user"])
+                name = str(req.get("newToken") or req.get("remove") or "")
+                if name and not (len(name) <= 40 and all(c.isalnum() or c in "-_." for c in name)):
+                    return response("400 Bad Request", "application/json", b'{"error":"name: letters, digits, - _ . (up to 40)"}')
+                if req.get("newToken"):
+                    users = load_users()
+                    users[AGENT_PREFIX + name] = hash_password(secrets.token_urlsafe(32))   # replaces an older token
+                    save_users(users)
+                    out["token"] = self.sessions.issue(AGENT_PREFIX + name, "agent", AGENT_SESSION_DAYS * 86400)
+                    out["name"] = name
+                    print(f"[relay] agent token for {name} issued by {who['user']}", flush=True)
+                if req.get("remove"):
+                    users = load_users()
+                    users.pop(AGENT_PREFIX + name, None)
+                    save_users(users)
+                    if name in self.agents.sessions:
+                        self.agents.end(self.agents.sessions[name], "token removed")
+                    print(f"[relay] agent {name} removed by {who['user']}", flush=True)
+                return response("200 OK", "application/json", json.dumps({**self.agents.overview(), **out}).encode())
+            return response("200 OK", "application/json", json.dumps(self.agents.overview()).encode())
         if path == "/api/whoami":
             return response("200 OK", "application/json", json.dumps(who).encode())
         if method not in ("GET", "HEAD"):

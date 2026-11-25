@@ -417,6 +417,78 @@ const truckWifi = (() => {
   };
 })();
 
+// --- AI mode (relay only): let AI agents use /mcp, see who is connected, make tokens ----------
+const aiMode = (() => {
+  const box = $('ai-box'), toggle = $('btn-ai-toggle'), list = $('ai-list'), status = $('ai-status');
+  const out = $('ai-token-out'), cmd = $('ai-cmd');
+  let st = null, poll = 0, token = '';
+  async function api(body) {
+    const r = await fetch('/api/ai', body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {});
+    if (!r.ok) throw new Error(r.status === 403 ? 'needs a user login (not a guest)' : `HTTP ${r.status}`);
+    return r.json();
+  }
+  function render() {
+    box.hidden = !st;
+    if (!st) return;
+    toggle.textContent = st.enabled ? 'On' : 'Off';
+    toggle.setAttribute('aria-pressed', String(st.enabled));
+    toggle.title = st.enabled ? 'AI agents may act: click to stop them' : 'Let AI agents act';
+    list.replaceChildren();
+    const active = new Map((st.active || []).map((a) => [a.name, a]));
+    for (const name of st.agents || []) {
+      const a = active.get(name);
+      const row = document.createElement('div');
+      row.className = 'run-row';
+      const t = document.createElement('span');
+      t.style.flex = '1';
+      t.textContent = `${name} · ${a ? (a.driving ? 'connected, driving' : 'connected') : 'not connected'}`;
+      const del = document.createElement('button');
+      del.type = 'button'; del.textContent = '✕'; del.title = `Remove ${name}'s token (it stops working at once)`;
+      del.addEventListener('click', async () => {
+        if (!confirm(`Remove the AI token "${name}"? It stops working at once.`)) return;
+        try { st = await api({ remove: name }); status.textContent = `Removed ${name}.`; render(); } catch (e) { status.textContent = e.message; }
+      });
+      row.append(t, del);
+      list.append(row);
+    }
+    if (!(st.agents || []).length) list.textContent = 'No AI tokens yet.';
+  }
+  async function refresh() {
+    try { st = await api(); } catch { st = null; }
+    render();
+  }
+  toggle.addEventListener('click', async () => {
+    try {
+      st = await api({ enabled: !st?.enabled });
+      status.textContent = st.enabled ? 'AI mode on: agents with a token may act now.' : 'AI mode off: agents are stopped and refused.';
+      render();
+    } catch (e) { status.textContent = e.message; }
+  });
+  $('ai-token-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = $('ai-name').value.trim();
+    try {
+      const r = await api({ newToken: name });
+      st = r; render();
+      token = r.token;
+      cmd.value = `claude mcp add -s user --transport http truck ${location.origin}/mcp --header "Authorization: Bearer ${r.token}"`;
+      out.hidden = false;
+      status.textContent = `Token for ${name} made${st.enabled ? '' : ' (AI mode is off: turn it on to let it act)'}.`;
+    } catch (err) { status.textContent = err.message; }
+  });
+  const copy = async (text, what) => {
+    try { await navigator.clipboard.writeText(text); status.textContent = `${what} copied.`; } catch { cmd.select(); status.textContent = 'Select and copy it.'; }
+  };
+  $('btn-ai-copy').addEventListener('click', () => copy(cmd.value, 'Command'));
+  $('btn-ai-copy-token').addEventListener('click', () => copy(token, 'Token'));
+  $('driving-menu').addEventListener('toggle', (e) => {
+    clearInterval(poll);
+    if (e.target.open) { refresh(); poll = setInterval(refresh, 5000); } else { out.hidden = true; cmd.value = ''; token = ''; } // the token isn't left on the page
+  });
+  refresh();
+  return { refresh };
+})();
+
 // --- Honk: a synthesised goose honk on the truck's speaker (its screen plays it) -------------
 let honker = null;
 let lastHonkMs = 0;
