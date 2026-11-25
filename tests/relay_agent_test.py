@@ -123,6 +123,7 @@ class Phone:
         self.alive = True
         self.video_off = set()
         self.face = []                 # agent_face messages for the screen
+        self.follow = None
         threading.Thread(target=self.reader, daemon=True).start()
         threading.Thread(target=self.ticker, daemon=True).start()
 
@@ -146,6 +147,8 @@ class Phone:
                         reply = None
                         if "say" in m:
                             reply = {"type": "agent_said", "id": m["id"], "spoken": True, "replaced": False, "ms": 1200}
+                        elif m.get("mood") == "surprised":
+                            reply = {"type": "agent_felt", "kind": "toppled"}
                         elif "listen" in m:
                             reply = {"type": "agent_heard", "id": m["listen"]["id"], "text": "hello truck"}
                         if reply:
@@ -155,7 +158,9 @@ class Phone:
                     if m.get("type") == "brain_cmd" and m.get("cmd") == "goto":
                         self.goal, self.result, self.arrive_at = {"x": m["x"], "y": m["y"]}, None, time.time() + 1.0
                     elif m.get("type") == "brain_cmd" and m.get("cmd") == "clearGoal":
-                        self.goal, self.arrive_at = None, None
+                        self.goal, self.arrive_at, self.follow = None, None, None
+                    elif m.get("type") == "brain_cmd" and m.get("cmd") == "follow":
+                        self.follow = None if self.follow else {"active": True, "state": "searching", "message": "looking for legs", "person": None}
         except Exception:
             pass
 
@@ -168,7 +173,7 @@ class Phone:
             st = {"pose": self.pose, "goal": self.goal, "autonomyActive": self.goal is not None,
                   "navigationResult": self.result, "maneuverState": "FORWARD", "goalReached": self.result == "arrived",
                   "collisionCount": 0, "mapLost": False, "tiltDeg": 1.2, "navLimits": {"minObstacleM": 0.1, "stopTiltDeg": 62},
-                  "rollover": None}
+                  "rollover": None, "people": [[1.0, 1.0], [-2.0, 0.0]], "follow": self.follow}
             try:
                 self.ws.send({"to": 0, "m": json.dumps({"type": "brain_state", "data": st})})
                 if n % 5 == 0:
@@ -260,7 +265,7 @@ def main():
         check(init["result"]["protocolVersion"] == "2025-06-18" and "tools" in init["result"]["capabilities"], "initialize")
         check(http("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, agent)[0] == 202, "notification → 202")
         names = [t["name"] for t in rpc(agent, "tools/list")["result"]["tools"]]
-        check(names == ["get_status", "get_camera_frame", "get_map", "go_to", "go_relative", "stop", "wait_for_arrival", "honk",
+        check(names == ["get_status", "get_camera_frame", "get_map", "go_to", "go_relative", "follow_person", "stop", "wait_for_arrival", "honk",
                        "say", "think", "set_mood", "listen"], f"tools/list {names}")
         check(rpc(agent, "nope").get("error", {}).get("code") == -32601, "unknown method → -32601")
 
@@ -276,6 +281,9 @@ def main():
         r, txt = call(agent, "get_status")
         st = json.loads(txt) if not r["isError"] else {}
         check(not r["isError"] and st.get("pose", {}).get("x") == 0.0 and st.get("truckLink") == "connected", f"get_status {txt[:120]}")
+        ppl = st.get("peopleSeen") or []
+        check(len(ppl) == 2 and ppl[0]["distanceM"] == 1.41 and ppl[0]["bearingDeg"] == 45 and ppl[0]["side"] == "left"
+              and ppl[1]["side"] == "behind", f"people in status {ppl}")
         check(any(m.get("cmd") == "config" and m.get("crawl") is True for _, m in phone.cmds), "agent joining sets crawl")
         check(len(phone.video_off) == 1, "agent turns its video stream off")
         r, txt = call(agent, "get_camera_frame")
@@ -294,6 +302,7 @@ def main():
         rows = mj["rowsTopToBottom"]
         check(mj["width"] == 20 and mj["height"] == 15 and set(rows[0]) == {"#"} and set(rows[-1]) == {"."}, f"map json {mj['width']}×{mj['height']}, top {rows[0][:5]!r}, bottom {rows[-1][:5]!r}")
         check(abs(mj["bottomLeftCellCentre"]["x"] - (-0.45)) < 1e-6, f"map json origin {mj['bottomLeftCellCentre']}")
+        check(len(mj.get("people", [])) == 2 and len(meta.get("people", [])) == 2, "people in both map formats")
 
         print("driving")
         n0 = len(phone.cmds)
@@ -310,6 +319,15 @@ def main():
         check(g and abs(g[0]["x"] - 1.5) < 1e-6 and abs(g[0]["y"] - 0.75) < 1e-6, f"go_relative → goto {g}")
         r, txt = call(agent, "go_relative", forward_m=9)
         check(r["isError"], "go_relative over 5 m refused")
+        n0 = len(phone.cmds)
+        r, txt = call(agent, "follow_person")
+        time.sleep(0.4)
+        r2, txt2 = call(agent, "get_status")
+        check(not r["isError"] and phone.got("follow", n0) and json.loads(txt2)["following"]["active"], f"follow_person on ({txt})")
+        r, txt = call(agent, "follow_person")
+        check("Already" in txt and len(phone.got("follow", n0)) == 1, "follow_person doesn't toggle it off by accident")
+        r, txt = call(agent, "follow_person", on=False)
+        check("Stopped" in txt, "follow_person off")
         n0 = len(phone.cmds)
         call(agent, "stop")
         time.sleep(0.2)
@@ -328,6 +346,11 @@ def main():
         check(not r["isError"] and any(m.get("think") == "Where did the cat go?" for m in phone.face), "think → thought bubble")
         r, txt = call(agent, "set_mood", mood="curious")
         check(not r["isError"] and phone.face[-1].get("mood") == "curious", "set_mood")
+        call(agent, "set_mood", mood="surprised")
+        time.sleep(0.3)
+        r, txt = call(agent, "get_status")
+        felt = json.loads(txt).get("feltRecently")
+        check(felt and felt[-1]["what"] == "toppled", f"what the dot felt shows in status {felt}")
         r, txt = call(agent, "set_mood", mood="angry")
         check(r["isError"], "unknown mood refused")
         r, txt = call(agent, "say", text="x" * 201)

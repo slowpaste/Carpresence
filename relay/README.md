@@ -56,12 +56,13 @@ Any MCP client works the same way, or plain JSON-RPC: `POST /mcp` with `Authoriz
 
 | Tool | What it does |
 | --- | --- |
-| `get_status` | Pose, what autonomy is doing (goal, result, manoeuvre), map lost, tilt, truck link, whether a person is connected, driving or holding E-STOP, recent brain events |
+| `get_status` | Pose, what autonomy is doing (goal, result, manoeuvre), map lost, tilt, truck link, whether a person is connected, driving or holding E-STOP, the people the leg tracker sees (distance, bearing, side), following state, what the face's dot felt recently (toppled, righted, bump, hit a wall, spun), recent brain events |
 | `get_camera_frame` | The newest forward camera JPEG |
-| `get_map` | `format: "image"`: a PNG (black obstacles, white free, grey unknown, a line every metre, red truck with heading, green goal) plus its scale and origin. `format: "json"`: rows of `#` / `.` / space at `cell_m` (5–50 cm, default 10 cm; a coarse cell is an obstacle if any part is), the world position of the bottom-left cell, the pose and goal |
+| `get_map` | `format: "image"`: a PNG (black obstacles, white free, grey unknown, a line every metre, red truck with heading, green goal, orange people) plus its scale and origin. `format: "json"`: rows of `#` / `.` / space at `cell_m` (5–50 cm, default 10 cm; a coarse cell is an obstacle if any part is), the world position of the bottom-left cell, the pose, goal and people |
 | `go_to` | Drive to `x, y` (within 50 m) |
 | `go_relative` | Drive to `forward_m` ahead and `left_m` to the left (within 5 m) |
-| `stop` | Cancel the goal |
+| `follow_person` | `on`: follow the nearest person walking ahead (the brain's leg follower); `on: false` stops |
+| `stop` | Cancel the goal or following |
 | `wait_for_arrival` | Wait up to `timeout_s` (≤ 60 s) for the goal to end: arrived, blocked, stopped… |
 | `honk` | The horn |
 | `say` | Speaks up to 200 characters aloud (Android text-to-speech on the phone) in a speech bubble; optional `mood`; waits until said unless `wait: false` |
@@ -69,7 +70,9 @@ Any MCP client works the same way, or plain JSON-RPC: `POST /mcp` with `Authoriz
 | `set_mood` | The face's expression: neutral, happy, excited, curious, thinking, surprised, sad, confused, sleepy |
 | `listen` | A red recording dot and a chime, then speech-to-text on the phone until people pause or `timeout_s` (≤ 15 s), and a closing chime. Returns the words; no audio is kept or sent |
 
-**The AI on the truck screen.** While an agent is connected, the screen shows it as an expressive dot instead of the QR code; tap it to bring the code back for 20 s. The dot morphs into the speech or thought bubble, shrinking to a small dot at the tail, and back. Spoken words darken in the bubble as they are said. During a call the dot sits small in a corner over the video. The whole screen still sways with the truck, and the phone also feeds that motion to the dot and bubbles so they jiggle inside it. On the phone, ⚙ → **AI voice** and **AI listening** switch speaking and listening off (bubbles still show). Listening uses on-device recognition when the phone has it, and is refused during a call.
+**The AI on the truck screen.** While an agent is connected, the screen shows it as an expressive dot instead of the QR code; tap it to bring the code back for 20 s. The dot morphs into the speech or thought bubble, shrinking to a small dot at the tail, and back. Spoken words darken in the bubble as they are said. During a call the dot sits small in a corner over the video, and the screen sways as usual.
+
+Outside a call the screen holds still and the dot itself feels the truck (`public/js/agent-body.js`, from the phone's accelerometer and gyro): it leans down slopes, is thrown forward when braking and outward in turns, and squashes against the screen's edges (squeezed `> <` eyes after a hard hit). Tipped over, it tumbles against the low side with dizzy spiral eyes, then shakes itself off once the truck is upright; spinning on the spot makes it dizzy; a sharp bump makes it hop; a long still, quiet spell makes it drowsy. Its eyes look where it is driving (into turns, backwards when reversing), glance now and then at the next point of its planned path, and when stopped look at the person it follows or the nearest person within 3 m. Bubbles only jiggle a little, so they stay readable. The ⚙ **Picture sway** setting scales all of this (off = a calm dot). These moments are reported to the agent in `get_status` (`feltRecently`). On the phone, ⚙ → **AI voice** and **AI listening** switch speaking and listening off (bubbles still show). Listening uses on-device recognition when the phone has it, and is refused during a call.
 
 **Safety:**
 - **People first.** `go_to` and `go_relative` are refused while a person moves the sticks or holds E-STOP (and for 5 s after), and while a person's own goal is running. A person's stick input or goal cancels the agent's goal; that is the brain's normal behaviour.

@@ -70,6 +70,7 @@ class MainActivity : Activity() {
     private lateinit var aiVoiceBtn: Button
     private lateinit var aiListenBtn: Button
     private var swayFeedNs = 0L
+    private var hintFeedNs = 0L
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(TruckService.PREFS, MODE_PRIVATE) }
 
@@ -479,7 +480,19 @@ class MainActivity : Activity() {
             val svc = TruckService.instance
             val m = svc?.motion?.takeIf { android.os.SystemClock.elapsedRealtime() - svc.motionMs < 200 }
             val level = swayLevel()
-            if (level == Sway.StrengthLevel.OFF) {
+            if (agentShown && !inCall) {
+                // The AI's face has the screen: the screen holds still and the dot itself feels the
+                // truck (agent-body.js), so it can hit the screen's edges, tumble and look around
+                if (face.scaleX != 1f || face.translationX != 0f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f; sway.reset() }
+                if (faceLoaded && ns - swayFeedNs > 30_000_000L) {
+                    swayFeedNs = ns
+                    if (m != null) face.evaluateJavascript("window.motionIn&&motionIn(${m[0]},${m[1]},${m[2]},${m[3]},${m[4]},${m[5]},${level.gain})", null)
+                    if (ns - hintFeedNs > 200_000_000L) {
+                        hintFeedNs = ns
+                        svc?.faceHint?.let { face.evaluateJavascript("window.hintIn&&hintIn($it)", null) }
+                    }
+                }
+            } else if (level == Sway.StrengthLevel.OFF) {
                 if (face.scaleX != 1f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f }
             } else {
                 sway.step(dt, m?.copyOfRange(0, 3), m?.copyOfRange(3, 6))

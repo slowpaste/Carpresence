@@ -20,6 +20,8 @@ import java.util.concurrent.atomic.AtomicReference
 class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     /** Sees brain_state from the brain and drive intents from operators (status ring guidance). */
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
+    /** Where the AI face should look, from the latest brain state (agent-body.js): bearings from the truck's heading. */
+    @Volatile var faceHint: String? = null
     /** An operator acknowledges a rollover (safety course taken); true if it counted. */
     @Volatile var onRolloverAck: (() -> Boolean)? = null
     @Volatile var onRolloverOverride: (() -> Unit)? = null
@@ -126,6 +128,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             // falls through: the brain (role=brain) also gets it and starts a fresh map
         }
         if (type == "honk") { if (from.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text(text) }; return }
+        if (type == "brain_state" && from.role == Role.BRAIN) runCatching { faceHint = gazeHint(obj.optJSONObject("data")) }
         if ((type == "brain_state" && from.role == Role.BRAIN) || (type == "drive" && from.role == Role.OPERATOR)) {
             runCatching { onWatch?.invoke(type, obj) }
         }
@@ -202,6 +205,35 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     }
 
     fun prune() = clients.removeIf { c -> c.closed.also { if (it) c.shutdown() } }
+
+    /** {v, auto, next:[bearing, dist], goal, people:[[b, d]...], follow}: bearings in radians, + to the left. */
+    private fun gazeHint(d: JSONObject?): String? {
+        val pose = d?.optJSONObject("pose") ?: return null
+        val x = pose.optDouble("x", 0.0); val y = pose.optDouble("y", 0.0); val th = pose.optDouble("theta", 0.0)
+        fun rel(px: Double, py: Double): org.json.JSONArray {
+            var b = Math.atan2(py - y, px - x) - th
+            while (b > Math.PI) b -= 2 * Math.PI
+            while (b < -Math.PI) b += 2 * Math.PI
+            return org.json.JSONArray().put(Math.round(b * 1000) / 1000.0).put(Math.round(Math.hypot(px - x, py - y) * 100) / 100.0)
+        }
+        val out = JSONObject().put("v", pose.optDouble("v", 0.0)).put("auto", d.optBoolean("autonomyActive"))
+        // The next point of the planned path that is a little way off (the first ones are underfoot)
+        d.optJSONArray("plannedPath")?.let { path ->
+            for (i in 0 until minOf(path.length(), 12)) {
+                val p = path.optJSONObject(i) ?: continue
+                if (Math.hypot(p.optDouble("x") - x, p.optDouble("y") - y) > 0.25) { out.put("next", rel(p.optDouble("x"), p.optDouble("y"))); break }
+            }
+        }
+        d.optJSONObject("goal")?.let { out.put("goal", rel(it.optDouble("x"), it.optDouble("y"))) }
+        val people = org.json.JSONArray()
+        d.optJSONArray("people")?.let { ps ->
+            (0 until ps.length()).mapNotNull { ps.optJSONArray(it) }.map { rel(it.optDouble(0), it.optDouble(1)) }
+                .sortedBy { it.optDouble(1) }.take(5).forEach { people.put(it) }
+        }
+        out.put("people", people)
+        d.optJSONObject("follow")?.takeIf { it.optBoolean("active") }?.optJSONObject("person")?.let { out.put("follow", rel(it.optDouble("x"), it.optDouble("y"))) }
+        return out.toString()
+    }
 
     companion object {
         private val frameSeq = AtomicInteger(0)

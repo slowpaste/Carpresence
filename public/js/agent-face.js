@@ -15,6 +15,8 @@
  * Native events (AgentVoice.kt): agentNative({ev, id, ...}).
  */
 
+import { AgentBody } from './agent-body.js';
+
 export const MOODS = ['neutral', 'happy', 'excited', 'curious', 'thinking', 'surprised', 'sad', 'confused', 'sleepy'];
 
 const MOOD = {
@@ -79,10 +81,17 @@ export class AgentFace {
     this.running = false;
     this.audio = null;
     this.shown = false;
+    this.body = new AgentBody();          // the dot as a body in the screen, moved by the truck
+    this.agentFrom = undefined;           // the agent's operator id (replies and what it felt go there)
+    // What the dot felt (toppled, a hard bump...) goes to the agent, so it can react in words
+    this.body.onEvent = (kind) => { if (this.agentFrom !== undefined && this.presentTarget) this.io.send({ type: 'agent_felt', to: this.agentFrom, kind }); };
     this.resize();
     addEventListener('resize', () => this.resize());
     window.agentNative = (ev) => this.onNative(ev);
     window.swayIn = (dx, dy, rot, zoom) => this.onSway(dx, dy, rot, zoom);
+    // Truck motion (vehicle frame) and where things are, while the face has the screen
+    window.motionIn = (fx, fy, fz, gx, gy, gz, gain) => { this.body.motion(fx, fy, fz, gx, gy, gz, gain, performance.now() / 1000); this.kick(); };
+    window.hintIn = (h) => this.body.setHint(h, performance.now() / 1000);
   }
 
   resize() {
@@ -104,7 +113,9 @@ export class AgentFace {
     // Anything from the agent means it's here
     this.presentTarget = 1;
     this.lastPresence = now;
+    if (msg.from !== undefined) this.agentFrom = msg.from;
     if (msg.name) this.name = String(msg.name).slice(0, 40);
+    if (msg.presence !== true || msg.mood || msg.say || msg.think || msg.listen) this.body.poke(now / 1000);
     if (!this.shown) { this.shown = true; this.io.onShown?.(true); }
     if (msg.mood && MOOD[msg.mood]) this.setMood(msg.mood);
     if (typeof msg.say === 'string') this.showBubble('say', msg.say, msg.id, msg.from);
@@ -246,7 +257,7 @@ export class AgentFace {
     const call = document.body.classList.contains('in-call');
     const R = call ? Math.min(W, H) * 0.075 : Math.min(W, H) * 0.17;
     const home = call ? { x: inset + R, y: H - inset - R } : { x: W / 2, y: H * 0.52 };
-    return { inset, R, home, rs: Math.max(9, Math.min(W, H) * 0.04) };
+    return { inset, R, home, rs: Math.max(9, Math.min(W, H) * 0.04), wall: Math.min(W, H) * 0.045 + R * 0.3 };
   }
 
   layout(kind, text) {
@@ -316,6 +327,12 @@ export class AgentFace {
     const want = hex(this.rec.x > 0.5 || this.listening ? REC : MOOD[this.mood].c);
     this.col = this.col.map((c, i) => lerp(c, want[i], 1 - Math.exp(-dt * 6)));
     if (now > this.blinkAt) { this.blinkUntil = now + 130; this.blinkAt = now + 2200 + Math.random() * 3500; }
+    const g0 = this.geometry();
+    this.body.step(dt, {
+      // Walls: the screen's edge less a margin for the dot's glow
+      R: g0.R, ex: Math.max(0, this.W / 2 - g0.wall - g0.R),
+      eyTop: Math.max(0, g0.home.y - g0.wall - g0.R), eyBot: Math.max(0, this.H - g0.home.y - g0.wall - g0.R),
+    }, now / 1000);
 
     this.draw(now / 1000);
 
@@ -358,19 +375,25 @@ export class AgentFace {
     // The face dot: at home, or shrunk at the bubble's tail, or a steady recording dot
     const R = g.R * lerp(mood.size * breathe, 0.82, rec) * (0.6 + 0.4 * Math.min(1, vis));
     const tip = lay ? lay.tip : g.home;
-    const fx = lerp(g.home.x + drift, tip.x, me) + this.ox.x;
-    const fy = lerp(g.home.y + mood.dy * calm + hop, tip.y, me) + this.oy.x;
-    const fr = lerp(R, g.rs, me);
+    const B = this.body;
+    const free = 1 - me * 0.8;                                   // at a bubble's tail it moves less
+    const fr = lerp(R, g.rs, me) * (1 + B.hop.x * 0.5);
+    // Flattened against a wall: the centre moves toward it so the edge stays on the wall
+    const flatX = B.sqx.x < 0 ? -B.sqx.x * fr * Math.sign(B.x) : 0;
+    const flatY = B.sqy.x < 0 ? -B.sqy.x * fr * Math.sign(B.y) : 0;
+    const fx = lerp(g.home.x + drift, tip.x, me) + this.ox.x + (B.x + flatX + B.shakeX) * free;
+    const fy = lerp(g.home.y + mood.dy * calm + hop, tip.y, me) + this.oy.x + (B.y + flatY) * free;
     const sq = this.jelly.x + landing;
-    const fsx = 1 + sq, fsy = 1 - sq;
+    const fsx = (1 + sq) * (1 + (B.sqx.x - 0.5 * B.sqy.x) * free);
+    const fsy = (1 - sq) * (1 + (B.sqy.x - 0.5 * B.sqx.x) * free);
     const rgb = this.col.map(Math.round);
     const faceCol = `rgb(${rgb.join(',')})`;
     ctx.globalAlpha = clamp(vis, 0, 1) * (this.mood === 'sleepy' ? 0.85 : 1);
 
     // Bubble (grows out of the dot, which shrinks down to the tail's end)
     if (lay && me > 0.01) {
-      const bx = lerp(g.home.x, lay.cx, me) + this.ox.x * 1.4;
-      const by = lerp(g.home.y, lay.cy, me) + this.oy.x * 1.4;
+      const bx = lerp(g.home.x, lay.cx, me) + this.ox.x * 1.4 + clamp(B.x * 0.1, -6, 6);
+      const by = lerp(g.home.y, lay.cy, me) + this.oy.x * 1.4 + clamp(B.y * 0.1, -6, 6);
       const bw = lerp(2 * R, lay.w, me) * (1 + this.jelly.x * 0.5);
       const bh = lerp(2 * R, lay.h, me) * (1 - this.jelly.x * 0.5);
       const br = lerp(R, 20, me);
@@ -459,8 +482,9 @@ export class AgentFace {
     // The dot itself
     ctx.save();
     ctx.translate(fx, fy);
-    ctx.rotate(this.tilt.x + wobbleTilt);
-    ctx.scale(fsx, fsy);
+    const rot = this.tilt.x + wobbleTilt + B.spin;
+    ctx.scale(fsx, fsy);           // squashed along the screen's axes (against its edges)…
+    ctx.rotate(rot);               // …while the face turns inside
     ctx.shadowColor = faceCol;
     ctx.shadowBlur = fr * 0.6;
     ctx.fillStyle = faceCol;
@@ -473,16 +497,21 @@ export class AgentFace {
     ctx.beginPath(); ctx.arc(0, 0, fr, 0, Math.PI * 2); ctx.fill();
     // Eyes: fade out as it becomes a recording dot; still there on the small dot by a bubble
     const eyeA = (1 - rec) * clamp((fr - 7) / 10, 0, 1);
-    if (eyeA > 0.02) this.eyes(fr, now(), eyeA);
+    if (eyeA > 0.02) this.eyes(fr, now(), eyeA, rot);
     ctx.restore();
     ctx.globalAlpha = 1;
   }
 
-  eyes(r, nowMs, alpha) {
+  eyes(r, nowMs, alpha, rot = 0) {
     const ctx = this.ctx;
     const mood = MOOD[this.mood];
-    const blink = nowMs < this.blinkUntil && mood.eyes !== 'closed' && mood.eyes !== 'happy';
-    const [gx, gy] = mood.gaze;
+    const B = this.body;
+    const reflex = B.eyes;                                   // dizzy / squeeze / sleepy override the mood
+    const blink = !reflex && nowMs < this.blinkUntil && mood.eyes !== 'closed' && mood.eyes !== 'happy';
+    // Where it looks (screen directions), turned into the dot's own frame since it may be rotated
+    const mg = B.idleOnly ? mood.gaze : [mood.gaze[0] * 0.25, mood.gaze[1] * 0.25];
+    const wx = clamp(mg[0] + B.gaze.x, -1.1, 1.1), wy = clamp(mg[1] + B.gaze.y, -1.1, 1.1);
+    const gx = wx * Math.cos(rot) + wy * Math.sin(rot), gy = -wx * Math.sin(rot) + wy * Math.cos(rot);
     const sx = r * 0.33, ey = -r * 0.06;
     const ew = r * 0.13, eh = r * 0.24;
     ctx.fillStyle = `rgba(11,18,32,${0.85 * alpha})`;
@@ -490,8 +519,8 @@ export class AgentFace {
     ctx.lineCap = 'round';
     ctx.lineWidth = Math.max(2, r * 0.09);
     for (const side of [-1, 1]) {
-      const x = side * sx + gx * r * 0.18, y = ey + gy * r * 0.16;
-      let kind = mood.eyes;
+      const x = side * sx + gx * r * 0.25, y = ey + gy * r * 0.22;
+      let kind = reflex === 'sleepy' ? 'closed' : reflex || mood.eyes;
       if (kind === 'confused') kind = side < 0 ? 'oval' : 'line';
       if (kind === 'curious') kind = side > 0 ? 'big' : 'oval';
       if (blink && kind !== 'line') kind = 'line';
@@ -501,7 +530,21 @@ export class AgentFace {
       else if (kind === 'wide') ctx.ellipse(x, y, ew * 1.5, ew * 1.5, 0, 0, Math.PI * 2), ctx.fill();
       else if (kind === 'happy') { ctx.arc(x, y + eh * 0.35, ew * 1.4, Math.PI * 1.1, Math.PI * 1.9); ctx.stroke(); }
       else if (kind === 'sad') { ctx.ellipse(x, y + eh * 0.2, ew, eh * 0.75, 0, 0, Math.PI); ctx.fill(); ctx.beginPath(); ctx.moveTo(x - ew * 1.5, y - eh * (side < 0 ? 0.2 : 0.75)); ctx.lineTo(x + ew * 1.5, y - eh * (side < 0 ? 0.75 : 0.2)); ctx.lineWidth = Math.max(1.5, r * 0.06); ctx.stroke(); }
-      else if (kind === 'closed') { ctx.arc(x, y - eh * 0.1, ew * 1.3, Math.PI * 0.15, Math.PI * 0.85); ctx.stroke(); }
+      else if (kind === 'dizzy') {
+        // A little spiral, turning
+        ctx.lineWidth = Math.max(1.5, r * 0.06);
+        const a0 = nowMs / 160 * side;
+        for (let i = 0; i <= 18; i++) {
+          const a = a0 + i * 0.6 * side, rr = ew * 1.6 * (i / 18);
+          const px = x + Math.cos(a) * rr, py = y + Math.sin(a) * rr;
+          if (i) ctx.lineTo(px, py); else ctx.moveTo(px, py);
+        }
+        ctx.stroke();
+      } else if (kind === 'squeeze') {
+        // > <
+        ctx.moveTo(x - side * ew * 1.2, y - eh * 0.55); ctx.lineTo(x + side * ew * 1.0, y); ctx.lineTo(x - side * ew * 1.2, y + eh * 0.55);
+        ctx.stroke();
+      } else if (kind === 'closed') { ctx.arc(x, y - eh * 0.1, ew * 1.3, Math.PI * 0.15, Math.PI * 0.85); ctx.stroke(); }
       else { ctx.moveTo(x - ew * 1.2, y); ctx.lineTo(x + ew * 1.2, y); ctx.stroke(); }
     }
   }

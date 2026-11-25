@@ -494,6 +494,7 @@ class AgentPeer:
         self.replies = {}            # truck screen replies by id: agent_said / agent_heard
         self.replied = asyncio.Event()
         self.face_missing = False
+        self.felt = []               # what the face's dot felt: toppled, righted, bump, hit a wall, spun
 
     def backlog(self) -> int:
         return 0
@@ -514,6 +515,8 @@ class AgentPeer:
                 return
             if m.get("type") == "agent_unavailable":
                 self.face_missing = True
+            elif m.get("type") == "agent_felt":
+                self.felt = (self.felt + [{"kind": str(m.get("kind"))[:20], "t": time.time()}])[-6:]
             elif m.get("id") is not None:
                 self.replies[str(m["id"])] = m
                 self.replied.set()
@@ -643,11 +646,11 @@ class Agents:
 
     # --- MCP ---
     TOOLS = [
-        {"name": "get_status", "description": "The truck's position, what autonomy is doing, sensor health and whether a person is driving. Positions are metres in the map frame (x, y), heading in degrees counter-clockwise from +x.",
+        {"name": "get_status", "description": "The truck's position, what autonomy is doing, sensor health, whether a person is driving, and the people its leg tracker sees around it (distance, bearing: 0 ahead, + to the left). Positions are metres in the map frame (x, y), heading in degrees counter-clockwise from +x.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "get_camera_frame", "description": "The newest picture from the truck's forward camera (JPEG).",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
-        {"name": "get_map", "description": "The truck's occupancy map. format 'image': a PNG (north = +y up; black obstacles, white free, grey unknown, red truck with a heading line, green goal, faint lines every metre). format 'json': rows of characters ('#' obstacle, '.' free, ' ' unknown; the first row is the largest y), the world position of the bottom-left cell's centre, cell size, the truck pose and goal.",
+        {"name": "get_map", "description": "The truck's occupancy map. format 'image': a PNG (north = +y up; black obstacles, white free, grey unknown, red truck with a heading line, green goal, orange people, faint lines every metre). format 'json': rows of characters ('#' obstacle, '.' free, ' ' unknown; the first row is the largest y), the world position of the bottom-left cell's centre, cell size, the truck pose, goal and people seen.",
          "inputSchema": {"type": "object", "properties": {
              "format": {"type": "string", "enum": ["image", "json"], "default": "image"},
              "cell_m": {"type": "number", "minimum": 0.05, "maximum": 0.5, "default": 0.1, "description": "json only: cell size; coarser cells count as obstacles if any part is"}},
@@ -656,7 +659,9 @@ class Agents:
          "inputSchema": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}, "required": ["x", "y"], "additionalProperties": False}},
         {"name": "go_relative", "description": "Drive by itself to a point relative to where the truck is now: forward_m ahead and left_m to its left (negative = right/back), up to 5 m away.",
          "inputSchema": {"type": "object", "properties": {"forward_m": {"type": "number"}, "left_m": {"type": "number", "default": 0}}, "required": ["forward_m"], "additionalProperties": False}},
-        {"name": "stop", "description": "Cancel the current goal: the truck stops.",
+        {"name": "follow_person", "description": "on: follow the nearest person walking ahead of the truck (its leg tracker; they should be 0.5-2.5 m in front). off: stop following. Use get_status (following) to see how it goes.",
+         "inputSchema": {"type": "object", "properties": {"on": {"type": "boolean", "default": True}}, "additionalProperties": False}},
+        {"name": "stop", "description": "Cancel the current goal or following: the truck stops.",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
         {"name": "wait_for_arrival", "description": "Wait until the current goal ends (arrived, blocked, stopped...) or timeout_s passes; returns the result and position.",
          "inputSchema": {"type": "object", "properties": {"timeout_s": {"type": "number", "minimum": 1, "maximum": 60, "default": 20}}, "additionalProperties": False}},
@@ -745,8 +750,34 @@ class Agents:
             "people": {"connected": self.humans(),
                        "drivingNow": now - self.human_drive_t < HUMAN_PRIORITY_S,
                        "estopNow": now - self.human_estop_t < HUMAN_PRIORITY_S},
+            "peopleSeen": self._people(st),
+            "following": self._follow(st),
             "recentEvents": s.peer.events[-5:],
+            "feltRecently": [{"what": e["kind"], "secondsAgo": round(now - e["t"])} for e in s.peer.felt if now - e["t"] < 120],
         }
+
+    @staticmethod
+    def _people(st: dict) -> list:
+        """People the leg tracker sees (moving legs near the floor), nearest first, with where they are from the truck."""
+        p = st.get("pose") or {}
+        px, py, th = p.get("x", 0), p.get("y", 0), p.get("theta", 0)
+        out = []
+        for q in st.get("people") or []:
+            if not (isinstance(q, list) and len(q) >= 2):
+                continue
+            dx, dy = q[0] - px, q[1] - py
+            b = math.degrees(math.atan2(dy, dx) - th)
+            b = (b + 180) % 360 - 180
+            out.append({"x": round(q[0], 2), "y": round(q[1], 2), "distanceM": round(math.hypot(dx, dy), 2),
+                        "bearingDeg": round(b), "side": "ahead" if abs(b) < 30 else "behind" if abs(b) > 150 else "left" if b > 0 else "right"})
+        return sorted(out, key=lambda o: o["distanceM"])
+
+    @staticmethod
+    def _follow(st: dict):
+        f = st.get("follow")
+        if not isinstance(f, dict):
+            return None
+        return {"active": bool(f.get("active")), "state": f.get("state"), "message": f.get("message"), "person": f.get("person")}
 
     async def tool_get_status(self, s, args):
         st = await self._fresh_state(s)
@@ -782,14 +813,14 @@ class Agents:
         pose, goal = st.get("pose") or {}, st.get("goal")
         if args.get("format", "image") == "json":
             # Off the event loop: drawing a big map takes a moment and video keeps flowing meanwhile
-            j = await asyncio.to_thread(self._map_json, m, pose, goal, float(args.get("cell_m", 0.1)))
+            j = await asyncio.to_thread(self._map_json, m, pose, goal, float(args.get("cell_m", 0.1)), self._people(st))
             return [{"type": "text", "text": json.dumps(j)}]
-        png, meta = await asyncio.to_thread(self._map_png, m, pose, goal)
+        png, meta = await asyncio.to_thread(self._map_png, m, pose, goal, self._people(st))
         return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
                 {"type": "text", "text": json.dumps(meta)}]
 
     @staticmethod
-    def _map_json(m, pose, goal, cell_m):
+    def _map_json(m, pose, goal, cell_m, people=None):
         k = max(1, min(10, round(cell_m / MAP_RES_M)))
         w, h = m["w"], m["h"]
         cw, ch = (w + k - 1) // k, (h + k - 1) // k
@@ -811,10 +842,10 @@ class Agents:
                 "legend": {"#": "obstacle", ".": "free", " ": "unknown"}, "rowsTopToBottom": rows,
                 "truck": {"x": round(pose.get("x", 0), 3), "y": round(pose.get("y", 0), 3),
                           "headingDeg": round(math.degrees(pose.get("theta", 0)), 1)},
-                "goal": goal}
+                "goal": goal, "people": people or []}
 
     @staticmethod
-    def _map_png(m, pose, goal):
+    def _map_png(m, pose, goal, people=None):
         w, h = m["w"], m["h"]
         px = max(1, min(8, 800 // max(w, h)))
         W, H = w * px, h * px
@@ -845,6 +876,8 @@ class Agents:
                     if 0 <= xx < W and 0 <= yy < H and (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r:
                         img[yy][xx * 3:xx * 3 + 3] = bytes(c)
         r = max(5.0, max(W, H) / 90)                     # markers readable at any map size
+        for q in people or []:
+            dot(q["x"], q["y"], r * 0.9, (245, 140, 20))
         if goal and isinstance(goal, dict) and "x" in goal:
             dot(goal["x"], goal["y"], r, (30, 170, 60))
         if pose:
@@ -856,7 +889,7 @@ class Agents:
         meta = {"pixelsPerMetre": px / MAP_RES_M, "imageSize": [W, H],
                 "bottomLeftPixelWorld": {"x": round(m["x0"] - MAP_RES_M / 2, 3), "y": round(m["y0"] - MAP_RES_M / 2, 3)},
                 "truck": {"x": round(pose.get("x", 0), 3), "y": round(pose.get("y", 0), 3),
-                          "headingDeg": round(math.degrees(pose.get("theta", 0)), 1)}, "goal": goal}
+                          "headingDeg": round(math.degrees(pose.get("theta", 0)), 1)}, "goal": goal, "people": people or []}
         return png_rgb(W, H, img), meta
 
     def _motion_ok(self, s: AgentSession, st: dict):
@@ -899,6 +932,23 @@ class Agents:
         th = p.get("theta", 0)
         return self._goto(s, st, p.get("x", 0) + f * math.cos(th) - l * math.sin(th),
                           p.get("y", 0) + f * math.sin(th) + l * math.cos(th))
+
+    async def tool_follow_person(self, s, args):
+        st = await self._fresh_state(s)
+        following = bool((st.get("follow") or {}).get("active"))
+        if args.get("on", True) is False:
+            if following:
+                self.cmd(s, {"type": "brain_cmd", "cmd": "clearGoal"})
+            s.goal = None
+            return [{"type": "text", "text": "Stopped following." if following else "Wasn't following anyone."}]
+        if following:
+            return [{"type": "text", "text": "Already following."}]
+        self._motion_ok(s, st)
+        self.cmd(s, {"type": "brain_cmd", "cmd": "config", "crawl": True})
+        self.cmd(s, {"type": "brain_cmd", "cmd": "follow"})     # the brain's follow toggles: only sent when off
+        s.goal, s.goal_t = ("follow",), time.time()
+        print(f"[relay] agent {s.name}: follow person", flush=True)
+        return [{"type": "text", "text": "Looking for legs ahead to follow. Keep calling tools (get_status shows 'following')."}]
 
     async def tool_stop(self, s, args):
         self._need_phone(s)

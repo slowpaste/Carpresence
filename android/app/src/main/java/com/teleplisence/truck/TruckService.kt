@@ -26,6 +26,8 @@ import java.net.NetworkInterface
 class TruckService : LifecycleService() {
 
     private lateinit var hub: Hub
+    /** Where the AI face on the screen should look (Hub.gazeHint), for MainActivity. */
+    val faceHint: String? get() = if (::hub.isInitialized) hub.faceHint else null
     private lateinit var recorder: RunRecorder
     private val xiaoClock = ClockSync(wrapMs = 1L shl 32)
     private lateinit var ble: BleLink
