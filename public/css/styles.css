@@ -848,3 +848,8 @@ body.mobile .map-projection-btn { bottom: max(10px, env(safe-area-inset-bottom))
 .vr-toolbar { position:absolute; top:max(12px,env(safe-area-inset-top)); left:12px; right:12px; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
 .vr-help { position:absolute; bottom:12px; left:12px; color:#94a3b8; pointer-events:none; background:#05080fcc; padding:6px; }
 body.in-vr #rollover-overlay { visibility:hidden; }
+
+/* Truck Wi-Fi (Driving menu): networks for the truck phone, set from here */
+.wifi-form { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 2px; }
+.wifi-form input { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; min-width: 0; }
+.wifi-form input:disabled, .wifi-form button:disabled { opacity: .5; }

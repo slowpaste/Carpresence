@@ -88,6 +88,17 @@
               </select>
             </label>
             <p id="speed-curve-info" class="menu-note"></p>
+            <div class="menu-heading live-only">Truck Wi-Fi</div>
+            <div class="live-only wifi-box">
+              <p id="wifi-info" class="menu-note">Networks the truck phone joins by itself when they're in range.</p>
+              <div id="wifi-list" class="run-log-list"></div>
+              <form id="wifi-form" class="wifi-form" autocomplete="off">
+                <input id="wifi-ssid" type="text" placeholder="Network name" maxlength="32" autocapitalize="off" spellcheck="false" required>
+                <input id="wifi-pass" type="password" placeholder="Password (empty = open network)" maxlength="63" autocomplete="new-password">
+                <button id="btn-wifi-add" class="btn" type="submit">Save to truck</button>
+              </form>
+              <p id="wifi-status" class="menu-note" aria-live="polite"></p>
+            </div>
           </div>
         </details>
 

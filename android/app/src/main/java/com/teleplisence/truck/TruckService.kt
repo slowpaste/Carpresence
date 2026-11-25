@@ -119,6 +119,7 @@ class TruckService : LifecycleService() {
         hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
         hub.onRolloverAck = { rollover.ack().also { if (it) main.post { announceRollover() } } }
         hub.onRolloverOverride = { rollover.override(); main.post { announceRollover() } }
+        hub.onWifi = { type, req, direct -> TruckWifi.handle(this, type, req, direct) }
         ble = BleLink(this, { bytes ->
             val arrival = ClockSync.nowMs()
             BleLink.decodeTelemetry(bytes)?.let { raw ->

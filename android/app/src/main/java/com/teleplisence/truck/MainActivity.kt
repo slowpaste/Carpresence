@@ -53,6 +53,8 @@ class MainActivity : Activity() {
     // Which QR the screen shows; tapping it switches. DIRECT: the truck's own Wi-Fi (no relay,
     // no internet); NORMAL: the relay pairing link or this phone's address, as before.
     private enum class QrMode { DIRECT, NORMAL }
+    private val TOUCH_LOCK_TILT_DEG = 50.0
+    private val TOUCH_UNLOCK_DELAY_MS = 1500L
     private var directStep = 1 // which direct code shows: 1 join the Wi-Fi, 2 open the cockpit
     private var qrMode = QrMode.DIRECT
     private lateinit var qrUrl: TextView
@@ -212,6 +214,38 @@ class MainActivity : Activity() {
         main.post(object : Runnable {
             override fun run() { refresh(); main.postDelayed(this, 500) }
         })
+    }
+
+    // Touch lock: while the truck is held tipped or upside down (e.g. to plug in its battery), and
+    // for 1.5 s after it is back upright, the screen ignores touches so the hands holding it
+    // can't switch codes, open settings or stop the link. Tilt is the phone's own IMU
+    // (TruckService.surroundings), so it works with the truck's electronics unpowered.
+    private var touchLockUntilMs = 0L
+    private var swallowing = false
+    private var gestureLive = false
+
+    private fun touchLocked(): Boolean {
+        val tilt = TruckService.instance?.surroundings?.tilt()?.first ?: return false
+        val now = android.os.SystemClock.uptimeMillis()
+        if (Math.toDegrees(tilt) > TOUCH_LOCK_TILT_DEG) touchLockUntilMs = now + TOUCH_UNLOCK_DELAY_MS
+        return now < touchLockUntilMs
+    }
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val action = ev.actionMasked
+        if (action == android.view.MotionEvent.ACTION_DOWN) swallowing = touchLocked()
+        if (!swallowing && touchLocked()) {
+            // Locked mid-gesture: cancel it so a press or long press doesn't complete
+            swallowing = true
+            if (gestureLive) {
+                val cancel = android.view.MotionEvent.obtain(ev).apply { setAction(android.view.MotionEvent.ACTION_CANCEL) }
+                super.dispatchTouchEvent(cancel); cancel.recycle()
+            }
+        }
+        val end = action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL
+        if (swallowing) { if (end) { swallowing = false; gestureLive = false }; return true }
+        gestureLive = !end
+        return super.dispatchTouchEvent(ev)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus) hideSystemBars() }
@@ -416,7 +450,7 @@ class MainActivity : Activity() {
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
         // The truck's own Wi-Fi runs while the direct code is showing and the link is up
-        if (qrMode == QrMode.DIRECT && st != null && wifiPermitted()) DirectHotspot.ensure(this) else DirectHotspot.stop()
+        if (qrMode == QrMode.DIRECT && st != null && wifiPermitted()) { DirectHotspot.ensure(this); DirectHotspot.address() } else DirectHotspot.stop()
         if (!inCall) {
             val stopped = st == null && TruckService.instance == null && missing().isEmpty()
             if (qrMode == QrMode.DIRECT && !stopped) showDirect(st) else showQr(driveUrl(st), stopped = stopped)

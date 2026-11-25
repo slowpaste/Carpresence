@@ -29,6 +29,9 @@ object DirectHotspot {
     private var reservation: WifiManager.LocalOnlyHotspotReservation? = null
     private var before: Set<String> = emptySet()
     private var ip: String? = null
+    /** The hotspot's /24 ("10.45.51."), readable from any thread: who is connected through it. */
+    @Volatile private var subnet: String? = null
+    @Volatile var currentIp: String? = null; private set
     private var failedAtMs = 0L
     private const val TAG = "DirectHotspot"
     private const val RETRY_MS = 10_000L
@@ -68,7 +71,7 @@ object DirectHotspot {
 
     fun stop() {
         runCatching { reservation?.close() }
-        reservation = null; info = null; starting = false; error = null; ip = null
+        reservation = null; info = null; starting = false; error = null; ip = null; subnet = null; currentIp = null
     }
 
     private fun fail(why: String) { error = why; failedAtMs = SystemClock.elapsedRealtime(); Log.w(TAG, why) }
@@ -103,7 +106,15 @@ object DirectHotspot {
         }.getOrDefault(emptyList())
         ip = (found.firstOrNull { (name, _) -> Regex("^(ap|swlan|softap|wlan[1-9])").containsMatchIn(name) }
             ?: found.firstOrNull { (_, a) -> a !in before })?.second
+        currentIp = ip
+        subnet = ip?.substringBeforeLast('.')?.plus('.')
         return ip
+    }
+
+    /** Whether a client at this address joined through the truck's own Wi-Fi. */
+    fun isDirectClient(remote: String?): Boolean {
+        val s = subnet ?: return false
+        return remote?.removePrefix("::ffff:")?.startsWith(s) == true
     }
 
     /** The standard Wi-Fi QR payload phone cameras offer to join. */

@@ -23,6 +23,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     /** An operator acknowledges a rollover (safety course taken); true if it counted. */
     @Volatile var onRolloverAck: (() -> Boolean)? = null
     @Volatile var onRolloverOverride: (() -> Unit)? = null
+    /** Wi-Fi networks for the phone (TruckWifi): (type, request, from the truck's own Wi-Fi) → reply. */
+    @Volatile var onWifi: ((String, JSONObject, Boolean) -> JSONObject)? = null
     /** Raw sensor log of a run (RunRecorder): sees what goes out, started / ended by operators. */
     @Volatile var recorder: RunRecorder? = null
 
@@ -33,7 +35,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     enum class Role { OPERATOR, BRAIN, FACE }
 
     /** One connected client with its own sender thread so a slow link never blocks the camera. */
-    class Client(val role: Role, private val sendText: (String) -> Unit, private val sendBinary: (ByteArray) -> Unit) {
+    /** [remoteIp]: the peer's address for local WebSocket clients, null through the relay. */
+    class Client(val role: Role, private val sendText: (String) -> Unit, private val sendBinary: (ByteArray) -> Unit, val remoteIp: String? = null) {
         private val exec = Executors.newSingleThreadExecutor()
         private val pending = Array(2) { AtomicReference<ByteArray?>(null) } // [camera frame, brain map]
         private val queued = AtomicInteger(0)
@@ -97,6 +100,13 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
                 reply.put("recording", rec.recordingJson() ?: JSONObject.NULL).put("runs", rec.list())
                 broadcast(reply.toString())
             }.start()
+            return
+        }
+        // Wi-Fi networks: answered to the asking operator only (never broadcast or recorded: passwords)
+        if (from.role == Role.OPERATOR && (type == "wifi_list" || type == "wifi_add" || type == "wifi_remove")) {
+            val h = onWifi ?: return
+            val direct = DirectHotspot.isDirectClient(from.remoteIp)
+            Thread { runCatching { from.text(h(type, obj, direct).toString()) }.onFailure { Log.w(TAG, "wifi", it) } }.start()
             return
         }
         if (from.role == Role.BRAIN && type == "brain_state") recorder?.text(text)

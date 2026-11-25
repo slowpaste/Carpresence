@@ -366,6 +366,57 @@ const runLog = (() => {
   };
 })();
 
+// --- Truck Wi-Fi: networks the phone joins (TruckWifi.kt), set from here because the phone's
+// keyboard is under the lidar. Changes are only accepted from the truck's own Wi-Fi (direct QR).
+const truckWifi = (() => {
+  const info = $('wifi-info'), list = $('wifi-list'), form = $('wifi-form'), status = $('wifi-status');
+  const ssid = $('wifi-ssid'), pass = $('wifi-pass');
+  let st = null;
+  const send = (m) => { if (state.ws?.readyState === WebSocket.OPEN) { state.ws.send(JSON.stringify(m)); return true; } return false; };
+  const APPROVAL = {
+    pending: 'Android is asking once on the truck phone: swipe down from the top edge of its screen (the hood end) and allow "suggested Wi-Fi networks".',
+    rejected: "Android was told not to use this app's networks: allow it on the truck phone in Settings → Apps → Special app access → Wi-Fi control.",
+  };
+  function render() {
+    const direct = Boolean(st?.direct);
+    for (const el of [ssid, pass, $('btn-wifi-add')]) el.disabled = !direct;
+    info.textContent = !st ? 'Asking the truck…'
+      : direct ? `Networks the truck phone joins by itself when they're in range${st.addresses?.length ? ` (on Wi-Fi now: ${st.addresses.join(', ')})` : ' (not on any other Wi-Fi now)'}.`
+      : "To add or remove networks, connect through the truck's own Wi-Fi: its screen's direct QR code.";
+    list.replaceChildren();
+    for (const name of st?.networks || []) {
+      const row = document.createElement('div');
+      row.className = 'run-row';
+      const t = document.createElement('span'); t.textContent = name; t.style.flex = '1';
+      row.append(t);
+      if (direct) {
+        const del = document.createElement('button');
+        del.type = 'button'; del.textContent = '✕'; del.title = `Remove ${name} from the truck`;
+        del.addEventListener('click', () => { if (confirm(`Remove "${name}" from the truck?`)) send({ type: 'wifi_remove', ssid: name }); });
+        row.append(del);
+      }
+      list.append(row);
+    }
+  }
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!send({ type: 'wifi_add', ssid: ssid.value, password: pass.value })) { status.textContent = 'Not connected to the truck.'; return; }
+    status.textContent = 'Saving…';
+    pass.value = ''; // never kept on the page
+  });
+  $('driving-menu').addEventListener('toggle', (e) => { if (e.target.open && state.mode === 'live') send({ type: 'wifi_list' }); });
+  return {
+    fromPhone(msg) {
+      st = msg;
+      if (msg.error) status.textContent = msg.error;
+      else if (msg.result) { status.textContent = msg.result.replace(/^ok: /, ''); ssid.value = ''; }
+      else status.textContent = APPROVAL[msg.approval] || '';
+      if (!msg.error && msg.result && APPROVAL[msg.approval]) status.textContent += ` ${APPROVAL[msg.approval]}`;
+      render();
+    },
+  };
+})();
+
 // --- Honk: a synthesised goose honk on the truck's speaker (its screen plays it) -------------
 let honker = null;
 let lastHonkMs = 0;
@@ -1286,6 +1337,7 @@ function connectLiveRelay() {
       if (msg.type === 'brain_event' && msg.event === 'rollover') { clearVrHistory();liveColour.onRollover(); return; }
       if (msg.type === 'brain_event' && msg.event === 'mapCleared') { clearVrHistory();capture.clear(); liveColour.reset(); return; }
       if (msg.type === 'run_state') { runLog.fromPhone(msg); return; }
+      if (msg.type === 'wifi_state') { truckWifi.fromPhone(msg); return; }
       // The phone's 8x8 frames: project the valid zones into the camera picture with the current
       // alignment, for the camera overlay (the brain on the phone does the mapping)
       if (msg.type === 'tof8x8' && msg.data) {
