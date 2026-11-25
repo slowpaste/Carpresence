@@ -435,6 +435,8 @@ AGENT_RATE = (6, 10.0)                          # at most 6 motion commands per 
 HUMAN_PRIORITY_S = 5.0                          # a person's stick / E-STOP blocks agent motion this long
 GOAL_SETTLE_S = 0.5                             # relay → phone → brain → relay, with margin
 HUMAN_GOAL_S = 60.0                             # and a person's own goal, while it is still running
+AGENT_MOODS = ["neutral", "happy", "excited", "curious", "thinking", "surprised", "sad", "confused", "sleepy"]
+AGENT_TALK_RATE = (8, 30.0)                     # at most 8 say / think / listen per 30 s
 MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
 MAP_RES_M, MAP_HALF_M = 0.05, 8.0               # vslam.js GRID_RES_M / MAP_HALF_M
 MAP_MAGICS = (0x3150414D, 0x3250414D)           # 'MAP1', 'MAP2' (brain-link.js encodeBrainMap)
@@ -489,6 +491,9 @@ class AgentPeer:
         self.map_t = 0.0
         self.events = []             # recent brain_event messages
         self.changed = asyncio.Event()
+        self.replies = {}            # truck screen replies by id: agent_said / agent_heard
+        self.replied = asyncio.Event()
+        self.face_missing = False
 
     def backlog(self) -> int:
         return 0
@@ -502,6 +507,17 @@ class AgentPeer:
                 self.map, self.map_t = payload, now
             return
         head = payload[:40]
+        if b'"agent_' in head:
+            try:
+                m = json.loads(payload)
+            except Exception:
+                return
+            if m.get("type") == "agent_unavailable":
+                self.face_missing = True
+            elif m.get("id") is not None:
+                self.replies[str(m["id"])] = m
+                self.replied.set()
+            return
         if b'"brain_state"' in head or b'"phone_status"' in head or b'"brain_event"' in head:
             try:
                 m = json.loads(payload)
@@ -525,6 +541,8 @@ class AgentSession:
         self.goal = None              # the goal this agent set, while it may still be running
         self.goal_t = 0.0             # when it was sent: brain states from before then are old news
         self.motion_times = []
+        self.talk_times = []
+        self.presence_t = 0.0
 
 
 class Agents:
@@ -589,14 +607,23 @@ class Agents:
             s.oid = self.relay.add_operator(s.peer, AGENT_PREFIX + name, "agent")
             self.cmd(s, {"type": "brain_cmd", "cmd": "config", "crawl": True})   # agents drive at crawl
             self.cmd(s, {"type": "video", "on": False})   # no second video stream up the phone's link
+            self.face(s, presence=True)
             print(f"[relay] agent {name} connected (operator {s.oid})", flush=True)
         return s
 
     def cmd(self, s: AgentSession, m: dict):
         self.relay.to_phone({"t": "msg", "id": s.oid, "m": json.dumps(m, separators=(",", ":"))})
 
+    def face(self, s: AgentSession, **m):
+        """A message for the truck screen's AI face (agent-face.js)."""
+        if m.get("presence"):
+            s.presence_t = time.time()
+        self.cmd(s, {"type": "agent_face", "name": s.name, **m})
+
     def end(self, s: AgentSession, why: str):
         if s.oid is not None:
+            if self.relay.phone:
+                self.face(s, presence=False)
             if s.goal is not None and self.relay.phone:
                 self.cmd(s, {"type": "brain_cmd", "cmd": "clearGoal"})
             self.relay.remove_operator(s.oid)
@@ -611,6 +638,8 @@ class Agents:
             for s in list(self.sessions.values()):
                 if s.oid is not None and (now - s.last_call > AGENT_IDLE_S or s.oid not in self.relay.operators):
                     self.end(s, "idle" if now - s.last_call > AGENT_IDLE_S else "dropped")
+                elif s.oid is not None and now - s.presence_t > 5.0:
+                    self.face(s, presence=True)      # the screen hides the face after 15 s without one
 
     # --- MCP ---
     TOOLS = [
@@ -633,9 +662,23 @@ class Agents:
          "inputSchema": {"type": "object", "properties": {"timeout_s": {"type": "number", "minimum": 1, "maximum": 60, "default": 20}}, "additionalProperties": False}},
         {"name": "honk", "description": "Honk the truck's horn (a goose sound on its speaker).",
          "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        {"name": "say", "description": "Say something out loud to people near the truck: your face on its screen (a dot) turns into a speech bubble with the words while the phone speaks them. Up to 200 characters. Waits until it has been said unless wait is false.",
+         "inputSchema": {"type": "object", "properties": {
+             "text": {"type": "string", "maxLength": 200}, "mood": {"type": "string", "enum": AGENT_MOODS},
+             "wait": {"type": "boolean", "default": True}}, "required": ["text"], "additionalProperties": False}},
+        {"name": "think", "description": "Show a silent thought on the truck's screen: your dot turns into a thought bubble (nothing is spoken). Up to 200 characters.",
+         "inputSchema": {"type": "object", "properties": {
+             "text": {"type": "string", "maxLength": 200}, "mood": {"type": "string", "enum": AGENT_MOODS}},
+             "required": ["text"], "additionalProperties": False}},
+        {"name": "set_mood", "description": "Change your face's expression on the truck's screen.",
+         "inputSchema": {"type": "object", "properties": {"mood": {"type": "string", "enum": AGENT_MOODS}}, "required": ["mood"], "additionalProperties": False}},
+        {"name": "listen", "description": "Listen to people near the truck: your dot becomes a red recording dot and a chime plays; it stops when they pause or after timeout_s (another chime). Returns the words heard (speech-to-text on the phone; no audio is kept or sent). Empty text means nobody spoke.",
+         "inputSchema": {"type": "object", "properties": {"timeout_s": {"type": "number", "minimum": 1, "maximum": 15, "default": 8}}, "additionalProperties": False}},
     ]
     INSTRUCTIONS = (
         "Drives a small RC crawler truck (Teleplisence) by goals: its phone runs SLAM and plans the route. "
+        "Its screen shows you as an expressive dot: say speaks to people nearby, think shows a silent thought, "
+        "listen hears them (a red recording dot shows while it does). "
         "Start with get_status and get_map. Coordinates are metres in the truck's map frame; the map resets "
         "when the truck's map is cleared. People always come first: motion is refused while someone drives "
         "or holds E-STOP. Keep calling tools (e.g. wait_for_arrival) while a goal runs: after "
@@ -896,6 +939,102 @@ class Agents:
         self._need_phone(s)
         self.cmd(s, {"type": "honk", "seed": secrets.randbelow(2 ** 31)})
         return [{"type": "text", "text": "Honked."}]
+
+
+def _clean_text(text) -> str:
+    """One line of plain text, at most 200 characters (control characters dropped)."""
+    t = " ".join("".join(c if c.isprintable() else " " for c in str(text or "")).split())
+    if not t:
+        raise AgentRefusal("text is empty")
+    if len(t) > 200:
+        raise AgentRefusal(f"text is {len(t)} characters; the screen takes 200")
+    return t
+
+
+async def _await_reply(s: "AgentSession", rid: str, timeout: float):
+    """Waits for the truck screen's reply with this id (keeps the agent alive meanwhile)."""
+    end = time.time() + timeout
+    while rid not in s.peer.replies and time.time() < end:
+        s.last_call = time.time()
+        if s.peer.face_missing:
+            raise AgentRefusal("The truck's screen isn't running (no face page on the phone).")
+        s.peer.replied.clear()
+        try:
+            await asyncio.wait_for(s.peer.replied.wait(), timeout=min(1.0, max(0.05, end - time.time())))
+        except asyncio.TimeoutError:
+            pass
+    return s.peer.replies.pop(rid, None)
+
+
+def _talk_ok(s: "AgentSession"):
+    now = time.time()
+    s.talk_times = [t for t in s.talk_times if now - t < AGENT_TALK_RATE[1]]
+    if len(s.talk_times) >= AGENT_TALK_RATE[0]:
+        raise AgentRefusal(f"Refused: more than {AGENT_TALK_RATE[0]} say / think / listen in {AGENT_TALK_RATE[1]:.0f} s.")
+    s.talk_times.append(now)
+
+
+async def _tool_say(self, s, args):
+    self._need_phone(s)
+    text = _clean_text(args.get("text"))
+    mood = args.get("mood")
+    _talk_ok(s)
+    rid = secrets.token_hex(4)
+    s.peer.face_missing = False
+    self.face(s, say=text, id=rid, **({"mood": mood} if mood in AGENT_MOODS else {}))
+    print(f"[relay] agent {s.name} says: {text}", flush=True)
+    if args.get("wait", True) is False:
+        return [{"type": "text", "text": "Showing and speaking."}]
+    r = await _await_reply(s, rid, 40.0)
+    if r is None:
+        return [{"type": "text", "text": "Sent to the screen; no confirmation that it finished (older truck app?)."}]
+    how = "said aloud" if r.get("spoken") else "shown (the truck's AI voice is off or unavailable, so not spoken)"
+    if r.get("replaced"):
+        how += ", cut short by something newer"
+    return [{"type": "text", "text": f"{how.capitalize()} in {r.get('ms', 0) / 1000:.1f} s."}]
+
+
+async def _tool_think(self, s, args):
+    self._need_phone(s)
+    text = _clean_text(args.get("text"))
+    mood = args.get("mood")
+    _talk_ok(s)
+    self.face(s, think=text, id=secrets.token_hex(4), **({"mood": mood} if mood in AGENT_MOODS else {}))
+    print(f"[relay] agent {s.name} thinks: {text}", flush=True)
+    return [{"type": "text", "text": "Thought bubble showing."}]
+
+
+async def _tool_set_mood(self, s, args):
+    self._need_phone(s)
+    mood = args.get("mood")
+    if mood not in AGENT_MOODS:
+        raise AgentRefusal(f"mood must be one of {', '.join(AGENT_MOODS)}")
+    self.face(s, mood=mood)
+    return [{"type": "text", "text": f"Mood: {mood}."}]
+
+
+async def _tool_listen(self, s, args):
+    self._need_phone(s)
+    t = max(1.0, min(15.0, float(args.get("timeout_s", 8))))
+    _talk_ok(s)
+    rid = secrets.token_hex(4)
+    s.peer.face_missing = False
+    self.face(s, listen={"id": rid, "maxS": t})
+    print(f"[relay] agent {s.name}: listening up to {t:.0f} s", flush=True)
+    r = await _await_reply(s, rid, t + 10.0)
+    if r is None:
+        raise AgentRefusal("No answer from the truck's screen (older truck app?).")
+    if r.get("error"):
+        raise AgentRefusal(f"Couldn't listen: {r['error']}.")
+    heard = (r.get("text") or "").strip()
+    print(f"[relay] agent {s.name} heard: {heard or '(nothing)'}", flush=True)
+    return [{"type": "text", "text": json.dumps({"heard": heard})}]
+
+
+Agents.tool_say = _tool_say
+Agents.tool_think = _tool_think
+Agents.tool_set_mood = _tool_set_mood
+Agents.tool_listen = _tool_listen
 
 
 class AgentRefusal(Exception):

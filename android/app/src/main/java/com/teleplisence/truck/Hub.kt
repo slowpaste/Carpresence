@@ -87,7 +87,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     fun onClientText(from: Client, text: String) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type")
-        if (type.startsWith("call_")) { routeCall(from, obj); return }
+        // Calls and the AI's face (agent_*): between one operator and the truck screen
+        if (type.startsWith("call_") || type.startsWith("agent_")) { routeCall(from, obj); return }
         // Run log: an operator starts / ends a recording, or deletes an old one
         if (from.role == Role.OPERATOR && (type == "run_start" || type == "run_stop" || type == "run_delete" || type == "run_list")) {
             val rec = recorder ?: return
@@ -166,7 +167,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
                 // One truck screen answers: the newest (if a stale extra page is still connected, it
                 // must not answer too, or the operator gets two answers to one offer)
                 val face = clients.filter { it.role == Role.FACE && !it.closed }.maxByOrNull { it.id }
-                if (face == null) { from.text("{\"type\":\"call_unavailable\"}"); return }
+                if (face == null) { from.text(JSONObject().put("type", if (msg.optString("type").startsWith("agent_")) "agent_unavailable" else "call_unavailable").toString()); return }
                 face.text(msg.put("from", from.id).toString())
             }
             Role.FACE -> {

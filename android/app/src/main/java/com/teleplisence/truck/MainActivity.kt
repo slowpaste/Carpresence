@@ -55,6 +55,7 @@ class MainActivity : Activity() {
     private enum class QrMode { DIRECT, NORMAL }
     private val TOUCH_LOCK_TILT_DEG = 50.0
     private val TOUCH_UNLOCK_DELAY_MS = 1500L
+    private val QR_PEEK_MS = 20_000L
     private var directStep = 1 // which direct code shows: 1 join the Wi-Fi, 2 open the cockpit
     private var qrMode = QrMode.DIRECT
     private lateinit var qrUrl: TextView
@@ -62,6 +63,13 @@ class MainActivity : Activity() {
     private lateinit var line: TextView
     private var shownQrUrl: String? = null
     private var inCall = false
+    // An AI agent is on the screen (its dot face, bubbles): the QR gives way like in a call
+    private var agentShown = false
+    private var peekUntilMs = 0L
+    private var voice: AgentVoice? = null
+    private lateinit var aiVoiceBtn: Button
+    private lateinit var aiListenBtn: Button
+    private var swayFeedNs = 0L
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(TruckService.PREFS, MODE_PRIVATE) }
 
@@ -101,6 +109,8 @@ class MainActivity : Activity() {
                     android.util.Log.w("MainActivity", "face renderer gone (crash=${detail.didCrash()})")
                     faceLoaded = false
                     inCall = false
+                    agentShown = false
+                    voice?.stopSpeaking(); voice?.stopListening()
                     idle.visibility = View.VISIBLE
                     return true
                 }
@@ -125,15 +135,44 @@ class MainActivity : Activity() {
                 @JavascriptInterface fun setInCall(on: Boolean) = runOnUiThread {
                     if (!on) TruckService.instance?.setMainCamera(true) // never leave the driving camera off after a call
                     inCall = on
-                    idle.visibility = if (on) View.GONE else View.VISIBLE
+                    updateIdle()
                     // Only a call starting covers the menu: the page also reports "not in a call"
                     // on every failed reconnect (each second while the link is stopped), which
                     // used to keep shutting the menu
                     if (on) panel.visibility = View.GONE
                     routeToSpeaker(on)
                 }
+                /** The AI's face is showing: the QR code gives way (a tap brings it back for a while). */
+                @JavascriptInterface fun setAgent(on: Boolean) = runOnUiThread { agentShown = on; if (!on) peekUntilMs = 0L; updateIdle() }
+                @JavascriptInterface fun peekQr() = runOnUiThread {
+                    peekUntilMs = android.os.SystemClock.uptimeMillis() + QR_PEEK_MS
+                    updateIdle(); main.postDelayed({ updateIdle() }, QR_PEEK_MS + 50)
+                }
+                @JavascriptInterface fun aiVoiceOn() = prefs.getBoolean(AgentVoice.KEY_VOICE, true)
+                @JavascriptInterface fun aiListenOn() = prefs.getBoolean(AgentVoice.KEY_LISTEN, true) && !inCall
+                /** Speaks aloud; false when the voice is switched off or unavailable. */
+                @JavascriptInterface fun speak(id: String, text: String): Boolean {
+                    if (!prefs.getBoolean(AgentVoice.KEY_VOICE, true)) return false
+                    val v = voice ?: return false
+                    val r = java.util.concurrent.FutureTask { v.speak(id, text) }
+                    runOnUiThread(r)
+                    return runCatching { r.get(2, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
+                }
+                @JavascriptInterface fun stopSpeaking() = runOnUiThread { voice?.stopSpeaking() }
+                @JavascriptInterface fun listen(id: String, maxS: Double) = runOnUiThread {
+                    val why = when {
+                        !prefs.getBoolean(AgentVoice.KEY_LISTEN, true) -> "listening is switched off on the truck"
+                        inCall -> "the microphone is in a call"
+                        checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> "no microphone permission"
+                        else -> null
+                    }
+                    if (why != null) toFace(JSONObject().put("ev", "listen_done").put("id", id).put("error", why))
+                    else voice?.listen(id, maxS)
+                }
+                @JavascriptInterface fun stopListening() = runOnUiThread { voice?.stopListening() }
             }, "Android")
         }
+        voice = AgentVoice(this) { toFace(it) }
         frame.addView(face, FrameLayout.LayoutParams(-1, -1))
 
         // The QR to drive: drawn natively so it shows even if the WebView is not working; upside
@@ -178,6 +217,8 @@ class MainActivity : Activity() {
         levelBtn = smallButton("Level") { TruckService.instance?.calibrateLevel() }
         flipBtn = smallButton("") { cycleFlip() }
         swayBtn = smallButton("") { cycleSway() }
+        aiVoiceBtn = smallButton("") { toggleAi(AgentVoice.KEY_VOICE) }
+        aiListenBtn = smallButton("") { toggleAi(AgentVoice.KEY_LISTEN) }
         val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
         fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
         // Status first, buttons last: upside down that puts the buttons along the screen's top edge
@@ -185,7 +226,7 @@ class MainActivity : Activity() {
         // the status lines scroll, so however long they get the buttons stay put.
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, 0, 0, dp(6)) }
         box.addView(android.widget.ScrollView(this).apply { addView(status) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, closeBtn))
+        box.addView(row(aiVoiceBtn, aiListenBtn)); box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, closeBtn))
         // Upside down, like the face: it's used from the hood end (touch follows the rotation)
         panel = box.apply { setBackgroundColor(Color.parseColor("#f00b1220")); visibility = View.GONE; rotation = 180f }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
@@ -260,7 +301,26 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onDestroy() { main.removeCallbacksAndMessages(null); face.destroy(); super.onDestroy() }
+    override fun onDestroy() { main.removeCallbacksAndMessages(null); voice?.close(); voice = null; face.destroy(); super.onDestroy() }
+
+    /** The QR screen shows unless a call or the AI's face has the screen (a tap on the face peeks it). */
+    private fun updateIdle() {
+        val peek = android.os.SystemClock.uptimeMillis() < peekUntilMs
+        idle.visibility = if ((inCall || agentShown) && !peek) View.GONE else View.VISIBLE
+    }
+
+    /** An event for the AI's face page (agent-face.js). */
+    private fun toFace(ev: JSONObject) {
+        if (faceLoaded) face.evaluateJavascript("window.agentNative&&agentNative(${ev})", null)
+    }
+
+    private fun toggleAi(key: String) {
+        val on = !prefs.getBoolean(key, true)
+        prefs.edit().putBoolean(key, on).apply()
+        if (!on && key == AgentVoice.KEY_VOICE) voice?.stopSpeaking()
+        if (!on && key == AgentVoice.KEY_LISTEN) voice?.stopListening()
+        refresh()
+    }
 
     /**
      * WebRTC switches Android into call-audio mode, which can route the operator's voice to the
@@ -427,6 +487,12 @@ class MainActivity : Activity() {
                 val p = sway.pose(level, pxPerM, Sway.LIMIT_FRACTION * minOf(face.width, face.height))
                 face.translationX = p.dxPx; face.translationY = p.dyPx; face.rotation = p.rotDeg
                 face.scaleX = Sway.OVERSCAN * p.zoom; face.scaleY = Sway.OVERSCAN * p.zoom
+                // The AI's dot and bubbles also jiggle inside the swaying screen: give the page the
+                // screen's motion (~30 Hz; the page derives the jolts from it)
+                if (agentShown && faceLoaded && ns - swayFeedNs > 30_000_000L) {
+                    swayFeedNs = ns
+                    face.evaluateJavascript("window.swayIn&&swayIn(${p.dxPx},${p.dyPx},${p.rotDeg},${p.zoom})", null)
+                }
             }
             android.view.Choreographer.getInstance().postFrameCallback(this)
         }
@@ -447,6 +513,8 @@ class MainActivity : Activity() {
         } else if (TruckService.latestStatus == null) faceLoaded = false
         flipBtn.text = "Camera: ${currentFlip().label}"
         swayBtn.text = "Picture sway: ${swayLevel().label}"
+        aiVoiceBtn.text = "AI voice: ${if (prefs.getBoolean(AgentVoice.KEY_VOICE, true)) "on" else "off"}"
+        aiListenBtn.text = "AI listening: ${if (prefs.getBoolean(AgentVoice.KEY_LISTEN, true)) "on" else "off"}"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
         // The truck's own Wi-Fi runs while the direct code is showing and the link is up

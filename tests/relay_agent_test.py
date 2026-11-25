@@ -122,6 +122,7 @@ class Phone:
         self.result = None
         self.alive = True
         self.video_off = set()
+        self.face = []                 # agent_face messages for the screen
         threading.Thread(target=self.reader, daemon=True).start()
         threading.Thread(target=self.ticker, daemon=True).start()
 
@@ -140,6 +141,15 @@ class Phone:
                 elif env.get("t") == "msg":
                     m = json.loads(env["m"])
                     self.cmds.append((env["id"], m))
+                    if m.get("type") == "agent_face":
+                        self.face.append(m)
+                        reply = None
+                        if "say" in m:
+                            reply = {"type": "agent_said", "id": m["id"], "spoken": True, "replaced": False, "ms": 1200}
+                        elif "listen" in m:
+                            reply = {"type": "agent_heard", "id": m["listen"]["id"], "text": "hello truck"}
+                        if reply:
+                            self.ws.send({"to": env["id"], "m": json.dumps(reply)})
                     if m.get("type") == "video":
                         (self.video_off.discard if m.get("on", True) else self.video_off.add)(env["id"])
                     if m.get("type") == "brain_cmd" and m.get("cmd") == "goto":
@@ -250,7 +260,8 @@ def main():
         check(init["result"]["protocolVersion"] == "2025-06-18" and "tools" in init["result"]["capabilities"], "initialize")
         check(http("/mcp", {"jsonrpc": "2.0", "method": "notifications/initialized"}, agent)[0] == 202, "notification → 202")
         names = [t["name"] for t in rpc(agent, "tools/list")["result"]["tools"]]
-        check(names == ["get_status", "get_camera_frame", "get_map", "go_to", "go_relative", "stop", "wait_for_arrival", "honk"], f"tools/list {names}")
+        check(names == ["get_status", "get_camera_frame", "get_map", "go_to", "go_relative", "stop", "wait_for_arrival", "honk",
+                       "say", "think", "set_mood", "listen"], f"tools/list {names}")
         check(rpc(agent, "nope").get("error", {}).get("code") == -32601, "unknown method → -32601")
 
         print("truck offline")
@@ -308,6 +319,25 @@ def main():
         time.sleep(0.2)
         check(any(m.get("type") == "honk" for _, m in phone.cmds[n0:]), "honk")
 
+        print("face, voice and ears")
+        check(any(m.get("presence") is True and m.get("name") == "tester" for m in phone.face), "screen told the agent is here")
+        r, txt = call(agent, "say", text="Hello! Mind your toes.", mood="happy")
+        sent = [m for m in phone.face if "say" in m]
+        check(not r["isError"] and "said aloud" in txt.lower() and sent and sent[-1]["mood"] == "happy", f"say → spoken ({txt})")
+        r, txt = call(agent, "think", text="Where did the cat go?")
+        check(not r["isError"] and any(m.get("think") == "Where did the cat go?" for m in phone.face), "think → thought bubble")
+        r, txt = call(agent, "set_mood", mood="curious")
+        check(not r["isError"] and phone.face[-1].get("mood") == "curious", "set_mood")
+        r, txt = call(agent, "set_mood", mood="angry")
+        check(r["isError"], "unknown mood refused")
+        r, txt = call(agent, "say", text="x" * 201)
+        check(r["isError"] and "200" in txt, "say over 200 characters refused")
+        r, txt = call(agent, "listen", timeout_s=3)
+        check(not r["isError"] and json.loads(txt) == {"heard": "hello truck"}, f"listen → words ({txt})")
+        for i in range(8):
+            r, txt = call(agent, "think", text=f"spam {i}")
+        check(r["isError"] and "Refused" in txt, "talking is rate limited")
+
         print("people come first")
         human = WS("/ws?role=operator", device)
         check(human.ok, "a person joins")
@@ -327,6 +357,7 @@ def main():
         print("dead-man rule")
         time.sleep(5.5)          # let the person's priority lapse; agent idle too → disconnected
         check(any(m.get("type") == "_leave" for _, m in phone.cmds), "idle agent's operator left the phone")
+        check(any(m.get("presence") is False for m in phone.face), "idle agent's face leaves the screen")
         n0 = len(phone.cmds)
         r, txt = call(agent, "go_to", x=0.2, y=0.0)
         check(not r["isError"], f"agent can drive again after people stop ({txt})")

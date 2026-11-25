@@ -7,6 +7,7 @@ import { Honker } from './honk.js';
  */
 
 import { ICON } from './icons.js';
+import { AgentFace } from './agent-face.js';
 
 const remote = document.getElementById('remote');
 const addr = document.getElementById('addr');
@@ -194,6 +195,7 @@ function connect() {
     else if (msg.type === 'call_upcam' && msg.from === peer) await setUpCam(Boolean(msg.on));
     else if (msg.type === 'phone_status') showStatus(msg.data);
     else if (msg.type === 'honk') honk(msg.seed);
+    else if (msg.type === 'agent_face') agentFace.onMessage(msg);
   };
   ws.onclose = () => { endCall(false); setTimeout(connect, 1000); };
 }
@@ -210,5 +212,17 @@ function showStatus(s) {
   const ops = s.clients?.operators || 0;
   sub.textContent = `Scan or open the address to drive and call (accept the certificate warning once)\n${ble} · ${ops} operator${ops === 1 ? '' : 's'} watching`;
 }
+
+// The AI agent's dot face, speech / thought bubbles and recording dot. While it shows, the
+// phone hides its QR screen; a tap on the face brings the QR back for 20 s.
+const agentFace = new AgentFace(document.getElementById('agent'), {
+  send,
+  native: window.Android || null,
+  onShown(on) {
+    document.body.classList.toggle('agent', on);
+    window.Android?.setAgent?.(on);
+  },
+});
+document.getElementById('agent').addEventListener('click', () => window.Android?.peekQr?.());
 
 connect();

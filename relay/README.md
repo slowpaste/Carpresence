@@ -64,14 +64,20 @@ Any MCP client works the same way, or plain JSON-RPC: `POST /mcp` with `Authoriz
 | `stop` | Cancel the goal |
 | `wait_for_arrival` | Wait up to `timeout_s` (≤ 60 s) for the goal to end: arrived, blocked, stopped… |
 | `honk` | The horn |
+| `say` | Speaks up to 200 characters aloud (Android text-to-speech on the phone) in a speech bubble; optional `mood`; waits until said unless `wait: false` |
+| `think` | A silent thought bubble (up to 200 characters); optional `mood` |
+| `set_mood` | The face's expression: neutral, happy, excited, curious, thinking, surprised, sad, confused, sleepy |
+| `listen` | A red recording dot and a chime, then speech-to-text on the phone until people pause or `timeout_s` (≤ 15 s), and a closing chime. Returns the words; no audio is kept or sent |
+
+**The AI on the truck screen.** While an agent is connected, the screen shows it as an expressive dot instead of the QR code; tap it to bring the code back for 20 s. The dot morphs into the speech or thought bubble, shrinking to a small dot at the tail, and back. Spoken words darken in the bubble as they are said. During a call the dot sits small in a corner over the video. The whole screen still sways with the truck, and the phone also feeds that motion to the dot and bubbles so they jiggle inside it. On the phone, ⚙ → **AI voice** and **AI listening** switch speaking and listening off (bubbles still show). Listening uses on-device recognition when the phone has it, and is refused during a call.
 
 **Safety:**
 - **People first.** `go_to` and `go_relative` are refused while a person moves the sticks or holds E-STOP (and for 5 s after), and while a person's own goal is running. A person's stick input or goal cancels the agent's goal; that is the brain's normal behaviour.
 - **Dead-man rule.** While it uses tools, the agent counts as a connected operator, which the brain needs before it drives by itself. After 15 s without a tool call (`RELAY_AGENT_IDLE_S`) the relay cancels the agent's goal and disconnects it. `wait_for_arrival` counts as a call, so an agent following its goal keeps it alive.
 - **Crawl speed:** the relay switches the brain to crawl when the agent connects and with every goal.
-- **Rate limit:** 6 motion commands per 10 s.
+- **Rate limit:** 6 motion commands per 10 s; 8 say / think / listen per 30 s.
 - **Not offered:** raw sticks, Wi-Fi, calibration, navigator limits and map reset.
-- **Log:** every goal and stop is written to the relay log with the agent's name.
+- **Log:** every goal, stop, spoken line, thought and transcript is written to the relay log with the agent's name.
 
 Test: `python3 tests/relay_agent_test.py` runs the relay with a fake truck phone and checks auth, every tool and the safety rules.
 

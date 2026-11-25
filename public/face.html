@@ -30,6 +30,12 @@
     #badge-mute[hidden] { display: none; }
     body.in-call.cam-off #camoff { display: flex; }
     body.in-call.cam-off #remote { visibility: hidden; }
+    /* The AI agent's face (agent-face.js): above everything, upside down like the rest */
+    #agent { position: fixed; inset: 0; width: 100%; height: 100%; transform: rotate(180deg); pointer-events: none; }
+    body.agent #agent { pointer-events: auto; }
+    body.agent:not(.in-call) { background: radial-gradient(circle at 50% 48%, #12203a, #05080f 75%); }
+    body.agent:not(.in-call) #idle { display: none; }
+    body.agent:not(.in-call) #remote, body.agent:not(.in-call) #camoff { visibility: hidden; } /* no empty video player behind the face */
   </style>
 </head>
 <body>
@@ -42,6 +48,7 @@
     </div>
   </div>
   <div id="camoff" role="img" aria-label="Operator camera off"></div>
+  <canvas id="agent" aria-label="AI agent"></canvas>
   <div id="badge"><span class="dot">●</span><span id="badge-mute" hidden></span></div>
   <script type="module" src="/js/face.js"></script>
 </body>
