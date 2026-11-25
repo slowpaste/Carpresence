@@ -853,3 +853,6 @@ body.in-vr #rollover-overlay { visibility:hidden; }
 .wifi-form { display: flex; flex-direction: column; gap: 6px; margin: 6px 0 2px; }
 .wifi-form input { font: inherit; padding: 6px 8px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; min-width: 0; }
 .wifi-form input:disabled, .wifi-form button:disabled { opacity: .5; }
+/* Navigator stops in the Driving menu */
+.nav-limits-grid { margin: 4px 0 2px; min-width: 240px; }
+.menu-heading .btn-small { margin-left: 8px; }
