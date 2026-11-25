@@ -391,8 +391,10 @@ def main():
         sent = [m for m in phone.face if "say" in m]
         check(not r["isError"] and "said aloud" in txt.lower() and sent and sent[-1]["mood"] == "happy", f"say → spoken ({txt})")
         r, txt = call(agent, "think", text="Where did the cat go?")
+        time.sleep(0.2)
         check(not r["isError"] and any(m.get("think") == "Where did the cat go?" for m in phone.face), "think → thought bubble")
         r, txt = call(agent, "set_mood", mood="curious")
+        time.sleep(0.2)
         check(not r["isError"] and phone.face[-1].get("mood") == "curious", "set_mood")
         call(agent, "set_mood", mood="surprised")
         time.sleep(0.3)
