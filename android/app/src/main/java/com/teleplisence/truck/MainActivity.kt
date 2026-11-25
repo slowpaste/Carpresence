@@ -98,7 +98,8 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val vis = TruckService.VISIBLE_FRACTION
         screen.addView(frame, LinearLayout.LayoutParams(-1, 0, vis))
-        screen.addView(StatusRingView(this), LinearLayout.LayoutParams(-1, 0, 1f - vis))
+        val ring = StatusRingView(this)
+        screen.addView(ring, LinearLayout.LayoutParams(-1, 0, 1f - vis))
 
         face = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -182,7 +183,7 @@ class MainActivity : Activity() {
         idle = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0b1220"))
+            setBackgroundColor(Color.parseColor("#030912")) // about the status ring's resting glow
             setPadding(dp(6), dp(6), dp(6), dp(4))
             rotation = 180f
         }
@@ -208,6 +209,8 @@ class MainActivity : Activity() {
         line = label(11f, "#cbd5e1").apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) }
         idle.addView(qrUrl) // qrSub / line are kept up to date but not shown
         frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
+        // The ring's glow fades up into this half (over the face and the QR; the menu covers it)
+        frame.addView(GlowLeak(this, ring).apply { exclude = qrImage }, FrameLayout.LayoutParams(-1, -1))
 
         // Settings: same top-half area
         val box = LinearLayout(this).apply {

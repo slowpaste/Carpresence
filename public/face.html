@@ -11,7 +11,7 @@
        the screen from that end, so the operator's picture is shown upside down (rotated 180°) */
     #remote { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; background: #000; transform: rotate(180deg); }
     #idle { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
-            gap: 5vw; background: #0b1220; color: #cbd5e1; padding: 16px; }
+            gap: 5vw; background: #030912; color: #cbd5e1; padding: 16px; }
     #idle .text { display: flex; flex-direction: column; gap: 10px; max-width: 52vw; }
     #idle h1 { margin: 0; font-size: 28px; color: #e2e8f0; }
     #addr { font: 600 20px ui-monospace, monospace; color: #7dd3fc; white-space: pre-line; }
@@ -21,8 +21,8 @@
     body.in-call #idle { display: none; }
     body:not(.in-call) #badge { display: none; }
     #camoff { position: fixed; inset: 0; transform: rotate(180deg); display: none; align-items: center; justify-content: center; flex-direction: column;
-              gap: 8px; background: #0b1220; color: #94a3b8; font-size: 22px; }
-    #camoff { background: radial-gradient(circle at 50% 40%, #16213a, #070b14 75%); }
+              gap: 8px; background: #030912; color: #94a3b8; font-size: 22px; }
+    #camoff { background: radial-gradient(circle at 50% 40%, #0c1a30, #03070e 75%); }
     #camoff .silhouette { width: 100%; height: 100%; }
     #badge { display: flex; align-items: center; gap: 6px; }
     #badge .dot { color: #22c55e; }
@@ -33,7 +33,8 @@
     /* The AI agent's face (agent-face.js): above everything, upside down like the rest */
     #agent { position: fixed; inset: 0; width: 100%; height: 100%; transform: rotate(180deg); pointer-events: none; }
     body.agent #agent { pointer-events: auto; }
-    body.agent:not(.in-call) { background: radial-gradient(circle at 50% 48%, #12203a, #05080f 75%); }
+    /* Dark, about the status ring's resting glow, so the ring's light fades into it */
+    body.agent:not(.in-call) { background: radial-gradient(circle at 50% 48%, #071326, #020509 75%); }
     body.agent:not(.in-call) #idle { display: none; }
     body.agent:not(.in-call) #remote, body.agent:not(.in-call) #camoff { visibility: hidden; } /* no empty video player behind the face */
   </style>
