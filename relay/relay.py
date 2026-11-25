@@ -35,6 +35,7 @@ import hashlib
 import hmac
 import html
 import json
+import math
 import mimetypes
 import os
 import secrets
@@ -415,6 +416,493 @@ class Relay:
 
 
 # ----------------------------------------------------------------------------------------------
+# AI agents: an MCP endpoint (/mcp) to drive the truck by goals
+# ----------------------------------------------------------------------------------------------
+#
+# An agent gets its own token (`relay.py agent add NAME`), good only for /mcp: it can't open the
+# cockpit, the operator socket or the phone uplink. While it is calling tools the relay holds a
+# virtual operator connection for it, so the phone's brain sees an operator (it only drives on
+# its own while one is connected) and sends the agent its state, camera and map. Tools are
+# goal-level (the brain drives the closed loop): status, camera frame, map (image or JSON),
+# go to a point, stop, wait for arrival, honk. Safety: people win (motion is refused while a
+# person drives, holds E-STOP or recently set a goal), crawl speed, a rate limit, and a dead-man
+# rule: no tool call for AGENT_IDLE_S and the relay cancels the agent's goal and disconnects it.
+
+AGENT_PREFIX = "agent:"                         # users.json key of an agent (no password login)
+AGENT_SESSION_DAYS = 90
+AGENT_IDLE_S = float(os.environ.get("RELAY_AGENT_IDLE_S", "15"))
+AGENT_RATE = (6, 10.0)                          # at most 6 motion commands per 10 s
+HUMAN_PRIORITY_S = 5.0                          # a person's stick / E-STOP blocks agent motion this long
+GOAL_SETTLE_S = 0.5                             # relay → phone → brain → relay, with margin
+HUMAN_GOAL_S = 60.0                             # and a person's own goal, while it is still running
+MCP_VERSIONS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MAP_RES_M, MAP_HALF_M = 0.05, 8.0               # vslam.js GRID_RES_M / MAP_HALF_M
+MAP_MAGICS = (0x3150414D, 0x3250414D)           # 'MAP1', 'MAP2' (brain-link.js encodeBrainMap)
+
+
+def decode_brain_map(buf: bytes):
+    """Occupancy grid from the brain's MAP1/MAP2 message: header, int8 log-odds ×20, int16 max height mm."""
+    if len(buf) < 68:
+        return None
+    magic, version = struct.unpack_from("<II", buf, 0)
+    if magic not in MAP_MAGICS:
+        return None
+    ox, oy = struct.unpack_from("<ff", buf, 8)
+    gx0, gy0, w, h = struct.unpack_from("<IIII", buf, 16)
+    if w * h == 0 or len(buf) < 68 + w * h * 3:
+        return None
+    lo = struct.unpack_from(f"<{w * h}b", buf, 68)
+    hmm = struct.unpack_from(f"<{w * h}h", buf, 68 + w * h)
+    # Centre of cell (gx0, gy0) in world metres
+    x0 = ox - MAP_HALF_M + (gx0 + 0.5) * MAP_RES_M
+    y0 = oy - MAP_HALF_M + (gy0 + 0.5) * MAP_RES_M
+    return {"version": version, "w": w, "h": h, "x0": x0, "y0": y0, "lo": lo, "hmm": hmm}
+
+
+def cell_state(lo: int) -> int:
+    """0 unknown, 1 free, 2 occupied (vslam: log-odds > 0.75 is an obstacle; ×20 on the wire)."""
+    return 2 if lo > 15 else 1 if lo < 0 else 0
+
+
+def png_rgb(w: int, h: int, rows) -> bytes:
+    """Minimal PNG (8-bit RGB) from rows of bytes, standard library only."""
+    import zlib
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    raw = b"".join(b"\x00" + bytes(r) for r in rows)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw, 6)) + chunk(b"IEND", b""))
+
+
+class AgentPeer:
+    """Stands in for an operator's WebSocket: keeps the newest of what the phone sends."""
+
+    def __init__(self):
+        self.closed = False
+        self.state = None            # brain_state data
+        self.state_t = 0.0
+        self.status = None           # phone_status data
+        self.frame = None            # newest JPEG
+        self.frame_t = 0.0
+        self.map = None              # newest MAP1/MAP2 bytes
+        self.map_t = 0.0
+        self.events = []             # recent brain_event messages
+        self.changed = asyncio.Event()
+
+    def backlog(self) -> int:
+        return 0
+
+    def send(self, opcode: int, payload: bytes, droppable: bool = False):
+        now = time.time()
+        if opcode == 0x2:
+            if payload[:2] == b"\xff\xd8":
+                self.frame, self.frame_t = payload, now
+            elif payload[:3] == b"MAP":
+                self.map, self.map_t = payload, now
+            return
+        head = payload[:40]
+        if b'"brain_state"' in head or b'"phone_status"' in head or b'"brain_event"' in head:
+            try:
+                m = json.loads(payload)
+            except Exception:
+                return
+            if m.get("type") == "brain_state":
+                self.state, self.state_t = m.get("data"), now
+                self.changed.set()
+            elif m.get("type") == "phone_status":
+                self.status = m.get("data")
+            else:
+                self.events = (self.events + [{k: v for k, v in m.items() if k != "type"}])[-10:]
+
+
+class AgentSession:
+    def __init__(self, name: str):
+        self.name = name
+        self.peer = AgentPeer()
+        self.oid = None
+        self.last_call = 0.0
+        self.goal = None              # the goal this agent set, while it may still be running
+        self.goal_t = 0.0             # when it was sent: brain states from before then are old news
+        self.motion_times = []
+
+
+class Agents:
+    """Agent sessions on the relay, the MCP tools, and who else is driving."""
+
+    def __init__(self, relay: "Relay"):
+        self.relay = relay
+        self.sessions: dict[str, AgentSession] = {}
+        self.human_drive_t = 0.0
+        self.human_estop_t = 0.0
+        self.human_goal_t = 0.0
+
+    # --- people come first ---
+    def note_human(self, payload: bytes):
+        """A person's operator message (cockpit / VR): remember stick input, E-STOP and goals."""
+        head = payload[:30]
+        if not (b'"control"' in head or b'"drive"' in head or b'"brain_cmd"' in head):
+            return
+        try:
+            m = json.loads(payload)
+        except Exception:
+            return
+        now = time.time()
+        t = m.get("type")
+        if t == "control" and isinstance(m.get("packet"), list) and len(m["packet"]) == 8:
+            p = bytes(int(v) & 0xFF for v in m["packet"])
+            steer, thr = struct.unpack_from("<hh", p, 2)
+            if p[6] & 0x04:
+                self.human_estop_t = now
+            if abs(steer) > 80 or abs(thr) > 50:
+                self.human_drive_t = now
+        elif t == "drive":
+            if abs(float(m.get("v") or 0)) > 0.005 or abs(float(m.get("steering") or 0)) > 0.08:
+                self.human_drive_t = now
+        elif t == "brain_cmd" and m.get("cmd") in ("goto", "explore", "follow"):
+            self.human_goal_t = now
+            for s in self.sessions.values():
+                s.goal = None        # a person's goal replaces the agent's
+
+    def humans(self) -> int:
+        return sum(1 for k in self.relay.op_kinds.values() if k != "agent")
+
+    def blocked_by_human(self, s: AgentSession):
+        now = time.time()
+        if now - self.human_estop_t < HUMAN_PRIORITY_S:
+            return "a person is holding E-STOP"
+        if now - self.human_drive_t < HUMAN_PRIORITY_S:
+            return "a person is driving the truck"
+        st = s.peer.state or {}
+        if now - self.human_goal_t < HUMAN_GOAL_S and st.get("autonomyActive") and s.goal is None:
+            return "a person's goal is still running"
+        return None
+
+    # --- sessions and the dead-man rule ---
+    def session(self, name: str) -> AgentSession:
+        s = self.sessions.get(name)
+        if s is None:
+            s = self.sessions[name] = AgentSession(name)
+        s.last_call = time.time()
+        if s.oid is None and self.relay.phone:
+            s.peer = AgentPeer()
+            s.oid = self.relay.add_operator(s.peer, AGENT_PREFIX + name, "agent")
+            self.cmd(s, {"type": "brain_cmd", "cmd": "config", "crawl": True})   # agents drive at crawl
+            self.cmd(s, {"type": "video", "on": False})   # no second video stream up the phone's link
+            print(f"[relay] agent {name} connected (operator {s.oid})", flush=True)
+        return s
+
+    def cmd(self, s: AgentSession, m: dict):
+        self.relay.to_phone({"t": "msg", "id": s.oid, "m": json.dumps(m, separators=(",", ":"))})
+
+    def end(self, s: AgentSession, why: str):
+        if s.oid is not None:
+            if s.goal is not None and self.relay.phone:
+                self.cmd(s, {"type": "brain_cmd", "cmd": "clearGoal"})
+            self.relay.remove_operator(s.oid)
+            print(f"[relay] agent {s.name} disconnected ({why})", flush=True)
+        s.oid, s.goal = None, None
+        s.peer.closed = True
+
+    async def watch(self):
+        while True:
+            await asyncio.sleep(1.0)
+            now = time.time()
+            for s in list(self.sessions.values()):
+                if s.oid is not None and (now - s.last_call > AGENT_IDLE_S or s.oid not in self.relay.operators):
+                    self.end(s, "idle" if now - s.last_call > AGENT_IDLE_S else "dropped")
+
+    # --- MCP ---
+    TOOLS = [
+        {"name": "get_status", "description": "The truck's position, what autonomy is doing, sensor health and whether a person is driving. Positions are metres in the map frame (x, y), heading in degrees counter-clockwise from +x.",
+         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        {"name": "get_camera_frame", "description": "The newest picture from the truck's forward camera (JPEG).",
+         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        {"name": "get_map", "description": "The truck's occupancy map. format 'image': a PNG (north = +y up; black obstacles, white free, grey unknown, red truck with a heading line, green goal, faint lines every metre). format 'json': rows of characters ('#' obstacle, '.' free, ' ' unknown; the first row is the largest y), the world position of the bottom-left cell's centre, cell size, the truck pose and goal.",
+         "inputSchema": {"type": "object", "properties": {
+             "format": {"type": "string", "enum": ["image", "json"], "default": "image"},
+             "cell_m": {"type": "number", "minimum": 0.05, "maximum": 0.5, "default": 0.1, "description": "json only: cell size; coarser cells count as obstacles if any part is"}},
+             "additionalProperties": False}},
+        {"name": "go_to", "description": "Drive by itself to a point on the map (metres, map frame). The truck plans a route around known obstacles at crawl speed; the heading at arrival is not controlled. Use wait_for_arrival to follow it.",
+         "inputSchema": {"type": "object", "properties": {"x": {"type": "number"}, "y": {"type": "number"}}, "required": ["x", "y"], "additionalProperties": False}},
+        {"name": "go_relative", "description": "Drive by itself to a point relative to where the truck is now: forward_m ahead and left_m to its left (negative = right/back), up to 5 m away.",
+         "inputSchema": {"type": "object", "properties": {"forward_m": {"type": "number"}, "left_m": {"type": "number", "default": 0}}, "required": ["forward_m"], "additionalProperties": False}},
+        {"name": "stop", "description": "Cancel the current goal: the truck stops.",
+         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+        {"name": "wait_for_arrival", "description": "Wait until the current goal ends (arrived, blocked, stopped...) or timeout_s passes; returns the result and position.",
+         "inputSchema": {"type": "object", "properties": {"timeout_s": {"type": "number", "minimum": 1, "maximum": 60, "default": 20}}, "additionalProperties": False}},
+        {"name": "honk", "description": "Honk the truck's horn (a goose sound on its speaker).",
+         "inputSchema": {"type": "object", "properties": {}, "additionalProperties": False}},
+    ]
+    INSTRUCTIONS = (
+        "Drives a small RC crawler truck (Teleplisence) by goals: its phone runs SLAM and plans the route. "
+        "Start with get_status and get_map. Coordinates are metres in the truck's map frame; the map resets "
+        "when the truck's map is cleared. People always come first: motion is refused while someone drives "
+        "or holds E-STOP. Keep calling tools (e.g. wait_for_arrival) while a goal runs: after "
+        f"{AGENT_IDLE_S:.0f} s without a call the goal is cancelled.")
+
+    async def rpc(self, name: str, req: dict):
+        """One JSON-RPC request → result dict, or raises (code, message)."""
+        method, params = req.get("method"), req.get("params") or {}
+        if method == "initialize":
+            want = params.get("protocolVersion")
+            return {"protocolVersion": want if want in MCP_VERSIONS else MCP_VERSIONS[0],
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "teleplisence-truck", "version": BUILD_ID},
+                    "instructions": self.INSTRUCTIONS}
+        if method == "ping":
+            return {}
+        if method == "tools/list":
+            return {"tools": self.TOOLS}
+        if method == "tools/call":
+            tool, args = params.get("name"), params.get("arguments") or {}
+            if not any(t["name"] == tool for t in self.TOOLS):
+                raise ValueError(-32602, f"unknown tool {tool}")
+            try:
+                content = await getattr(self, "tool_" + tool)(self.session(name), args)
+                return {"content": content, "isError": False}
+            except AgentRefusal as e:
+                return {"content": [{"type": "text", "text": str(e)}], "isError": True}
+        raise ValueError(-32601, f"method not found: {method}")
+
+    # --- tools ---
+    def _need_phone(self, s: AgentSession):
+        if not self.relay.phone or s.oid is None:
+            raise AgentRefusal("The truck is offline (its phone isn't connected to the relay).")
+
+    async def _fresh_state(self, s: AgentSession, wait_s: float = 3.0):
+        self._need_phone(s)
+        end = time.time() + wait_s
+        while time.time() - s.peer.state_t > 2.0 and time.time() < end:
+            s.peer.changed.clear()
+            try:
+                await asyncio.wait_for(s.peer.changed.wait(), timeout=max(0.05, end - time.time()))
+            except asyncio.TimeoutError:
+                pass
+        if time.time() - s.peer.state_t > 2.0:
+            raise AgentRefusal("The truck's brain isn't reporting (no state for over 2 s).")
+        return s.peer.state
+
+    def _summary(self, s: AgentSession, st: dict) -> dict:
+        p = st.get("pose") or {}
+        status = s.peer.status or self.relay.last_status or {}
+        ble = status.get("ble") or {}
+        now = time.time()
+        return {
+            "pose": {"x": round(p.get("x", 0), 3), "y": round(p.get("y", 0), 3),
+                     "headingDeg": round(math.degrees(p.get("theta", 0)), 1)},
+            "autonomy": {"active": bool(st.get("autonomyActive")), "goal": st.get("goal"),
+                         "result": st.get("navigationResult"), "maneuver": st.get("maneuverState"),
+                         "goalReached": bool(st.get("goalReached")), "collisions": st.get("collisionCount", 0)},
+            "mapLost": bool(st.get("mapLost")),
+            "tiltDeg": st.get("tiltDeg"),
+            "navLimits": st.get("navLimits"),
+            "truckLink": ble.get("state"),
+            "rollover": st.get("rollover"),
+            "people": {"connected": self.humans(),
+                       "drivingNow": now - self.human_drive_t < HUMAN_PRIORITY_S,
+                       "estopNow": now - self.human_estop_t < HUMAN_PRIORITY_S},
+            "recentEvents": s.peer.events[-5:],
+        }
+
+    async def tool_get_status(self, s, args):
+        st = await self._fresh_state(s)
+        return [{"type": "text", "text": json.dumps(self._summary(s, st))}]
+
+    async def tool_get_camera_frame(self, s, args):
+        self._need_phone(s)
+        asked = time.time()
+        self.cmd(s, {"type": "video", "on": True})       # just long enough for one fresh frame
+        try:
+            end = asked + 4.0
+            while (s.peer.frame is None or s.peer.frame_t < asked + 0.15) and time.time() < end:
+                await asyncio.sleep(0.05)
+        finally:
+            if s.oid is not None:
+                self.cmd(s, {"type": "video", "on": False})
+        if s.peer.frame is not None and time.time() - s.peer.frame_t > 2.0:
+            raise AgentRefusal("No fresh camera picture from the truck (camera off or unavailable).")
+        if s.peer.frame is None:
+            raise AgentRefusal("No camera picture from the truck (camera off or unavailable).")
+        age = time.time() - s.peer.frame_t
+        return [{"type": "image", "data": base64.b64encode(s.peer.frame).decode(), "mimeType": "image/jpeg"},
+                {"type": "text", "text": f"Forward camera, {age:.1f} s old."}]
+
+    async def tool_get_map(self, s, args):
+        st = await self._fresh_state(s)
+        end = time.time() + 4.0
+        while s.peer.map is None and time.time() < end:
+            await asyncio.sleep(0.1)
+        m = decode_brain_map(s.peer.map) if s.peer.map else None
+        if m is None:
+            raise AgentRefusal("No map from the truck yet.")
+        pose, goal = st.get("pose") or {}, st.get("goal")
+        if args.get("format", "image") == "json":
+            # Off the event loop: drawing a big map takes a moment and video keeps flowing meanwhile
+            j = await asyncio.to_thread(self._map_json, m, pose, goal, float(args.get("cell_m", 0.1)))
+            return [{"type": "text", "text": json.dumps(j)}]
+        png, meta = await asyncio.to_thread(self._map_png, m, pose, goal)
+        return [{"type": "image", "data": base64.b64encode(png).decode(), "mimeType": "image/png"},
+                {"type": "text", "text": json.dumps(meta)}]
+
+    @staticmethod
+    def _map_json(m, pose, goal, cell_m):
+        k = max(1, min(10, round(cell_m / MAP_RES_M)))
+        w, h = m["w"], m["h"]
+        cw, ch = (w + k - 1) // k, (h + k - 1) // k
+        rows = []
+        for cy in range(ch - 1, -1, -1):                # first row = largest y
+            row = []
+            for cx in range(cw):
+                best = 0
+                for gy in range(cy * k, min(h, cy * k + k)):
+                    for gx in range(cx * k, min(w, cx * k + k)):
+                        best = max(best, cell_state(m["lo"][gy * w + gx]))
+                        if best == 2:
+                            break
+                row.append(" .#"[best])
+            rows.append("".join(row))
+        half = (k - 1) * MAP_RES_M / 2
+        return {"cellM": k * MAP_RES_M, "width": cw, "height": ch,
+                "bottomLeftCellCentre": {"x": round(m["x0"] + half, 3), "y": round(m["y0"] + half, 3)},
+                "legend": {"#": "obstacle", ".": "free", " ": "unknown"}, "rowsTopToBottom": rows,
+                "truck": {"x": round(pose.get("x", 0), 3), "y": round(pose.get("y", 0), 3),
+                          "headingDeg": round(math.degrees(pose.get("theta", 0)), 1)},
+                "goal": goal}
+
+    @staticmethod
+    def _map_png(m, pose, goal):
+        w, h = m["w"], m["h"]
+        px = max(1, min(8, 800 // max(w, h)))
+        W, H = w * px, h * px
+        img = [bytearray(W * 3) for _ in range(H)]
+        colours = {0: (150, 150, 150), 1: (250, 250, 250), 2: (20, 20, 20)}
+        metre = round(1 / MAP_RES_M)
+        for gy in range(h):
+            for gx in range(w):
+                c = colours[cell_state(m["lo"][gy * w + gx])]
+                # Index of the cell's lower edge (centres sit on .5: round() would wobble)
+                wx_cell = math.floor((m["x0"] + gx * MAP_RES_M) / MAP_RES_M + 1e-6)
+                wy_cell = math.floor((m["y0"] + gy * MAP_RES_M) / MAP_RES_M + 1e-6)
+                if c != colours[2] and (wx_cell % metre == 0 or wy_cell % metre == 0):
+                    c = tuple(max(0, v - 35) for v in c)     # faint metre grid
+                for yy in range(px):
+                    row = img[H - 1 - (gy * px + yy)]
+                    for xx in range(px):
+                        o = (gx * px + xx) * 3
+                        row[o:o + 3] = bytes(c)
+
+        def to_px(x, y):
+            return ((x - m["x0"]) / MAP_RES_M + 0.5) * px, H - ((y - m["y0"]) / MAP_RES_M + 0.5) * px
+
+        def dot(x, y, r, c):
+            cx, cy = to_px(x, y)
+            for yy in range(int(cy - r), int(cy + r) + 1):
+                for xx in range(int(cx - r), int(cx + r) + 1):
+                    if 0 <= xx < W and 0 <= yy < H and (xx - cx) ** 2 + (yy - cy) ** 2 <= r * r:
+                        img[yy][xx * 3:xx * 3 + 3] = bytes(c)
+        r = max(5.0, max(W, H) / 90)                     # markers readable at any map size
+        if goal and isinstance(goal, dict) and "x" in goal:
+            dot(goal["x"], goal["y"], r, (30, 170, 60))
+        if pose:
+            th, step = pose.get("theta", 0), MAP_RES_M / px  # heading line, 3.5 marker radii long
+            for i in range(int(r * 3.5)):
+                d = i * step
+                dot(pose["x"] + d * math.cos(th), pose["y"] + d * math.sin(th), max(1.5, r / 3), (220, 30, 30))
+            dot(pose["x"], pose["y"], r, (220, 30, 30))
+        meta = {"pixelsPerMetre": px / MAP_RES_M, "imageSize": [W, H],
+                "bottomLeftPixelWorld": {"x": round(m["x0"] - MAP_RES_M / 2, 3), "y": round(m["y0"] - MAP_RES_M / 2, 3)},
+                "truck": {"x": round(pose.get("x", 0), 3), "y": round(pose.get("y", 0), 3),
+                          "headingDeg": round(math.degrees(pose.get("theta", 0)), 1)}, "goal": goal}
+        return png_rgb(W, H, img), meta
+
+    def _motion_ok(self, s: AgentSession, st: dict):
+        why = self.blocked_by_human(s)
+        if why:
+            raise AgentRefusal(f"Refused: {why}. People come first; try again later.")
+        if st.get("mapLost"):
+            raise AgentRefusal("Refused: the truck has lost track of where it is (map lost).")
+        if st.get("rollover"):
+            raise AgentRefusal("Refused: the truck is tipped over.")
+        now = time.time()
+        s.motion_times = [t for t in s.motion_times if now - t < AGENT_RATE[1]]
+        if len(s.motion_times) >= AGENT_RATE[0]:
+            raise AgentRefusal(f"Refused: more than {AGENT_RATE[0]} motion commands in {AGENT_RATE[1]:.0f} s.")
+        s.motion_times.append(now)
+
+    def _goto(self, s: AgentSession, st: dict, x: float, y: float):
+        self._motion_ok(s, st)
+        self.cmd(s, {"type": "brain_cmd", "cmd": "config", "crawl": True})
+        self.cmd(s, {"type": "brain_cmd", "cmd": "goto", "x": x, "y": y})
+        s.goal, s.goal_t = (x, y), time.time()
+        p = st.get("pose") or {}
+        d = math.hypot(x - p.get("x", 0), y - p.get("y", 0))
+        print(f"[relay] agent {s.name}: goto {x:.2f}, {y:.2f}", flush=True)
+        return [{"type": "text", "text": f"Goal set at ({x:.2f}, {y:.2f}) m, {d:.2f} m away. Use wait_for_arrival."}]
+
+    async def tool_go_to(self, s, args):
+        st = await self._fresh_state(s)
+        x, y = float(args["x"]), float(args["y"])
+        if not (math.isfinite(x) and math.isfinite(y)) or abs(x) > 50 or abs(y) > 50:
+            raise AgentRefusal("x and y must be finite and within 50 m.")
+        return self._goto(s, st, x, y)
+
+    async def tool_go_relative(self, s, args):
+        st = await self._fresh_state(s)
+        f, l = float(args["forward_m"]), float(args.get("left_m", 0))
+        if not (math.isfinite(f) and math.isfinite(l)) or math.hypot(f, l) > 5:
+            raise AgentRefusal("The point must be finite and within 5 m.")
+        p = st.get("pose") or {}
+        th = p.get("theta", 0)
+        return self._goto(s, st, p.get("x", 0) + f * math.cos(th) - l * math.sin(th),
+                          p.get("y", 0) + f * math.sin(th) + l * math.cos(th))
+
+    async def tool_stop(self, s, args):
+        self._need_phone(s)
+        self.cmd(s, {"type": "brain_cmd", "cmd": "clearGoal"})
+        s.goal = None
+        print(f"[relay] agent {s.name}: stop", flush=True)
+        return [{"type": "text", "text": "Stopped: goal cancelled."}]
+
+    async def tool_wait_for_arrival(self, s, args):
+        timeout = max(1.0, min(60.0, float(args.get("timeout_s", 20))))
+        end = time.time() + timeout
+        st = await self._fresh_state(s)
+        while True:
+            s.last_call = time.time()                   # waiting counts as being here
+            # A state sent before the brain took the goal would read as "already finished"
+            settled = s.peer.state_t > s.goal_t + GOAL_SETTLE_S
+            if settled and (not st.get("autonomyActive") or st.get("navigationResult")):
+                break
+            left = end - time.time()
+            if left <= 0:
+                break
+            s.peer.changed.clear()
+            try:
+                await asyncio.wait_for(s.peer.changed.wait(), timeout=min(left, 1.0))
+            except asyncio.TimeoutError:
+                pass
+            if time.time() - s.peer.state_t > 3.0:
+                raise AgentRefusal("The truck stopped reporting while waiting.")
+            st = s.peer.state or st
+        done = s.peer.state_t > s.goal_t + GOAL_SETTLE_S and (not st.get("autonomyActive") or bool(st.get("navigationResult")))
+        if done:
+            s.goal = None
+        out = self._summary(s, st)
+        out["finished"] = done
+        return [{"type": "text", "text": json.dumps(out)}]
+
+    async def tool_honk(self, s, args):
+        self._need_phone(s)
+        self.cmd(s, {"type": "honk", "seed": secrets.randbelow(2 ** 31)})
+        return [{"type": "text", "text": "Honked."}]
+
+
+class AgentRefusal(Exception):
+    """A tool call the truck won't do now: reported to the agent as a tool error, not a protocol error."""
+
+
+# ----------------------------------------------------------------------------------------------
 # HTTP
 # ----------------------------------------------------------------------------------------------
 
@@ -503,6 +991,7 @@ class Server:
         relay.sessions = sessions
         self.ice = ice
         self.limiter = LoginLimiter()
+        self.agents = Agents(relay)
 
     def auth(self, headers: dict):
         authz = headers.get("authorization", "")
@@ -616,7 +1105,12 @@ class Server:
             return response("200 OK", "application/json", b'{"ok":true}',
                             f"Set-Cookie: cp_session={tok}; Path=/; Max-Age={GUEST_SESSION_S}; {secure}HttpOnly; SameSite=Lax\r\n")
 
+        if path == "/mcp":
+            return await self.mcp(method, headers, body)
+
         who = self.auth(headers)
+        if who and who["kind"] == "agent":
+            who = None                              # agent tokens open /mcp only
         if not who:
             if path.startswith("/api/") or method != "GET":
                 return response("401 Unauthorized", "application/json", b'{"error":"login required"}')
@@ -661,11 +1155,47 @@ class Server:
         cache = "public, max-age=31536000, immutable" if versioned else "no-cache"
         return response("200 OK", ctype, b"" if method == "HEAD" else data, cache=cache)
 
+    async def mcp(self, method, headers, body) -> bytes:
+        """MCP over streamable HTTP, JSON responses only (no server-initiated stream)."""
+        who = self.auth(headers)
+        if not who or who["kind"] != "agent":
+            return response("401 Unauthorized", "application/json",
+                            b'{"error":"agent token required (relay.py agent add NAME)"}',
+                            'WWW-Authenticate: Bearer realm="teleplisence"\r\n')
+        if method != "POST":
+            return response("405 Method Not Allowed", "application/json", b'{"error":"POST JSON-RPC to /mcp"}', "Allow: POST\r\n")
+        try:
+            req = json.loads(body or b"null")
+        except Exception:
+            return response("400 Bad Request", "application/json",
+                            b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}')
+        name = who["user"][len(AGENT_PREFIX):]
+        batch = isinstance(req, list)
+        out = []
+        for r in (req if batch else [req]):
+            if not isinstance(r, dict) or "method" not in r:
+                if isinstance(r, dict) and ("result" in r or "error" in r):
+                    continue                       # a reply to us: we never ask, ignore
+                out.append({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "invalid request"}})
+                continue
+            if "id" not in r:
+                continue                           # notification (e.g. notifications/initialized)
+            try:
+                out.append({"jsonrpc": "2.0", "id": r["id"], "result": await self.agents.rpc(name, r)})
+            except ValueError as e:
+                code, msg = e.args if len(e.args) == 2 else (-32602, str(e))
+                out.append({"jsonrpc": "2.0", "id": r["id"], "error": {"code": code, "message": msg}})
+            except (KeyError, TypeError) as e:
+                out.append({"jsonrpc": "2.0", "id": r["id"], "error": {"code": -32602, "message": f"bad arguments: {e}"}})
+        if not out:
+            return response("202 Accepted", "application/json", b"")
+        return response("200 OK", "application/json", json.dumps(out if batch else out[0]).encode())
+
     async def check_login(self, user: str, password: str, headers, writer):
         ip = self.client_ip(headers, writer)
         if self.limiter.blocked(ip):
             return False, "Too many attempts. Try again in a few minutes."
-        stored = load_users().get(user)
+        stored = None if user.startswith(AGENT_PREFIX) else load_users().get(user)
         # Same work whether or not the user exists (no user enumeration by timing)
         ok = check_password(password, stored or hash_password("x"))
         if stored and ok:
@@ -680,7 +1210,7 @@ class Server:
         # Browsers send Origin: refuse cross-site pages riding on the session cookie
         if origin and urlparse(origin).netloc != headers.get("host"):
             who = None
-        if not who or (path == "/uplink" and who["kind"] != "device"):
+        if not who or who["kind"] == "agent" or (path == "/uplink" and who["kind"] != "device"):
             writer.write(response("401 Unauthorized", "text/plain", b"login required"))
             await writer.drain()
             return
@@ -711,6 +1241,7 @@ class Server:
         print(f"[relay] operator {oid} ({who['user']}) joined", flush=True)
         try:
             def on_text(p):
+                self.agents.note_human(p)
                 if relay.phone:
                     relay.to_phone({"t": "msg", "id": oid, "m": p.decode("utf-8", "replace")})
                 else:
@@ -831,6 +1362,7 @@ async def serve(host: str, port: int):
         print(f"[relay] WARNING: no users yet. Add one: docker compose exec relay python relay.py user add NAME", flush=True)
     srv = await asyncio.start_server(server.handle, host, port, limit=1 << 20)
     asyncio.ensure_future(keepalive(relay))
+    asyncio.ensure_future(server.agents.watch())
     print(f"[relay] serving {PUBLIC_DIR} (build {BUILD_ID}) on {host}:{port}", flush=True)
     stop = asyncio.Event()
     import signal
@@ -851,6 +1383,10 @@ def main():
     u.add_argument("action", choices=["add", "remove", "list"])
     u.add_argument("name", nargs="?")
     u.add_argument("--password-stdin", action="store_true", help="read the password from stdin")
+    a = sub.add_parser("agent", help="AI agent tokens for the /mcp endpoint")
+    a.add_argument("action", choices=["add", "remove", "list"])
+    a.add_argument("name", nargs="?")
+    a.add_argument("--days", type=int, default=AGENT_SESSION_DAYS, help="token lifetime (default %(default)s)")
     t = sub.add_parser("turn", help="Cloudflare Realtime TURN key for calls across networks")
     t.add_argument("action", choices=["set", "remove", "test"])
     t.add_argument("key_id", nargs="?")
@@ -881,16 +1417,37 @@ def main():
                 sys.exit(f"failed: {e}")
         return
 
+    if args.cmd == "agent":
+        users = load_users()
+        if args.action == "list":
+            print("\n".join(sorted(u[len(AGENT_PREFIX):] for u in users if u.startswith(AGENT_PREFIX))) or "(no agents)")
+            return
+        if not args.name or not all(c.isalnum() or c in "-_." for c in args.name):
+            sys.exit(f"usage: relay.py agent {args.action} NAME   (letters, digits, - _ .)")
+        key = AGENT_PREFIX + args.name
+        if args.action == "remove":
+            users.pop(key, None)
+            save_users(users)
+            print(f"removed agent {args.name} (its token stops working now)")
+            return
+        # A random unguessable hash: no password logs in as an agent; re-adding revokes the old token
+        users[key] = hash_password(secrets.token_urlsafe(32))
+        save_users(users)
+        tok = Sessions(load_secret()).issue(key, "agent", max(1, args.days) * 86400)
+        print(f"agent {args.name}: token valid {max(1, args.days)} days (shown once; `agent add` again replaces it)")
+        print(tok)
+        return
+
     if args.cmd == "user":
         users = load_users()
         if args.action == "list":
-            print("\n".join(sorted(users)) or "(no users)")
+            print("\n".join(sorted(u for u in users if not u.startswith(AGENT_PREFIX))) or "(no users)")
         elif args.action == "remove":
             users.pop(args.name, None)
             save_users(users)
             print(f"removed {args.name} (their sessions are now invalid)")
         else:
-            if not args.name:
+            if not args.name or args.name.startswith(AGENT_PREFIX):
                 sys.exit("usage: relay.py user add NAME")
             pw = sys.stdin.readline().rstrip("\n") if args.password_stdin else getpass.getpass(f"password for {args.name}: ")
             if len(pw) < 10:

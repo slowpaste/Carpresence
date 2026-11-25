@@ -41,6 +41,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
         private val pending = Array(2) { AtomicReference<ByteArray?>(null) } // [camera frame, brain map]
         private val queued = AtomicInteger(0)
         @Volatile var closed = false
+        /** Camera frames wanted: an operator can turn them off ({type:'video', on:false}), e.g. an AI agent via the relay that only needs a picture now and then. */
+        @Volatile var video = true
         val id = nextId.incrementAndGet()
 
         fun text(msg: String, droppable: Boolean = false) {
@@ -102,6 +104,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             }.start()
             return
         }
+        if (from.role == Role.OPERATOR && type == "video") { from.video = obj.optBoolean("on", true); return }
         // Wi-Fi networks: answered to the asking operator only (never broadcast or recorded: passwords)
         if (from.role == Role.OPERATOR && (type == "wifi_list" || type == "wifi_add" || type == "wifi_remove")) {
             val h = onWifi ?: return
@@ -189,7 +192,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     fun broadcastVideo(jpeg: ByteArray, sensorNs: Long = 0L) {
         recorder?.frame(jpeg, sensorNs)
         val stamped = FrameStamp.encode(jpeg, sensorNs, ClockSync.nowMs(), System.currentTimeMillis().toDouble(), frameSeq.incrementAndGet())
-        clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, stamped) }
+        clients.forEach { if (it.role != Role.FACE && it.video) it.binary(SLOT_VIDEO, stamped) }
     }
 
     /** Binary from the brain (its map) goes to operators. */

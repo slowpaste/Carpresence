@@ -35,9 +35,49 @@ By default calls use Cloudflare's public STUN server only. That connects devices
 
 Browsers get credentials that expire in a day, renewed by the relay as needed; the key itself never leaves the NAS. Alternatively, `RELAY_ICE_SERVERS` in the compose file takes a static ICE list (e.g. your own coturn).
 
+## AI agents (MCP)
+
+An AI can drive the truck through `https://<host>/mcp`, an [MCP](https://modelcontextprotocol.io) endpoint (streamable HTTP, JSON replies). It gives goals and the phone's brain does the driving, the same way click-to-navigate works in the cockpit.
+
+**Give an agent a token** (on the NAS; the token is shown once):
+
+    sudo docker exec -it teleplisence-relay python /app/relay.py agent add <name>    # --days N, default 90
+
+- `agent list` shows agents. `agent remove NAME` revokes the token at once, and `agent add` again replaces it.
+- An agent token only opens `/mcp`. It can't open the cockpit, the operator socket, the phone uplink or `/api/*`, and no password logs in as an agent.
+
+**Connect.** In Claude Code:
+
+    claude mcp add --transport http truck https://<host>/mcp --header "Authorization: Bearer <token>"
+
+Any MCP client works the same way, or plain JSON-RPC: `POST /mcp` with `Authorization: Bearer <token>` and a body like `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{}}}`.
+
+**Tools.** Positions are metres in the truck's map frame; headings are degrees counter-clockwise from +x.
+
+| Tool | What it does |
+| --- | --- |
+| `get_status` | Pose, what autonomy is doing (goal, result, manoeuvre), map lost, tilt, truck link, whether a person is connected, driving or holding E-STOP, recent brain events |
+| `get_camera_frame` | The newest forward camera JPEG |
+| `get_map` | `format: "image"`: a PNG (black obstacles, white free, grey unknown, a line every metre, red truck with heading, green goal) plus its scale and origin. `format: "json"`: rows of `#` / `.` / space at `cell_m` (5–50 cm, default 10 cm; a coarse cell is an obstacle if any part is), the world position of the bottom-left cell, the pose and goal |
+| `go_to` | Drive to `x, y` (within 50 m) |
+| `go_relative` | Drive to `forward_m` ahead and `left_m` to the left (within 5 m) |
+| `stop` | Cancel the goal |
+| `wait_for_arrival` | Wait up to `timeout_s` (≤ 60 s) for the goal to end: arrived, blocked, stopped… |
+| `honk` | The horn |
+
+**Safety:**
+- **People first.** `go_to` and `go_relative` are refused while a person moves the sticks or holds E-STOP (and for 5 s after), and while a person's own goal is running. A person's stick input or goal cancels the agent's goal; that is the brain's normal behaviour.
+- **Dead-man rule.** While it uses tools, the agent counts as a connected operator, which the brain needs before it drives by itself. After 15 s without a tool call (`RELAY_AGENT_IDLE_S`) the relay cancels the agent's goal and disconnects it. `wait_for_arrival` counts as a call, so an agent following its goal keeps it alive.
+- **Crawl speed:** the relay switches the brain to crawl when the agent connects and with every goal.
+- **Rate limit:** 6 motion commands per 10 s.
+- **Not offered:** raw sticks, Wi-Fi, calibration, navigator limits and map reset.
+- **Log:** every goal and stop is written to the relay log with the agent's name.
+
+Test: `python3 tests/relay_agent_test.py` runs the relay with a fake truck phone and checks auth, every tool and the safety rules.
+
 ## Security notes
 
-- Every page, API and WebSocket needs a login.
+- Every page, API and WebSocket needs a login. Agent tokens open `/mcp` only.
 - Passwords are stored as PBKDF2-SHA256 hashes, and failed logins are limited to 10 per IP per 10 minutes.
 - Cookies are HttpOnly, Secure and SameSite=Lax, and cross-site WebSocket origins are refused.
 - Data lives in the `relay-data` volume: `users.json` plus `secret.key`, which signs sessions.
