@@ -49,6 +49,12 @@ class MainActivity : Activity() {
     private var faceLoaded = false
     private lateinit var idle: LinearLayout
     private lateinit var qrImage: android.widget.ImageView
+    private lateinit var qrCap: TextView
+    // Which QR the screen shows; tapping it switches. DIRECT: the truck's own Wi-Fi (no relay,
+    // no internet); NORMAL: the relay pairing link or this phone's address, as before.
+    private enum class QrMode { DIRECT, NORMAL }
+    private var directStep = 1 // which direct code shows: 1 join the Wi-Fi, 2 open the cockpit
+    private var qrMode = QrMode.DIRECT
     private lateinit var qrUrl: TextView
     private lateinit var qrSub: TextView
     private lateinit var line: TextView
@@ -138,8 +144,23 @@ class MainActivity : Activity() {
             setPadding(dp(6), dp(6), dp(6), dp(4))
             rotation = 180f
         }
+        // One code with an optional caption. Tap: direct ⇄ normal. Hold: in direct, 1/2 Join Wi-Fi
+        // ⇄ 2/2 Open cockpit (the app can't tell when someone has joined, so it doesn't advance itself)
         qrImage = android.widget.ImageView(this).apply { setBackgroundColor(Color.WHITE); scaleType = android.widget.ImageView.ScaleType.FIT_CENTER }
-        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(4) })
+        // The whole area, so it also works while no code shows (starting, failed, no permission)
+        idle.setOnClickListener {
+            qrMode = if (qrMode == QrMode.DIRECT) QrMode.NORMAL else QrMode.DIRECT
+            directStep = 1
+            shownQrUrl = null; refresh()
+        }
+        idle.setOnLongClickListener {
+            if (qrMode != QrMode.DIRECT) return@setOnLongClickListener false
+            directStep = if (directStep == 1) 2 else 1
+            shownQrUrl = null; refresh(); true
+        }
+        qrCap = label(14f, "#e2e8f0", bold = true).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(2) })
+        idle.addView(qrCap)
         qrUrl = label(16f, "#7dd3fc", bold = true).apply { gravity = Gravity.CENTER }
         qrSub = label(11f, "#94a3b8").apply { gravity = Gravity.CENTER }
         line = label(11f, "#cbd5e1").apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) }
@@ -237,40 +258,68 @@ class MainActivity : Activity() {
         return if (srv.isNull("httpsPort")) "http://$ip:${srv.getInt("port")}/" else "https://$ip:${srv.getInt("httpsPort")}/"
     }
 
-    private fun showQr(url: String?, stopped: Boolean = false) {
-        val key = if (stopped) "stopped" else url
-        if (key == shownQrUrl) return
-        shownQrUrl = key
-        if (stopped) {
-            // Stop link shut everything down (truck BLE, relay, server, brain, sensors): say so,
-            // rather than "Connecting…", which read as if it were still trying
-            qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
-            qrUrl.text = "Link stopped"; qrSub.text = "Settings → Start link"
-            return
-        }
-        if (url == null) {
-            qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
-            qrUrl.text = "Connecting…"; qrSub.text = "Waiting for Wi-Fi or mobile data"
-            return
-        }
-        val m = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0,
+    private fun qrDrawable(text: String): android.graphics.drawable.Drawable {
+        val m = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0,
             mapOf(com.google.zxing.EncodeHintType.MARGIN to 2))
         val bmp = android.graphics.Bitmap.createBitmap(m.width, m.height, android.graphics.Bitmap.Config.ARGB_8888)
         for (y in 0 until m.height) for (x in 0 until m.width) bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
-        qrImage.setImageDrawable(android.graphics.drawable.BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) })
-        qrImage.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-        qrImage.visibility = View.VISIBLE
-        val pairing = url.contains("/pair#k=")
-        // The address people can also type: host only (the pairing key itself is only in the QR)
-        qrUrl.text = (if (pairing) url.substringBefore("/pair#") else url).removePrefix("https://").removeSuffix("/")
-        qrSub.text = when {
-            pairing -> "Scan: drive now, no login · or open the address and log in"
-            url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172.") ->
-                "Same Wi-Fi only · accept the certificate warning once"
-            else -> "Open the address and log in"
-        }
+        return android.graphics.drawable.BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) }
     }
 
+    /** Shows one code (content to caption, or none) and the address line; redraws only on change. */
+    private fun render(code: Pair<String, String?>?, address: String, sub: String) {
+        val key = "${code?.first}~${code?.second}|$address"
+        if (key == shownQrUrl) return
+        shownQrUrl = key
+        if (code == null) { qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE; qrCap.visibility = View.GONE }
+        else {
+            qrImage.setImageDrawable(qrDrawable(code.first)); qrImage.visibility = View.VISIBLE
+            qrCap.text = code.second ?: ""; qrCap.visibility = if (code.second == null) View.GONE else View.VISIBLE
+        }
+        qrUrl.text = address; qrSub.text = sub
+    }
+
+    private fun showQr(url: String?, stopped: Boolean = false) {
+        // Stop link shut everything down (truck BLE, relay, server, brain, sensors): say so,
+        // rather than "Connecting…", which read as if it were still trying
+        if (stopped) return render(null, "Link stopped", "Settings → Start link")
+        if (url == null) return render(null, "Connecting…", "Waiting for Wi-Fi or mobile data")
+        val pairing = url.contains("/pair#k=")
+        // The address people can also type: host only (the pairing key itself is only in the QR)
+        render(url to null, (if (pairing) url.substringBefore("/pair#") else url).removePrefix("https://").removeSuffix("/"),
+            when {
+                pairing -> "Scan: drive now, no login · or open the address and log in"
+                url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172.") ->
+                    "Same Wi-Fi only · accept the certificate warning once"
+                else -> "Open the address and log in"
+            })
+    }
+
+    /**
+     * Direct: the truck's own Wi-Fi. Two codes, one at a time (the screen only fits one); holding
+     * the screen switches: 1 joins it (phone cameras offer to join a Wi-Fi QR code), 2 opens the
+     * cockpit on it. A new network name and password every time it starts.
+     */
+    private fun showDirect(st: JSONObject?) {
+        if (!wifiPermitted()) return render(null, "Allow Nearby Wi-Fi devices", "Needed for the truck's own Wi-Fi · tap for the normal code")
+        val info = DirectHotspot.info
+        if (info == null) {
+            val err = DirectHotspot.error
+            return render(null, if (err != null) "Truck Wi-Fi: $err" else "Starting the truck's Wi-Fi…", "Tap for the normal code")
+        }
+        val join = DirectHotspot.wifiQr(info) to "1/2 · Join Wi-Fi"
+        val ip = DirectHotspot.address() ?: return render(join, info.ssid, "Join, then wait for the second code")
+        val srv = st?.optJSONObject("server")
+        val url = if (srv == null || srv.isNull("httpsPort")) "http://$ip:${TruckService.PORT}/" else "https://$ip:${srv.getInt("httpsPort")}/"
+        val second = directStep == 2
+        render(if (second) url to "2/2 · Open cockpit" else join,
+            if (second) url.removePrefix("https://").removePrefix("http://").removeSuffix("/") else info.ssid,
+            "Scan 1 to join the truck's Wi-Fi, hold for 2 and scan it · accept the certificate warning once")
+    }
+
+    private fun wifiPermitted() = if (Build.VERSION.SDK_INT >= 33)
+        checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+    else checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private fun needed(): Array<String> = buildList {
         add(Manifest.permission.CAMERA)
@@ -278,6 +327,9 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 31) { add(Manifest.permission.BLUETOOTH_SCAN); add(Manifest.permission.BLUETOOTH_CONNECT) }
         else add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+        // The truck's own Wi-Fi (DirectHotspot)
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        else if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.ACCESS_FINE_LOCATION)
     }.toTypedArray()
 
     private fun missing() = needed().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -363,7 +415,12 @@ class MainActivity : Activity() {
         swayBtn.text = "Picture sway: ${swayLevel().label}"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
-        if (!inCall) showQr(driveUrl(st), stopped = st == null && TruckService.instance == null && missing().isEmpty())
+        // The truck's own Wi-Fi runs while the direct code is showing and the link is up
+        if (qrMode == QrMode.DIRECT && st != null && wifiPermitted()) DirectHotspot.ensure(this) else DirectHotspot.stop()
+        if (!inCall) {
+            val stopped = st == null && TruckService.instance == null && missing().isEmpty()
+            if (qrMode == QrMode.DIRECT && !stopped) showDirect(st) else showQr(driveUrl(st), stopped = stopped)
+        }
         runBtn.text = if (st != null) "Stop link" else "Start link"
         line.text = summary(st)
         if (st == null) {
