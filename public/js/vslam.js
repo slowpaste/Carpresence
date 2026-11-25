@@ -78,6 +78,13 @@ const D500_MAX_FREE_M = 5.0;
 // below that plane are useful for painting and calibration, but small floor
 // irregularities at that height should not veto a crawler route.
 const NAV_MIN_OBSTACLE_HEIGHT_M = 0.10;
+// Live-adjustable navigator stop limits (cockpit "Navigator stops"; driveConfig.navMinObstacleM /
+// driveConfig.stopTiltDeg). Bounds keep a bad value from disabling the stops altogether.
+export const NAV_LIMITS = {
+  minObstacleM: { def: NAV_MIN_OBSTACLE_HEIGHT_M, min: 0, max: 0.20 },
+  stopTiltDeg: { def: 62, min: 15, max: 65 },
+};
+const clampLimit = (v, b) => Number.isFinite(v) ? Math.min(b.max, Math.max(b.min, v)) : b.def;
 // A D500 hit whose height above the mapped floor is within the attitude uncertainty times its
 // range cannot be told apart from the tilted scan plane striking the floor (the narrow, top-heavy
 // truck rolls ~2° in turns, enough to reach the floor across the room). Such hits are inserted as
@@ -1985,7 +1992,7 @@ export class MonocularIMUVSLAM {
       const src = buf[o + 7];
       const supportHeight=supportNx*buf[o+3]+supportNy*buf[o+4]+supportNz*buf[o+5];
       if (!lost && hit && src === SRC_TOF8 && this.driveConfig.frontRangeGuard !== false &&
-          (supportHeight >= NAV_MIN_OBSTACLE_HEIGHT_M && supportHeight <= BAND_HI ||
+          (supportHeight >= this.navMinObstacleM() && supportHeight <= BAND_HI ||
            this.driveConfig.crawlerAssist !== false && this._crawlerSupport.blocks(ex,ey,GRID_RES_M))) {
         const key = `${Math.floor(ex / GRID_RES_M)},${Math.floor(ey / GRID_RES_M)}`;
         const previous = this._frontRangeHits.get(key);
@@ -2753,7 +2760,7 @@ export class MonocularIMUVSLAM {
       const x=ox+(i%GRID_DIM+.5)*GRID_RES_M,y=oy+(Math.floor(i/GRID_DIM)+.5)*GRID_RES_M;
       const ground=this.voxelMap.groundAt(i);
       const obstacleHeight=this.voxelMap.maxZ[i]-ground;
-      const minHeight=this.sensorConfig.frontTof8x8?NAV_MIN_OBSTACLE_HEIGHT_M:BAND_LO;
+      const minHeight=this.sensorConfig.frontTof8x8?this.navMinObstacleM():BAND_LO;
       // Low front-depth speckles remain in the 3D map for the operator, but do
       // not outweigh the proven lidar-height navigation. The existing side
       // proximity reflexes are separate and remain unchanged.
@@ -3006,7 +3013,7 @@ export class MonocularIMUVSLAM {
     for(let gy=Math.max(0,cell.gy-n);gy<=Math.min(GRID_DIM-1,cell.gy+n);gy++)
       for(let gx=Math.max(0,cell.gx-n);gx<=Math.min(GRID_DIM-1,cell.gx+n);gx++) {
         const col=gy*GRID_DIM+gx;
-        const minHeight=this.sensorConfig.frontTof8x8?NAV_MIN_OBSTACLE_HEIGHT_M:BAND_LO;
+        const minHeight=this.sensorConfig.frontTof8x8?this.navMinObstacleM():BAND_LO;
         if(vm.maxZ[col]-vm.groundAt(col)<minHeight)continue;
         if(this.logOdds[col]<=.75||this._crawlerCanCross(
           this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
@@ -3409,10 +3416,36 @@ export class MonocularIMUVSLAM {
     }
   }
 
-  /** Stop only at a near-rollover; ordinary suspension articulation is allowed. */
+  /** 8x8 returns lower than this above the ground don't block a route (m). */
+  navMinObstacleM() { return clampLimit(this.driveConfig.navMinObstacleM, NAV_LIMITS.minObstacleM); }
+
+  /** Body tilt (roll or pitch) at which autonomy stops (degrees). */
+  stopTiltDeg() { return clampLimit(this.driveConfig.stopTiltDeg, NAV_LIMITS.stopTiltDeg); }
+
+  /** Change the navigator stop limits live; the obstacle field is rebuilt at once. */
+  setNavLimits({ minObstacleM, stopTiltDeg } = {}) {
+    if (Number.isFinite(minObstacleM)) this.driveConfig.navMinObstacleM = clampLimit(minObstacleM, NAV_LIMITS.minObstacleM);
+    if (Number.isFinite(stopTiltDeg)) this.driveConfig.stopTiltDeg = clampLimit(stopTiltDeg, NAV_LIMITS.stopTiltDeg);
+    this._navRangeChanged = true;
+    return this.navLimits();
+  }
+
+  navLimits() { return { minObstacleM: this.navMinObstacleM(), stopTiltDeg: this.stopTiltDeg() }; }
+
+  /** Back to the built-in limits. */
+  resetNavLimits() {
+    delete this.driveConfig.navMinObstacleM; delete this.driveConfig.stopTiltDeg;
+    this._navRangeChanged = true;
+    return this.navLimits();
+  }
+
+  /** Stop only at a near-rollover (the tilt limit); ordinary suspension articulation is allowed. */
   _terrainUnsafe() {
+    // Default 62° (roll) / 64° (pitch, measured on the truck's longer axis); the slider sets both
+    const roll = this.stopTiltDeg() * Math.PI / 180;
+    const pitch = this.driveConfig.stopTiltDeg == null ? 1.12 : roll;
     return this.driveConfig.terrainRecovery !== false && this.sensorConfig.nx1Imu &&
-      (Math.abs(this.attitude.roll) > 1.08 || Math.abs(this.attitude.pitch) > 1.12);
+      (Math.abs(this.attitude.roll) > roll || Math.abs(this.attitude.pitch) > pitch);
   }
 
   _checkTerrainTilt(dt, imu) {

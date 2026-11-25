@@ -515,6 +515,33 @@ function setCockpitView(v) {
   syncMapCamButtons();
 }
 
+// Navigator stop limits (sidebar "Navigator stops"): live on the brain that's driving, the
+// phone's when one is connected (it keeps them), otherwise this page's simulator
+const sliderNavObstacle = $('slider-nav-obstacle'), sliderNavTilt = $('slider-nav-tilt');
+let navLimitsSentMs = -1e9;
+function showNavLimits({ minObstacleM, stopTiltDeg }, where) {
+  sliderNavObstacle.value = String(minObstacleM * 100); sliderNavTilt.value = String(stopTiltDeg);
+  $('val-nav-obstacle').textContent = `${(minObstacleM * 100).toFixed(1)} cm`;
+  $('val-nav-tilt').textContent = `${Math.round(stopTiltDeg)}°`;
+  if (where) $('nav-limits-status').textContent = where;
+}
+function sendNavLimits(limits) {
+  navLimitsSentMs = performance.now();
+  if (remoteBrain()) {
+    sendBrain({ cmd: 'config', navLimits: limits });
+    $('nav-limits-status').textContent = 'sent to the truck';
+  } else {
+    showNavLimits(limits === 'default' ? vslam.resetNavLimits() : vslam.setNavLimits(limits),
+      'applied to this page (no truck brain connected)');
+  }
+}
+[sliderNavObstacle, sliderNavTilt].forEach((el) => {
+  el.addEventListener('input', () => showNavLimits({ minObstacleM: +sliderNavObstacle.value / 100, stopTiltDeg: +sliderNavTilt.value }));
+  el.addEventListener('change', () => sendNavLimits({ minObstacleM: +sliderNavObstacle.value / 100, stopTiltDeg: +sliderNavTilt.value }));
+});
+$('btn-nav-limits-reset').addEventListener('click', () => sendNavLimits('default'));
+showNavLimits(vslam.navLimits());
+
 function setCrawlMode(on) {
   state.crawlMode = on;
   if (on) setSeg(btnSpeedCrawl, btnSpeedFull);
@@ -1238,6 +1265,12 @@ function connectLiveRelay() {
           state.phoneTofCalKey = calKey;
           [sliderTofYaw.value, sliderTofPitch.value, sliderTofOffset.value, sliderTofFov.value] = [cal.yawDeg, cal.pitchDeg, cal.offsetMm, cal.fovDeg];
           syncTofCalibrationFromSliders();
+        }
+        const nl = msg.data.navLimits;
+        // Follow the truck's limits, except right after a change from here (until it echoes back)
+        if (nl && Number.isFinite(nl.minObstacleM) && Number.isFinite(nl.stopTiltDeg) && performance.now() - navLimitsSentMs > 1500 &&
+            document.activeElement !== sliderNavObstacle && document.activeElement !== sliderNavTilt) {
+          showNavLimits(nl, `on the truck: obstacles from ${(nl.minObstacleM * 100).toFixed(1)} cm, stop past ${Math.round(nl.stopTiltDeg)}°`);
         }
         liveColour.onState(performance.now(), msg.data);
         vrLink?.pushState(msg.data);

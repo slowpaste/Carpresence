@@ -88,6 +88,9 @@ try {
   const cal = loadTofCalibration();
   if (validTofCalibration(cal)) { vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov !== false; }
 } catch { /* use sensor defaults */ }
+// Navigator stop limits set live from the cockpit ("Navigator stops"), kept on the phone
+const NAV_LIMITS_KEY = 'carpresence.navLimits.v1';
+try { vslam.setNavLimits(JSON.parse(localStorage.getItem(NAV_LIMITS_KEY)) || {}); } catch { /* defaults */ }
 
 // Gyro + speed over the last 2 s (phone sensor clock), to move each lidar point to where the
 // truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
@@ -399,6 +402,15 @@ function onCommand(msg) {
     case 'config':
       if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
       if (Number.isFinite(msg.trimUs)) { st.trimUs = msg.trimUs; vslam.vehicle.trimUs = msg.trimUs; }
+      if (msg.navLimits === 'default') {
+        vslam.resetNavLimits();
+        try { localStorage.removeItem(NAV_LIMITS_KEY); } catch { /* storage off */ }
+        log('navigator stop limits: defaults');
+      } else if (msg.navLimits && typeof msg.navLimits === 'object') {
+        const lim = vslam.setNavLimits(msg.navLimits);
+        try { localStorage.setItem(NAV_LIMITS_KEY, JSON.stringify(lim)); } catch { /* storage off */ }
+        log(`navigator stop limits: obstacles from ${Math.round(lim.minObstacleM * 1000)} mm, tilt ${lim.stopTiltDeg}°`);
+      }
       break;
     default: break;
   }
@@ -564,6 +576,7 @@ function publish(now) {
         tof: st.tofRaw && now - (st.telemetryMs || -1e9) < 600 ? st.tofRaw : null, // perimeter ToF readings (m)
         tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
         tofCalibration: vslam.tofCalibration,
+        navLimits: vslam.navLimits(),
         cameraCalibration: normalizeCameraCal(cameraCal()),
         follow: follower.showing ? follower.summary() : null,
         people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),

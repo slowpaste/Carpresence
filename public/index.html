@@ -280,6 +280,21 @@
       </details>
 
       <details class="section">
+        <summary><span>Navigator stops</span><span class="inline-buttons"><button id="btn-nav-limits-reset" class="btn btn-small" type="button" title="Back to the built-in limits (10 cm, 62°)">Defaults</button></span></summary>
+        <div class="calib-grid">
+          <label class="calib-row" title="Click-to-navigate treats what the 8×8 sees as an obstacle only from this height above the floor. Lower = more cautious (thresholds and floor bumps may block routes); higher = it drives over more. The lidar and the bumper sensors still stop it separately.">
+            <span class="calib-label">Obstacle height <strong id="val-nav-obstacle">10.0 cm</strong></span>
+            <input id="slider-nav-obstacle" type="range" min="0" max="20" step="0.5" value="10">
+          </label>
+          <label class="calib-row" title="Autonomy stops when the truck leans more than this, sideways or front to back.">
+            <span class="calib-label">Tilt limit <strong id="val-nav-tilt">62°</strong></span>
+            <input id="slider-nav-tilt" type="range" min="15" max="65" step="1" value="62">
+          </label>
+        </div>
+        <div id="nav-limits-status" class="tof-cal-status" aria-live="polite"></div>
+      </details>
+
+      <details class="section">
         <summary><span>Link &amp; PWM</span><span id="ble-rate-text" class="summary-meta">50 Hz</span></summary>
         <div class="pwm-row">
           <div class="pwm-labels"><span>D1 · ESC throttle</span><span id="esc-pwm-text">1500 µs</span></div>
