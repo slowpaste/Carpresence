@@ -1467,9 +1467,10 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.style.color = '#f59e0b';
     subAutonomy.textContent = 'restore sensor readings, then choose a new goal';
   } else if (vslam.collisionDetected) {
-    valAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'Uneven terrain' : 'Collision';
+    valAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'Uneven terrain' : vslam.lastCollisionPoint?.stalled ? 'Stall recovery' : 'Collision';
     valAutonomy.style.color = '#f43f5e';
-    subAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'route temporarily avoided' : `bump marked on map (${vslam.collisionCount})`;
+    subAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'route temporarily avoided' : vslam.lastCollisionPoint?.stalled
+      ? 'brief reverse; no obstacle added to map' : `bump marked on map (${vslam.collisionCount})`;
   } else if (vslam.navigationResult === 'planning-limit') {
     valAutonomy.textContent = 'Route search limit — stopped';
     valAutonomy.style.color = '#f59e0b';

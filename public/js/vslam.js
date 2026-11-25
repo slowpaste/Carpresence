@@ -74,6 +74,10 @@ const RAY_EVIDENCE_CAP = 3;       // identical rays stop adding evidence after t
 const CARVE_STOP_M = 0.06;        // free space stops this short of a hit (keeps thin walls)
 const D500_MAX_HIT_M = 6.0;
 const D500_MAX_FREE_M = 5.0;
+// The 360 lidar is mounted around 15 cm above the ground. Front-ToF points well
+// below that plane are useful for painting and calibration, but small floor
+// irregularities at that height should not veto a crawler route.
+const NAV_MIN_OBSTACLE_HEIGHT_M = 0.10;
 // A D500 hit whose height above the mapped floor is within the attitude uncertainty times its
 // range cannot be told apart from the tilted scan plane striking the floor (the narrow, top-heavy
 // truck rolls ~2° in turns, enough to reach the floor across the room). Such hits are inserted as
@@ -1981,7 +1985,7 @@ export class MonocularIMUVSLAM {
       const src = buf[o + 7];
       const supportHeight=supportNx*buf[o+3]+supportNy*buf[o+4]+supportNz*buf[o+5];
       if (!lost && hit && src === SRC_TOF8 && this.driveConfig.frontRangeGuard !== false &&
-          (cls[i] === CLS_BAND || supportHeight>.045 && supportHeight<=BAND_HI ||
+          (supportHeight >= NAV_MIN_OBSTACLE_HEIGHT_M && supportHeight <= BAND_HI ||
            this.driveConfig.crawlerAssist !== false && this._crawlerSupport.blocks(ex,ey,GRID_RES_M))) {
         const key = `${Math.floor(ex / GRID_RES_M)},${Math.floor(ey / GRID_RES_M)}`;
         const previous = this._frontRangeHits.get(key);
@@ -2747,7 +2751,13 @@ export class MonocularIMUVSLAM {
       if(tmp?.has(i)) return true;
       if(lo[i]<=.75)return false;
       const x=ox+(i%GRID_DIM+.5)*GRID_RES_M,y=oy+(Math.floor(i/GRID_DIM)+.5)*GRID_RES_M;
-      return !this._crawlerCanCross(x,y,this.voxelMap.maxZ[i]);
+      const ground=this.voxelMap.groundAt(i);
+      const obstacleHeight=this.voxelMap.maxZ[i]-ground;
+      const minHeight=this.sensorConfig.frontTof8x8?NAV_MIN_OBSTACLE_HEIGHT_M:BAND_LO;
+      // Low front-depth speckles remain in the 3D map for the operator, but do
+      // not outweigh the proven lidar-height navigation. The existing side
+      // proximity reflexes are separate and remain unchanged.
+      return obstacleHeight >= minHeight && !this._crawlerCanCross(x,y,this.voxelMap.maxZ[i]);
     },ox,oy);
     this._navFieldT = this._navTime || 0;
     return this._navField;
@@ -2763,9 +2773,10 @@ export class MonocularIMUVSLAM {
   }
 
   navigationClearanceCost() {
-    // The front-depth configuration supplies enough height coverage to make this
-    // preference useful. Camera/lidar-only retains its validated baseline policy.
-    return this.driveConfig.lowClearanceCost ?? ((this.sensorConfig.frontTof8x8 || this.rangeStats.depth > 0) ? 2 : 0);
+    // Keep the lidar-proven baseline preference. Front-depth returns still refine
+    // the map, but uncertain floor clearance must not make otherwise open paths
+    // unattractive to the planner.
+    return this.driveConfig.lowClearanceCost ?? (this.sensorConfig.frontTof8x8 ? 0 : (this.rangeStats.depth > 0 ? 2 : 0));
   }
 
   /**
@@ -2995,6 +3006,8 @@ export class MonocularIMUVSLAM {
     for(let gy=Math.max(0,cell.gy-n);gy<=Math.min(GRID_DIM-1,cell.gy+n);gy++)
       for(let gx=Math.max(0,cell.gx-n);gx<=Math.min(GRID_DIM-1,cell.gx+n);gx++) {
         const col=gy*GRID_DIM+gx;
+        const minHeight=this.sensorConfig.frontTof8x8?NAV_MIN_OBSTACLE_HEIGHT_M:BAND_LO;
+        if(vm.maxZ[col]-vm.groundAt(col)<minHeight)continue;
         if(this.logOdds[col]<=.75||this._crawlerCanCross(
           this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
           this.gridOriginY-MAP_HALF_M+(gy+.5)*GRID_RES_M,vm.maxZ[col]))continue;
@@ -3315,7 +3328,8 @@ export class MonocularIMUVSLAM {
     const moveDir = this.lastCmdThrottle > 0.05 ? 1 : (this.lastCmdThrottle < -0.05 ? -1 : 0);
     const simHit = Boolean(groundTruth?.collision) && moveDir !== 0;
 
-    // Stall: commanding motion but the pose doesn't change for 1.5 s
+    // A crawler can spend a moment loading its suspension against a threshold.
+    // Give it 3 s of commanded motion before treating no estimated movement as a stall.
     let stalled = false;
     if (
       this.autonomyActive &&
@@ -3330,7 +3344,7 @@ export class MonocularIMUVSLAM {
         this._stallTimer = 0;
       } else {
         this._stallTimer += dt;
-        if (this._stallTimer >= 1.5) {
+        if (this._stallTimer >= 3.0) {
           stalled = true;
           this._stallTimer = 0;
           this._stallAnchor = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
@@ -3354,36 +3368,35 @@ export class MonocularIMUVSLAM {
       // widen and strengthen the arc.
       const now = this._navTime || 0;
       const prevBump = this._lastBump;
-      const repeat = prevBump && now - prevBump.t < 30 && Math.hypot(prevBump.x - this.pose.x, prevBump.y - this.pose.y) < 0.15;
+      const repeat = simHit && prevBump && now - prevBump.t < 30 && Math.hypot(prevBump.x - this.pose.x, prevBump.y - this.pose.y) < 0.15;
       const nRepeat = repeat ? prevBump.n + 1 : 0;
-      this._lastBump = { x: this.pose.x, y: this.pose.y, t: now, n: nRepeat };
       const rStamp = this.vehicle.footprintRadius + 0.03;
-      const halfArc = Math.min(Math.PI / 2, 1.05 + 0.25 * nRepeat); // ±60°, wider on repeats
       const heading = this.pose.theta + (dir < 0 ? Math.PI : 0);
-      const nArc = 9;
-      for (let i = 0; i < nArc; i++) {
-        const a = heading - halfArc + (2 * halfArc * i) / (nArc - 1);
-        const centre = Math.abs(i - (nArc - 1) / 2) <= 1;
-        const x = this.pose.x + rStamp * Math.cos(a), y = this.pose.y + rStamp * Math.sin(a);
-        if (terrainHit) this._terrainHazards.push({x, y, t: this._clockS});
-        else this._addLogOdds(x, y, (centre ? 1.6 : 1.1) * (1 + 0.3 * nRepeat));
-      }
-      if (terrainHit) {
-        this._terrainHazards = this._terrainHazards.slice(-128);
-        this._navRangeChanged = true;
+      if (simHit) {
+        this._lastBump = { x: this.pose.x, y: this.pose.y, t: now, n: nRepeat };
+        const halfArc = Math.min(Math.PI / 2, 1.05 + 0.25 * nRepeat); // ±60°, wider on repeats
+        for (let i = 0; i < 9; i++) {
+          const a = heading - halfArc + (2 * halfArc * i) / 8;
+          const centre = Math.abs(i - 4) <= 1;
+          const x = this.pose.x + rStamp * Math.cos(a), y = this.pose.y + rStamp * Math.sin(a);
+          this._addLogOdds(x, y, (centre ? 1.6 : 1.1) * (1 + 0.3 * nRepeat));
+        }
       }
       const obsX = this.pose.x + rStamp * Math.cos(heading);
       const obsY = this.pose.y + rStamp * Math.sin(heading);
-      this.lastCollisionPoint = { x: obsX, y: obsY, terrain: terrainHit, t: typeof performance !== 'undefined' ? performance.now() : 0 };
+      this.lastCollisionPoint = { x: obsX, y: obsY, terrain: terrainHit, stalled: stalled && !simHit,
+        mapped: simHit, t: typeof performance !== 'undefined' ? performance.now() : 0 };
 
       if (this.autonomyActive && this.goal) {
-        this._waypointCollisions++;
-        if (!this.autoExplore && this._waypointCollisions >= 3) {
-          this._navStop('recovery-failed');
-          return;
-        }
-        if (this.autoExplore && this._waypointCollisions >= 3) {
-          this._navStop('unreachable');
+        if (simHit) {
+          this._waypointCollisions++;
+          if (!this.autoExplore && this._waypointCollisions >= 3) {
+            this._navStop('recovery-failed');
+            return;
+          }
+          if (this.autoExplore && this._waypointCollisions >= 3) {
+            this._navStop('unreachable');
+          }
         }
         // Back off ~12 cm straight away from the contact, then replan from there
         this.maneuverState = 'COLLISION_REVERSE';
@@ -3396,10 +3409,10 @@ export class MonocularIMUVSLAM {
     }
   }
 
-  /** React to rising body tilt before a low, unobserved obstacle tips the vehicle. */
+  /** Stop only at a near-rollover; ordinary suspension articulation is allowed. */
   _terrainUnsafe() {
     return this.driveConfig.terrainRecovery !== false && this.sensorConfig.nx1Imu &&
-      (Math.abs(this.attitude.roll) > .52 || Math.abs(this.attitude.pitch) > .61);
+      (Math.abs(this.attitude.roll) > 1.08 || Math.abs(this.attitude.pitch) > 1.12);
   }
 
   _checkTerrainTilt(dt, imu) {
@@ -3421,29 +3434,10 @@ export class MonocularIMUVSLAM {
       this._navStop('terrain-unsafe');
       return false;
     }
-    const omega = imu.gyro.z - this.pose.bOmega;
-    const pitchRate = -imu.gyro.y * Math.cos(roll) + omega * Math.sin(roll);
-    const rollRate = imu.gyro.x - (imu.gyro.y * Math.sin(roll) + omega * Math.cos(roll)) * Math.tan(pitch);
-    const rising = (angle, rate, low, projected) => Math.abs(angle) > low && angle * rate > 0 &&
-      Math.abs(angle + .12 * rate) > projected;
-    // A measured low edge causes a brief pitch/roll impulse as a whole tyre
-    // grips it. Keep the normal early retreat for unobserved/tall obstacles,
-    // but allow this bounded articulation before treating it as a tip-over.
-    const supported = this.driveConfig.crawlerAssist !== false && this.sensorConfig.frontTof8x8 &&
-      this._crawlerSupport.expectedContact(this.pose,this._clockS);
-    const candidate = supported
-      ? Math.abs(roll) > .40 || Math.abs(pitch) > .49
-      : Math.abs(roll) > .21 || rising(roll,rollRate,.07,.18) ||
-        Math.abs(pitch) > .28 || rising(pitch,pitchRate,.10,.24);
-    this._terrainLevelS = Math.abs(roll) < .07 && Math.abs(pitch) < .10 ? this._terrainLevelS + dt : 0;
-    if (this._terrainLevelS >= .25) this._terrainArmed = true;
-    this._terrainEvidenceS = candidate ? this._terrainEvidenceS + dt : 0;
-    if (!this._terrainArmed || this.maneuverState === 'COLLISION_REVERSE' ||
-        Math.abs(this.lastCmdThrottle) <= .05 || this._terrainEvidenceS < (supported ? .12 : .03)) return false;
-    this._terrainArmed = false;
-    this._terrainEvidenceS = 0;
-    this.terrainRecoveries++;
-    return true;
+    // Suspension articulation and climbing a small edge can produce large,
+    // short-lived pitch/roll rates. Do not retreat or stamp the floor for those
+    // events; only stop autonomy when the chassis is genuinely near its side.
+    return false;
   }
 
   _navCmd(steering, throttle, state, extra = {}) {
