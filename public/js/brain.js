@@ -18,6 +18,8 @@ import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
 import { AssistDriver } from './assist.js';
+import { shortPlan, PLAN_STEP_S } from './short-plan.js';
+import { toBody } from './live-avoid.js';
 import { LAYOUT } from './vehicle-spec.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
@@ -320,6 +322,9 @@ function onCommand(msg) {
     }
     case 'config':
       if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
+      for (const k of ['liveAvoid', 'partialPaths', 'blindDrive', 'shortPlan']) {
+        if (typeof msg[k] === 'boolean') { vslam.driveConfig[k] = msg[k]; log(`${k} ${msg[k] ? 'on' : 'off'}`); }
+      }
       if (Number.isFinite(msg.trimUs)) { st.trimUs = msg.trimUs; vslam.vehicle.trimUs = msg.trimUs; }
       break;
     default: break;
@@ -407,8 +412,10 @@ function tick() {
     } else {
       vslam.driveConfig.crawl = st.crawl;
       const cmd = vslam.computeAutonomyCommand(dt);
-      if (cmd.active) sendControl(cmd.steering, cmd.throttle);
-      else sendControl(0, 0);
+      if (cmd.active) {
+        const plan = vslam.driveConfig.shortPlan !== false ? shortPlan(vslam, { crawl: st.crawl, body: toBody(vslam._livePoints(), vslam.pose) }) : null;
+        sendControl(cmd.steering, cmd.throttle, plan);
+      } else sendControl(0, 0);
     }
   }
 
@@ -451,6 +458,10 @@ function publish(now) {
         speedCurve: speedCurve.summary(),
         motion: motion.summary(),
         tof: st.tofRaw && now - (st.telemetryMs || -1e9) < 600 ? st.tofRaw : null, // perimeter ToF readings (m)
+        live: { ...vslam.liveState, free: m(vslam.liveState.free ?? NaN) },
+        auto: Object.fromEntries(['liveAvoid', 'partialPaths', 'blindDrive', 'shortPlan'].map((k) => [k, vslam.driveConfig[k] !== false])),
+        navMessage: vslam.navMessage || '',
+        relocalised: vslam.mapStats.relocalised || 0,
         tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
         follow: follower.showing ? follower.summary() : null,
         people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),
@@ -476,10 +487,13 @@ function publish(now) {
   }
 }
 
-function sendControl(steering, throttle) {
+function sendControl(steering, throttle, plan = null) {
   st.seq = (st.seq + 1) & 0xff;
-  const pkt = encodeControlPacket({ seq: st.seq, steering, throttle, armed: true, crawlMode: st.crawl, estop: false, trim: st.trimUs });
-  send({ type: 'control', packet: Array.from(pkt) });
+  const frame = (s, t) => Array.from(encodeControlPacket({ seq: st.seq, steering: s, throttle: t, armed: true, crawlMode: st.crawl, estop: false, trim: st.trimUs }));
+  const msg = { type: 'control', packet: frame(steering, throttle) };
+  // What the phone plays if the next command doesn't come (short-plan.js); older apps ignore it
+  if (plan) { msg.plan = plan.map((p) => frame(p.steering, p.throttle)); msg.planStepMs = Math.round(PLAN_STEP_S * 1000); }
+  send(msg);
 }
 
 // Once a second: performance summary (also shown to operators)

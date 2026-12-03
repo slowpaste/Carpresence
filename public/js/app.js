@@ -523,6 +523,7 @@ setInterval(() => {
 
 // The simulator for VR viewers (vr.html) while no phone is on the link, see sim-share.js. Not while
 // the simulator is the truck for desktop.html: that brain publishes then.
+const AUTO_SWITCHES = [['chk-live-avoid', 'liveAvoid'], ['chk-partial', 'partialPaths'], ['chk-blind', 'blindDrive'], ['chk-short-plan', 'shortPlan']];
 const simShare = new SimShare({
   onCommand: (msg) => {
     if (state.mode !== 'sim') return;
@@ -535,6 +536,7 @@ const simShare = new SimShare({
       else { if (state.estop) toggleEstop(false); vslam.startAutoExplore(); }
     } else if (msg.cmd === 'clearGoal') vslam.clearGoal();
     else if (msg.cmd === 'config' && typeof msg.crawl === 'boolean') setCrawlMode(msg.crawl);
+    else if (msg.cmd === 'config') syncAutoSwitches(msg);
   },
   onHonk: () => honk(),
 });
@@ -1001,6 +1003,8 @@ function connectLiveRelay() {
         applyBrainState(vslam, msg.data);
         state.brainFollow = msg.data.follow || null;
         state.brainPeople = msg.data.people || null;
+        vslam.navMessage = msg.data.navMessage || '';
+        if (msg.data.auto && performance.now() - (state.autoSetMs || -1e9) > 2000) syncAutoSwitches(msg.data.auto);
         state.brainLastMs = performance.now();
         return;
       }
@@ -1193,6 +1197,8 @@ const MANEUVER_LABELS = {
   CUSP: ['Changing direction', '#f59e0b'],
   SETTLE: ['Stopping', '#38bdf8'],
   BLOCKED: ['No path yet', '#f43f5e'],
+  BLIND: ['Waiting for its sensors', '#f43f5e'],
+  ESCAPE: ['Easing out of a tight spot', '#f59e0b'],
 };
 
 function updateSidebar(vslamMetrics, imuSample) {
@@ -1224,7 +1230,7 @@ function updateSidebar(vslamMetrics, imuSample) {
     const label = MANEUVER_LABELS[vslam.maneuverState];
     valAutonomy.textContent = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
     valAutonomy.style.color = label ? label[1] : '';
-    subAutonomy.textContent = `${dist.toFixed(2)} m to goal`;
+    subAutonomy.textContent = vslam.navMessage || `${dist.toFixed(2)} m to goal`;
   } else if (vslam.collisionDetected) {
     valAutonomy.textContent = 'Collision';
     valAutonomy.style.color = '#f43f5e';
@@ -1331,6 +1337,15 @@ function updateLagChip(nowMs) {
   hudLag.classList.toggle('warn', state.mode === 'live' && aids.clock.rttMs > 300);
 }
 
+function syncAutoSwitches(auto) {
+  for (const [id, key] of AUTO_SWITCHES) {
+    if (typeof auto[key] !== 'boolean') continue;
+    vslam.driveConfig[key] = auto[key];
+    const el = $(id);
+    if (el) el.checked = auto[key];
+  }
+}
+
 // Driving menu: assisted manual, prediction, glow, simulated lag
 {
   const bind = (id, key) => {
@@ -1342,6 +1357,17 @@ function updateLagChip(nowMs) {
   bind('chk-assist', 'assist');
   bind('chk-predict', 'predict');
   bind('chk-glow', 'glow');
+  // Autonomy switches belong to whatever drives: the truck's brain when it does, else this cockpit
+  for (const [id, key] of AUTO_SWITCHES) {
+    const el = $(id);
+    if (!el) continue;
+    el.checked = vslam.driveConfig[key] !== false;
+    el.addEventListener('change', () => {
+      vslam.driveConfig[key] = el.checked;
+      state.autoSetMs = performance.now();
+      if (remoteBrain()) sendBrain({ cmd: 'config', [key]: el.checked });
+    });
+  }
   const lagSel = $('sel-sim-lag');
   if (lagSel) {
     lagSel.value = String(aids.settings.simLagMs);

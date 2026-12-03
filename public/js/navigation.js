@@ -277,6 +277,8 @@ const TH_BINS = 72;
  * @param {{x,y,theta}} start
  * @param {{x,y}} goal         position goal (any final heading)
  * @param {object} opts
+ * With opts.partial, a search that runs out of time or options returns the drivable path to the
+ * node nearest the goal (plan.partial = true, plan.left = m still to go) if that gets closer.
  * @returns {{segments: Array<{dir:1|-1, pts:Array<{x,y,th,k}>, length:number}>, goal:{x,y},
  *            expansions:number, cost:number} | null}
  */
@@ -373,6 +375,9 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   let found = -1;
   let expansions = 0;
   let timedOut = false;
+  const h0 = hAt(start.x, start.y);
+  let bestH = h0;
+  let bestNode = -1;
 
   while (heap.n && expansions < maxExp) {
     const cur = heap.pop();
@@ -380,6 +385,11 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     if (closed.has(ck)) continue;
     closed.add(ck);
     expansions++;
+    if (opts.partial && cur !== s0) {
+      const hc = hAt(NX[cur], NY[cur]);
+      // (not inside the escape allowance: the path must end somewhere the body fits)
+      if (hc < bestH && field.at(NX[cur], NY[cur]) >= rReq) { bestH = hc; bestNode = cur; }
+    }
     if ((expansions & 255) === 0 && now() - tStart > budgetMs) { timedOut = true; break; }
 
     if (Math.hypot(NX[cur] - goal.x, NY[cur] - goal.y) <= goalTol) {
@@ -435,6 +445,8 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   }
 
   if (opts.out) { opts.out.timedOut = timedOut; opts.out.expansions = expansions; }
+  const partial = found < 0 && opts.partial && bestNode >= 0 && h0 - bestH >= (opts.partialGainM ?? 0.15);
+  if (partial) found = bestNode;
   if (found < 0) return null;
 
   // Reconstruct primitives, resample at ~2 cm, split at cusps
@@ -481,11 +493,61 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const tx = Math.cos(end.th) * last.dir;
   const ty = Math.sin(end.th) * last.dir;
   const along = (goal.x - end.x) * tx + (goal.y - end.y) * ty;
-  if (along > 0.005 && field.at(goal.x, goal.y) >= rReq * 0.9) {
+  if (!partial && along > 0.005 && field.at(goal.x, goal.y) >= rReq * 0.9) {
     last.pts.push({ x: goal.x, y: goal.y, th: end.th, k: 0 });
     last.length += Math.hypot(goal.x - end.x, goal.y - end.y);
   }
+  if (partial) return { segments, goal: { x: end.x, y: end.y }, expansions, cost: NG[found], partial: true, left: bestH };
   return { segments, goal: { x: goal.x, y: goal.y }, expansions, cost: NG[found] };
+}
+
+/**
+ * Distance (m, along the grid) from `start` to every cell the footprint can get to; Infinity
+ * elsewhere. Holonomic: says "connected", not "drivable".
+ */
+export function reachableFrom(field, start, minClear) {
+  const { dim, res, dist: D } = field;
+  const cost = new Float32Array(dim * dim).fill(Infinity);
+  const s = field.cellOf(start.x, start.y);
+  if (s < 0) return cost;
+  const need = Math.min(minClear, Math.max(0, field.at(start.x, start.y) - 0.01));
+  const heap = new Heap(4096);
+  cost[s] = 0;
+  heap.push(0, s);
+  while (heap.n) {
+    const key = heap.k[0];
+    const k = heap.pop();
+    if (key > cost[k] + 1e-6) continue;
+    const x = k % dim;
+    const y = (k / dim) | 0;
+    // Tight start: the first 35 cm may be as tight as the start itself
+    const min = key < 0.35 ? need : minClear;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+      if (!dx && !dy) continue;
+      const nx = x + dx, ny = y + dy;
+      if (nx < 1 || ny < 1 || nx >= dim - 1 || ny >= dim - 1) continue;
+      const nk = ny * dim + nx;
+      if (D[nk] < min) continue;
+      const nd = key + (dx && dy ? Math.SQRT2 : 1) * res;
+      if (nd < cost[nk] - 1e-6) { cost[nk] = nd; heap.push(nd, nk); }
+    }
+  }
+  return cost;
+}
+
+/** The reachable cell (reachableFrom) nearest `goal` where the footprint fits: {x, y, d} or null. */
+export function nearestReachable(field, cost, goal, minClear) {
+  const { dim, res, x0, y0, dist: D } = field;
+  let best = null;
+  let bd = Infinity;
+  for (let k = 0; k < cost.length; k++) {
+    if (!(cost[k] < Infinity) || D[k] < minClear) continue;
+    const x = x0 + ((k % dim) + 0.5) * res;
+    const y = y0 + (((k / dim) | 0) + 0.5) * res;
+    const d = Math.hypot(x - goal.x, y - goal.y);
+    if (d < bd) { bd = d; best = { x, y, d }; }
+  }
+  return best;
 }
 
 /** Nearest point to `p` where the footprint fits (searching rings up to maxR metres). */

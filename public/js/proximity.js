@@ -13,6 +13,7 @@ import { SPEC, LAYOUT } from './vehicle-spec.js';
 
 export const BODY_HALF_LENGTH = SPEC.lengthM / 2;
 export const BODY_HALF_WIDTH = SPEC.widthM / 2;
+const PIVOT_X = -SPEC.wheelbaseM / 2; // the fixed rear axle: the truck turns about it, not its middle
 
 // Perimeter ToFs (measured: left +60°, right −60°, rear 180°, front 0°, lenses 38-44 mm up). Their raw readings
 // below ~40 mm are not trustworthy (VL53L1X minimum range).
@@ -145,6 +146,7 @@ export function clearances(points) {
  * direction `dir` (+1 forward, −1 reverse) before it comes within `margin` of a point, up to
  * `maxDist`. Points already inside the margin only count once the motion pushes the body further
  * into them, so the truck is never locked in place by something it is already brushing.
+ * The arc is the rear axle's; the body swings about it (the nose sweeps outward).
  */
 export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01) {
   const reach = maxDist + BODY_HALF_LENGTH + 0.1;
@@ -162,6 +164,8 @@ export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, s
     if (Math.abs(kappa) < 1e-6) { px = s; py = 0; } else { px = Math.sin(th) / kappa; py = (1 - Math.cos(th)) / kappa; }
     const c = Math.cos(th);
     const sn = Math.sin(th);
+    px += PIVOT_X * (1 - c); // rear axle → body centre
+    py -= PIVOT_X * sn;
     for (const [x, y, d0] of near) {
       const dx = x - px;
       const dy = y - py;

@@ -85,6 +85,37 @@ class ControlPacerTest {
         assertTrue("margin ${p.marginMs}", p.marginMs >= 100)
     }
 
+    @Test fun aBrainHiccupPlaysItsPlanThenStops() {
+        val p = ControlPacer()
+        val plan = ControlPacer.Plan(listOf(frame(100, 500), frame(200, 500), frame(300, 250), frame(300, 0)), 50)
+        p.offer(frame(0, 500), 0, now = 0, plan = plan)
+        assertEquals("not yet", 0, steer(p.tick(60)!!))
+        assertEquals(100, steer(p.tick(99)!!))
+        assertEquals(200, steer(p.tick(140)!!))
+        val f3 = p.tick(160)!!
+        assertEquals(300, steer(f3)); assertEquals(250, thr(f3))
+        assertEquals(0, thr(p.tick(210)!!))
+        val end = p.tick(900)!!
+        assertEquals("no throttle after the plan", 0, thr(end)); assertEquals("steering held", 300, steer(end))
+        assertTrue("valid CRC", BleLink.validControl(end))
+        assertNull("then silent", p.tick(ControlPacer.STOP_MS + 20))
+    }
+
+    @Test fun theNextFrameOrADriverEndsThePlan() {
+        val p = ControlPacer()
+        val plan = ControlPacer.Plan(listOf(frame(500, 500), frame(500, 0)), 50)
+        p.offer(frame(0, 500), 0, now = 0, plan = plan)
+        p.tick(90)
+        p.offer(frame(-200, 300), 0, now = 95) // a driver: no plan
+        p.tick(280) // (500 to -200 takes two ticks at hand speed)
+        val f = p.tick(300)!!
+        assertEquals(-200, steer(f)); assertEquals("rides the gap as before", 300, thr(f))
+        p.offer(frame(0, 500), 0, now = 310, plan = plan)
+        val e = frame(0, 0, estop = true)
+        p.offer(e, 0, now = 315)
+        assertArrayEquals(e, p.tick(500))
+    }
+
     @Test fun jumpsComeOutAtHandSpeed() {
         val p = ControlPacer()
         p.offer(frame(0, 0), 0, now = 0); p.tick(0)

@@ -80,6 +80,11 @@
             <label class="check" title="The stick asks for a speed and a turn; the truck holds that speed and slows or stops short of what its lidar and side sensors see"><input id="chk-assist" type="checkbox" checked> Assisted (speed hold + obstacle stop)</label>
             <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
             <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
+            <div class="menu-heading">Autonomy</div>
+            <label class="check" title="Go to, Explore and Follow steer around what the lidar sees right now, and slow by the room left, instead of waiting for the map"><input id="chk-live-avoid" type="checkbox" checked> Live avoidance</label>
+            <label class="check" title="Where the whole way isn't drivable (yet): go as far as it is and look for the rest; Explore goes to anywhere reachable, then patrols"><input id="chk-partial" type="checkbox" checked> Partial routes and patrol</label>
+            <label class="check" title="A lidar gap: drive on from memory for up to about half a metre, slowing. Lost its place: keep going slowly on what it sees while it looks for itself"><input id="chk-blind" type="checkbox" checked> Keep moving through sensor gaps</label>
+            <label class="check" title="The truck's brain sends the phone the next 0.4 s with every command, so a hiccup follows the path and eases off"><input id="chk-short-plan" type="checkbox" checked> Send short plans</label>
             <div class="menu-heading sim-only">Simulator</div>
             <label class="check sim-only">Link lag (round trip)
               <select id="sel-sim-lag">

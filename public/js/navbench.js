@@ -156,6 +156,9 @@ async function run() {
   if ((new URLSearchParams(location.search)).get('physics') !== '0') await sim.initPhysics();
   sim.reset();
   vslam.sensorConfig.nx1Camera = false;
+  vslam.driveConfig.liveAvoid = params.get('live') !== '0';
+  vslam.driveConfig.blindDrive = params.get('blind') !== '0';
+  vslam.driveConfig.partialPaths = params.get('partial') !== '0';
   // Sensor set the benchmark's baselines were measured with (sensors=d500,tof4 for the truck as fitted now)
   const sensors = (new URLSearchParams(location.search).get('sensors') || 'd500,tof4,tof8').split(',');
   vslam.sensorConfig.d500Lidar360 = sensors.includes('d500');

@@ -22,8 +22,13 @@ package com.teleplisence.truck
  * own failsafe. E-STOP frames skip the queue.
  *
  * Frames without a stamp (the on-phone brain) are played on arrival, with the same keep-alive.
+ * Autonomy frames from the brain bring a [Plan]: if the next frame doesn't come, the plan is played
+ * (the path goes on, easing to a stop) instead of holding the last command, then throttle 0.
  */
 class ControlPacer {
+    /** Commands for the moments after a frame, [stepMs] apart, ending in throttle 0. */
+    class Plan(val frames: List<ByteArray>, val stepMs: Long)
+
     private class Item(val frame: ByteArray, val playAt: Long)
 
     private val queue = ArrayDeque<Item>()
@@ -33,14 +38,16 @@ class ControlPacer {
     private var lastArrival = 0L
     private var lastOut: ByteArray? = null
     private var lastMarginUpdate = 0L
+    private var plan: Plan? = null
 
     /** The current playout margin (ms) above the fastest recent transit. */
     @Volatile var marginMs = MAX_MARGIN_MS.toDouble(); private set
 
     /** A frame arrives at [now]; [sentAt] is its send time on the phone clock (0 = unknown). */
     @Synchronized
-    fun offer(frame: ByteArray, sentAt: Long, now: Long) {
+    fun offer(frame: ByteArray, sentAt: Long, now: Long, plan: Plan? = null) {
         lastArrival = now
+        this.plan = plan // any newer frame (a driver's, E-STOP) ends a running plan
         if (isEstop(frame)) { queue.clear(); current = frame; return }
         var playAt = now
         if (sentAt > 0) {
@@ -75,10 +82,14 @@ class ControlPacer {
         while (queue.isNotEmpty() && queue.first().playAt <= now) current = queue.removeFirst().frame
         val f = current ?: run { lastOut = null; return null }
         val quiet = now - lastArrival
-        if (quiet > STOP_MS) { current = null; queue.clear(); lastOut = null; return null }
+        if (quiet > STOP_MS) { current = null; plan = null; queue.clear(); lastOut = null; return null }
         if (isEstop(f)) { lastOut = f; return f }
         var out = f
-        if (quiet > HOLD_MS) {
+        val p = plan
+        if (p != null && quiet > PLAN_AFTER_MS) {
+            val k = (quiet / p.stepMs).toInt() - 1
+            out = if (k < p.frames.size) p.frames[k.coerceAtLeast(0)] else withoutThrottle(p.frames.last())
+        } else if (quiet > HOLD_MS) {
             val k = 1.0 - (quiet - HOLD_MS).toDouble() / (FADE_END_MS - HOLD_MS)
             out = withThrottleScaled(f, k.coerceIn(0.0, 1.0))
         }
@@ -99,6 +110,7 @@ class ControlPacer {
         const val FADE_END_MS = 1_500L    // then the throttle fades to 0 by here (steering held)
         const val STOP_MS = 3_000L        // then stop sending; the ESP32 failsafe takes over
         const val TICK_MS = 20L
+        const val PLAN_AFTER_MS = 80L     // later than the brain's usual 33 ms by this much: its plan takes over
 
         fun isEstop(f: ByteArray) = (f[6].toInt() and 0x04) != 0
 
