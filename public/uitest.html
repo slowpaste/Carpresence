@@ -44,7 +44,6 @@
         d.getElementById('btn-skip-arm').click();
         d.getElementById('btn-map-2d').click();
         d.getElementById('btn-map-autofit').click();
-        d.getElementById('btn-primary-map').click();
         await sleep(300);
         d.getElementById('btn-auto-explore').click();
         await sleep(exploreSec * 1000);
@@ -83,7 +82,7 @@
         app.vslam.mapView.orbitPitch = 1.1;
         await sleep(400);
         shots.map3d_yaw0 = map.toDataURL('image/png');
-        d.getElementById('btn-primary-camera').click();
+        d.getElementById('btn-mview-split').click();
         await sleep(600);
         shots.camera = d.getElementById('camera-canvas').toDataURL('image/png');
         const v = app.vslam;

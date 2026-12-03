@@ -8,8 +8,7 @@
 <body>
   <!-- The cockpit's phone layout (?mobile=1) at iPhone sizes: Map view (map alone, 3D, camera
        projected), Split view (side by side in landscape, stacked upright), two-finger pinch /
-       twist / pan on the map; and on the desktop layout, minimising the camera window while the
-       map is the main view with the picture projected.
+       twist / pan on the map; and the same Map / Split controls and projection toggle on desktop.
        Run: python3 tests/mapping_bench.py --page mobiletest.html --window 1500,950 --save-shots DIR -->
   <iframe id="f"></iframe>
   <script>
@@ -114,19 +113,19 @@
         const cb2 = box(d.getElementById('view-camera-box')), mb2 = box(d.getElementById('view-map-box'));
         r.splitUpright = { camera: cb2, map: mb2, stacked: cb2.h > 400 && mb2.h > 400 && cb2.y + cb2.h <= mb2.y + 2 };
 
-        // --- Desktop: minimise the camera window
+        // --- Desktop uses the same Map / Split choices as mobile
         w = await load('/?view=map', 1440, 900);
         d = w.document; app = w.__SCX30_APP__;
-        const btn = d.getElementById('btn-pip-min-cam');
-        const shown = !btn.hidden;
-        btn.click(); await sleep(300);
-        const minBox = box(d.getElementById('view-camera-box'));
-        const canvasHidden = !visible(d.getElementById('camera-canvas'));
-        btn.click(); await sleep(300);
-        const restored = box(d.getElementById('view-camera-box'));
-        d.getElementById('sel-cam-project').value = 'off'; d.getElementById('sel-cam-project').dispatchEvent(new Event('change'));
-        const hiddenWhenOff = btn.hidden;
-        r.desktop = { notMobile: !d.body.classList.contains('mobile'), buttonShown: shown, minBox, canvasHidden, restored, hiddenWhenOff };
+        const mapCameraHidden = !visible(d.getElementById('camera-canvas'));
+        d.getElementById('btn-mview-split').click(); await sleep(300);
+        const splitCameraVisible = visible(d.getElementById('camera-canvas'));
+        const btn = d.getElementById('btn-map-projection');
+        const off = app.state.mapLayers.camProject === 'off';
+        btn.click();
+        const on = app.state.mapLayers.camProject === 'sphere';
+        d.getElementById('btn-mview-map').click(); await sleep(300);
+        r.desktop = { notMobile: !d.body.classList.contains('mobile'), mapCameraHidden, splitCameraVisible,
+          toggleWorks: off && on && btn.hidden && !visible(d.getElementById('camera-canvas')) };
 
         r.pass = {
           mobileLayout: r.mapView.mobile,
@@ -144,7 +143,7 @@
           gestureNotATap: r.gestures.noGoalFromGesture,
           splitSideBySide: r.split.sideBySide,
           splitStackedUpright: r.splitUpright.stacked,
-          desktopMinimise: shown && minBox.h <= 40 && canvasHidden && restored.h > 100 && hiddenWhenOff && r.desktop.notMobile,
+          desktopViews: r.desktop.notMobile && r.desktop.mapCameraHidden && r.desktop.splitCameraVisible && r.desktop.toggleWorks,
           noErrors: errors.length === 0,
         };
         send({ result: r, shots });

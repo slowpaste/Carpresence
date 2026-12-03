@@ -4,6 +4,11 @@ android/truck-key.properties
 # Honk sounds are the user's own files: kept out of the repository
 public/sounds/honks/*
 !public/sounds/honks/README.md
-runs/
+runs/*
+# Runs committed as shared test data (tests/replay_run.py runs/<run>.zip)
+!runs/run-20261123-213717.zip
+!runs/run-20261123-224844.zip
 public/replays/
 android/.kotlin/
+# Brush's device-specific autotuning cache
+target/

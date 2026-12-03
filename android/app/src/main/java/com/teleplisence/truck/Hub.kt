@@ -20,9 +20,13 @@ import java.util.concurrent.atomic.AtomicReference
 class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -> Unit) {
     /** Sees brain_state from the brain and drive intents from operators (status ring guidance). */
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
+    /** Where the AI face should look, from the latest brain state (agent-body.js): bearings from the truck's heading. */
+    @Volatile var faceHint: String? = null
     /** An operator acknowledges a rollover (safety course taken); true if it counted. */
     @Volatile var onRolloverAck: (() -> Boolean)? = null
     @Volatile var onRolloverOverride: (() -> Unit)? = null
+    /** Wi-Fi networks for the phone (TruckWifi): (type, request, from the truck's own Wi-Fi) → reply. */
+    @Volatile var onWifi: ((String, JSONObject, Boolean) -> JSONObject)? = null
     /** Raw sensor log of a run (RunRecorder): sees what goes out, started / ended by operators. */
     @Volatile var recorder: RunRecorder? = null
 
@@ -33,11 +37,14 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
     enum class Role { OPERATOR, BRAIN, FACE }
 
     /** One connected client with its own sender thread so a slow link never blocks the camera. */
-    class Client(val role: Role, private val sendText: (String) -> Unit, private val sendBinary: (ByteArray) -> Unit) {
+    /** [remoteIp]: the peer's address for local WebSocket clients, null through the relay. */
+    class Client(val role: Role, private val sendText: (String) -> Unit, private val sendBinary: (ByteArray) -> Unit, val remoteIp: String? = null) {
         private val exec = Executors.newSingleThreadExecutor()
         private val pending = Array(2) { AtomicReference<ByteArray?>(null) } // [camera frame, brain map]
         private val queued = AtomicInteger(0)
         @Volatile var closed = false
+        /** Camera frames wanted: an operator can turn them off ({type:'video', on:false}), e.g. an AI agent via the relay that only needs a picture now and then. */
+        @Volatile var video = true
         val id = nextId.incrementAndGet()
 
         fun text(msg: String, droppable: Boolean = false) {
@@ -82,7 +89,8 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
     fun onClientText(from: Client, text: String) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
         val type = obj.optString("type")
-        if (type.startsWith("call_")) { routeCall(from, obj); return }
+        // Calls and the AI's face (agent_*): between one operator and the truck screen
+        if (type.startsWith("call_") || type.startsWith("agent_")) { routeCall(from, obj); return }
         // Run log: an operator starts / ends a recording, or deletes an old one
         if (from.role == Role.OPERATOR && (type == "run_start" || type == "run_stop" || type == "run_delete" || type == "run_list")) {
             val rec = recorder ?: return
@@ -99,6 +107,14 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
             }.start()
             return
         }
+        if (from.role == Role.OPERATOR && type == "video") { from.video = obj.optBoolean("on", true); return }
+        // Wi-Fi networks: answered to the asking operator only (never broadcast or recorded: passwords)
+        if (from.role == Role.OPERATOR && (type == "wifi_list" || type == "wifi_add" || type == "wifi_remove")) {
+            val h = onWifi ?: return
+            val direct = DirectHotspot.isDirectClient(from.remoteIp)
+            Thread { runCatching { from.text(h(type, obj, direct).toString()) }.onFailure { Log.w(TAG, "wifi", it) } }.start()
+            return
+        }
         if (from.role == Role.BRAIN && type == "brain_state") recorder?.text(text)
         // Honk: an operator's goose honk, played by the truck screen (face.html) on the loudspeaker
         if (type == "rollover_ack" && from.role == Role.OPERATOR) {
@@ -112,6 +128,7 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
             // falls through: the brain (role=brain) also gets it and starts a fresh map
         }
         if (type == "honk") { if (from.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text(text) }; return }
+        if (type == "brain_state" && from.role == Role.BRAIN) runCatching { faceHint = gazeHint(obj.optJSONObject("data")) }
         if ((type == "brain_state" && from.role == Role.BRAIN) || (type == "drive" && from.role == Role.OPERATOR)) {
             runCatching { onWatch?.invoke(type, obj) }
         }
@@ -169,7 +186,7 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
                 // One truck screen answers: the newest (if a stale extra page is still connected, it
                 // must not answer too, or the operator gets two answers to one offer)
                 val face = clients.filter { it.role == Role.FACE && !it.closed }.maxByOrNull { it.id }
-                if (face == null) { from.text("{\"type\":\"call_unavailable\"}"); return }
+                if (face == null) { from.text(JSONObject().put("type", if (msg.optString("type").startsWith("agent_")) "agent_unavailable" else "call_unavailable").toString()); return }
                 face.text(msg.put("from", from.id).toString())
             }
             Role.FACE -> {
@@ -194,7 +211,8 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
     }
     fun broadcastVideo(jpeg: ByteArray, sensorNs: Long = 0L) {
         recorder?.frame(jpeg, sensorNs)
-        clients.forEach { if (it.role != Role.FACE) it.binary(SLOT_VIDEO, jpeg) }
+        val stamped = FrameStamp.encode(jpeg, sensorNs, ClockSync.nowMs(), System.currentTimeMillis().toDouble(), frameSeq.incrementAndGet())
+        clients.forEach { if (it.role != Role.FACE && it.video) it.binary(SLOT_VIDEO, stamped) }
     }
 
     /** Binary from the brain (its map) goes to operators. */
@@ -204,7 +222,37 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
 
     fun prune() = clients.removeIf { c -> c.closed.also { if (it) c.shutdown() } }
 
+    /** {v, auto, next:[bearing, dist], goal, people:[[b, d]...], follow}: bearings in radians, + to the left. */
+    private fun gazeHint(d: JSONObject?): String? {
+        val pose = d?.optJSONObject("pose") ?: return null
+        val x = pose.optDouble("x", 0.0); val y = pose.optDouble("y", 0.0); val th = pose.optDouble("theta", 0.0)
+        fun rel(px: Double, py: Double): org.json.JSONArray {
+            var b = Math.atan2(py - y, px - x) - th
+            while (b > Math.PI) b -= 2 * Math.PI
+            while (b < -Math.PI) b += 2 * Math.PI
+            return org.json.JSONArray().put(Math.round(b * 1000) / 1000.0).put(Math.round(Math.hypot(px - x, py - y) * 100) / 100.0)
+        }
+        val out = JSONObject().put("v", pose.optDouble("v", 0.0)).put("auto", d.optBoolean("autonomyActive"))
+        // The next point of the planned path that is a little way off (the first ones are underfoot)
+        d.optJSONArray("plannedPath")?.let { path ->
+            for (i in 0 until minOf(path.length(), 12)) {
+                val p = path.optJSONObject(i) ?: continue
+                if (Math.hypot(p.optDouble("x") - x, p.optDouble("y") - y) > 0.25) { out.put("next", rel(p.optDouble("x"), p.optDouble("y"))); break }
+            }
+        }
+        d.optJSONObject("goal")?.let { out.put("goal", rel(it.optDouble("x"), it.optDouble("y"))) }
+        val people = org.json.JSONArray()
+        d.optJSONArray("people")?.let { ps ->
+            (0 until ps.length()).mapNotNull { ps.optJSONArray(it) }.map { rel(it.optDouble(0), it.optDouble(1)) }
+                .sortedBy { it.optDouble(1) }.take(5).forEach { people.put(it) }
+        }
+        out.put("people", people)
+        d.optJSONObject("follow")?.takeIf { it.optBoolean("active") }?.optJSONObject("person")?.let { out.put("follow", rel(it.optDouble("x"), it.optDouble("y"))) }
+        return out.toString()
+    }
+
     companion object {
+        private val frameSeq = AtomicInteger(0)
         const val TAG = "Hub"
         const val STALE_CONTROL_MS = 1500L
         const val SLOT_VIDEO = 0

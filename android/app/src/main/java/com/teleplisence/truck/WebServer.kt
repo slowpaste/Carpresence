@@ -29,7 +29,7 @@ class WebServer(
     }
 
     private inner class Socket(handshake: IHTTPSession, role: Hub.Role) : WebSocket(handshake) {
-        val client = Hub.Client(role, { send(it) }, { send(it) })
+        val client = Hub.Client(role, { send(it) }, { send(it) }, remoteIp = handshake.remoteIpAddress)
 
         override fun onOpen() = hub.add(client)
         override fun onClose(code: WebSocketFrame.CloseCode?, reason: String?, initiatedByRemote: Boolean) = hub.remove(client)

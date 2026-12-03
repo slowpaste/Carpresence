@@ -1,8 +1,8 @@
 /**
  * Truck brain: SLAM + navigation on live data, headless.
  *
- * Runs inside the Android app (a WebView owned by the truck service), or in any browser that
- * opens /brain.html on the phone's server. It connects as /ws?role=brain and receives the
+ * Runs inside the Android app in a WebView owned by the truck service.
+ * It connects as /ws?role=brain and receives the
  * phone's camera (binary JPEG), IMU (vehicle frame), ESP32 telemetry and the operators'
  * messages; it sends `control` frames while driving autonomously and publishes its state and
  * map to the operators (see brain-link.js).
@@ -12,20 +12,29 @@ import { encodeControlPacket, decodeControlPacket } from './protocol.js';
 import { MonocularIMUVSLAM } from './vslam.js';
 import { brainStateSnapshot, encodeBrainMap, lidarToScan } from './brain-link.js';
 import { LegFollower } from './leg-follow.js';
-import { MotionHistory, prepareD500 } from './lidar-prep.js';
+import { MotionHistory, prepareD500, LidarFrameGate, currentLidarStamp } from './lidar-prep.js';
 import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
+import { validTofZones, prepareTof8, validTofCalibration, Tof8FrameGate } from './tof8x8.js';
+import { loadTofCalibration, saveTofCalibration } from './tof-calibration-store.js';
 import { AssistDriver } from './assist.js';
 import { shortPlan, PLAN_STEP_S } from './short-plan.js';
 import { toBody } from './live-avoid.js';
 import { LAYOUT } from './vehicle-spec.js';
+import { RangePaintStream } from './range-paint-stream.js';
+import { readFrameStamp } from './frame-stamp.js';
+import { cameraCal, normalizeCameraCal, saveCameraCal, setCameraCalOverride } from './camera-model.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
 const MAP_MS = 1000;          // binary map to operators
 const TELEMETRY_FRESH_MS = 300;
+// Autonomous pose fitting requires a usable surround scan. Once front depth has
+// worked in this phone session, silently losing it must not downgrade navigation.
+const AUTONOMY_LIDAR_FRESH_MS = 1000;
+const AUTONOMY_DEPTH_FRESH_MS = 600;
 const OPERATOR_PACKET_FRESH_MS = 300;
 // Assisted-manual intents: ride through Wi-Fi gaps (consistent movement first). The last intent is
 // held in full for DRIVE_HOLD_MS, its throttle fades to 0 by DRIVE_FRESH_MS, steering held.
@@ -43,9 +52,6 @@ const FALL_MS = 400;
 const UPRIGHT_DEG = 35;  // back on its wheels, maybe on uneven ground
 const UPRIGHT_MS = 1000;
 
-/** Set by pages that run this brain with extras (desktop.html): onFrame({frame, vslam, scanFresh, now}) after each SLAM step; onMapCleared() when the map starts over. */
-export const brainHooks = { onFrame: null, onMapCleared: null };
-
 const $ = (id) => document.getElementById(id);
 const follower = new LegFollower(); // follow mode: a person's legs in the lidar (cmd 'follow')
 const peopleTracker = new PeopleTracker(); // people's legs: kept out of the map, avoided (people.js)
@@ -59,6 +65,7 @@ const log = (msg) => {
 };
 
 const vslam = new MonocularIMUVSLAM();
+const rangePaint = new RangePaintStream();
 vslam.reset({ x: 0, y: 0, theta: 0 });
 
 // ESC pulse → speed, learned from the lidar and kept across restarts. It is the speed prior for
@@ -79,20 +86,31 @@ const obstacles = new ObstacleField();
 const assist = new AssistDriver(vslam.vehicle);
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
+try {
+  const cal = loadTofCalibration();
+  if (validTofCalibration(cal)) { vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov !== false; }
+} catch { /* use sensor defaults */ }
+// Navigator stop limits set live from the cockpit ("Navigator stops"), kept on the phone
+const NAV_LIMITS_KEY = 'carpresence.navLimits.v1';
+try { vslam.setNavLimits(JSON.parse(localStorage.getItem(NAV_LIMITS_KEY)) || {}); } catch { /* defaults */ }
 
 // Gyro + speed over the last 2 s (phone sensor clock), to move each lidar point to where the
 // truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
 const motionHist = new MotionHistory(2);
+const lidarFrames = new LidarFrameGate();
+const depthFrames = new Tof8FrameGate();
 
 const st = {
+  mapFrame: crypto.randomUUID(),
   ws: null,
   frame: null,            // latest decoded camera frame (ImageBitmap)
   frameSeq: 0,
-  usedFrameSeq: -1,
+  frameStamp: null,
   imuAcc: null,           // running sums since the last tick
   lastImu: { t: 0, gyro: { x: 0, y: 0, z: 0 }, accel: { x: 0, y: 0, z: 9.81 }, compassHeadingRad: null, compassAccuracyDeg: 15 },
   telemetry: null, telemetryMs: 0,
   lidarScan: null, lidarMs: 0, lidarFresh: false,
+  lidarUsableMs: null, tof8UsableMs: null,
   opPacket: null, opPacketMs: 0,
   drive: null, driveMs: 0, driveStale: 0, driving: false,
   operators: 0,
@@ -107,7 +125,13 @@ const st = {
   phoneRollover: 'OK',    // the phone guard: OK | FALLEN | WAIT_ACK
   phoneTripped: false,    // it tripped during this pause (so OK again means a driver acknowledged)
   rollover: null,         // while paused: {sinceMs}
+  rangeInput: { received: {lidar:0,depth:0,perimeter:0}, overwritten: {lidar:0,depth:0,perimeter:0}, rejected: {lidar:0,depth:0,perimeter:0} },
 };
+
+function receivedRange(source, pending) {
+  st.rangeInput.received[source]++;
+  if (pending) st.rangeInput.overwritten[source]++;
+}
 
 function send(obj) {
   if (st.ws && st.ws.readyState === WebSocket.OPEN) st.ws.send(typeof obj === 'string' || obj instanceof ArrayBuffer ? obj : JSON.stringify(obj));
@@ -131,6 +155,7 @@ function connect() {
     switch (msg.type) {
       case 'imu': onImu(msg.data); break;
       case 'ble_telemetry':
+        receivedRange('perimeter', st.tofFresh);
         st.telemetry = msg.data; st.telemetryMs = performance.now();
         st.tofRaw = tofFromTelemetry(msg.data);
         st.tofFresh = true;
@@ -138,11 +163,26 @@ function connect() {
         break;
       case 'lidar': {
         const scan = lidarToScan(msg);
-        if (scan) {
+        if (scan && lidarFrames.accept(msg, motionHist.latest)) {
+          receivedRange('lidar', st.lidarFresh);
           // Typical point count per turn, to spot revolutions cut short by lost batches
           st.lidarTypical = st.lidarTypical ? st.lidarTypical * 0.95 + scan.count * 0.05 : scan.count;
           st.lidarScan = scan; st.lidarMs = performance.now(); st.lidarFresh = true; st.perf.scans = (st.perf.scans || 0) + 1;
+        } else { st.rangeInput.received.lidar++; st.rangeInput.rejected.lidar++; }
+        break;
+      }
+      case 'tof8x8': {
+        const data = msg.data;
+        if (!depthFrames.accept(data, motionHist.latest)) {
+          st.rangeInput.received.depth++; st.rangeInput.rejected.depth++;
+          break;
         }
+        receivedRange('depth', st.tof8Fresh);
+        st.tof8Zones = validTofZones(data);
+        st.tof8Data = data;
+        vslam.tof8Stats = { valid: st.tof8Zones.length, received: (vslam.tof8Stats?.received || 0) + 1, at: performance.now() };
+        st.tof8Ms = performance.now(); st.tof8Fresh = true;
+        if (vslam.tofFovAuto !== false && Number.isFinite(data?.fovDeg) && data.fovDeg >= 20 && data.fovDeg <= 100) vslam.tofCalibration.fovDeg = data.fovDeg;
         break;
       }
       case 'phone_status':
@@ -166,8 +206,13 @@ function connect() {
 function onJpeg(blob) {
   if (st.decoding) return; // still decoding the previous one: skip (latest wins)
   st.decoding = true;
-  createImageBitmap(blob)
-    .then((bmp) => { st.frame?.close?.(); st.frame = bmp; st.frameSeq++; st.frameMs = performance.now(); st.perf.frames++; })
+  const arrived = performance.now();
+  const epoch = st.mapFrame;
+  Promise.all([createImageBitmap(blob), blob.slice(0, 34).arrayBuffer().then(readFrameStamp)])
+    .then(([bmp, stamp]) => {
+      if (epoch !== st.mapFrame) { bmp.close(); return; }
+      st.frame?.close?.(); st.frame = bmp; st.frameStamp = stamp; st.frameSeq++; st.frameMs = arrived; st.perf.frames++;
+    })
     .catch(() => {})
     .finally(() => { st.decoding = false; });
 }
@@ -254,7 +299,6 @@ function rolloverStep(now, imu) {
       clearMap();
       vslam.levelFromImu(imu);
       log('fall notice overridden by a driver: map cleared, mapping again');
-      send({ type: 'brain_event', event: 'mapCleared' });
       st.rollover = null;
       st.phoneTripped = false;
       st.lastTick = now;
@@ -280,7 +324,6 @@ function rolloverStep(now, imu) {
   clearMap();
   vslam.levelFromImu(imu);
   log('upright: map cleared, mapping again');
-  send({ type: 'brain_event', event: 'mapCleared' });
   st.rollover = null;
   st.phoneTripped = false;
   st.lastTick = now;
@@ -288,15 +331,31 @@ function rolloverStep(now, imu) {
 }
 
 function clearMap() {
+  // Keep usable-range times: map reset cannot turn a missing fitted sensor into
+  // an optional sensor or certify a new reading that has not arrived.
+  rangePaint.clear();
+  st.frame?.close?.(); st.frame = null; st.frameStamp = null;
+  st.mapFrame = crypto.randomUUID();
   vslam.reset({ x: 0, y: 0, theta: 0 });
+  st.lidarFresh = st.tofFresh = st.tof8Fresh = false;
+  st.rangeInput = { received: {lidar:0,depth:0,perimeter:0}, overwritten: {lidar:0,depth:0,perimeter:0}, rejected: {lidar:0,depth:0,perimeter:0} };
   peopleTracker.reset();
   vslam.vehicle.speedCurve = speedCurve;
   applyMotion(vslam.vehicle);
   st.lastMapMs = 0;
-  brainHooks.onMapCleared?.();
+  send({ type: 'brain_event', event: 'mapCleared' });
+}
+
+// Calibration changes the mapping frame; do not carry drive/follow intent across it.
+function stopForCalibration() {
+  follower.stop(vslam);
+  vslam.clearGoal();
+  sendControl(0, 0);
+  st.drive = null; st.driving = false;
 }
 
 function onCommand(msg) {
+  if (st.opPacket?.estop && ['goto', 'explore', 'follow'].includes(msg.cmd)) return;
   switch (msg.cmd) {
     case 'follow':
       if (follower.active) { follower.stop(vslam); log('follow stopped'); } else { vslam.clearGoal(); follower.start(performance.now() / 1000); log('follow: looking for legs ahead'); }
@@ -313,10 +372,32 @@ function onCommand(msg) {
       log(vslam.autoExplore ? 'exploring' : 'explore stopped');
       break;
     case 'clearGoal': follower.stop(vslam); vslam.clearGoal(); break;
+    case 'cameraCalibration': {
+      const cal = normalizeCameraCal(msg.cal);
+      if (!cal) { send({ type:'brain_event', event:'cameraCalibration', ok:false }); break; }
+      stopForCalibration();
+      let persisted = true;
+      try { saveCameraCal(cal); } catch { persisted = false; }
+      setCameraCalOverride(cal);
+      clearMap();
+      send({ type:'brain_event', event:'cameraCalibration', ok:true, persisted });
+      break;
+    }
+    case 'tofCalibration': {
+      if (!validTofCalibration(msg.cal)) break;
+      stopForCalibration();
+      const { yawDeg, pitchDeg, offsetMm, fovDeg } = msg.cal;
+      const cal = { yawDeg, pitchDeg, offsetMm, fovDeg, autoFov: msg.cal.autoFov === true };
+      vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov;
+      try { saveTofCalibration(cal); } catch { /* storage off */ }
+      clearMap();
+      break;
+    }
     case 'reset': clearMap(); log('map cleared'); break;
     case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); motion.reset(); saveMotion(); applyMotion(vslam.vehicle); log('learned driving model reset'); break;
     case 'stitch': {
       const r = vslam.stitchMapNow();
+      st.mapFrame = crypto.randomUUID(); // world-anchored colours need fresh observations
       send({ type: 'brain_event', event: 'stitched', stitched: r.stitched, elapsedMs: Math.round(r.elapsedMs) });
       break;
     }
@@ -326,6 +407,15 @@ function onCommand(msg) {
         if (typeof msg[k] === 'boolean') { vslam.driveConfig[k] = msg[k]; log(`${k} ${msg[k] ? 'on' : 'off'}`); }
       }
       if (Number.isFinite(msg.trimUs)) { st.trimUs = msg.trimUs; vslam.vehicle.trimUs = msg.trimUs; }
+      if (msg.navLimits === 'default') {
+        vslam.resetNavLimits();
+        try { localStorage.removeItem(NAV_LIMITS_KEY); } catch { /* storage off */ }
+        log('navigator stop limits: defaults');
+      } else if (msg.navLimits && typeof msg.navLimits === 'object') {
+        const lim = vslam.setNavLimits(msg.navLimits);
+        try { localStorage.setItem(NAV_LIMITS_KEY, JSON.stringify(lim)); } catch { /* storage off */ }
+        log(`navigator stop limits: obstacles from ${Math.round(lim.minObstacleM * 1000)} mm, tilt ${lim.stopTiltDeg}°`);
+      }
       break;
     default: break;
   }
@@ -365,11 +455,22 @@ function tick() {
       (perimeterToF = perimeterToF || {})[k] = { relAngle: m.yawRad, distM: d, hit: true };
     }
   }
+  if (st.tofFresh && !perimeterToF) st.rangeInput.rejected.perimeter++;
   st.tofFresh = false;
+  vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
+  const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
+  if (tofZones?.length) st.tof8UsableMs = now - (Number.isFinite(st.tof8Data.t) ? Math.max(0, motionHist.latest - st.tof8Data.t) * 1000 : 0);
+  if (st.tof8Fresh && !tofZones?.length) st.rangeInput.rejected.depth++;
+  st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
   let d500 = null;
-  if (st.lidarFresh) {
+  if (st.lidarFresh && st.lidarScan.t !== null && !currentLidarStamp(st.lidarScan.t, motionHist.latest)) {
+    // A queued scan may expire between receipt and the WebView processing tick.
+    st.rangeInput.rejected.lidar++;
+  } else if (st.lidarFresh) {
     const prep = prepareD500(st.lidarScan, motionHist, { tScan: st.lidarScan.t, typicalCount: st.lidarTypical || 0 });
+    if (!prep.partial && prep.rays.length >= 10) st.lidarUsableMs = now - Math.max(0, prep.stats.lagMs || 0);
+    if (!prep.rays.length) st.rangeInput.rejected.lidar++;
     d500 = prep;
     const L = st.lidarStats || (st.lidarStats = { n: 0, weak: 0, ghost: 0, stray: 0, partial: 0, lagMs: 0 });
     // People's legs: flagged (not mapped as walls), and temporary obstacles for the planner
@@ -377,18 +478,34 @@ function tick() {
     vslam.setPeople(ppl.people, ppl.forget);
     L.n++; L.weak += prep.stats.weak; L.ghost += prep.stats.ghost; L.stray += prep.stats.stray; L.partial += prep.partial ? 1 : 0; L.lagMs = prep.stats.lagMs ?? L.lagMs;
   }
-  const sensors = d500 || perimeterToF ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}) } : null;
+  const sensors = d500 || perimeterToF || tofZones ? { ...(d500 ? { d500Scan: d500.rays, d500Partial: d500.partial } : {}), ...(perimeterToF ? { perimeterToF } : {}), ...(tofZones ? { tofZones } : {}) } : null;
   st.lidarFresh = false;
   const t0 = performance.now();
-  vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors);
+  const stamp = st.frameStamp;
+  const cameraFrame = stamp?.exposure ? {
+    id: `${stamp.seq}:${stamp.sensorMs}`, clock: 'sensor', timeMs: stamp.sensorMs,
+    ageMs: imu.t * 1000 - stamp.sensorMs,
+  } : { id: st.frameSeq, clock: 'arrival', timeMs: st.frameMs, ageMs: now - st.frameMs };
+  vslam.processFrame(st.frame, imu, { v: speedCurve.speed(escUs), omega: imu.gyro.z }, dt, sensors, cameraFrame);
+  rangePaint.collect(vslam, now, imu.t > 0 ? imu.t * 1000 : null, st.mapFrame);
+  if (vslam.autonomyActive || follower.active) {
+    const failure = st.lidarUsableMs === null || now - st.lidarUsableMs > AUTONOMY_LIDAR_FRESH_MS
+      ? 'lidar-unavailable'
+      : st.tof8UsableMs !== null && now - st.tof8UsableMs > AUTONOMY_DEPTH_FRESH_MS
+        ? 'depth-unavailable' : null;
+    if (failure) {
+      follower.stop(vslam);
+      vslam._navStop(failure);
+      // A pre-goal manual intent must not take over in the same tick as this stop.
+      st.drive = null; st.driving = false;
+      sendControl(0, 0);
+      log(failure === 'lidar-unavailable' ? 'lidar unavailable: autonomy stopped' : 'front depth unavailable: autonomy stopped');
+    }
+  }
   if (follower.active) {
     const was = follower.state;
     follower.step(vslam, sensors?.d500Scan || null, now / 1000);
     if (follower.state !== was) log(`follow: ${follower.message || follower.state}`);
-  }
-  // Extras on a stronger machine (desktop.html: camera colours, splat capture)
-  if (brainHooks.onFrame && st.frame) {
-    try { brainHooks.onFrame({ frame: st.frame, vslam, scanFresh: Boolean(sensors?.d500Scan), now, tiltDeg: st.lastTilt || 0 }); } catch (err) { log(`capture error: ${err.message}`); }
   }
   const ms = performance.now() - t0;
   if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);
@@ -452,6 +569,12 @@ function publish(now) {
       data: brainStateSnapshot(vslam, {
         perf: P.out, imuHz: P.out.imuHz,
         t: Date.now(),                 // phone clock: lets the cockpit age the pose for lag prediction
+        sensorTimeMs: st.lastImu?.t > 0 ? st.lastImu.t * 1000 : null,
+        mapFrame: st.mapFrame,
+        paintScans: rangePaint.snapshot(vslam, performance.now(), st.mapFrame),
+        paintStreamStats: { ...rangePaint.stats },
+        rangeStats: { ...vslam.rangeStats },
+        rangeInputStats: { received:{...st.rangeInput.received}, overwritten:{...st.rangeInput.overwritten}, rejected:{...st.rangeInput.rejected} },
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
         assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },
@@ -463,6 +586,9 @@ function publish(now) {
         navMessage: vslam.navMessage || '',
         relocalised: vslam.mapStats.relocalised || 0,
         tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
+        tofCalibration: vslam.tofCalibration,
+        navLimits: vslam.navLimits(),
+        cameraCalibration: normalizeCameraCal(cameraCal()),
         follow: follower.showing ? follower.summary() : null,
         people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),
         rollover: st.rollover ? {

@@ -26,8 +26,10 @@ import java.net.NetworkInterface
 class TruckService : LifecycleService() {
 
     private lateinit var hub: Hub
+    /** Where the AI face on the screen should look (Hub.gazeHint), for MainActivity. */
+    val faceHint: String? get() = if (::hub.isInitialized) hub.faceHint else null
     private lateinit var recorder: RunRecorder
-    private val xiaoClock = ClockSync()
+    private val xiaoClock = ClockSync(wrapMs = 1L shl 32)
     private lateinit var ble: BleLink
     private lateinit var imu: ImuSource
     private lateinit var camera: CameraSource
@@ -119,6 +121,7 @@ class TruckService : LifecycleService() {
         hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
         hub.onRolloverAck = { rollover.ack().also { if (it) main.post { announceRollover() } } }
         hub.onRolloverOverride = { rollover.override(); main.post { announceRollover() } }
+        hub.onWifi = { type, req, direct -> TruckWifi.handle(this, type, req, direct) }
         ble = BleLink(this, { bytes ->
             val arrival = ClockSync.nowMs()
             BleLink.decodeTelemetry(bytes)?.let { raw ->
@@ -138,7 +141,13 @@ class TruckService : LifecycleService() {
         }, { bytes ->
             bleLidarMs = System.currentTimeMillis()
             if (!lidarUsb.live()) lidar.onNotify(bytes) // one lidar: if USB has it, ignore anything else
-        })
+        }, { bytes ->
+            BleLink.decodeTof8(bytes)?.let { frame ->
+                val arrival = ClockSync.nowMs()
+                frame.put("t", xiaoClock.toLocal(frame.getLong("xiaoMs"), arrival) / 1000.0)
+                hub.broadcast(org.json.JSONObject().put("type", "tof8x8").put("data", frame).toString(), droppable = true)
+            }
+        }, onConnected = { xiaoClock.reset() })
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
         imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { a, g ->
             surroundings.onAccel(a[0], a[1], a[2])
@@ -167,7 +176,7 @@ class TruckService : LifecycleService() {
         lidarUsb.start()
         imu.start()
         camera.start()
-        if (prefs.getBoolean(KEY_BRAIN, true)) brain = BrainHost(this, PORT).also { it.start() }
+        brain = BrainHost(this, PORT).also { it.start() }
 
         pacerTicker.scheduleAtFixedRate({
             try {
@@ -309,7 +318,6 @@ class TruckService : LifecycleService() {
         val DEFAULT_FLIP = CameraSource.Flip.BOTH
         /** Share of the screen (from its top end) that is not under the lidar. */
         const val VISIBLE_FRACTION = 0.5f
-        const val KEY_BRAIN = "brainOnPhone"
         const val KEY_LEVEL = "mountLevel" // 9 numbers, row-major correction rotation
         @Volatile var instance: TruckService? = null
         @Volatile var latestStatus: JSONObject? = null

@@ -1,6 +1,6 @@
 /**
  * The truck as built: Axial SCX30 + GOUPRC 1621 5000KV brushless + GP-M32 ESC + Bluefox NX1 +
- * LDROBOT D500 + VL53L5CX 8x8 + 4× TOF400C + XIAO ESP32-C6. Pure data + derived quantities,
+ * LDROBOT D500 + VL53L7CX 8x8 + 3× TOF400C + XIAO ESP32-C6. Pure data + derived quantities,
  * no DOM. Used by the MuJoCo model (sim-physics.js), the renderer and kinematic fallback
  * (sim-world.js) and the planner's vehicle model (navigation.js).
  *
@@ -47,6 +47,7 @@ export const SPEC = {
   /* ---- Mounted hardware --------------------------------------------------------------- */
   phone: { massKg: 0.106, sizeM: [0.0125, 0.049, 0.100] }, // [pub] Bluefox NX1: 100 × 49 × 12.5 mm, 106 g
   cameraHfovDeg: 54,        // [est] NX1 main camera across its short side (the phone lies along the truck)
+  tof8FovDeg: 60,          // VL53L7CX square FoV used by the firmware; live packets override it
   cameraAspect: 1.6,        // operator video frame (640 × 400)
   d500: { massKg: 0.045, sizeM: [0.054, 0.046, 0.035] },   // [pub] LDROBOT D500 / STL-19P: 54 × 46.3 × 35 mm, 45 g
 };
@@ -88,58 +89,52 @@ export const LAYOUT = {
   // uses CAMERA_CAL below, or a calibration saved in the browser, before these)
   camera: [0.029, 0, 0.070],                        // [est] ~1" behind the front axle, 2.75" up
   cameraPitchUpRad: 0,
-  // Front ranging board (VL53L3CX now) on the hood front, centred, about level [measured]
-  tof8x8: [0.079, 0, 0.044],
-  tof8x8PitchDownRad: 0,
+  // VL53L7CX 8x8 on the hood front, centred. Height and tilt from the cockpit's floor calibration
+  // on the truck (2026-11-23: 44 mm + 9 mm trim, pitch trim -6.9°), so the alignment trims are 0
+  tof8x8: [0.079, 0, 0.053],
+  tof8x8PitchDownRad: (6.9 * Math.PI) / 180,
   d500Centre: [-0.029, 0, 0.1025],                  // [measured] ~0.9" ahead of the rear axle; top 4.75" up
   d500ScanZ: 0.110,                                 // [est] optical window, ~10 mm under the top
   // Perimeter ToFs [measured with a ruler, 2026-11-21]: x forward / y left from the wheelbase
   // midpoint, z = lens height, yawRad = where it points (CCW from straight ahead). Sides: 1.75"
-  // behind the front tyre's contact, 3" apart, turned 30° forward from straight out; front and
-  // rear 6.25" apart (assumed symmetric). All eyeballed level.
+  // behind the front tyre's contact, 3" apart, turned 30° forward from straight out; rear 3.1"
+  // behind the midpoint. All eyeballed level. The front one (D8) was replaced by the 8x8.
   tofs: {
     left: { x: 0.005, y: 0.038, z: 0.038, yawRad: (60 * Math.PI) / 180 },
     right: { x: 0.005, y: -0.038, z: 0.038, yawRad: (-60 * Math.PI) / 180 },
     rear: { x: -0.079, y: 0, z: 0.038, yawRad: Math.PI },
-    front: { x: 0.079, y: 0, z: 0.044, yawRad: 0 },
   },
 };
 
 // Camera calibration from calibrate.html ("Copy for vehicle-spec.js"): intrinsics at the stream's
 // frame size, OpenCV distortion and the measured mount. null = use the estimates above.
-// Measured 2026-11-21 with calibrate.html (18 views, 0.136 px): ~49° across, the camera
-// rolled ~6° and pitched ~4° down on its ribbon cable. Lens position x / z: the estimates above.
+// Measured 2026-11-23 with calibrate.html on the truck (copied from the phone, where it was saved):
+// ~50° across, the camera rolled ~1.7° and turned ~1.4° left, about level (remounted since the
+// 2026-11-21 calibration: rolled ~6°, pitched ~4° down). Lens position x / z: the estimates above.
 export const CAMERA_CAL = {
-  "source": "calibrate.html 2026-11-21",
+  "source": "calibrate.html 2026-11-23",
   "w": 640,
   "h": 400,
   "K": {
-    "fx": 695.53,
-    "fy": 696.377,
-    "cx": 316.903,
-    "cy": 212.489
+    "fx": 683.292,
+    "fy": 683.979,
+    "cx": 323.196,
+    "cy": 219.209
   },
   "dist": {
-    "k1": 0.223099,
-    "k2": -0.798015,
-    "p1": 0.00201688,
-    "p2": -0.00142396,
-    "k3": 0
+    "k1": 0.22055,
+    "k2": -0.651167,
+    "k3": 0,
+    "p1": 0.00865627,
+    "p2": 0.00215126
   },
-  "rmsPx": 0.136,
-  "views": 18,
-  "squareMm": 23.33,
   "mount": {
     "x": 0.029,
     "y": -0.002,
     "z": 0.07,
-    "pitchUpRad": -0.0695978,
-    "rollRad": -0.104915,
-    "yawRad": 0.00950432
-  },
-  "mountCheck": {
-    "screenTiltDeg": 0,
-    "distanceToScreenM": 0.427
+    "pitchUpRad": -0.00198515,
+    "rollRad": 0.0295475,
+    "yawRad": 0.024131
   }
 };
 LAYOUT.tof8x8Z = LAYOUT.tof8x8[2];
@@ -160,8 +155,8 @@ export const COMPONENTS = [
   { name: 'GP-M32 30A ESC',               kg: 0.006, c: [-0.030, 0, 0.040], s: [0.025, 0.018, 0.008] }, // [est]
   { name: '2S LiPo',                      kg: 0.012, c: [0.000, 0, 0.036], s: [0.040, 0.020, 0.012] }, // [est] 160–300 mAh
   { name: 'XIAO ESP32-C6 + wiring',       kg: 0.006, c: [-0.050, 0, 0.050], s: [0.021, 0.018, 0.008] }, // [est]
-  { name: '4× TOF400C (VL53L1X)',         kg: 0.006, c: [0.000, 0, 0.040], s: [0.150, 0.060, 0.010] }, // [est] one per side
-  { name: 'VL53L5CX 8x8 breakout',        kg: 0.003, c: LAYOUT.tof8x8, s: [0.004, 0.020, 0.015] }, // [est]
+  { name: '3× TOF400C (VL53L1X)',         kg: 0.0045, c: [-0.020, 0, 0.039], s: [0.090, 0.080, 0.010] }, // [est] left, right, rear
+  { name: 'VL53L7CX 8x8 breakout',        kg: 0.003, c: LAYOUT.tof8x8, s: [0.004, 0.020, 0.015] }, // [est]
   { name: 'hood mirror + bracket',        kg: 0.002, c: LAYOUT.mirror, s: [0.014, 0.016, 0.010] }, // [est]
   // Phone flat on the roof: 100 mm long (x), 49 mm wide (y), 12.5 mm thick (z)
   { name: 'Bluefox NX1', kg: SPEC.phone.massKg, c: LAYOUT.phoneCentre, s: [SPEC.phone.sizeM[2], SPEC.phone.sizeM[1], SPEC.phone.sizeM[0]] },

@@ -13,6 +13,7 @@
 
 import { CRAWL_MAX_DELTA_US, mapThrottleToUs } from './protocol.js';
 import { SPEC, DERIVED } from './vehicle-spec.js';
+import { advanceMidpoint, midpointGoalArc, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
 
 export const DEFAULT_VEHICLE = {
   wheelbase: SPEC.wheelbaseM, // m (SCX30: 99 mm)
@@ -20,12 +21,25 @@ export const DEFAULT_VEHICLE = {
   steerSign: -1,         // +cmd turns right (clockwise) on this truck
   steerTauS: 0.08,       // servo first-order lag
   latencyS: 0.04,        // BLE + firmware tick
-  footprintRadius: 0.11, // m, collision circle about the rear-axle reference point
+  footprintRadius: 0.11, // m, collision circle about the wheelbase midpoint
+  referenceOffsetM: MIDPOINT_OFFSET_M,
   // Speed at a given ESC pulse: v = (pwm − 1500) / 500 · vMax (one ESC/motor; crawl mode only
   // narrows the pulse range). Flat-floor speed at full duty = no-load speed (MuJoCo: 0.998×).
   vMaxCrawl: DERIVED.noLoadSpeedMs,
   vMaxFull: DERIVED.noLoadSpeedMs,
 };
+
+/** Mean unobserved clearance at nine body-footprint samples; never collision permission. */
+export function footprintClearanceRisk(field, risk, x, y, theta) {
+  const c = Math.cos(theta), s = Math.sin(theta);
+  let sum = 0;
+  for (let f = -1; f <= 1; f++) for (let l = -1; l <= 1; l++) {
+    const dx = f * SPEC.lengthM / 2, dy = l * SPEC.widthM / 2;
+    const cell = field.cellOf(x + dx*c - dy*s, y + dx*s + dy*c);
+    sum += cell < 0 || !Number.isFinite(risk[cell]) ? 1 : Math.max(0, Math.min(1, risk[cell]));
+  }
+  return sum / 9;
+}
 
 /* ------------------------------------------------------------------------------------------ */
 /* Vehicle model helpers                                                                      */
@@ -234,7 +248,7 @@ class Heap {
 /* Obstacle-aware holonomic heuristic                                                         */
 /* ------------------------------------------------------------------------------------------ */
 
-function dijkstraFromGoal(field, goalCell, minClear, window) {
+function* dijkstraFromGoal(field, goalCell, minClear, window, checkpoint, riskCost = 0, riskGrid = null) {
   const { dim, res } = field;
   const cost = new Float64Array(dim * dim).fill(Infinity);
   const heap = new Heap(4096);
@@ -245,7 +259,20 @@ function dijkstraFromGoal(field, goalCell, minClear, window) {
   const nb = DXS.map((dx, i) => dx + DYS[i] * dim);
   const nc = [1, 1, 1, 1, Math.SQRT2, Math.SQRT2, Math.SQRT2, Math.SQRT2];
   const D = field.dist;
+  const riskCache = riskCost > 0 && riskGrid ? new Float32Array(dim * dim).fill(-1) : null;
+  const localRisk = (cell) => {
+    if (riskCache[cell] >= 0) return riskCache[cell];
+    const x = cell % dim, y = Math.floor(cell / dim);
+    let sum = 0;
+    for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) {
+      const nx=x+dx,ny=y+dy,value=nx<0||ny<0||nx>=dim||ny>=dim?1:riskGrid[ny*dim+nx];
+      sum += Number.isFinite(value) ? Math.max(0,Math.min(1,value)) : 1;
+    }
+    return riskCache[cell] = sum / 9;
+  };
+  let visits = 0;
   while (heap.n) {
+    if ((++visits & 127) === 0 && !(yield* checkpoint())) return null;
     const k = heap.pop();
     const ck = cost[k];
     const x = k % dim;
@@ -256,7 +283,8 @@ function dijkstraFromGoal(field, goalCell, minClear, window) {
       if (nx < window.x0 || ny < window.y0 || nx > window.x1 || ny > window.y1) continue;
       const nk = k + nb[i];
       if (D[nk] < minClear) continue;
-      const nd = ck + nc[i] * res;
+      const risk = riskCache ? (localRisk(k) + localRisk(nk)) / 2 : 0;
+      const nd = ck + nc[i] * res * (1 + riskCost * (Number.isFinite(risk) ? Math.max(0,Math.min(1,risk)) : 1));
       if (nd < cost[nk]) {
         cost[nk] = nd;
         heap.push(nd, nk);
@@ -283,7 +311,16 @@ const TH_BINS = 72;
  *            expansions:number, cost:number} | null}
  */
 export function planHybridAStar(field, start, goal, opts = {}) {
+  const search = planHybridAStarSteps(field, start, goal, { ...opts, sliceMs: Infinity });
+  let result;
+  do { result = search.next(); } while (!result.done);
+  return result.value;
+}
+
+/** Resumable search. Call next() once per control tick; pauses do not consume CPU budget. */
+export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const veh = { ...DEFAULT_VEHICLE, ...(opts.vehicle || {}) };
+  const offset=veh.referenceOffsetM, nextPose=[0,0,0];
   const margin = opts.margin ?? 0.02;
   const comfort = opts.comfort ?? 0.10;          // extra clearance below which a soft cost applies
   const rReq = veh.footprintRadius + margin;
@@ -295,11 +332,22 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const steerCost = opts.steerCost ?? 0.015;
   const steerChangeCost = opts.steerChangeCost ?? 0.03;
   const proxCost = opts.proxCost ?? 1.2;
+  const riskCost = Number.isFinite(opts.riskCost) && opts.riskCost > 0 ? opts.riskCost : 0;
   const goalTol = opts.goalTol ?? 0.05;
   const maxExp = opts.maxExpansions ?? 30000;
-  const budgetMs = opts.budgetMs ?? 90;          // wall-clock cap so the UI never stalls
-  const now = typeof performance !== 'undefined' ? () => performance.now() : () => Date.now();
-  const tStart = now();
+  const budgetMs = opts.budgetMs ?? 90;          // total active compute; cooperative callers also cap each slice
+  const now = opts.now || (typeof performance !== 'undefined' ? () => performance.now() : () => Date.now());
+  let sliceStart = now(), activeMs = 0;
+  const elapsed = () => activeMs + now() - sliceStart;
+  const checkpoint = function* () {
+    const used = now() - sliceStart;
+    if (used >= (opts.sliceMs ?? 4)) {
+      activeMs += used;
+      yield;
+      sliceStart = now();
+    }
+    return elapsed() <= budgetMs;
+  };
   const hWeight = opts.heuristicWeight ?? 1.25;
   const startDir = opts.startDir ?? 0;           // current motion (+1/−1/0) to price an immediate gear change
   const { dim, res } = field;
@@ -315,6 +363,7 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   const escape = startClear < rReq ? Math.max(0, startClear - 0.01) : rReq;
   const escapeLen = 0.35;
   const escapeGain = opts.escapeGain ?? 0.4;
+  const escapeGrace = startClear < rReq ? res * Math.SQRT2 : 0;
 
   // Heuristic window: bounding box of start/goal padded by 2.5 m
   const pad = Math.ceil(2.5 / res);
@@ -328,10 +377,19 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     x1: Math.min(dim - 2, Math.max(sgx, ggx) + pad),
     y1: Math.min(dim - 2, Math.max(sgy, ggy) + pad),
   };
-  const hField = dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win);
+  // A local risk average approximates the pose-dependent footprint cost for guidance.
+  // Like the existing weighted heuristic, this does not promise an optimal route;
+  // every actual primitive still uses its full footprint risk and collision samples.
+  const hField = yield* dijkstraFromGoal(field, goalCell, Math.min(rReq, escape), win, checkpoint, riskCost, opts.heuristicRisk);
+  if (!hField) {
+    if (opts.out) Object.assign(opts.out, { timedOut: true, expansions: 0, computeMs: elapsed(), exhausted: null });
+    return null;
+  }
   const hAt = (x, y) => {
     const c = field.cellOf(x, y);
-    return c < 0 ? Infinity : hField[c];
+    // The coarse cell-centre graph is only a heuristic. Bilinear clearance can admit
+    // a continuous path through a cell whose centre the graph considers blocked.
+    return c < 0 ? Infinity : Number.isFinite(hField[c]) ? hField[c] : Math.hypot(x - goal.x, y - goal.y);
   };
   if (!Number.isFinite(hAt(start.x, start.y))) return null;
 
@@ -357,8 +415,11 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     NX[n] = x; NY[n] = y; NT[n] = th; NG[n] = gC; NP[n] = parent; ND[n] = dir; NS[n] = k; NL[n] = len;
     return n++;
   };
+  const stateRes = Math.max(0.01, Math.min(res, opts.stateResM ?? res));
+  const stateDim = Math.ceil(dim * res / stateRes);
   const keyOf = (x, y, th, dir) => {
-    const c = field.cellOf(x, y);
+    const c = stateRes === res ? field.cellOf(x, y) :
+      Math.floor((y - field.y0) / stateRes) * stateDim + Math.floor((x - field.x0) / stateRes);
     let b = Math.round((th / (2 * Math.PI)) * TH_BINS) % TH_BINS;
     if (b < 0) b += TH_BINS;
     return (c * TH_BINS + b) * 2 + (dir > 0 ? 1 : 0);
@@ -375,11 +436,14 @@ export function planHybridAStar(field, start, goal, opts = {}) {
   let found = -1;
   let expansions = 0;
   let timedOut = false;
+  let pops = 0;
   const h0 = hAt(start.x, start.y);
   let bestH = h0;
   let bestNode = -1;
 
   while (heap.n && expansions < maxExp) {
+    // Duplicate closed states still cost CPU; they must not bypass the slice limit.
+    if ((++pops & 63) === 0 && !(yield* checkpoint())) { timedOut = true; break; }
     const cur = heap.pop();
     const ck = keyOf(NX[cur], NY[cur], NT[cur], ND[cur] || 1);
     if (closed.has(ck)) continue;
@@ -390,7 +454,6 @@ export function planHybridAStar(field, start, goal, opts = {}) {
       // (not inside the escape allowance: the path must end somewhere the body fits)
       if (hc < bestH && field.at(NX[cur], NY[cur]) >= rReq) { bestH = hc; bestNode = cur; }
     }
-    if ((expansions & 255) === 0 && now() - tStart > budgetMs) { timedOut = true; break; }
 
     if (Math.hypot(NX[cur] - goal.x, NY[cur] - goal.y) <= goalTol) {
       found = cur;
@@ -406,20 +469,13 @@ export function planHybridAStar(field, start, goal, opts = {}) {
         let th = NT[cur];
         let minC = Infinity;
         let ok = true;
-        const h = (dir * ds) / nSamp;
+        const h = (dir * ds) / (nSamp*Math.hypot(1,offset*k));
         for (let s = 0; s < nSamp; s++) {
-          if (Math.abs(k) < 1e-9) {
-            x += h * Math.cos(th);
-            y += h * Math.sin(th);
-          } else {
-            const th2 = th + k * h;
-            x += (Math.sin(th2) - Math.sin(th)) / k;
-            y -= (Math.cos(th2) - Math.cos(th)) / k;
-            th = th2;
-          }
+          advanceMidpoint(x,y,th,h,k*h,offset,nextPose);
+          [x,y,th]=nextPose;
           const c = field.at(x, y);
           const lenHere = NL[cur] + ((s + 1) * ds) / nSamp;
-          const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * lenHere) : rReq;
+          const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * Math.max(0, lenHere - escapeGrace)) : rReq;
           if (c < need) { ok = false; break; }
           if (c < minC) minC = c;
         }
@@ -428,6 +484,10 @@ export function planHybridAStar(field, start, goal, opts = {}) {
         if (!Number.isFinite(hv) && Math.hypot(x - goal.x, y - goal.y) > goalTol) continue;
 
         let step = ds * (dir < 0 ? reverseCost : 1);
+        if (riskCost > 0 && opts.traversalRisk) {
+          const risk = opts.traversalRisk(x, y, th);
+          step *= 1 + riskCost * (Number.isFinite(risk) ? Math.max(0, Math.min(1, risk)) : 1);
+        }
         if (ND[cur] !== 0 && ND[cur] !== dir) step += gearCost;
         step += steerCost * (Math.abs(k) / kMax) * ds / 0.08;
         if (ND[cur] === dir) step += steerChangeCost * (Math.abs(k - NS[cur]) / kMax);
@@ -444,7 +504,12 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     }
   }
 
-  if (opts.out) { opts.out.timedOut = timedOut; opts.out.expansions = expansions; }
+  if (opts.out) {
+    opts.out.timedOut = timedOut;
+    opts.out.expansions = expansions;
+    opts.out.computeMs = elapsed();
+    opts.out.exhausted = !timedOut && found < 0 ? (expansions >= maxExp ? 'limit' : 'open') : null;
+  }
   const partial = found < 0 && opts.partial && bestNode >= 0 && h0 - bestH >= (opts.partialGainM ?? 0.15);
   if (partial) found = bestNode;
   if (found < 0) return null;
@@ -467,35 +532,39 @@ export function planHybridAStar(field, start, goal, opts = {}) {
     let x = NX[a];
     let y = NY[a];
     let th = NT[a];
-    const h = (dir * ds) / nSamp;
+    const h = (dir * ds) / (nSamp*Math.hypot(1,offset*k));
     for (let s = 0; s < nSamp; s++) {
-      if (Math.abs(k) < 1e-9) {
-        x += h * Math.cos(th);
-        y += h * Math.sin(th);
-      } else {
-        const th2 = th + k * h;
-        x += (Math.sin(th2) - Math.sin(th)) / k;
-        y -= (Math.cos(th2) - Math.cos(th)) / k;
-        th = th2;
-      }
+      advanceMidpoint(x,y,th,h,k*h,offset,nextPose);
+      [x,y,th]=nextPose;
       seg.pts.push({ x, y, th, k });
-      seg.length += Math.abs(h);
+      seg.length += ds/nSamp;
     }
   }
   if (!segments.length) {
     // Already within tolerance: a single zero-length forward segment
     segments.push({ dir: 1, pts: [{ x: start.x, y: start.y, th: start.theta, k: 0 }], length: 0 });
   }
-  // Finish exactly on the requested goal: extend the last segment along its final tangent
-  // to the goal's projection if that is collision-free.
+  // Connect to the exact goal only with a realizable steering arc. A lateral chord
+  // labelled k=0 makes the controller aim at a pose the vehicle cannot drive through.
   const last = segments[segments.length - 1];
   const end = last.pts[last.pts.length - 1];
-  const tx = Math.cos(end.th) * last.dir;
-  const ty = Math.sin(end.th) * last.dir;
-  const along = (goal.x - end.x) * tx + (goal.y - end.y) * ty;
-  if (!partial && along > 0.005 && field.at(goal.x, goal.y) >= rReq * 0.9) {
-    last.pts.push({ x: goal.x, y: goal.y, th: end.th, k: 0 });
-    last.length += Math.hypot(goal.x - end.x, goal.y - end.y);
+  const dx = goal.x - end.x, dy = goal.y - end.y, chord = Math.hypot(dx, dy);
+  const xb = dx * Math.cos(end.th) + dy * Math.sin(end.th);
+  const yb = -dx * Math.sin(end.th) + dy * Math.cos(end.th);
+  if (!partial && last.dir * xb > 0.005 && chord > 1e-6) {
+    const arc=midpointGoalArc(xb,yb,last.dir,kMax,offset);
+    const k=arc?.k??Infinity,distance=arc?.distance??0;
+    const bodyDistance=arc?distance*Math.hypot(1,offset*k):0;
+    const samples = arc?Math.max(1, Math.ceil(bodyDistance / 0.02)):1, extension = [];
+    if (Math.abs(k) <= kMax + 1e-8) {
+      for (let i = 1; i <= samples; i++) {
+        const travel = last.dir * distance * i / samples;
+        const [x,y,th]=advanceMidpoint(end.x,end.y,end.th,travel,k*travel,offset,nextPose);
+        if (field.at(x, y) < rReq) { extension.length = 0; break; }
+        extension.push({ x, y, th, k });
+      }
+      if (extension.length) { last.pts.push(...extension); last.length += bodyDistance; }
+    }
   }
   if (partial) return { segments, goal: { x: end.x, y: end.y }, expansions, cost: NG[found], partial: true, left: bestH };
   return { segments, goal: { x: goal.x, y: goal.y }, expansions, cost: NG[found] };

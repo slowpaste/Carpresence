@@ -13,20 +13,26 @@
  */
 
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
+import { simCameraCal, forFrame, pixelToNormalised, mountAxes } from './camera-model.js';
 import { clamp, PWM_NEUTRAL_US } from './protocol.js';
+import { TriangleScene } from './ray-scene.js';
+import { advanceMidpoint } from './vehicle-kinematics.js';
+import { crawlerTerrain, terrainHeight, prismVertices, PRISM_FACES, TERRAIN_VERSION, traceTerrain } from './sim-terrain.js';
+import { roomSolids, groundRoomSolids, roomBoxClearance } from './sim-room.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
 export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y = +4.6m
 export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y = +2.0m)
 export const DOORWAY_X_MAX = -0.45;
 export const VEHICLE_RADIUS = 0.11;
+export const SIM_TRUTH_VERSION = 'native-single-sample-v3-' + TERRAIN_VERSION;
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
 export const CAM_HEIGHT = LAYOUT.camera[2]; // the driving camera (vehicle-spec.js)
 export const CAM_PITCH_DOWN = -LAYOUT.cameraPitchUpRad; // 45° hood mirror: looking straight ahead [est]
 export const CAM_OFFSET_Y = LAYOUT.camera[1];           // driving camera on the centreline
 export const TOF8X8_PITCH_DOWN = LAYOUT.tof8x8PitchDownRad;
 export const CAM_FOV_H_DEG = SPEC.cameraHfovDeg;
-export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for 4x TOF400C VL53L1X
+export const TOF400C_MOUNT_Z = 0.040; // 40mm bumper/rock-slider height for the 3x TOF400C VL53L1X
 export const TOF8X8_MOUNT_Z = LAYOUT.tof8x8Z; // on the hood in front of the NX1
 export const D500_MOUNT_Z = LAYOUT.d500ScanZ; // D500 scan plane, lidar on the cab roof
 
@@ -669,9 +675,13 @@ void main() {
 export class SyntheticSCX30World {
   static seededRandomFor(seed) { return seededRandom(seed); }
 
-  constructor() {
+  constructor({ terrain = true } = {}) {
     this.rng = seededRandom(42069);
     this.time = 0;
+    // Driving camera: 'ideal' = the vehicle-spec.js estimates as a plain pinhole (what the benches'
+    // ground truth assumes); 'real' = the truck's calibration (CAMERA_CAL: mount angles, focal
+    // length, off-centre lens and distortion). simCameraCal(world.cameraModel) describes either.
+    this.cameraModel = 'ideal';
 
     // Ground-truth obstacles (impassable photogrammetry rock boulders + low rocks)
     this.obstacles = [
@@ -695,7 +705,12 @@ export class SyntheticSCX30World {
       { x: -0.55, y: 1.18, radius: 0.30, height: 0.026 },
     ];
 
+    this.terrainFixtures = terrain ? crawlerTerrain() : [];
+    if (terrain) this.terrainBumps = [];
+
     this.dims = { arenaHalf: ARENA_HALF_SIZE, annexNorthY: ANNEX_NORTH_Y, doorXMin: DOORWAY_X_MIN, doorXMax: DOORWAY_X_MAX };
+    this.roomSolids = roomSolids(this.dims);
+    this.groundRoomSolids = groundRoomSolids(this.roomSolids);
     this.physics = null;
     this._initWebGL2();
     this.reset();
@@ -834,12 +849,13 @@ export class SyntheticSCX30World {
   }
 
   _uploadMeshBatch(gl, builder, { texture = null, roughness = 0.6, castShadow = true, cull = true } = {}) {
+    const vertices=new Float32Array(builder.verts),indices=new Uint32Array(builder.indices);
     const vao = gl.createVertexArray();
     gl.bindVertexArray(vao);
 
     const vbo = gl.createBuffer();
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(builder.verts), gl.STATIC_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, vertices, gl.STATIC_DRAW);
 
     const stride = 11 * 4;
     gl.enableVertexAttribArray(0);
@@ -853,12 +869,13 @@ export class SyntheticSCX30World {
 
     const ibo = gl.createBuffer();
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint32Array(builder.indices), gl.STATIC_DRAW);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
 
     gl.bindVertexArray(null);
     return {
       vao,
       count: builder.indices.length,
+      mesh: {vertices,indices},
       texture,
       roughness,
       castShadow,
@@ -883,10 +900,10 @@ export class SyntheticSCX30World {
         const y0 = yMin + (iy / divY) * (yMax - yMin);
         const y1 = yMin + ((iy + 1) / divY) * (yMax - yMin);
 
-        const z00 = this.getGroundElevation(x0, y0);
-        const z10 = this.getGroundElevation(x1, y0);
-        const z11 = this.getGroundElevation(x1, y1);
-        const z01 = this.getGroundElevation(x0, y1);
+        const z00 = this.getBaseElevation(x0, y0);
+        const z10 = this.getBaseElevation(x1, y0);
+        const z11 = this.getBaseElevation(x1, y1);
+        const z01 = this.getBaseElevation(x0, y1);
 
         const u0 = (x0 + S) * 1.4, u1 = (x1 + S) * 1.4;
         const v0 = (y0 + S) * 1.4, v1 = (y1 + S) * 1.4;
@@ -904,6 +921,17 @@ export class SyntheticSCX30World {
       castShadow: false,
     });
 
+    // Physical rug and timber prisms: exact same faces as range and contact meshes.
+    const rugB = new MeshBuilder(), terrainB = new MeshBuilder();
+    for (const p of this.terrainFixtures) {
+      const v = prismVertices(p), mesh = p.rug ? rugB : terrainB;
+      for (const face of PRISM_FACES) mesh.addQuad(...face.map(i=>v[i]),
+        (p.x1-p.x0)*2, (p.y1-p.y0)*2);
+    }
+    this.batchRug = this._uploadMeshBatch(gl, rugB, {texture:this.texRug,roughness:.88,castShadow:false});
+    this.batchTerrain = this._uploadMeshBatch(gl, terrainB, {texture:this.texWood,roughness:.55,castShadow:false});
+
+    if (!this.terrainFixtures.length) {
     // 2. Woven Living-Room Area Rug (center of room, great visual texture for KLT)
     const rugB = new MeshBuilder();
     const rDiv = 24;
@@ -928,6 +956,8 @@ export class SyntheticSCX30World {
       castShadow: false,
     });
 
+    }
+
     // 3. Room Walls, Open North Doorway into Annex Room, Baseboards, Window, Door & Furniture
     const roomB = new MeshBuilder();
     const wallH = 1.35;
@@ -949,35 +979,8 @@ export class SyntheticSCX30World {
     // West Wall (-X = -2.0, extending to ANNEX_NORTH_Y)
     roomB.addQuad([-S, -S, 0], [-S, NY, 0], [-S, NY, wallH], [-S, -S, wallH], 6, 1, [0.88, 0.87, 0.84]);
 
-    // White Wood Baseboards
-    const bbH = 0.09, bbT = 0.025;
-    roomB.addBox(-S, DOORWAY_X_MIN, S - bbT - 0.03, S + 0.05, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(DOORWAY_X_MAX, S, S - bbT - 0.03, S + 0.05, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(-S, S, NY - bbT, NY, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(-S, S, -S, -S + bbT, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(S - bbT, S, -S, NY, 0, bbH, [0.96, 0.96, 0.95]);
-    roomB.addBox(-S, -S + bbT, -S, NY, 0, bbH, [0.96, 0.96, 0.95]);
-
-    // Sunlit Window on Partition Wall right of doorway (+Y = 2.0, x in [-0.15, 1.35])
-    roomB.addBox(-0.15, 1.35, S - 0.055, S - 0.02, 0.38, 1.18, [0.88, 0.94, 1.0]);
-    roomB.addBox(-0.19, 1.39, S - 0.065, S - 0.03, 0.35, 0.39, [0.95, 0.95, 0.94]); // Window sill
-    roomB.addBox(0.58, 0.62, S - 0.06, S - 0.02, 0.38, 1.18, [0.92, 0.92, 0.90]); // Center mullion
-
-    // Wooden Interior Door on West Wall (-X)
-    roomB.addBox(-S + 0.01, -S + 0.04, 0.65, 1.45, 0.0, 1.22, [0.54, 0.36, 0.22]);
-    // Brass Door Handle
-    roomB.addBox(-S + 0.04, -S + 0.08, 0.72, 0.76, 0.56, 0.60, [0.88, 0.72, 0.32]);
-
-    // Living Room Sofa along East Wall (outside obstacle path, adds authentic room scale)
-    roomB.addBox(1.58, 1.96, -0.85, 0.65, 0.06, 0.34, [0.28, 0.34, 0.42]); // Seat cushion
-    roomB.addBox(1.82, 1.98, -0.85, 0.65, 0.34, 0.68, [0.25, 0.30, 0.38]); // Backrest
-    roomB.addBox(1.56, 1.98, -0.92, -0.80, 0.06, 0.46, [0.24, 0.29, 0.36]); // Right armrest
-    roomB.addBox(1.56, 1.98, 0.60, 0.72, 0.06, 0.46, [0.24, 0.29, 0.36]);   // Left armrest
-
-    // Hobby Cardboard Box & Stacked Books along South Wall
-    roomB.addBox(-0.85, -0.42, -1.94, -1.58, 0.0, 0.28, [0.74, 0.56, 0.38]); // Cardboard box
-    roomB.addBox(0.65, 1.02, -1.92, -1.64, 0.0, 0.07, [0.72, 0.18, 0.18]);   // Red book
-    roomB.addBox(0.68, 0.99, -1.90, -1.66, 0.07, 0.13, [0.16, 0.42, 0.64]);  // Blue book
+    // The same cuboids also build the physics world and collision-scoring proxy.
+    for (const b of this.roomSolids) roomB.addBox(b.x0, b.x1, b.y0, b.y1, b.z0, b.z1, b.colour);
 
     this.batchRoom = this._uploadMeshBatch(gl, roomB, {
       texture: this.texWall,
@@ -1008,7 +1011,7 @@ export class SyntheticSCX30World {
       'GP-M32 30A ESC': [0.10, 0.10, 0.12],
       '2S LiPo': [0.85, 0.65, 0.15],
       'XIAO ESP32-C6 + wiring': [0.08, 0.58, 0.52],
-      'VL53L5CX 8x8 breakout': [0.55, 0.15, 0.55],
+      'VL53L7CX 8x8 breakout': [0.55, 0.15, 0.55],
       'phone cradle (printed)': [0.25, 0.25, 0.28],
       'lidar standoff (printed)': [0.25, 0.25, 0.28],
       'Bluefox NX1': [0.12, 0.16, 0.24],
@@ -1083,6 +1086,10 @@ export class SyntheticSCX30World {
   }
 
   getGroundElevation(x, y) {
+    return Math.max(this.getBaseElevation(x,y), terrainHeight(this.terrainFixtures,x,y));
+  }
+
+  getBaseElevation(x, y) {
     let z = 0;
     for (const b of this.terrainBumps) {
       const dx = x - b.x;
@@ -1170,10 +1177,8 @@ export class SyntheticSCX30World {
     const omega = -(this.vehicle.v / WHEELBASE) * Math.tan(this.vehicle.steerAngle);
     this.vehicle.omega = omega;
 
-    const midTheta = this.vehicle.theta + 0.5 * omega * dtClamped;
-    let nextX = this.vehicle.x + this.vehicle.v * Math.cos(midTheta) * dtClamped;
-    let nextY = this.vehicle.y + this.vehicle.v * Math.sin(midTheta) * dtClamped;
-    let nextTheta = this.vehicle.theta + omega * dtClamped;
+    let [nextX,nextY,nextTheta]=advanceMidpoint(this.vehicle.x,this.vehicle.y,this.vehicle.theta,
+      this.vehicle.v*dtClamped,omega*dtClamped);
 
     while (nextTheta > Math.PI) nextTheta -= Math.PI * 2;
     while (nextTheta < -Math.PI) nextTheta += Math.PI * 2;
@@ -1211,6 +1216,25 @@ export class SyntheticSCX30World {
         const ny = dist > 1e-5 ? dy / dist : 0;
         nextX = obs.x + nx * minDist;
         nextY = obs.y + ny * minDist;
+      }
+    }
+
+    for (const b of this.groundRoomSolids) {
+      if (roomBoxClearance(b, nextX, nextY, VEHICLE_RADIUS) >= 0) continue;
+      collided = true;
+      const qx = clamp(nextX, b.x0, b.x1), qy = clamp(nextY, b.y0, b.y1);
+      const dx = nextX - qx, dy = nextY - qy, distance = Math.hypot(dx, dy);
+      if (distance > 1e-9) {
+        nextX = qx + dx / distance * VEHICLE_RADIUS;
+        nextY = qy + dy / distance * VEHICLE_RADIUS;
+      } else {
+        const sides = [
+          [nextX - b.x0, b.x0 - VEHICLE_RADIUS, nextY],
+          [b.x1 - nextX, b.x1 + VEHICLE_RADIUS, nextY],
+          [nextY - b.y0, nextX, b.y0 - VEHICLE_RADIUS],
+          [b.y1 - nextY, nextX, b.y1 + VEHICLE_RADIUS],
+        ].sort((a, b) => a[0] - b[0]);
+        nextX = sides[0][1]; nextY = sides[0][2];
       }
     }
 
@@ -1450,7 +1474,7 @@ export class SyntheticSCX30World {
     return [this.batchCarBody, ...wheelInstances];
   }
 
-  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false } = {}) {
+  _renderWebGLScene(eye, target, up, fovHDeg, aspect, { drawCar = false, groundTruth = false, referenceFloorOnly = false, truthWidth = 640, truthHeight = 400 } = {}) {
     const gl = this.gl;
     if (!gl) return;
 
@@ -1469,7 +1493,63 @@ export class SyntheticSCX30World {
     const lightVP = mat4Multiply(lightProj, lightView);
 
     // Assemble active batches
-    const batches = [this.batchFloor, this.batchRug, this.batchRoom, this.batchRocks];
+    const batches = [this.batchFloor, this.batchRug, this.batchTerrain, this.batchRoom, this.batchRocks];
+
+    // Evaluation-only render: semantic floor label + camera-space depth, with the exact
+    // meshes and depth test of the camera image. Never supplied to a mapping algorithm.
+    if (groundTruth) {
+      // Encoded semantic/depth bytes must never pass through MSAA resolve or
+      // canvas image scaling. Both can blend unrelated depths at object edges.
+      let target = this._truthTarget;
+      if (!target || target.width !== truthWidth || target.height !== truthHeight) {
+        if (target) {
+          gl.deleteFramebuffer(target.fbo); gl.deleteTexture(target.colour);
+          gl.deleteRenderbuffer(target.depth);
+        }
+        target = this._truthTarget = { width: truthWidth, height: truthHeight,
+          fbo: gl.createFramebuffer(), colour: gl.createTexture(), depth: gl.createRenderbuffer(),
+          raw: new Uint8Array(truthWidth*truthHeight*4), pixels: new Uint8ClampedArray(truthWidth*truthHeight*4) };
+        gl.bindFramebuffer(gl.FRAMEBUFFER,target.fbo);
+        gl.bindTexture(gl.TEXTURE_2D,target.colour);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,truthWidth,truthHeight,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,target.colour,0);
+        gl.bindRenderbuffer(gl.RENDERBUFFER,target.depth);
+        gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT24,truthWidth,truthHeight);
+        gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,target.depth);
+        if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) throw Error('Truth framebuffer incomplete');
+      }
+      if (!this._truthProg) this._truthProg = this._createProgram(gl, `#version 300 es
+        layout(location=0) in vec3 position;
+        uniform mat4 mvp;
+        void main(){gl_Position=mvp*vec4(position,1);}`, `#version 300 es
+        precision highp float; uniform float ground; out vec4 colour;
+        void main(){float mm=round(clamp(1.0/gl_FragCoord.w,0.0,65.535)*1000.0);
+          colour=vec4(ground,floor(mm/256.0)/255.0,mod(mm,256.0)/255.0,1);}`);
+      const dither = gl.isEnabled(gl.DITHER);
+      gl.disable(gl.DITHER); gl.disable(gl.BLEND);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, target.fbo);
+      gl.viewport(0, 0, truthWidth, truthHeight);
+      gl.clearColor(0.5, 0, 0, 1);
+      gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+      gl.useProgram(this._truthProg);
+      for (const b of batches) {
+        if (b.cull) gl.enable(gl.CULL_FACE); else gl.disable(gl.CULL_FACE);
+        gl.uniformMatrix4fv(gl.getUniformLocation(this._truthProg, 'mvp'), false, mat4Multiply(vp, b.model));
+        gl.uniform1f(gl.getUniformLocation(this._truthProg, 'ground'), b === this.batchFloor || b === this.batchRug || b === this.batchTerrain ? 1 : 0);
+        gl.bindVertexArray(b.vao);
+        gl.drawElements(gl.TRIANGLES, b.count, gl.UNSIGNED_INT, 0);
+      }
+      gl.bindVertexArray(null);
+      gl.readPixels(0,0,truthWidth,truthHeight,gl.RGBA,gl.UNSIGNED_BYTE,target.raw);
+      const stride = truthWidth*4;
+      for (let row=0;row<truthHeight;row++) target.pixels.set(
+        target.raw.subarray((truthHeight-1-row)*stride,(truthHeight-row)*stride),row*stride);
+      gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+      if (dither) gl.enable(gl.DITHER);
+      return target;
+    }
 
     if (drawCar) {
       batches.push(...this._getCarBatches());
@@ -1515,6 +1595,9 @@ export class SyntheticSCX30World {
     const uAlbedoLoc = gl.getUniformLocation(this.mainProg, 'uAlbedoMap');
 
     for (const b of batches) {
+      // Evaluation-only: reveal the real floor texture behind objects, retaining their shadows.
+      // This reference is generated after inference and never supplied to the mapper.
+      if (referenceFloorOnly && b !== this.batchFloor && b !== this.batchRug && b !== this.batchTerrain) continue;
       if (b.cull) gl.enable(gl.CULL_FACE);
       else gl.disable(gl.CULL_FACE);
 
@@ -1538,7 +1621,8 @@ export class SyntheticSCX30World {
   /**
    * Renders the first-person Bluefox NX1 camera view via WebGL2 PBR + Shadows.
    */
-  renderOnboardCamera(ctx, w, h) {
+  renderOnboardCamera(ctx, w, h, { groundTruth = false, referenceFloorOnly = false } = {}) {
+    if (this.cameraModel === 'real') return this._renderRealCamera(ctx, w, h, { groundTruth, referenceFloorOnly });
     // Lens rigidly mounted on the body: position, view direction and image "up" all follow the
     // body orientation (a left-side-up roll tilts the horizon the same way as on the real phone)
     const Rb = this._bodyFrame();
@@ -1546,16 +1630,91 @@ export class SyntheticSCX30World {
     const [fwdX, fwdY, fwdZ] = this._toWorldDir(Rb, Math.cos(CAM_PITCH_DOWN), 0, -Math.sin(CAM_PITCH_DOWN));
     const [upX, upY, upZ] = this._toWorldDir(Rb, Math.sin(CAM_PITCH_DOWN), 0, Math.cos(CAM_PITCH_DOWN));
 
-    this._renderWebGLScene(
+    const rendered = this._renderWebGLScene(
       [camX, camY, camZ],
       [camX + fwdX, camY + fwdY, camZ + fwdZ],
       [upX, upY, upZ],
       CAM_FOV_H_DEG,
       w / h,
-      { drawCar: false }
+      { drawCar: false, groundTruth, referenceFloorOnly, truthWidth:w, truthHeight:h }
     );
 
-    ctx.drawImage(this.glCanvas, 0, 0, w, h);
+    if (groundTruth && rendered) ctx.putImageData(new ImageData(rendered.pixels,w,h),0,0);
+    else ctx.drawImage(this.glCanvas, 0, 0, w, h);
+  }
+
+  /**
+   * The truck's camera as calibrated: placed and turned by the measured mount (the same
+   * mountAxes() the mapping uses), then a wider pinhole render warped through the real lens:
+   * focal length, off-centre principal point and distortion. Each output pixel looks up where its
+   * ray (undistorted with the calibration) falls in the pinhole render (bilinear).
+   */
+  _renderRealCamera(ctx, w, h, { groundTruth, referenceFloorOnly }) {
+    const cal = simCameraCal('real');
+    const warp = this._realCameraWarp(cal, w, h);
+    const Rb = this._bodyFrame();
+    const m = cal.mount, ax = mountAxes(m);
+    const eye = this._toWorldPt(Rb, m.x, m.y, m.z);
+    const f = this._toWorldDir(Rb, ...ax.fwd), up = this._toWorldDir(Rb, ...ax.up);
+    const rendered = this._renderWebGLScene(eye, [eye[0] + f[0], eye[1] + f[1], eye[2] + f[2]], up, warp.fovHDeg, w / h,
+      { drawCar: false, groundTruth, referenceFloorOnly, truthWidth: w, truthHeight: h });
+    let src;
+    if (groundTruth && rendered) src = rendered.pixels;
+    else {
+      if (!this._warpCanvas || this._warpCanvas.width !== w || this._warpCanvas.height !== h) {
+        this._warpCanvas = document.createElement('canvas'); this._warpCanvas.width = w; this._warpCanvas.height = h;
+        this._warpCtx = this._warpCanvas.getContext('2d', { willReadFrequently: true });
+      }
+      this._warpCtx.drawImage(this.glCanvas, 0, 0, w, h);
+      src = this._warpCtx.getImageData(0, 0, w, h).data;
+    }
+    const out = new ImageData(w, h), dst = out.data, { i0, fx, fy } = warp;
+    const row = w * 4;
+    for (let p = 0; p < w * h; p++) {
+      const i = i0[p], o = p * 4;
+      if (i < 0) { dst[o + 3] = 255; continue; }
+      const ax_ = fx[p], ay = fy[p];
+      const w00 = (1 - ax_) * (1 - ay), w10 = ax_ * (1 - ay), w01 = (1 - ax_) * ay, w11 = ax_ * ay;
+      if (groundTruth) {
+        // Truth packs millimetres into two bytes. Filtering those bytes as RGB corrupts
+        // depth at every 256 mm carry and blends floor labels across object edges.
+        const ids = [i, i + 4, i + row, i + row + 4];
+        const depths = ids.map(j => src[j + 1] * 256 + src[j + 2]);
+        const nearest = ids[(ay >= .5 ? 2 : 0) + (ax_ >= .5 ? 1 : 0)];
+        const smooth = ids.every(j => src[j] === src[nearest]) && Math.max(...depths) - Math.min(...depths) < 50;
+        const mm = smooth ? Math.round(depths[0]*w00 + depths[1]*w10 + depths[2]*w01 + depths[3]*w11)
+          : src[nearest + 1]*256 + src[nearest + 2];
+        dst[o] = src[nearest]; dst[o + 1] = mm >> 8; dst[o + 2] = mm & 255; dst[o + 3] = 255;
+        continue;
+      }
+      for (let c = 0; c < 3; c++) {
+        dst[o + c] = src[i + c] * w00 + src[i + 4 + c] * w10 + src[i + row + c] * w01 + src[i + row + 4 + c] * w11;
+      }
+      dst[o + 3] = 255;
+    }
+    ctx.putImageData(out, 0, 0);
+  }
+
+  _realCameraWarp(cal, w, h) {
+    const key = `${cal.source}|${w}x${h}`;
+    if (this._warp?.key === key) return this._warp;
+    const k = forFrame(cal, w, h), aspect = w / h;
+    // Widest ray at the image border sets the pinhole render's field of view (3 % margin)
+    let mx = 0, my = 0;
+    const edge = (u, v) => { const [x, y] = pixelToNormalised(u, v, k); mx = Math.max(mx, Math.abs(x)); my = Math.max(my, Math.abs(y)); };
+    for (let u = 0; u < w; u++) { edge(u, 0); edge(u, h - 1); }
+    for (let v = 0; v < h; v++) { edge(0, v); edge(w - 1, v); }
+    const tx = Math.max(mx, my * aspect) * 1.03, ty = tx / aspect;
+    const i0 = new Int32Array(w * h), fx = new Float32Array(w * h), fy = new Float32Array(w * h);
+    for (let v = 0; v < h; v++) for (let u = 0; u < w; u++) {
+      const [x, y] = pixelToNormalised(u, v, k), p = v * w + u;
+      const ur = (x / tx + 1) * 0.5 * w - 0.5, vr = (y / ty + 1) * 0.5 * h - 0.5;
+      const iu = Math.floor(ur), iv = Math.floor(vr);
+      if (iu < 0 || iv < 0 || iu >= w - 1 || iv >= h - 1) { i0[p] = -1; continue; }
+      i0[p] = (iv * w + iu) * 4; fx[p] = ur - iu; fy[p] = vr - iv;
+    }
+    this._warp = { key, fovHDeg: (2 * Math.atan(tx) * 180) / Math.PI, i0, fx, fy };
+    return this._warp;
   }
 
   /**
@@ -1658,9 +1817,30 @@ export class SyntheticSCX30World {
   }
 
   /**
-   * Simulates an ST VL53L5CX 8x8 (64-zone) Multizone Time-of-Flight LiDAR sensor
-   * mounted 15mm below the Bluefox NX1 rear camera lens (45° x 45° square FOV).
+   * Simulates an ST VL53L7CX 8x8 (64-zone) Multizone Time-of-Flight LiDAR sensor
+   * mounted 15mm below the Bluefox NX1 rear camera lens (60° x 60° square FOV).
    */
+  _traceSensorMesh(origin,direction,maximum,minimum=.03) {
+    if(!this._sensorScene)this._sensorScene=new TriangleScene([
+      {...this.batchFloor,kind:'floor'},{...this.batchRug,kind:'floor'},{...this.batchTerrain,kind:'floor'},
+      {...this.batchRoom,kind:'wall'},{...this.batchRocks,kind:'rock'},
+    ]);
+    let hit = this._sensorScene.trace(origin,direction,maximum,minimum);
+    // Preserve range-only walking-person models when mesh geometry is selected.
+    for (const w of this.walkers || []) for (const leg of w.legs) {
+      const ox = origin[0] - leg.x, oy = origin[1] - leg.y;
+      const a = direction[0] ** 2 + direction[1] ** 2;
+      if (a < 1e-8) continue;
+      const b = 2 * (ox * direction[0] + oy * direction[1]);
+      const c = ox * ox + oy * oy - w.legR ** 2, disc = b * b - 4 * a * c;
+      if (disc < 0) continue;
+      const distance = (-b - Math.sqrt(disc)) / (2 * a), z = origin[2] + distance * direction[2];
+      if (distance < minimum || distance >= (hit?.distance ?? maximum) || z < 0 || z > 0.7) continue;
+      hit = {distance,kind:'leg',point:origin.map((v,i)=>v+distance*direction[i])};
+    }
+    return hit;
+  }
+
   sampleToFGrid8x8() {
     const v = this.vehicle;
     const Rb = this._bodyFrame();
@@ -1672,7 +1852,7 @@ export class SyntheticSCX30World {
     const cosP = Math.cos(pitchDown);
     const sinP = Math.sin(pitchDown);
 
-    const fovRad = (45 * Math.PI) / 180;
+    const fovRad = (SPEC.tof8FovDeg * Math.PI) / 180;
     const maxRange = 2.40;
     const zones = [];
 
@@ -1695,9 +1875,14 @@ export class SyntheticSCX30World {
         const left = -xc;
 
         const [rdx, rdy, rdz] = this._toWorldDir(Rb, fwd, left, up);
+        if(this.sensorGeometry==='mesh'){
+          const hit=this._traceSensorMesh([tofX,tofY,tofZ],[rdx,rdy,rdz],maxRange,.05);
+          zones.push({row:r,col:c,distM:hit?.distance??maxRange,hitType:hit?.kind??'max'});continue;
+        }
 
-        let bestT = maxRange;
-        let hitType = 'max';
+        const terrainHit=traceTerrain(this.terrainFixtures,[tofX,tofY,tofZ],[rdx,rdy,rdz],maxRange,.05);
+        let bestT = terrainHit?.distance ?? maxRange;
+        let hitType = terrainHit?.kind ?? 'max';
 
         // 1. Ground plane intersection (z = 0)
         if (rdz < -0.01) {
@@ -1787,18 +1972,17 @@ export class SyntheticSCX30World {
   }
 
   /**
-   * Simulates the 4x TOF400C (VL53L1X 4m) perimeter laser sensors wired to the XIAO ESP32-C6
-   * at mounting height z = 40mm (TOF400C_MOUNT_Z):
-   *   - Front-Low (I2C 0x33, XSHUT D8): angled 0 deg (front bumper lower skid)
+   * Simulates the 3x TOF400C (VL53L1X 4m) perimeter laser sensors wired to the XIAO ESP32-C6
+   * at mounting height z = 40mm (TOF400C_MOUNT_Z); the front one was replaced by the 8x8:
    *   - Left      (I2C 0x30, XSHUT D3): angled +60 deg (measured)
    *   - Right     (I2C 0x31, XSHUT D6): angled -60 deg (measured)
    *   - Rear      (I2C 0x32, XSHUT D7): angled 180 deg (rear bumper center)
    */
   samplePerimeterToF3() {
     const v = this.vehicle;
-    const sensorSpecs = ['front', 'left', 'right', 'rear'].map((id) => {
+    const sensorSpecs = Object.keys(LAYOUT.tofs).map((id) => {
       const m = LAYOUT.tofs[id]; // measured (vehicle-spec.js)
-      return { id, relAngle: m.yawRad, lx: m.x, ly: m.y };
+      return { id, relAngle: m.yawRad, lx: m.x, ly: m.y, z: m.z };
     });
 
     const cosT = Math.cos(v.theta);
@@ -1811,11 +1995,18 @@ export class SyntheticSCX30World {
     const Rb = this._bodyFrame();
     for (const sp of sensorSpecs) {
       // Mount point and beam both move with the body
-      const [sx, sy, sz] = this._toWorldPt(Rb, sp.lx, sp.ly, TOF400C_MOUNT_Z);
+      const [sx, sy, sz] = this._toWorldPt(Rb, sp.lx, sp.ly, sp.z);
       const [rdx, rdy, rdz] = this._toWorldDir(Rb, Math.cos(sp.relAngle), Math.sin(sp.relAngle), 0);
+      if(this.sensorGeometry==='mesh'){
+        const hit=this._traceSensorMesh([sx,sy,sz],[rdx,rdy,rdz],maxRange);
+        const distance=hit?.distance??maxRange;
+        result[sp.id]={distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:sp.z,
+          worldZ:sz+distance*rdz,sx,sy,sz,ex:sx+distance*rdx,ey:sy+distance*rdy,relAngle:sp.relAngle};continue;
+      }
 
-      let bestT = maxRange;
-      let hitType = 'max';
+      const terrainHit=traceTerrain(this.terrainFixtures,[sx,sy,sz],[rdx,rdy,rdz],maxRange);
+      let bestT = terrainHit?.distance ?? maxRange;
+      let hitType = terrainHit?.kind ?? 'max';
 
       // 1. Outer walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
       if (Math.abs(rdx) > 1e-4) {
@@ -1875,7 +2066,7 @@ export class SyntheticSCX30World {
         distM: bestT,
         hit: bestT < maxRange - 0.05,
         hitType,
-        mountZ: TOF400C_MOUNT_Z,
+        mountZ: sp.z,
         worldZ: hitZ,
         sx,
         sy,
@@ -1910,9 +2101,15 @@ export class SyntheticSCX30World {
       const mountPitch = this.realism ? this.realism.d500MountPitchRad : 0;
       const ca = Math.cos(relAngle);
       const [rdx, rdy, rdz] = this._toWorldDir(Rb, ca * Math.cos(mountPitch), Math.sin(relAngle), ca * Math.sin(mountPitch));
+      if(this.sensorGeometry==='mesh'){
+        const hit=this._traceSensorMesh([sx,sy,sz],[rdx,rdy,rdz],maxRange);
+        const distance=hit?.distance??maxRange;
+        rays.push({relAngle,distM:distance,hit:!!hit,hitType:hit?.kind??'max',mountZ:D500_MOUNT_Z,worldZ:sz+distance*rdz});continue;
+      }
 
-      let bestT = maxRange;
-      let hitType = 'max';
+      const terrainHit=traceTerrain(this.terrainFixtures,[sx,sy,sz],[rdx,rdy,rdz],maxRange);
+      let bestT = terrainHit?.distance ?? maxRange;
+      let hitType = terrainHit?.kind ?? 'max';
 
       // 1. Room walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
       if (Math.abs(rdx) > 1e-4) {

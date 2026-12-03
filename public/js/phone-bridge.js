@@ -13,6 +13,7 @@ import {
   decodeControlPacket,
   decodeTelemetryPacket,
 } from './protocol.js';
+import { BLE_TOF8_CHAR_UUID, decodeTof8Packet } from './tof8x8.js';
 
 const btnBleConnect = document.getElementById('btn-ble-connect');
 const bleStatusBadge = document.getElementById('ble-status-badge');
@@ -94,6 +95,15 @@ btnBleConnect.addEventListener('click', async () => {
         ws.send(JSON.stringify({ type: 'ble_telemetry', data: tel }));
       }
     });
+    // Optional: older firmware has no 8x8 characteristic.
+    try {
+      const tof = await service.getCharacteristic(BLE_TOF8_CHAR_UUID);
+      await tof.startNotifications();
+      tof.addEventListener('characteristicvaluechanged', ev => {
+        const data = decodeTof8Packet(ev.target.value);
+        if (data && ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'tof8x8', data }));
+      });
+    } catch { /* no fitted 8x8 sensor */ }
 
     bleStatusBadge.className = 'status-pill ready';
     bleStatusText.textContent = `BLE: ${bleDevice.name || 'XIAO-C6'}`;

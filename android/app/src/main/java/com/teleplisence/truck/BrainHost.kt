@@ -11,7 +11,7 @@ import android.webkit.WebViewClient
 /**
  * Runs the SLAM + navigation brain (public/brain.html, the same JS the cockpit uses) in an
  * off-screen WebView on the phone. It talks to the truck link over the local WebSocket like any
- * other client, so it can equally be run on a laptop or server by opening /brain.html there.
+ * other client; this is the truck's single SLAM and navigation process.
  */
 class BrainHost(private val ctx: Context, private val port: Int) {
     private var web: WebView? = null

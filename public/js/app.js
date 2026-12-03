@@ -15,6 +15,8 @@ import {
   formatPacketHex,
 } from './protocol.js';
 import { SyntheticSCX30World } from './sim-world.js';
+import { SimSensorStream } from './sim-sensors.js';
+import { SPEC } from './vehicle-spec.js';
 import { ICON, setIconButton } from './icons.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
@@ -24,16 +26,20 @@ import { DrivingAids } from './driving-aids.js';
 import { tofFromSim, tofFromTelemetry } from './proximity.js';
 import { Honker } from './honk.js';
 import { SplatCapture } from './splat-capture.js';
-import { setCameraCalOverride, simCameraCal } from './camera-model.js';
+import { readFrameStamp } from './frame-stamp.js';
+import { setCameraCalOverride, simCameraCal, normalizeCameraCal } from './camera-model.js';
 import { wireCaptureUi } from './capture-ui.js';
-import { SimTruckLink } from './sim-truck-link.js';
 import { SimShare } from './sim-share.js';
 import { LiveColourFeed } from './live-colour.js';
 import { drawMapProjection } from './camera-nav.js';
 import { LegFollower } from './leg-follow.js';
 import { PeopleTracker } from './people.js';
+import { validTofZones, Tof8FrameGate } from './tof8x8.js';
+import { Tof8FloorCalibration } from './tof8-floor-cal.js';
+import { drawTofZoneOverlay } from './tof-overlay.js';
 
 const $ = (id) => document.getElementById(id);
+const liveDepthFrames = new Tof8FrameGate();
 
 // Header
 const btnModeSim = $('btn-mode-sim');
@@ -48,8 +54,6 @@ const btnSpeedFull = $('btn-speed-full');
 const btnEstop = $('btn-estop');
 
 // Stage toolbar
-const btnPrimaryCamera = $('btn-primary-camera');
-const btnPrimaryMap = $('btn-primary-map');
 const btnCamOnboard = $('btn-cam-onboard');
 const btnCamChase = $('btn-cam-chase');
 const layersMenu = $('layers-menu');
@@ -63,8 +67,6 @@ const chkKeyframes = $('chk-keyframes');
 // Stage
 const viewCameraBox = $('view-camera-box');
 const viewMapBox = $('view-map-box');
-const btnPipBadgeCam = $('btn-pip-badge-cam');
-const btnPipBadgeMap = $('btn-pip-badge-map');
 const cameraCanvas = $('camera-canvas');
 const cameraCtx = cameraCanvas.getContext('2d');
 const liveVideo = $('live-video');
@@ -122,6 +124,8 @@ const valCalibPitch = $('val-calib-pitch');
 const valCalibOffset = $('val-calib-offset');
 const valCalibFov = $('val-calib-fov');
 const btnResetCalib = $('btn-reset-calib');
+const btnTofFloorCal = $('btn-tof-floor-cal');
+const tofCalStatus = $('tof-cal-status');
 const escPwmText = $('esc-pwm-text');
 const escPwmFill = $('esc-pwm-fill');
 const servoPwmText = $('servo-pwm-text');
@@ -143,20 +147,29 @@ const onboardCtx = onboardCanvas.getContext('2d');
 
 // Core subsystems
 const simWorld = new SyntheticSCX30World();
+// The simulator's driving camera copies the truck's (calibrated mount, lens and distortion);
+// ?simlens=ideal gives the old plain pinhole of the vehicle-spec.js estimates
+simWorld.cameraModel = new URLSearchParams(location.search).get('simlens') === 'ideal' ? 'ideal' : 'real';
+simWorld.sensorGeometry = simWorld.gl ? 'mesh' : 'analytic';
+const simSensors = new SimSensorStream(simWorld);
 // The rigid-body MuJoCo truck takes over once its WASM has loaded (kinematic model until then)
 simWorld.initPhysics().then((ok) => console.info(ok ? 'Sim physics: MuJoCo rigid-body truck' : 'Sim physics: kinematic fallback'));
 const vslam = new MonocularIMUVSLAM();
+// The installed VL53L7CX is part of the default simulated truck loadout.
+vslam.sensorConfig.frontTof8x8 = true;
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();
 const aids = new DrivingAids(vslam);
 
 const state = {
   mode: 'sim',           // 'sim' | 'live'
-  primaryView: 'camera', // 'camera' | 'map'
+  primaryView: 'map',
+  viewMode: 'map', // 'map' | 'split'
+  splitProjection: false,
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: false, camProject: 'sphere', camProjectM: 1.5 },
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, camProject: 'sphere', camProjectM: 1.5 },
   crawlMode: true,
   estop: false,
   trimUs: 0,
@@ -177,7 +190,7 @@ const state = {
   orientPref: { desk: 'map', gamepad: 'car' },
 };
 
-window.__SCX30_APP__ = { state, simWorld, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
+window.__SCX30_APP__ = { state, simWorld, simSensors, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
 
 // --- Rollover: the phone stopped the truck because it fell over --------------------------------
 // It stays stopped (and the brain doesn't map) until it is flat and steady again and a driver
@@ -189,7 +202,7 @@ const rolloverUi = (() => {
   const course = $('rollover-course');
   const resume = $('rollover-resume');
   const note = $('rollover-note');
-  let phase = 'OK';
+  let phase = 'OK', acknowledged=false;
   const render = (acked) => {
     const live = state.mode === 'live';
     box.hidden = !live || phase === 'OK';
@@ -224,6 +237,12 @@ const rolloverUi = (() => {
     note.textContent = 'Sending…';
   });
   return {
+    get phase(){return phase;},
+    status(){return phase==='OK'?'Vehicle upright':phase==='FALLEN'?'Fallen: set upright and steady':acknowledged?'Release throttle to continue':note.textContent||'Upright: choose Continue after fall';},
+    resume(){
+      if(phase==='OK'||phase==='FALLEN'||acknowledged)return false;
+      course.checked=true;resume.disabled=false;resume.click();return true;
+    },
     fromPhone(s, acked) {
       if (typeof s !== 'string') return;
       if (s !== phase) {
@@ -231,7 +250,7 @@ const rolloverUi = (() => {
         note.textContent = '';
         phase = s;
       }
-      render(Boolean(acked));
+      acknowledged=Boolean(acked);render(acknowledged);
     },
     ackResult(ok) {
       note.textContent = ok ? '' : 'Not yet: it has to stay flat and steady first.';
@@ -241,6 +260,70 @@ const rolloverUi = (() => {
 })();
 
 window.__SCX30_APP__.rolloverUi = rolloverUi;
+
+// VR is another presentation of this cockpit, never a second control client.
+let vrView=null, vrLink=null, vrActive=false, vrOpening=false;
+let vrIntent={steering:0,throttle:0,source:'idle',t:-Infinity};
+const clearVrHistory=()=>{if(vrLink){vrLink._clearFrames();vrLink.hist.length=0;vrLink.mapSeq++;}};
+async function openVrView(){
+  if(vrOpening)return;
+  vrOpening=true;
+  const host=$('vr-view');host.hidden=false;
+  try {
+    if(!vrView){
+      const [{mountVR},{VrLink}]=await Promise.all([import('./vr.js'),import('./vr-data.js')]);
+      vrLink=new VrLink({shared:{vslam,capture,colourFeed:liveColour}});
+      const driver={
+        enabled:true,aids,input:vrIntent,lastGoal:null,sent:{goals:0},
+        get estop(){return state.estop;},
+        get crawl(){return state.crawlMode;},set crawl(on){setCrawlMode(on);},
+        get label(){return state.estop?'E-STOP':vslam.navigationResult|| (vslam.autonomyActive?'Autonomy':this.input.source==='idle'?'Idle':'Manual · VR');},
+        brainCmd(cmd){if(cmd.cmd!=='config')sendBrain(cmd);},
+        toggleEstop, honk,
+        explore(){btnAutoExplore.click();},follow(){btnFollow.click();},
+        stopAutonomy(){this.lastGoal=null;btnClearGoal.click();},
+        goTo(x,y){
+          if(state.estop||!Number.isFinite(x)||!Number.isFinite(y))return false;
+          follower.stop(vslam);this.lastGoal={x,y,t:performance.now()};this.sent.goals++;
+          if(remoteBrain())sendBrain({cmd:'goto',x,y});
+          else {vslam.autoExplore=false;vslam.planPathTo(x,y);}
+          return true;
+        },
+        tick(now,steering,throttle,source){
+          steering=this.enabled?steering:0;throttle=this.enabled?throttle:0;
+          vrIntent={steering,throttle,source:steering||throttle?source:'idle',t:now};this.input=vrIntent;
+        },
+      };
+      vrView=mountVR({host:$('vr-stage'),enterId:'btn-enter-vr',statusId:'vr-status',
+        link:vrLink,driver,pad:gamepad,
+        onXRFrame:runFrameStep,
+        clearMap:()=>btnResetVslam.click(),
+        recovery:{
+          needed:()=>rolloverUi.phase!=='OK',
+          status:()=>rolloverUi.status(),
+          label:()=>rolloverUi.phase==='FALLEN'?'Fallen: set upright':rolloverUi.phase==='OK'?'Vehicle upright':'Continue after fall',
+          resume:()=>rolloverUi.resume(),
+        },
+      });
+    }
+    vrActive=true;document.body.classList.add('in-vr');
+    gamepad.keys.clear();gamepad.clearVirtualStick();
+    await vrView.setActive(true);
+    $('btn-close-vr').focus();
+  } catch(err){
+    $('vr-status').textContent=`VR could not load: ${err.message}`;
+  } finally {vrOpening=false;}
+}
+async function closeVrView(){
+  await vrView?.setActive(false);
+  vrActive=false;vrIntent={steering:0,throttle:0,source:'idle',t:-Infinity};
+  gamepad.keys.clear();gamepad.clearVirtualStick();
+  $('vr-view').hidden=true;document.body.classList.remove('in-vr');
+  $('btn-open-vr').focus();
+}
+$('btn-open-vr').addEventListener('click',openVrView);
+$('btn-close-vr').addEventListener('click',closeVrView);
+window.__SCX30_APP__.vr={open:openVrView,close:closeVrView,get active(){return vrActive;},get view(){return vrView;}};
 
 // --- Run log: a raw sensor recording on the phone (RunRecorder.kt), started / ended here ------
 const runLog = (() => {
@@ -280,6 +363,57 @@ const runLog = (() => {
   return {
     fromStatus(rec) { const was = Boolean(recording); recording = rec || null; render(); if ((was && !recording) || (runs === null && !asked)) { asked = true; refreshList(); } },
     fromPhone(msg) { recording = msg.recording || null; if (Array.isArray(msg.runs)) runs = msg.runs; render(); },
+  };
+})();
+
+// --- Truck Wi-Fi: networks the phone joins (TruckWifi.kt), set from here because the phone's
+// keyboard is under the lidar. Changes are only accepted from the truck's own Wi-Fi (direct QR).
+const truckWifi = (() => {
+  const info = $('wifi-info'), list = $('wifi-list'), form = $('wifi-form'), status = $('wifi-status');
+  const ssid = $('wifi-ssid'), pass = $('wifi-pass');
+  let st = null;
+  const send = (m) => { if (state.ws?.readyState === WebSocket.OPEN) { state.ws.send(JSON.stringify(m)); return true; } return false; };
+  const APPROVAL = {
+    pending: 'Android is asking once on the truck phone: swipe down from the top edge of its screen (the hood end) and allow "suggested Wi-Fi networks".',
+    rejected: "Android was told not to use this app's networks: allow it on the truck phone in Settings → Apps → Special app access → Wi-Fi control.",
+  };
+  function render() {
+    const direct = Boolean(st?.direct);
+    for (const el of [ssid, pass, $('btn-wifi-add')]) el.disabled = !direct;
+    info.textContent = !st ? 'Asking the truck…'
+      : direct ? `Networks the truck phone joins by itself when they're in range${st.addresses?.length ? ` (on Wi-Fi now: ${st.addresses.join(', ')})` : ' (not on any other Wi-Fi now)'}.`
+      : "To add or remove networks, connect through the truck's own Wi-Fi: its screen's direct QR code.";
+    list.replaceChildren();
+    for (const name of st?.networks || []) {
+      const row = document.createElement('div');
+      row.className = 'run-row';
+      const t = document.createElement('span'); t.textContent = name; t.style.flex = '1';
+      row.append(t);
+      if (direct) {
+        const del = document.createElement('button');
+        del.type = 'button'; del.textContent = '✕'; del.title = `Remove ${name} from the truck`;
+        del.addEventListener('click', () => { if (confirm(`Remove "${name}" from the truck?`)) send({ type: 'wifi_remove', ssid: name }); });
+        row.append(del);
+      }
+      list.append(row);
+    }
+  }
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    if (!send({ type: 'wifi_add', ssid: ssid.value, password: pass.value })) { status.textContent = 'Not connected to the truck.'; return; }
+    status.textContent = 'Saving…';
+    pass.value = ''; // never kept on the page
+  });
+  $('driving-menu').addEventListener('toggle', (e) => { if (e.target.open && state.mode === 'live') send({ type: 'wifi_list' }); });
+  return {
+    fromPhone(msg) {
+      st = msg;
+      if (msg.error) status.textContent = msg.error;
+      else if (msg.result) { status.textContent = msg.result.replace(/^ok: /, ''); ssid.value = ''; }
+      else status.textContent = APPROVAL[msg.approval] || '';
+      if (!msg.error && msg.result && APPROVAL[msg.approval]) status.textContent += ` ${APPROVAL[msg.approval]}`;
+      render();
+    },
   };
 })();
 
@@ -374,9 +508,13 @@ function setSeg(activeBtn, ...others) {
 
 // The picture being drawn in the camera view and its pose (for the 3D map's projection)
 let camNav = null;
+const projectedCameraCanvas = document.createElement('canvas');
+const projectedCameraCtx = projectedCameraCanvas.getContext('2d');
 
 function setMode(mode) {
+  if (state.tofFloorCal) cancelTofFloorCal('view mode changed; start again');
   state.mode = mode;
+  clearVrHistory();
   // Nothing painted in one mode carries into the other: the simulator's camera colours and last
   // picture must not land on the real truck's map (or the other way round)
   camNav = null;
@@ -405,44 +543,55 @@ function setCameraView(view) {
   else setSeg(btnCamChase, btnCamOnboard);
 }
 
-function setPrimaryView(primary) {
-  state.primaryView = primary;
-  const camIsPrimary = primary === 'camera';
-  viewCameraBox.classList.toggle('primary-view', camIsPrimary);
-  viewCameraBox.classList.toggle('secondary-pip', !camIsPrimary);
-  viewMapBox.classList.toggle('primary-view', !camIsPrimary);
-  viewMapBox.classList.toggle('secondary-pip', camIsPrimary);
-  if (camIsPrimary) setSeg(btnPrimaryCamera, btnPrimaryMap);
-  else setSeg(btnPrimaryMap, btnPrimaryCamera);
-  syncCamPipMin();
+function syncProjectionControls() {
+  const on = state.viewMode === 'map' || state.splitProjection;
+  state.mapLayers.camProject = on ? 'sphere' : 'off';
+  const btn = $('btn-map-projection');
+  btn.hidden = state.viewMode !== 'split';
+  btn.classList.toggle('active', on);
+  btn.setAttribute('aria-pressed', String(on));
+  btn.setAttribute('aria-label', on ? 'Hide camera projection' : 'Show camera projection');
+  btn.title = on ? 'Hide camera projection' : 'Show camera projection';
+  $('slider-cam-project').closest('label').hidden = !on;
 }
 
-// Desktop: with the map as the main view and the camera picture projected into it, the camera
-// window can be minimised to a small tab
-function syncCamPipMin() {
-  const can = state.primaryView === 'map' && state.mapLayers.camProject !== 'off' && !document.body.classList.contains('mobile');
-  const btn = $('btn-pip-min-cam');
-  btn.hidden = !can;
-  const min = can && Boolean(state.camPipMin);
-  viewCameraBox.classList.toggle('pip-min', min);
-  btn.textContent = min ? 'Camera ▴' : '–';
-  btn.title = min ? 'Show the camera window' : 'Minimise the camera window (its picture is in the map)';
-}
-
-// Phones: the stage fills the screen with one of two views. Map: the map alone, in 3D with the
-// camera picture projected into it. Split: map and camera side by side.
-function setMobileView(v) {
-  state.mobileView = v;
+// Shared desktop/mobile layout: Map has the camera projected; Split adds its own camera pane.
+function setCockpitView(v) {
+  state.viewMode = v;
   document.body.classList.toggle('mview-map', v === 'map');
   document.body.classList.toggle('mview-split', v === 'split');
   setSeg(...(v === 'map' ? [$('btn-mview-map'), $('btn-mview-split')] : [$('btn-mview-split'), $('btn-mview-map')]));
-  setPrimaryView('map');
-  if (v === 'map') {
-    if (state.mapLayers.camProject === 'off') { state.mapLayers.camProject = 'sphere'; $('sel-cam-project').value = 'sphere'; $('slider-cam-project').closest('label').hidden = false; }
-    if (!vslam.mapView.is3D) setMap3D(true);
-  }
+  if ((v === 'map' || state.splitProjection) && !vslam.mapView.is3D) setMap3D(true);
+  syncProjectionControls();
   syncMapCamButtons();
 }
+
+// Navigator stop limits (sidebar "Navigator stops"): live on the brain that's driving, the
+// phone's when one is connected (it keeps them), otherwise this page's simulator
+const sliderNavObstacle = $('slider-nav-obstacle'), sliderNavTilt = $('slider-nav-tilt');
+let navLimitsSentMs = -1e9;
+function showNavLimits({ minObstacleM, stopTiltDeg }, where) {
+  sliderNavObstacle.value = String(minObstacleM * 100); sliderNavTilt.value = String(stopTiltDeg);
+  $('val-nav-obstacle').textContent = `${(minObstacleM * 100).toFixed(1)} cm`;
+  $('val-nav-tilt').textContent = `${Math.round(stopTiltDeg)}°`;
+  if (where) $('nav-limits-status').textContent = where;
+}
+function sendNavLimits(limits) {
+  navLimitsSentMs = performance.now();
+  if (remoteBrain()) {
+    sendBrain({ cmd: 'config', navLimits: limits });
+    $('nav-limits-status').textContent = 'sent to the truck';
+  } else {
+    showNavLimits(limits === 'default' ? vslam.resetNavLimits() : vslam.setNavLimits(limits),
+      'applied to this page (no truck brain connected)');
+  }
+}
+[sliderNavObstacle, sliderNavTilt].forEach((el) => {
+  el.addEventListener('input', () => showNavLimits({ minObstacleM: +sliderNavObstacle.value / 100, stopTiltDeg: +sliderNavTilt.value }));
+  el.addEventListener('change', () => sendNavLimits({ minObstacleM: +sliderNavObstacle.value / 100, stopTiltDeg: +sliderNavTilt.value }));
+});
+$('btn-nav-limits-reset').addEventListener('click', () => sendNavLimits('default'));
+showNavLimits(vslam.navLimits());
 
 function setCrawlMode(on) {
   state.crawlMode = on;
@@ -468,7 +617,9 @@ function adjustTrim(deltaUs) {
 }
 
 function resetSimulation() {
+  clearVrHistory();
   simWorld.reset();
+  simSensors.reset();
   vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
   espEmulator.reset(performance.now());
   toggleEstop(false);
@@ -481,23 +632,20 @@ btnSpeedCrawl.addEventListener('click', () => setCrawlMode(true));
 btnSpeedFull.addEventListener('click', () => setCrawlMode(false));
 btnEstop.addEventListener('click', () => toggleEstop());
 
-btnPrimaryCamera.addEventListener('click', () => setPrimaryView('camera'));
-btnPrimaryMap.addEventListener('click', () => setPrimaryView('map'));
 btnCamOnboard.addEventListener('click', () => setCameraView('onboard'));
 btnCamChase.addEventListener('click', () => setCameraView('chase'));
-btnPipBadgeCam.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('camera'); });
-btnPipBadgeMap.addEventListener('click', (e) => { e.stopPropagation(); setPrimaryView('map'); });
 
 // Capture menu: camera colours + splat dataset (splat-capture.js), where this cockpit runs SLAM
 const capture = new SplatCapture();
 vslam.colorCloud = capture;
-// The simulator renders the estimated camera; a real calibration saved in this browser is for live
+// The simulator renders its own camera (simWorld.cameraModel); a real calibration saved in this browser is for live
 let calMode = null;
 setInterval(() => {
   if (calMode === state.mode) return;
   calMode = state.mode;
   // ?simcam=1 (tests): live frames that come from a simulator acting as the truck
-  setCameraCalOverride(state.mode === 'sim' || new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : null);
+  setCameraCalOverride(state.mode === 'sim' ? simCameraCal(simWorld.cameraModel)
+    : new URLSearchParams(location.search).get('simcam') === '1' ? simCameraCal() : (state.phoneCameraCalibration || null));
 }, 250);
 const captureUi = wireCaptureUi({
   capture,
@@ -508,33 +656,25 @@ const captureUi = wireCaptureUi({
 const liveColour = new LiveColourFeed(capture);
 Object.assign(window.__SCX30_APP__, { capture, liveColour });
 
-// The simulator as the truck for a brain on another page (desktop.html), see sim-truck-link.js
-const simTruck = new SimTruckLink();
-const chkSimTruck = $('chk-sim-truck');
-const simTruckInfo = $('sim-truck-info');
-chkSimTruck.addEventListener('change', () => simTruck.setEnabled(chkSimTruck.checked && state.mode === 'sim'));
-setInterval(() => {
-  if (state.mode !== 'sim' && simTruck.enabled) { simTruck.setEnabled(false); chkSimTruck.checked = false; }
-  chkSimTruck.disabled = state.mode !== 'sim';
-  simTruckInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only.'
-    : !simTruck.enabled ? `Then open ${location.origin}/desktop.html?sim=1 (any computer that reaches this server).`
-      : `${simTruck.state} · ${simTruck.sent.frames} frames, ${simTruck.sent.scans} scans sent${simTruck.remotePacket(performance.now()) ? ' · driven by the brain' : ''}`;
-}, 500);
-
-// The simulator for VR viewers (vr.html) while no phone is on the link, see sim-share.js. Not while
-// the simulator is the truck for desktop.html: that brain publishes then.
+// Optional remote simulator subscribers. Integrated VR uses the local map directly.
 const AUTO_SWITCHES = [['chk-live-avoid', 'liveAvoid'], ['chk-partial', 'partialPaths'], ['chk-blind', 'blindDrive'], ['chk-short-plan', 'shortPlan']];
 const simShare = new SimShare({
   onCommand: (msg) => {
     if (state.mode !== 'sim') return;
+    if (state.estop && ['goto', 'explore', 'follow'].includes(msg.cmd)) return;
     if (msg.cmd === 'goto' && Number.isFinite(msg.x) && Number.isFinite(msg.y)) {
-      if (state.estop) toggleEstop(false);
+      follower.stop(vslam);
       vslam.autoExplore = false;
       vslam.planPathTo(msg.x, msg.y);
     } else if (msg.cmd === 'explore') {
+      follower.stop(vslam);
       if (vslam.autoExplore) vslam.clearGoal();
-      else { if (state.estop) toggleEstop(false); vslam.startAutoExplore(); }
-    } else if (msg.cmd === 'clearGoal') vslam.clearGoal();
+      else vslam.startAutoExplore();
+    } else if (msg.cmd === 'clearGoal') {follower.stop(vslam);vslam.clearGoal();}
+    else if (msg.cmd === 'follow') {
+      if(follower.active)follower.stop(vslam);
+      else {vslam.clearGoal();follower.start(performance.now()/1000);}
+    }
     else if (msg.cmd === 'config' && typeof msg.crawl === 'boolean') setCrawlMode(msg.crawl);
     else if (msg.cmd === 'config') syncAutoSwitches(msg);
   },
@@ -543,10 +683,9 @@ const simShare = new SimShare({
 const chkSimShare = $('chk-sim-share');
 const simShareInfo = $('sim-share-info');
 setInterval(() => {
-  simShare.setEnabled(chkSimShare.checked && state.mode === 'sim' && !simTruck.enabled);
+  simShare.setEnabled(chkSimShare.checked && state.mode === 'sim');
   simShareInfo.textContent = state.mode !== 'sim' ? 'Simulator mode only (a real truck shares itself).'
-    : simTruck.enabled ? 'Off while this is the truck for desktop.html (its brain shares).'
-      : chkSimShare.checked ? `${simShare.status()} · open ${location.origin}/vr.html` : 'Off.';
+      : chkSimShare.checked ? `${simShare.status()} · optional remote subscribers; VR view works directly` : 'Off.';
 }, 500);
 
 // Layers menu
@@ -567,11 +706,14 @@ chkTofOverlay.addEventListener('change', () => { state.showTofOverlay = chkTofOv
   setInterval(sync, 500);
   setTimeout(sync, 0);
 }
-$('sel-cam-project').addEventListener('change', (e) => { state.mapLayers.camProject = e.target.value; $('slider-cam-project').closest('label').hidden = e.target.value === 'off'; if (e.target.value !== 'off' && !vslam.mapView.is3D) setMap3D(true); });
-$('sel-cam-project').addEventListener('change', () => syncCamPipMin());
-$('btn-pip-min-cam').addEventListener('click', (e) => { e.stopPropagation(); state.camPipMin = !state.camPipMin; syncCamPipMin(); });
-$('btn-mview-map').addEventListener('click', () => setMobileView('map'));
-$('btn-mview-split').addEventListener('click', () => setMobileView('split'));
+$('btn-map-projection').addEventListener('click', (e) => {
+  e.stopPropagation();
+  state.splitProjection = !state.splitProjection;
+  if (state.splitProjection && !vslam.mapView.is3D) setMap3D(true);
+  syncProjectionControls();
+});
+$('btn-mview-map').addEventListener('click', () => setCockpitView('map'));
+$('btn-mview-split').addEventListener('click', () => setCockpitView('split'));
 $('slider-cam-project').addEventListener('input', (e) => { state.mapLayers.camProjectM = +e.target.value; $('cam-project-dist-val').textContent = `${(+e.target.value).toFixed(1)} m`; });
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
@@ -587,7 +729,7 @@ document.addEventListener('pointerdown', (e) => {
 // Sensors
 const SENSOR_BUDGET = {
   d500Lidar360: { g: 45, ma: 290, tag: 'D500' },
-  tof400c3x: { g: 5, ma: 72, tag: '4×ToF' },
+  tof400c3x: { g: 4, ma: 54, tag: '3×ToF' },
   frontTof8x8: { g: 2, ma: 35, tag: '8×8' },
   nx1Camera: { g: 0, ma: 0, tag: 'cam' },
   nx1Imu: { g: 0, ma: 0, tag: 'IMU' },
@@ -635,14 +777,125 @@ function syncTofCalibrationFromSliders() {
 
 [sliderTofYaw, sliderTofPitch, sliderTofOffset, sliderTofFov].forEach((el) => {
   el.addEventListener('input', syncTofCalibrationFromSliders);
+  el.addEventListener('change', () => {
+    capture.clear(); liveColour.reset();
+    if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: false } });
+  });
 });
 btnResetCalib.addEventListener('click', (e) => {
   e.preventDefault(); // don't toggle the <details>
   sliderTofYaw.value = '0';
   sliderTofPitch.value = '0';
   sliderTofOffset.value = '0';
-  sliderTofFov.value = '45';
+  sliderTofFov.value = String(SPEC.tof8FovDeg);
   syncTofCalibrationFromSliders();
+  capture.clear(); liveColour.reset();
+  if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: true } });
+});
+
+// Floor calibration: truck still on flat, open floor; ~3 s of 8x8 frames set Pitch and Height trim
+function setTofCalStatus(text, kind = '') { tofCalStatus.textContent = text; tofCalStatus.className = `tof-cal-status ${kind}`; }
+function tofCalibrationObservation() {
+  const live = state.mode === 'live', now = performance.now();
+  if (live && (!aids.brain || now - state.brainLastMs > 500)) return { error: 'waiting for current vehicle motion data' };
+  // Read the authoritative phone snapshot: the cockpit's replica command fields
+  // can be overwritten by its own idle input between publications.
+  const s = live ? aids.brain : vslam, att = s.attitude, speed = s.pose?.v, throttle = s.lastCmdThrottle;
+  if (live && !Number.isFinite(s.sensorTimeMs)) return { error: 'waiting for the vehicle sensor clock' };
+  if (![att?.pitch, att?.roll, speed, throttle].every(Number.isFinite)) return { error: 'vehicle motion or attitude is unknown' };
+  const esc = live && now - (state.liveTelemetryMs ?? -1e9) < 350 ? state.liveTelemetry?.escPwmUs : null;
+  const moving = s.autonomyActive || (live ? s.follow?.active : follower.active) || Math.abs(speed) > .015 ||
+    Math.abs(throttle) > .05 || Math.abs(s.assist?.vAllowed || 0) > .015 || (Number.isFinite(esc) && Math.abs(esc - 1500) > 15);
+  if (moving) return { error: 'stop driving and navigation before calibrating' };
+  if (Math.hypot(att.pitch, att.roll) > 6 * Math.PI / 180) return { error: 'the truck is tilted; set it on flat floor' };
+  return { live, attitude: { pitch: att.pitch, roll: att.roll }, frame: live ? s.mapFrame : vslam.mapRevision,
+    calibration: { ...s.tofCalibration }, sensorMs: s.sensorTimeMs };
+}
+function cancelTofFloorCal(reason) {
+  const run = state.tofFloorCal;
+  if (run) clearTimeout(run.timer);
+  state.tofFloorCal = null; btnTofFloorCal.disabled = false;
+  setTofCalStatus(`Not calibrated: ${reason}.`, 'bad');
+}
+function validateTofFloorCal(run) {
+  const obs = tofCalibrationObservation();
+  const changed = !obs.error && (obs.live !== run.live || obs.frame !== run.frame ||
+    JSON.stringify(obs.calibration) !== JSON.stringify(run.calibration));
+  const tilted = !obs.error && Math.hypot(obs.attitude.pitch - run.attitude.pitch, obs.attitude.roll - run.attitude.roll) > .5 * Math.PI / 180;
+  const error = obs.error || (changed ? 'the mapping frame or alignment changed; start again' : tilted ? 'body attitude changed; hold the truck still and start again' : null);
+  if (error) { cancelTofFloorCal(error); return null; }
+  return obs;
+}
+function feedTofFloorCal(zones, stamp = null) {
+  const run = state.tofFloorCal;
+  if (!run) return;
+  const obs = validateTofFloorCal(run);
+  if (!obs) return;
+  if (performance.now() - run.startedMs < 300) return;
+  if (obs.live) {
+    // Raw delivery can repeat a frame. Its identity and acquisition time must
+    // advance; a repeated picture is not another independent floor measurement.
+    const t = stamp?.t, ref = obs.sensorMs / 1000;
+    if (!Number.isFinite(t) || !Number.isFinite(ref) || t < run.sensorMs / 1000 + .3 || ref - t > .6 || t - ref > .2 || t <= run.lastT) return;
+    const key = Number.isFinite(stamp.xiaoMs) && Number.isFinite(stamp.seq) ? `${stamp.xiaoMs}:${stamp.seq}` : `t:${t}`;
+    if (run.keys.has(key)) return;
+    run.keys.add(key); run.lastT = t;
+  }
+  run.pitchSum += obs.attitude.pitch; run.rollSum += obs.attitude.roll;
+  run.cal.add(zones);
+  setTofCalStatus(`Measuring the floor… ${run.cal.frames}/${run.cal.target}: keep the truck still`);
+  if (run.cal.done) finishTofFloorCal();
+}
+function finishTofFloorCal() {
+  const run = state.tofFloorCal;
+  if (!run || !validateTofFloorCal(run)) return;
+  state.tofFloorCal = null; clearTimeout(run.timer); btnTofFloorCal.disabled = false;
+  // Pitch and roll of the body (IMU; from the phone's brain when live): the fit is done level, as
+  // the mapping is, so the body sitting nose-down on its suspension isn't taken for sensor tilt
+  const att = { pitch: run.pitchSum / run.cal.frames, roll: run.rollSum / run.cal.frames };
+  const tiltDeg = Math.hypot(att.pitch, att.roll) * 180 / Math.PI;
+  if (tiltDeg > 6) { setTofCalStatus(`Not calibrated: the truck is tilted ${tiltDeg.toFixed(0)}°; set it on flat floor.`, 'bad'); return; }
+  const res = run.cal.solve(run.calibration, { attitude: att });
+  if (!res.ok) { setTofCalStatus(`Not calibrated: ${res.reason}.`, 'bad'); return; }
+  const inRange = (el, v) => v >= parseFloat(el.min) && v <= parseFloat(el.max);
+  if (!inRange(sliderTofPitch, res.pitchDeg) || !inRange(sliderTofOffset, res.offsetMm)) {
+    setTofCalStatus(`Not calibrated: measured pitch ${res.pitchDeg}° and height trim ${res.offsetMm} mm, beyond what the sliders allow. Check the mount, or the mount angle and height in vehicle-spec.js.`, 'bad');
+    return;
+  }
+  const was = { ...vslam.tofCalibration };
+  sliderTofPitch.value = String(res.pitchDeg);
+  sliderTofOffset.value = String(res.offsetMm);
+  syncTofCalibrationFromSliders();
+  capture.clear(); liveColour.reset();
+  if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: false } });
+  const sign = (v) => (v > 0 ? '+' : '') + v;
+  setTofCalStatus(`Calibrated from ${res.floorZones} floor zones (fit ±${res.rmsMm} mm): pitch ${sign(vslam.tofCalibration.pitchDeg)}° (was ${sign(was.pitchDeg)}°), ` +
+    `sensor ${res.heightMm} mm above the floor (height trim ${sign(res.offsetMm)} mm, was ${sign(was.offsetMm)}). Yaw is unchanged.` +
+    (res.warnings.length ? ` Note: ${res.warnings.join('; ')}.` : ''), res.warnings.length ? 'bad' : 'ok');
+}
+btnTofFloorCal.addEventListener('click', (e) => {
+  e.preventDefault(); // don't toggle the <details>
+  if (state.tofFloorCal) return;
+  const live = state.mode === 'live';
+  if (live && !(performance.now() - (state.liveTof8Ms ?? -1e9) < 1500)) {
+    setTofCalStatus('No 8×8 frames from the truck: is it on and connected?', 'bad'); return;
+  }
+  if (!live && !vslam.sensorConfig.frontTof8x8) {
+    setTofCalStatus('Turn on the 8×8 ToF in the sensor loadout first.', 'bad'); return;
+  }
+  const obs = tofCalibrationObservation();
+  if (obs.error) { cancelTofFloorCal(obs.error); return; }
+  const cal = new Tof8FloorCalibration({ frames: 15 });
+  state.tofFloorCal = {
+    cal, ...obs, startedMs: performance.now(), keys: new Set(), lastT: -Infinity, pitchSum: 0, rollSum: 0,
+    timer: setTimeout(() => {
+      if (state.tofFloorCal?.cal !== cal) return;
+      state.tofFloorCal = null; btnTofFloorCal.disabled = false;
+      setTofCalStatus(`Not calibrated: the 8×8 frames stopped (${cal.frames}/${cal.target}).`, 'bad');
+    }, 8000),
+  };
+  btnTofFloorCal.disabled = true;
+  setTofCalStatus('Measuring the floor… keep the truck still');
 });
 
 btnTrimLeft.addEventListener('click', () => adjustTrim(-5));
@@ -650,9 +903,9 @@ btnTrimRight.addEventListener('click', () => adjustTrim(5));
 
 // Action bar
 btnAutoExplore.addEventListener('click', () => {
+  if (state.estop) { flashMapMessage('Release E-STOP before driving'); return; }
   follower.stop(vslam);
   if (remoteBrain()) {
-    if (state.estop && !vslam.autoExplore) toggleEstop(false);
     sendBrain({ cmd: 'explore' });
     return;
   }
@@ -660,7 +913,6 @@ btnAutoExplore.addEventListener('click', () => {
     vslam.clearGoal();
     return;
   }
-  if (state.estop) toggleEstop(false);
   vslam.startAutoExplore();
 });
 btnClearGoal.addEventListener('click', () => { follower.stop(vslam); if (remoteBrain()) sendBrain({ cmd: 'clearGoal' }); else vslam.clearGoal(); });
@@ -669,7 +921,7 @@ const follower = new LegFollower();
 const peopleTracker = new PeopleTracker(); // people's legs in the lidar: kept out of the map, avoided (people.js)
 const btnFollow = $('btn-follow');
 btnFollow.addEventListener('click', () => {
-  if (state.estop) toggleEstop(false);
+  if (state.estop) { flashMapMessage('Release E-STOP before driving'); return; }
   if (remoteBrain()) { sendBrain({ cmd: 'follow' }); return; }
   if (follower.active) follower.stop(vslam);
   else { vslam.clearGoal(); follower.start(performance.now() / 1000); }
@@ -743,6 +995,8 @@ btnResetVslam.addEventListener('click', () => {
     ? { x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta }
     : { x: 0, y: 0, theta: 0 };
   vslam.reset(pose);
+  capture.clear();liveColour.reset();clearVrHistory();
+  simSensors.reset();
 });
 btnResetWorld.addEventListener('click', resetSimulation);
 
@@ -755,11 +1009,13 @@ function syncMapCamButtons() {
   if (mode === 'auto_fit') setSeg(btnMapAutofit, btnMapFollow, btnMapFree);
   else if (mode === 'follow') setSeg(btnMapFollow, btnMapAutofit, btnMapFree);
   else setSeg(btnMapFree, btnMapAutofit, btnMapFollow);
+  btnMapFollow.title = 'Track the truck; drag to adjust framing. Click Follow to recenter.';
+  btnMapFree.title = 'Keep the view fixed over the map while the truck moves.';
   mapHintChip.textContent = document.body.classList.contains('mobile')
-    ? (is3D ? 'Tap: drive here · Drag: orbit · Pinch: zoom · Twist: turn · Two fingers: pan' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
+    ? (is3D ? 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn · Two-finger up/down: tilt' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
     : is3D
-      ? 'Drag: orbit · Shift+drag: pan · Wheel: zoom · Click: drive here'
-      : 'Click: drive here · Drag: pan · Wheel: zoom';
+      ? 'Drag: pan · Right-drag / Shift+drag: orbit · Wheel: zoom · Click: drive here'
+      : 'Click: drive here · Drag: pan · Right-drag / Shift+drag: turn · Wheel: zoom';
 }
 
 function syncCompass() {
@@ -815,46 +1071,83 @@ btnMapZoomOut.addEventListener('click', stop(() => {
 
 mapCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
+  if(!e.deltaY)return;
   applyInputProfile('desk');
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
   if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
-  vslam.zoomMap(e.deltaY > 0 ? 1.15 : 0.87, cx, cy, mapCanvas.width, mapCanvas.height);
+  const unit=e.deltaMode===1?16:e.deltaMode===2?rect.height:1;
+  vslam.zoomMap(Math.exp(clamp(e.deltaY*unit*.0015,-.7,.7)),cx,cy,mapCanvas.width,mapCanvas.height);
   syncMapCamButtons();
 }, { passive: false });
 
 let mapDragState = null;
-// Touch: two fingers pinch to zoom, twist to rotate and drag to pan (one finger: pan / orbit, tap:
-// drive there). While two are down, the single-finger drag is dropped so nothing jumps.
+// Maps-style gestures: drag pans; pinch zooms; twist turns. Only a deliberate
+// parallel vertical two-finger slide tilts, with intent locked for the gesture.
+// A multi-touch sequence can never become a drive tap, even after one finger lifts.
 const mapTouches = new Map();
 let mapPinch = null;
+let mapPinchIntent=null;
+let mapPinchFrame=null;
 const pinchOf = () => {
   const [a, b] = [...mapTouches.values()];
   return { d: Math.max(10, Math.hypot(b.x - a.x, b.y - a.y)), ang: Math.atan2(b.y - a.y, b.x - a.x), cx: (a.x + b.x) / 2, cy: (a.y + b.y) / 2 };
 };
+function resetMapPinch(){
+  mapPinch=mapTouches.size===2?pinchOf():null;
+  mapPinchIntent=mapPinch?{...mapPinch,mode:vslam.mapView.is3D?null:'pan'}:null;
+}
 function mapPinchMove() {
   const p = pinchOf(), q = mapPinch;
+  const intent=mapPinchIntent;
+  const dx=p.cx-intent.cx,dy=p.cy-intent.cy;
+  const scale=Math.abs(Math.log(p.d/intent.d));
+  const turn=Math.abs(Math.atan2(Math.sin(p.ang-intent.ang),Math.cos(p.ang-intent.ang)));
+  if(intent.mode==='tilt'&&(scale>.06||turn>.08||Math.abs(dx)>Math.max(10,Math.abs(dy)*.4)))intent.mode='pan';
+  if(!intent.mode){
+    if(Math.hypot(dx,dy)<8&&scale<.03&&turn<.04)return;
+    intent.mode=Math.abs(dy)>2.5*Math.abs(dx)&&scale<.03&&turn<.04?'tilt':'pan';
+  }
   const rect = mapCanvas.getBoundingClientRect();
   const sx = mapCanvas.width / Math.max(1, rect.width), sy = mapCanvas.height / Math.max(1, rect.height);
   if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
+  if(intent.mode==='tilt'){
+    vslam.orbit3DMapByPixels(0,p.cy-q.cy);
+    mapPinch=p;syncMapCamButtons();return;
+  }
   vslam.zoomMap(q.d / p.d, (p.cx - rect.left) * sx, (p.cy - rect.top) * sy, mapCanvas.width, mapCanvas.height);
   let dA = p.ang - q.ang;
   dA = Math.atan2(Math.sin(dA), Math.cos(dA));
   if (Math.abs(dA) > 1e-3) vslam.rotateMap(dA);
-  vslam.panMapByPixels((p.cx - q.cx) * sx, (p.cy - q.cy) * sy, mapCanvas.width, mapCanvas.height);
+  vslam.panMapByPixels((p.cx-q.cx)*sx,(p.cy-q.cy)*sy,mapCanvas.width,mapCanvas.height,
+    (p.cx-rect.left)*sx,(p.cy-rect.top)*sy);
   mapPinch = p;
   syncMapCamButtons();
 }
+function flushMapPinch(){
+  if(mapPinchFrame===null)return;
+  cancelAnimationFrame(mapPinchFrame);mapPinchFrame=null;
+  if(mapPinch&&mapTouches.size===2)mapPinchMove();
+}
 const mapTouchEnd = (e) => {
-  mapTouches.delete(e.pointerId);
-  if (mapTouches.size < 2) mapPinch = null;
+  flushMapPinch();
+  if(!mapTouches.delete(e.pointerId))return;
+  resetMapPinch();
+  if(mapTouches.size===1){
+    const [pointerId,p]=[...mapTouches][0];
+    mapDragState={pointerId,startX:p.x,startY:p.y,lastX:p.x,lastY:p.y,moved:true,canTap:false,orbit:false};
+  }
 };
+mapCanvas.addEventListener('contextmenu',e=>e.preventDefault());
 mapCanvas.addEventListener('pointerdown', (e) => {
+  if(e.pointerType!=='touch'&&![0,1,2].includes(e.button))return;
+  e.preventDefault();
+  try { mapCanvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
   if (e.pointerType === 'touch') {
+    flushMapPinch();
     mapTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (mapTouches.size === 2) { mapPinch = pinchOf(); mapDragState = null; return; }
-    if (mapTouches.size > 2) return;
+    if(mapTouches.size>=2){resetMapPinch();mapDragState=null;return;}
   } else applyInputProfile('desk');
   mapDragState = {
     pointerId: e.pointerId,
@@ -863,14 +1156,22 @@ mapCanvas.addEventListener('pointerdown', (e) => {
     lastX: e.clientX,
     lastY: e.clientY,
     moved: false,
+    canTap:e.button===0&&!e.shiftKey,
+    orbit:e.pointerType!=='touch'&&(e.button===2||e.shiftKey),
   };
-  try { mapCanvas.setPointerCapture(e.pointerId); } catch { /* pointer already gone */ }
 });
 
 mapCanvas.addEventListener('pointermove', (e) => {
   if (mapTouches.has(e.pointerId)) {
     mapTouches.set(e.pointerId, { x: e.clientX, y: e.clientY });
-    if (mapPinch && mapTouches.size === 2) { mapPinchMove(); return; }
+    if (mapPinch && mapTouches.size === 2) {
+      // Both pointer events from a touch frame must arrive before interpreting
+      // the pair; otherwise a parallel drag briefly looks like a pinch/twist.
+      if(mapPinchFrame===null)mapPinchFrame=requestAnimationFrame(()=>{
+        mapPinchFrame=null;if(mapPinch&&mapTouches.size===2)mapPinchMove();
+      });
+      return;
+    }
   }
   if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
   if (Math.hypot(e.clientX - mapDragState.startX, e.clientY - mapDragState.startY) > 5) {
@@ -882,30 +1183,27 @@ mapCanvas.addEventListener('pointermove', (e) => {
   const dPy = (e.clientY - mapDragState.lastY) * (mapCanvas.height / Math.max(1, rect.height));
   mapDragState.lastX = e.clientX;
   mapDragState.lastY = e.clientY;
-  if (vslam.mapView.is3D && !e.shiftKey) {
-    vslam.orbit3DMapByPixels(dPx, dPy);
+  if (mapDragState.orbit) {
+    if(vslam.mapView.is3D)vslam.orbit3DMapByPixels(dPx*rect.width/mapCanvas.width,dPy*rect.height/mapCanvas.height);
+    else vslam.rotateMap(-dPx*rect.width/mapCanvas.width*.0085);
   } else {
-    vslam.panMapByPixels(dPx, dPy, mapCanvas.width, mapCanvas.height);
+    vslam.panMapByPixels(dPx,dPy,mapCanvas.width,mapCanvas.height,
+      (e.clientX-rect.left)*mapCanvas.width/rect.width,(e.clientY-rect.top)*mapCanvas.height/rect.height);
   }
   syncMapCamButtons();
 });
 
 mapCanvas.addEventListener('pointerup', (e) => {
+  const drag=mapDragState?.pointerId===e.pointerId?mapDragState:null;
   mapTouchEnd(e);
-  if (!mapDragState || mapDragState.pointerId !== e.pointerId) return;
-  const wasDrag = mapDragState.moved;
-  mapDragState = null;
-  if (wasDrag) return;
-  // A click on the map while it is the small PiP just enlarges it
-  if (state.primaryView !== 'map') {
-    setPrimaryView('map');
-    return;
-  }
+  if(mapDragState?.pointerId===e.pointerId)mapDragState=null;
+  if(!drag||drag.moved||!drag.canTap||e.button!==0)return;
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
-  const worldPt = vslam.canvasToWorld(cx, cy, mapCanvas.width, mapCanvas.height);
-  if (state.estop) toggleEstop(false);
+  if (state.estop) { flashMapMessage('Release E-STOP before driving'); return; }
+  const worldPt = vslam.pickNavigationGoal(cx, cy, mapCanvas.width, mapCanvas.height);
+  if (!worldPt) { flashMapMessage('Choose clear ground on the map'); return; }
   follower.stop(vslam);
   if (remoteBrain()) {
     sendBrain({ cmd: 'goto', x: worldPt.x, y: worldPt.y });
@@ -915,7 +1213,12 @@ mapCanvas.addEventListener('pointerup', (e) => {
   vslam.planPathTo(worldPt.x, worldPt.y);
 });
 
-mapCanvas.addEventListener('pointercancel', (e) => { mapTouchEnd(e); mapDragState = null; });
+const cancelMapPointer=e=>{
+  mapTouchEnd(e);
+  if(mapDragState?.pointerId===e.pointerId)mapDragState=null;
+};
+mapCanvas.addEventListener('pointercancel',cancelMapPointer);
+mapCanvas.addEventListener('lostpointercapture',cancelMapPointer);
 
 window.__SCX30_APP__.camNav = () => camNav;
 /** Remembers the picture being drawn and its pose. */
@@ -974,16 +1277,19 @@ function connectLiveRelay() {
     if (event.data instanceof ArrayBuffer) {
       // Binary: the brain's map, or one JPEG camera frame from the phone app
       if (isBrainMap(event.data)) {
+        if(vrLink){vrLink.mapSeq++;vrLink.counts.maps++;vrLink.last.map=performance.now();}
         makeReplica(vslam);
         applyBrainMap(vslam, event.data);
       } else if (!state.decodingFrame) {
         state.decodingFrame = true;
-        const arrivedMs = performance.now();
+        const arrivedMs = performance.now(), vrGeneration=vrLink?._streamGeneration;
         createImageBitmap(new Blob([event.data], { type: 'image/jpeg' }))
           .then((bmp) => {
-            if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp);
+            if (remoteBrain() && captureUi.active()) liveColour.onFrame(arrivedMs, bmp, readFrameStamp(event.data));
             state.liveImgFallback?.close?.();
-            state.liveImgFallback = bmp;
+            if(vrActive && vrGeneration===vrLink?._streamGeneration && !(liveVideo.readyState>=2 && liveVideo.videoWidth>0))
+              vrLink?.pushSharedFrame(bmp,arrivedMs,readFrameStamp(event.data));
+            state.liveImgFallback = bmp; state.liveFrameId = (state.liveFrameId || 0) + 1; state.liveFrameMs = arrivedMs;
           })
           .catch(() => {})
           .finally(() => { state.decodingFrame = false; });
@@ -998,7 +1304,29 @@ function connectLiveRelay() {
         return;
       }
       if (msg.type === 'brain_state' && msg.data) {
+        const camera = normalizeCameraCal(msg.data.cameraCalibration);
+        const cameraKey = camera ? JSON.stringify(camera) : null;
+        if (cameraKey && cameraKey !== state.phoneCameraCalKey) {
+          state.phoneCameraCalKey = cameraKey; state.phoneCameraCalibration = camera;
+          if (state.mode === 'live' && new URLSearchParams(location.search).get('simcam') !== '1') {
+            setCameraCalOverride(camera); capture.clear(); liveColour.reset();clearVrHistory();
+          }
+        }
+        const cal = msg.data.tofCalibration;
+        const calKey = JSON.stringify(cal);
+        if (cal && calKey !== state.phoneTofCalKey && ['yawDeg','pitchDeg','offsetMm','fovDeg'].every(k => Number.isFinite(cal[k]))) {
+          state.phoneTofCalKey = calKey;
+          [sliderTofYaw.value, sliderTofPitch.value, sliderTofOffset.value, sliderTofFov.value] = [cal.yawDeg, cal.pitchDeg, cal.offsetMm, cal.fovDeg];
+          syncTofCalibrationFromSliders();
+        }
+        const nl = msg.data.navLimits;
+        // Follow the truck's limits, except right after a change from here (until it echoes back)
+        if (nl && Number.isFinite(nl.minObstacleM) && Number.isFinite(nl.stopTiltDeg) && performance.now() - navLimitsSentMs > 1500 &&
+            document.activeElement !== sliderNavObstacle && document.activeElement !== sliderNavTilt) {
+          showNavLimits(nl, `on the truck: obstacles from ${(nl.minObstacleM * 100).toFixed(1)} cm, stop past ${Math.round(nl.stopTiltDeg)}°`);
+        }
         liveColour.onState(performance.now(), msg.data);
+        vrLink?.pushState(msg.data);
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
         state.brainFollow = msg.data.follow || null;
@@ -1010,12 +1338,25 @@ function connectLiveRelay() {
       }
       if (msg.type === 'rollover') { rolloverUi.fromPhone(msg.state, msg.acked); return; }
       if (msg.type === 'rollover_ack_result') { rolloverUi.ackResult(msg.ok); return; }
-      if (msg.type === 'brain_event' && msg.event === 'rollover') { liveColour.onRollover(); return; }
-      if (msg.type === 'brain_event' && msg.event === 'mapCleared') { capture.clear(); liveColour.reset(); return; }
+      if (msg.type === 'brain_event' && msg.event === 'rollover') { clearVrHistory();liveColour.onRollover(); return; }
+      if (msg.type === 'brain_event' && msg.event === 'mapCleared') { clearVrHistory();capture.clear(); liveColour.reset(); return; }
       if (msg.type === 'run_state') { runLog.fromPhone(msg); return; }
+      if (msg.type === 'wifi_state') { truckWifi.fromPhone(msg); return; }
+      // The phone's 8x8 frames: project the valid zones into the camera picture with the current
+      // alignment, for the camera overlay (the brain on the phone does the mapping)
+      if (msg.type === 'tof8x8' && msg.data) {
+        const clocks = [state.liveImu?.t, aids.brain?.sensorTimeMs / 1000].filter(t => Number.isFinite(t) && t > 0);
+        if (!liveDepthFrames.accept(msg.data, clocks.length ? Math.max(...clocks) : null)) return;
+        const zones = validTofZones(msg.data);
+        vslam.projectToFZones(zones, 0, 0); state.liveTof8Ms = performance.now();
+        if(vrLink)vrLink.tofAt=state.liveTof8Ms;
+        feedTofFloorCal(zones, msg.data);
+        return;
+      }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
+        clearVrHistory();capture.clear(); liveColour.reset();
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
         mapStats.dataset.flashUntil = String(performance.now() + 4000);
         return;
@@ -1028,6 +1369,7 @@ function connectLiveRelay() {
         state.liveImu = msg.data;
       } else if (msg.type === 'ble_telemetry' && msg.data) {
         state.liveTelemetry = msg.data;
+        state.liveTelemetryMs = performance.now();
         aids.obstacles.setToF(tofFromTelemetry(msg.data), vslam.pose, performance.now());
       } else if (msg.type === 'lidar') {
         // Only sent while no brain maps: this cockpit then maps with it itself
@@ -1035,7 +1377,7 @@ function connectLiveRelay() {
         if (scan) { state.liveLidarScan = scan; state.liveLidarFresh = true; aids.obstacles.setLidar(scan, vslam.pose, performance.now()); }
       } else if (msg.type === 'video_frame' && msg.dataUrl) {
         const img = new Image();
-        img.onload = () => { state.liveImgFallback = img; };
+        img.onload = () => { state.liveImgFallback = img; state.liveFrameId = (state.liveFrameId || 0) + 1; state.liveFrameMs = performance.now(); };
         img.src = msg.dataUrl;
       }
     } catch {
@@ -1097,10 +1439,10 @@ function drawKltOverlay(ctx, vx, vy, vw, vh, pitchRad, rollRad) {
   // Draw Shi-Tomasi corners & KLT motion trails
   ctx.save();
   for (const f of vslam.features) {
-    const px = vx + f.x * sx;
-    const py = vy + f.y * sy;
-    const tailX = vx + (f.x - f.dx * 2.5) * sx;
-    const tailY = vy + (f.y - f.dy * 2.5) * sy;
+    const px = vx + (f.x+.5) * sx;
+    const py = vy + (f.y+.5) * sy;
+    const tailX = vx + (f.x+.5 - f.dx * 2.5) * sx;
+    const tailY = vy + (f.y+.5 - f.dy * 2.5) * sy;
 
     // Velocity vector tail
     if (Math.hypot(f.dx, f.dy) > 0.15) {
@@ -1136,45 +1478,14 @@ function drawKltOverlay(ctx, vx, vy, vw, vh, pitchRad, rollRad) {
 }
 
 /**
- * Draws the projected ST VL53L5CX 8x8 (64-zone) Multizone ToF LiDAR grid
+ * Draws the projected ST VL53L7CX 8x8 (64-zone) Multizone ToF LiDAR grid
  * onto the Bluefox NX1 camera feed using the current extrinsic calibration.
  */
+// Live: draw the 8x8 zones only while its frames keep coming (5 Hz), so a stalled sensor shows nothing
+function liveTof8Fresh(nowMs) { return state.showTofOverlay && nowMs - (state.liveTof8Ms ?? -1e9) < 600; }
+
 function drawToF8x8Overlay(ctx, vx, vy, vw, vh) {
-  const zones = vslam.projectedTofZones;
-  if (!zones || zones.length === 0) return;
-
-  ctx.save();
-  ctx.font = '600 9px "JetBrains Mono", monospace';
-  ctx.textAlign = 'center';
-  ctx.textBaseline = 'middle';
-
-  // Each zone is a cone from the sensor, so its footprint in the camera image is round: one circle
-  // per zone, centred on the projected zone axis, sized to the zone's projected width.
-  for (const z of zones) {
-    const cx = vx + z.uNorm * vw;
-    const cy = vy + z.vNorm * vh;
-    const r = Math.max(9, 0.46 * Math.min(z.wNorm * vw, z.hNorm * vh));
-    ctx.beginPath();
-    ctx.arc(cx, cy, r, 0, Math.PI * 2);
-    if (z.isObstacle) {
-      ctx.fillStyle = 'rgba(249, 115, 22, 0.28)';
-      ctx.strokeStyle = 'rgba(251, 146, 60, 0.88)';
-      ctx.lineWidth = 1.5;
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = '#fed7aa';
-      ctx.fillText(`${z.distM.toFixed(2)}m`, cx, cy);
-    } else {
-      ctx.fillStyle = 'rgba(13, 148, 136, 0.07)';
-      ctx.strokeStyle = 'rgba(45, 212, 191, 0.32)';
-      ctx.lineWidth = 1;
-      ctx.fill();
-      ctx.stroke();
-      ctx.fillStyle = 'rgba(148, 163, 184, 0.78)';
-      ctx.fillText(`${z.distM.toFixed(2)}`, cx, cy);
-    }
-  }
-  ctx.restore();
+  drawTofZoneOverlay(ctx, vslam.projectedTofZones, vx, vy, vw, vh);
 }
 
 function updatePwmBar(fillEl, textEl, us, minUs, maxUs) {
@@ -1192,6 +1503,7 @@ function updatePwmBar(fillEl, textEl, us, minUs, maxUs) {
 }
 
 const MANEUVER_LABELS = {
+  PRESTEER: ['Aligning wheels', '#38bdf8'],
   COLLISION_REVERSE: ['Bump · backing off', '#f43f5e'],
   REVERSE: ['Reversing (planned)', '#f59e0b'],
   CUSP: ['Changing direction', '#f59e0b'],
@@ -1200,6 +1512,11 @@ const MANEUVER_LABELS = {
   BLIND: ['Waiting for its sensors', '#f43f5e'],
   ESCAPE: ['Easing out of a tight spot', '#f59e0b'],
 };
+
+function flashMapMessage(message) {
+  mapStats.dataset.flash = message;
+  mapStats.dataset.flashUntil = String(performance.now() + 2500);
+}
 
 function updateSidebar(vslamMetrics, imuSample) {
   const deg = ((vslamMetrics.pose.theta * 180) / Math.PI).toFixed(1);
@@ -1230,13 +1547,33 @@ function updateSidebar(vslamMetrics, imuSample) {
     const label = MANEUVER_LABELS[vslam.maneuverState];
     valAutonomy.textContent = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
     valAutonomy.style.color = label ? label[1] : '';
-    subAutonomy.textContent = vslam.navMessage || `${dist.toFixed(2)} m to goal`;
+    const adjusted = vslam.navTarget && Math.hypot(vslam.navTarget.x - vslam.goal.x, vslam.navTarget.y - vslam.goal.y);
+    subAutonomy.textContent = vslam.navMessage
+      || (adjusted > 0.02 ? `target moved ${(adjusted * 100).toFixed(0)} cm to fit vehicle` : `${dist.toFixed(2)} m to goal`);
+  } else if (vslam.navigationResult === 'terrain-unsafe') {
+    valAutonomy.textContent = 'Vehicle tilted — stopped';
+    valAutonomy.style.color = '#f59e0b';
+    subAutonomy.textContent = 'check vehicle before choosing a new goal';
+  } else if (['lidar-unavailable', 'depth-unavailable'].includes(vslam.navigationResult)) {
+    valAutonomy.textContent = vslam.navigationResult === 'lidar-unavailable' ? 'Lidar unavailable — stopped' : 'Front depth unavailable — stopped';
+    valAutonomy.style.color = '#f59e0b';
+    subAutonomy.textContent = 'restore sensor readings, then choose a new goal';
   } else if (vslam.collisionDetected) {
-    valAutonomy.textContent = 'Collision';
+    valAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'Uneven terrain' : vslam.lastCollisionPoint?.stalled ? 'Stall recovery' : 'Collision';
     valAutonomy.style.color = '#f43f5e';
-    subAutonomy.textContent = `bump marked on map (${vslam.collisionCount})`;
+    subAutonomy.textContent = vslam.lastCollisionPoint?.terrain ? 'route temporarily avoided' : vslam.lastCollisionPoint?.stalled
+      ? 'brief reverse; no obstacle added to map' : `bump marked on map (${vslam.collisionCount})`;
+  } else if (vslam.navigationResult === 'planning-limit') {
+    valAutonomy.textContent = 'Route search limit — stopped';
+    valAutonomy.style.color = '#f59e0b';
+    subAutonomy.textContent = 'choose a closer goal or another route';
+  } else if (['stopped-short', 'rejected', 'unreachable', 'exploration-exhausted', 'recovery-interrupted', 'recovery-failed', 'localization-lost'].includes(vslam.navigationResult)) {
+    valAutonomy.textContent = vslam.navigationResult === 'localization-lost' ? 'Tracking lost — stopped' : vslam.navigationResult === 'recovery-failed' ? 'Recovery failed — stopped' : vslam.navigationResult === 'recovery-interrupted' ? 'Pose changed during recovery' : vslam.navigationResult === 'exploration-exhausted' ? 'No exploration targets available' : vslam.navigationResult === 'stopped-short' ? 'Stopped short' : vslam.navigationResult === 'unreachable' ? 'No feasible path' : 'Target rejected';
+    valAutonomy.style.color = '#f59e0b';
+    const target = vslam.navTarget || vslam.goal;
+    subAutonomy.textContent = target ? `${Math.hypot(target.x - vslam.pose.x, target.y - vslam.pose.y).toFixed(2)} m remaining · choose a new goal` : 'choose a new goal';
   } else if (vslam.goalReached) {
-    valAutonomy.textContent = 'Arrived';
+    valAutonomy.textContent = vslam.navigationResult === 'arrived-adjusted' ? 'Reached nearest clear point' : 'Arrived';
     valAutonomy.style.color = '#10b981';
     subAutonomy.textContent = 'click map to drive';
   } else {
@@ -1302,7 +1639,7 @@ function watchVideoFrames() {
     const oneWay = aids.lagMs('live') ?? 0;
     let t = Number.isFinite(meta.captureTime) ? meta.captureTime : null;
     if (t === null || t > now || now - t > 2000) t = (Number.isFinite(meta.receiveTime) ? meta.receiveTime : now) - oneWay;
-    state.videoFrameT = t;
+    state.videoFrameT = t; state.videoFrameId = meta.presentedFrames;
     liveVideo.requestVideoFrameCallback(onFrame);
   };
   liveVideo.requestVideoFrameCallback(onFrame);
@@ -1396,31 +1733,39 @@ function syncAutoSwitches(auto) {
   }, 1000);
 }
 
+function runFrameStep(nowMs) {
+  try { frameStep(nowMs); }
+  catch (err) { if(frameErrorsLogged++<5)console.error('frame error',err); }
+}
 function frameLoop(nowMs) {
-  try {
-    frameStep(nowMs);
-  } catch (err) {
-    if (frameErrorsLogged++ < 5) console.error('frame error', err);
-  }
+  if(!vrView?.presenting)runFrameStep(nowMs);
   requestAnimationFrame(frameLoop);
 }
 
 function frameStep(nowMs) {
+  if(vrLink && state.mode==='live')vrLink.state=state.wsConnected?'open':'down';
   const dt = clamp((nowMs - state.lastFrameMs) / 1000, 0.005, 0.05);
   state.lastFrameMs = nowMs;
 
   // 1. Input
-  const input = gamepad.poll();
+  const xr=vrActive&&vrView?.presenting;
+  const input=gamepad.poll({gamepads:!xr});
+  if(xr){input.steering=0;input.throttle=0;input.source='VR';input.manualOverride=false;}
+  if(xr && performance.now()-vrIntent.t<150){
+    input.steering=vrIntent.steering;input.throttle=vrIntent.throttle;
+    input.manualOverride=Boolean(input.steering||input.throttle);
+  }
+  if(vrActive && window.__VR__?.driver.enabled===false){input.steering=0;input.throttle=0;input.manualOverride=false;}
   for (const act of input.actions) {
     if (act === 'toggleCrawl') setCrawlMode(!state.crawlMode);
     if (act === 'estop') toggleEstop();
     if (act === 'resetVslam') btnResetVslam.click();
     if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
-    if (act === 'swapPip') setPrimaryView(state.primaryView === 'camera' ? 'map' : 'camera');
+    if (act === 'swapPip' && !vrActive) setCockpitView(state.viewMode === 'map' ? 'split' : 'map');
     if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
     if (act === 'toggleMapOrient') {
       // Right-stick click: re-centres the chase camera when it is the main view, else map/car lock
-      if (state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase') simWorld.resetChaseCamera();
+      if (state.mode === 'sim' && state.viewMode === 'split' && state.cameraView === 'chase') simWorld.resetChaseCamera();
       else toggleMapOrientation();
     }
     if (act === 'honk') honk();
@@ -1435,7 +1780,7 @@ function frameStep(nowMs) {
 
   // Gamepad view camera: right stick orbits, hold R1 / L1 to zoom in / out. With the sim chase
   // camera as the main view it moves that camera around the truck; otherwise the (3D) map.
-  const chaseCam = state.mode === 'sim' && state.primaryView === 'camera' && state.cameraView === 'chase';
+  const chaseCam = state.mode === 'sim' && state.viewMode === 'split' && state.cameraView === 'chase';
   if (chaseCam) {
     if (input.look.x || input.look.y || input.zoomDir) {
       simWorld.orbitChaseCamera(-input.look.x * 2.2 * dt, input.look.y * 1.3 * dt, Math.exp(-input.zoomDir * 1.4 * dt));
@@ -1525,8 +1870,8 @@ function frameStep(nowMs) {
     });
     packetHex = formatPacketHex(pkt);
     if (state.mode === 'sim') {
-      // A brain on the link (desktop.html) drives the sim truck unless someone steers here
-      const remote = simTruck.remotePacket(nowMs) || simShare.remotePacket(nowMs);
+      // A VR viewer can drive the simulator unless someone steers here
+      const remote = simShare.remotePacket(nowMs);
       espEmulator.receivePacket(remote && !input.manualOverride && !state.estop ? remote : pkt, nowMs);
     } else if (state.ws && state.ws.readyState === WebSocket.OPEN && !brainDriving && (!remoteAssist || state.estop)) {
       // Stamped with the phone's clock: the phone drops packets that arrive too late
@@ -1557,36 +1902,42 @@ function frameStep(nowMs) {
     rollDeg = (simStep.vehicle.roll * 180) / Math.PI;
 
     simWorld.renderOnboardCamera(onboardCtx, onboardCanvas.width, onboardCanvas.height);
-    const tofZones = vslam.sensorConfig.frontTof8x8 ? simWorld.sampleToFGrid8x8() : null;
-    const perimeterToF = vslam.sensorConfig.tof400c3x ? simWorld.samplePerimeterToF3() : null;
-    // People (people.js): with someone walking in the simulator, a 1° scan finds their legs; their
-    // points are flagged, and SLAM gets every 4th ray as usual (flags and all)
-    let d500Scan = null, fineScan = null;
-    if (vslam.sensorConfig.d500Lidar360) {
+    const samples = simSensors.sample(nowMs / 1000, vslam.sensorConfig);
+    const { tofZones, perimeterToF, d500Scan, d500Partial } = samples;
+    if (tofZones) feedTofFloorCal(tofZones.filter((z) => z.hitType !== 'max'));
+    // Flag people's legs on each fresh 450-point revolution before mapping it.
+    if (d500Scan) {
       if (simWorld.walkers?.length) {
-        fineScan = simWorld.sampleD500Lidar360(360);
-        const pr = peopleTracker.update(fineScan, vslam.pose, nowMs / 1000, (x, y) => vslam.isSeenFree(x, y));
+        const pr = peopleTracker.update(d500Scan, vslam.pose, nowMs / 1000, (x, y) => vslam.isSeenFree(x, y));
         vslam.setPeople(pr.people, pr.forget);
-        d500Scan = fineScan.filter((_, k) => k % 4 === 0);
-      } else d500Scan = simWorld.sampleD500Lidar360(90);
+      }
     }
+    const previousRangeFrame = vslam.rangeFrameId;
     vslamMetrics = vslam.processFrame(
       onboardCanvas,
       imuSample,
       { v: simStep.vehicle.v, omega: simStep.vehicle.omega },
       dt,
-      { ...simStep.vehicle, tofZones, perimeterToF, d500Scan }
+      { ...simStep.vehicle, tofZones, perimeterToF, d500Scan, d500Partial }
     );
-    if (captureUi.active()) capture.update(onboardCanvas, vslam, { t: nowMs / 1000, scanFresh: true });
-    // Follow mode: legs need a finer scan than mapping uses (1° like the real D500's ~0.8°)
-    if (follower.active) follower.step(vslam, fineScan || simWorld.sampleD500Lidar360(360), nowMs / 1000);
+    simSensors.observe(nowMs / 1000, imuSample.gyro.z, vslam.pose.v);
+    if (captureUi.active()) capture.update(onboardCanvas, vslam, { t: nowMs / 1000, scanFresh: vslam.rangeFrameId !== previousRangeFrame });
+    // As on the phone, follow mode receives the same fresh scan; no synthetic extra scan.
+    if (follower.active) follower.step(vslam, d500Scan, nowMs / 1000);
     // The truck's own side/rear ToFs (fitted on the real truck whatever the SLAM sensor set):
     // the firmware twin's reflex stops and the proximity glow / assisted driving use them
-    const perim = perimeterToF || simWorld.samplePerimeterToF3();
+    const perim = simSensors.perimeter || {};
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
-    simTruck.tick(nowMs, { sim: simWorld, camera: onboardCanvas, imu: imuSample, esp: espSnap, perimeter: perim });
-    simShare.tick(nowMs, { vslam, camera: onboardCanvas });
+    simShare.tick(nowMs, { vslam, camera: onboardCanvas,follow:follower.showing?follower.summary():null });
+    if(vrActive&&vrLink){
+      const data={sim:true,pose:{...vslam.pose},attitude:{...vslam.attitude},
+        cameraCalibration:simCameraCal(simWorld.cameraModel),autoExplore:vslam.autoExplore,autonomyActive:vslam.autonomyActive,
+        navigationResult:vslam.navigationResult,follow:followNow(),tof:espEmulator.tofMm};
+      vrLink.pushState(data,nowMs);vrLink.tofAt=nowMs;
+      if(nowMs-vrLink.last.frame>65)vrLink.pushSharedFrame(onboardCanvas,nowMs,null,{...data.pose,...data.attitude});
+      vrLink.mapSeq++;vrLink.counts.maps++;vrLink.last.map=nowMs;
+    }
     aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
     if (espSnap.reflex && input.manualOverride) driveLabel = `Reflex stop (${espSnap.reflex}) · ${driveLabel}`;
@@ -1631,12 +1982,15 @@ function frameStep(nowMs) {
     const upView = truckCall.upOn ? $('call-up-view') : null;
     const topCam = Boolean(upView && upView.readyState >= 2 && upView.videoWidth > 0);
     const frameT = frameSource === liveVideo && Number.isFinite(state.videoFrameT) && nowMs - state.videoFrameT < 2000 ? state.videoFrameT : null;
+    if(vrActive && vrLink && frameSource===liveVideo && !topCam && nowMs-vrLink.last.frame>65)
+      vrLink.pushSharedFrame(liveVideo,frameT??nowMs);
     const shift = frameSource && !topCam ? aids.pictureShift(W, frameT) : 0;
     if (remoteBrain()) {
       if (frameSource && !topCam) drawShifted(cameraCtx, W, H, shift, () => {
         cameraCtx.drawImage(frameSource, 0, 0, W, H);
         cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource);
         if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
+        if (liveTof8Fresh(nowMs)) drawToF8x8Overlay(cameraCtx, 0, 0, W, H);
       });
       const rs = vslam.remoteStats || {};
       vslamMetrics = {
@@ -1650,7 +2004,7 @@ function frameStep(nowMs) {
         compassHeadingDeg: null,
       };
     } else if (frameSource && !topCam) {
-      drawShifted(cameraCtx, W, H, shift, () => { cameraCtx.drawImage(frameSource, 0, 0, W, H); cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource); });
+      drawShifted(cameraCtx, W, H, shift, () => { cameraCtx.drawImage(frameSource, 0, 0, W, H); cameraNavOverlay(cameraCtx, W, H, vslam.pose, shift, frameSource); if (liveTof8Fresh(nowMs)) drawToF8x8Overlay(cameraCtx, 0, 0, W, H); });
       const liveSensors = state.liveLidarFresh ? { d500Scan: state.liveLidarScan } : null;
       state.liveLidarFresh = false;
       vslamMetrics = vslam.processFrame(
@@ -1658,9 +2012,15 @@ function frameStep(nowMs) {
         state.liveImu,
         { v: vslam.pose.v, omega: state.liveImu.gyro.z },
         dt,
-        liveSensors
+        liveSensors,
+        {
+          id: frameSource === liveVideo ? `video:${state.videoFrameId ?? liveVideo.currentTime}` : `jpeg:${state.liveFrameId}`,
+          clock: 'arrival',
+          timeMs: frameSource === liveVideo ? (state.videoFrameT ?? nowMs) : (state.liveFrameMs ?? nowMs),
+          ageMs: nowMs - (frameSource === liveVideo ? (state.videoFrameT ?? nowMs) : (state.liveFrameMs ?? nowMs)),
+        }
       );
-      if (captureUi.active()) capture.update(frameSource, vslam, { t: nowMs / 1000, scanFresh: Boolean(liveSensors) });
+      if (captureUi.active()) capture.update(frameSource, vslam, { t: nowMs / 1000, scanFresh: Boolean(liveSensors), frameId: frameSource === liveVideo ? state.videoFrameId : state.liveFrameId, frameAgeMs: nowMs - (frameSource === liveVideo ? state.videoFrameT : state.liveFrameMs || 0) });
       if (state.showKltOverlay) drawKltOverlay(cameraCtx, 0, 0, W, H, 0, 0);
     } else if (!topCam) {
       cameraCtx.fillStyle = '#94a3b8';
@@ -1719,10 +2079,22 @@ function frameStep(nowMs) {
   vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers });
   // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
   if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
-    const depth = state.mapLayers.camProject === 'depth';
+    // The optional floating camera picture is a reference, never map geometry.
     const cam3 = vslam._get3DCameraParams(mapCanvas.width, mapCanvas.height);
     try {
-      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...camNav.frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: depth, blocked: depth ? (x, y) => vslam.isOccupiedAt(x, y) : null, maxM: state.mapLayers.camProjectM });
+      let frame = camNav.frame;
+      const tofVisible = state.mode === 'live' ? liveTof8Fresh(nowMs) : state.showTofOverlay && vslam.sensorConfig.frontTof8x8;
+      if (tofVisible && vslam.projectedTofZones.length) {
+        // Composite only the display reference; the camera used for painting stays raw.
+        if (projectedCameraCanvas.width !== frame.sw || projectedCameraCanvas.height !== frame.sh) {
+          projectedCameraCanvas.width = frame.sw; projectedCameraCanvas.height = frame.sh;
+        }
+        projectedCameraCtx.clearRect(0,0,frame.sw,frame.sh);
+        projectedCameraCtx.drawImage(frame.src,0,0,frame.sw,frame.sh);
+        drawToF8x8Overlay(projectedCameraCtx,0,0,frame.sw,frame.sh);
+        frame = {...frame,src:projectedCameraCanvas};
+      }
+      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: false, maxM: state.mapLayers.camProjectM });
     } catch (err) { console.warn('camera projection', err); }
   }
   drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
@@ -1776,7 +2148,7 @@ vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehi
 syncSensorUI();
 // Default layout: expanded 3D map that follows the truck. Orientation comes from the input
 // profile (gamepad already connected → car heading-up; otherwise north/map-locked).
-setPrimaryView('map');
+setCockpitView('map');
 setMap3D(true);
 vslam.setMapViewMode('follow');
 {
@@ -1793,7 +2165,7 @@ syncCompass();
     : window.matchMedia?.('(pointer: coarse)').matches && Math.min(screen.width, screen.height) < 820;
   if (phone) {
     document.body.classList.add('mobile');
-    setMobileView(q.get('mview') === 'split' ? 'split' : 'map');
+    setCockpitView(q.get('mview') === 'split' ? 'split' : 'map');
     // The bars live in a drawer (the ▾ arrow); E-STOP floats on its own, always reachable
     btnEstop.classList.add('estop-float');
     document.body.appendChild(btnEstop);
@@ -1822,8 +2194,8 @@ syncCompass();
     };
     window.addEventListener('pointerdown', goFull, { once: true });
   }
-  if (q.get('view') === 'map') setPrimaryView('map');
-  if (q.get('view') === 'camera') setPrimaryView('camera');
+  if (q.get('view') === 'map') setCockpitView('map');
+  if (q.get('view') === 'camera' || q.get('view') === 'split' || q.get('mview') === 'split') setCockpitView('split');
   if (q.get('map') === '3d') setMap3D(true);
   if (q.get('map') === '2d') setMap3D(false);
   if (q.get('orient') === 'car') { vslam.setMapOrientation('car'); syncCompass(); syncMapCamButtons(); }
@@ -1850,3 +2222,5 @@ function pollStatus() {
 }
 pollStatus();
 requestAnimationFrame(frameLoop);
+
+if(new URLSearchParams(location.search).get('view')==='vr')openVrView();

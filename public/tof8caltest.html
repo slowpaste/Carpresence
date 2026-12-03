@@ -1,0 +1,111 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>8x8 floor calibration test</title>
+<!-- Headless: python3 tests/mapping_bench.py --page tof8caltest.html
+     Synthetic 8x8 frames from a known (mis)mounted sensor over a floor with a box on it: the floor
+     calibration must recover the pitch and height trims, flag a leaning sensor, and refuse when there's
+     no floor or the truck moves. -->
+<pre id="out">running…</pre>
+<script type="module">
+import { Tof8FloorCalibration, tof8ToVehicle } from './js/tof8-floor-cal.js';
+import { LAYOUT } from './js/vehicle-spec.js';
+
+const DEG = Math.PI / 180;
+const send = (payload) => {
+  const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+  ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
+};
+let seed = 7;
+const rand = () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff);
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+
+/** Frames from a sensor mounted heightM up in the body frame, with pitch/yaw trims and a lean (rollDeg,
+ * + = leaning left), on a body sitting at bodyPitchDeg (nose-up +) / bodyRollDeg, seeing the floor,
+ * a 10 cm box 0.55 m ahead, or a wall wallM ahead (0 = none). */
+function frames({ pitchDeg, yawDeg = 0, rollDeg = 0, heightM, noiseM = 0.004, n = 15, wallM = 0, box = true, fovDeg = 60,
+  bodyPitchDeg = 0, bodyRollDeg = 0 }) {
+  // Body → levelled (roll about forward, then pitch nose-up), as the mapping does
+  const bp = bodyPitchDeg * DEG, br = bodyRollDeg * DEG;
+  const lev = ({ fwd, left, up }) => {
+    const y = left * Math.cos(br) - up * Math.sin(br), z = left * Math.sin(br) + up * Math.cos(br);
+    return { fwd: fwd * Math.cos(bp) - z * Math.sin(bp), left: y, up: fwd * Math.sin(bp) + z * Math.cos(bp) };
+  };
+  const o = lev({ fwd: LAYOUT.tof8x8[0], left: 0, up: heightM }); // sensor position, levelled
+  const out = [];
+  const fov = fovDeg * DEG, r = -rollDeg * DEG; // leaning left = sensor x axis tilts up
+  for (let f = 0; f < n; f++) {
+    const zones = [];
+    for (let row = 0; row < 8; row++) for (let col = 0; col < 8; col++) {
+      if (rand() < 0.1) continue; // dropouts
+      const tx = Math.tan(((col + 0.5) / 8 - 0.5) * fov), ty = Math.tan(((row + 0.5) / 8 - 0.5) * fov);
+      const inv = 1 / Math.hypot(tx, ty, 1);
+      let [x, y, z] = [tx * inv, ty * inv, inv];
+      [x, y] = [x * Math.cos(r) - y * Math.sin(r), x * Math.sin(r) + y * Math.cos(r)]; // the lean
+      const v = lev(tof8ToVehicle([x, y, z], yawDeg * DEG, pitchDeg * DEG)); // unit direction, levelled
+      let t = 2.4;
+      if (v.up < -1e-3) t = Math.min(t, o.up / -v.up); // floor
+      if (box && v.fwd > 1e-3) { // box front face: 0.55 m ahead of the sensor, |left| < 0.12, up to 10 cm
+        const tb = 0.55 / v.fwd, l = tb * v.left, h = o.up + tb * v.up;
+        if (Math.abs(l) < 0.12 && h >= 0 && h <= 0.10) t = Math.min(t, tb);
+      }
+      if (wallM && v.fwd > 1e-3) t = Math.min(t, wallM / v.fwd);
+      if (t >= 2.4) continue; // nothing in range
+      zones.push({ row, col, distM: t + noiseM * gauss() });
+    }
+    out.push(zones);
+  }
+  return out;
+}
+
+const cal0 = { yawDeg: 0, pitchDeg: 0, offsetMm: 0, fovDeg: 60 };
+function run(opts, cal = cal0, attitude = { pitch: 0, roll: 0 }) {
+  const c = new Tof8FloorCalibration();
+  for (const z of frames(opts)) c.add(z);
+  return c.solve(cal, { attitude });
+}
+
+const failures = [], results = {};
+const check = (name, cond, detail) => { results[name] = detail; if (!cond) failures.push(`${name}: ${JSON.stringify(detail)}`); };
+const mountZ = LAYOUT.tof8x8Z;
+
+let r = run({ pitchDeg: 3.5, heightM: mountZ + 0.009 });
+check('pitch +3.5°, 9 mm high', r.ok && Math.abs(r.pitchDeg - 3.5) < 0.3 && Math.abs(r.offsetMm - 9) <= 2 && !r.warnings.length, r);
+
+r = run({ pitchDeg: -6, yawDeg: 4, heightM: mountZ - 0.012, rollDeg: 1 }, { ...cal0, yawDeg: 4 });
+check('pitch -6°, yaw 4°, 12 mm low, lean 1°', r.ok && Math.abs(r.pitchDeg + 6) < 0.3 && Math.abs(r.offsetMm + 12) <= 2 && Math.abs(r.rollDeg - 1) < 0.5, r);
+
+r = run({ pitchDeg: 8, heightM: mountZ + 0.02, noiseM: 0.008, box: false }, { ...cal0, pitchDeg: 2, offsetMm: 5 });
+check('pitch 8°, 20 mm high, from a non-zero start, more noise', r.ok && Math.abs(r.pitchDeg - 8) < 0.4 && Math.abs(r.offsetMm - 20) <= 3, r);
+
+r = run({ pitchDeg: 2, heightM: mountZ + 0.006, bodyPitchDeg: -1.5, bodyRollDeg: 0.8 }, cal0, { pitch: -1.5 * DEG, roll: 0.8 * DEG });
+check('body nose-down 1.5° and rolled 0.8° on its suspension (IMU attitude given)', r.ok && Math.abs(r.pitchDeg - 2) < 0.2 && Math.abs(r.offsetMm - 6) <= 2 && Math.abs(r.rollDeg) < 0.5, r);
+
+r = run({ pitchDeg: 2, heightM: mountZ + 0.006, bodyPitchDeg: -1.5 });
+check('the same without the attitude reads the body tilt as sensor pitch (why it is needed)', r.ok && Math.abs(r.pitchDeg - 0.5) < 0.3, r);
+
+r = run({ pitchDeg: 0, heightM: mountZ, rollDeg: 4 });
+check('lean 4° left is flagged', r.ok && r.rollDeg > 3 && r.warnings.some((w) => w.includes('left')), r);
+
+r = run({ pitchDeg: 0, heightM: mountZ, rollDeg: -4 });
+check('lean 4° right is flagged', r.ok && r.rollDeg < -3 && r.warnings.some((w) => w.includes('right')), r);
+
+r = run({ pitchDeg: 35, heightM: mountZ, wallM: 0.3 }); // tilted up (+ = up) at a wall
+check('no floor in view is refused', !r.ok, r);
+
+{ // rows upside down, as on the truck before TOF8_FLIP_ROWS: recognised, not just "no floor"
+  const c = new Tof8FloorCalibration();
+  for (const z of frames({ pitchDeg: 0, heightM: mountZ })) c.add(z.map((q) => ({ ...q, row: 7 - q.row })));
+  r = c.solve(cal0);
+  check('an upside-down picture is recognised', !r.ok && r.upsideDown, r);
+}
+
+r = run({ pitchDeg: 0, heightM: mountZ, noiseM: 0.05 });
+check('a moving truck is refused', !r.ok && /still/.test(r.reason), r);
+
+const t0 = performance.now();
+run({ pitchDeg: 2, heightM: mountZ });
+results.solveMs = Math.round(performance.now() - t0);
+
+document.getElementById('out').textContent = JSON.stringify({ failures, results }, null, 1);
+if (failures.length) send({ error: failures.join('\n') }); else send({ result: results });
+</script>

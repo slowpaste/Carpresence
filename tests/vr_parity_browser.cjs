@@ -1,0 +1,50 @@
+const {chromium}=require('playwright'),assert=require('node:assert/strict'),fs=require('node:fs');
+const {startServer}=require('./isolated_server.cjs');
+(async()=>{const server=await startServer();let browser;try{
+ browser=await chromium.launch({channel:'chrome',headless:true,args:['--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-background-timer-throttling']});
+ const context=await browser.newContext({viewport:{width:1440,height:1000}}),page=await context.newPage(),errors=[],sockets=[];
+ page.on('pageerror',e=>errors.push(e.message));page.on('websocket',s=>sockets.push(s.url()));
+ await context.addInitScript(()=>Object.defineProperty(navigator,'getGamepads',{value:()=>[],configurable:true}));
+ await page.goto(server.url+'/?test=1');await page.waitForFunction(()=>window.__SCX30_APP__?.camNav?.()?.frame);
+ await page.evaluate(()=>window.__SCX30_APP__.espEmulator.skipArming(performance.now()));const before=sockets.length;
+ await page.click('#btn-open-vr');await page.waitForFunction(()=>window.__VR__?.stats().projVisible&&window.__VR__.cloud.coloured>0,{},{timeout:30000});
+ assert.equal(context.pages().length,1);assert.equal(sockets.length,before,'VR opens no socket');
+ const initial=await page.evaluate(()=>{const v=window.__VR__,a=window.__SCX30_APP__;return {...v.stats(),sameMap:v.link.vslam===a.vslam,sameColours:v.colours===a.capture,sameAids:v.driver.aids===a.aids,
+  fused:v.ui.view==='map'&&!v.dash.camMesh.visible&&!v.dash.buttons.some(b=>b.id==='view'||b.id==='proj'),opacity:v._test.proj.material.opacity};});
+ assert(initial.sameMap&&initial.sameColours&&initial.sameAids&&initial.fused);assert.equal(initial.projAxisErr,0);assert.equal(initial.opacity,.85);
+ await page.keyboard.press('v');assert.equal(await page.evaluate(()=>window.__VR__.ui.mode),'driver');await page.keyboard.press('v');
+ assert.equal(await page.evaluate(()=>window.__VR__.ui.mode),'god');
+ const click=async id=>page.evaluate(id=>{const v=window.__VR__,b=v.dash.buttons.find(b=>b.id===id);return v.dash.clickAt({x:b.x+b.w/2,y:b.y+b.h/2});},id);
+ await click('crawl');assert.equal(await page.evaluate(()=>window.__SCX30_APP__.state.crawlMode),false);
+ await click('crawl');await click('follow');await page.waitForFunction(()=>window.__SCX30_APP__.follower.active);await click('stopgoal');
+ assert.equal(await page.evaluate(()=>window.__SCX30_APP__.follower.active),false);
+ // XR render loop must continue the simulator, with one main control writer.
+ const start=await page.evaluate(()=>{const v=window.__VR__,t=v._test,c=t.controllers[0],V=t.THREE;t.testXr.on=true;
+  v.ui.pointer='straight';c.position.copy(t.anchor.pos);c.quaternion.setFromEuler(new V.Euler(Math.PI/2,0,0));c.updateMatrix();
+  c.userData.source={handedness:'right',targetRayMode:'tracked-pointer',gamepad:{buttons:Array.from({length:6},(_,i)=>({pressed:i===0,value:i===0?.65:0})),axes:[0,0,0,0]}};
+  const a=window.__SCX30_APP__;return{x:a.simWorld.vehicle.x,y:a.simWorld.vehicle.y,seq:a.state.seq,frames:v.stats().frames};});
+ await page.waitForTimeout(2000);
+ const driven=await page.evaluate(()=>{const a=window.__SCX30_APP__,v=window.__VR__;v._test.controllers[0].userData.source.gamepad.buttons[0]={pressed:false,value:0};return{x:a.simWorld.vehicle.x,y:a.simWorld.vehicle.y,frames:v.stats().frames};});
+ assert(Math.hypot(driven.x-start.x,driven.y-start.y)>.05);assert(driven.frames>start.frames+3);
+ await click('estop');assert.equal(await page.evaluate(()=>window.__SCX30_APP__.state.estop),true);await click('estop');
+ await page.evaluate(()=>{const t=window.__VR__._test;t.testXr.on=false;t.controllers[0].userData.source=null;});
+ const old=await page.evaluate(()=>{window.__testOldMap=window.__SCX30_APP__.vslam.voxelMap;return window.__VR__.link.mapSeq;});
+ await click('clear-map');assert(await page.evaluate(()=>window.__VR__.link.vslam===window.__SCX30_APP__.vslam&&window.__VR__.link.hist.length<3));
+ await page.waitForTimeout(500);await page.screenshot({path:'runs/vr-integrated-parity.png'});
+ // Fall acknowledgement uses the cockpit protocol, including waiting for upright and release.
+ const fall=await page.evaluate(()=>{const a=window.__SCX30_APP__,sent=[],ws=a.state.ws,mode=a.state.mode;
+  a.state.mode='live';a.state.ws={readyState:1,send:t=>sent.push(JSON.parse(t))};
+  const recover=window.__VR__.dash.buttons.find(b=>b.id==='recover');
+  a.rolloverUi.fromPhone('FALLEN',false);recover.onClick();const blocked=sent.length===0;
+  a.rolloverUi.fromPhone('RECOVERED',false);recover.onClick();const ack=sent.at(-1);
+  a.rolloverUi.fromPhone('RECOVERED',true);recover.onClick();const noDuplicate=sent.length===1;
+  a.rolloverUi.fromPhone('OK',false);a.state.ws=ws;a.state.mode=mode;return{blocked,ack,noDuplicate};});
+ assert(fall.blocked&&fall.noDuplicate);assert.equal(fall.ack.type,'rollover_ack');
+ await page.click('#btn-close-vr');assert.equal(await page.evaluate(()=>window.__SCX30_APP__.vr.active),false);
+ const paused=await page.evaluate(()=>window.__VR__.stats().frames);await page.waitForTimeout(500);assert.equal(await page.evaluate(()=>window.__VR__.stats().frames),paused);
+ await page.keyboard.press('m');assert.equal(await page.evaluate(()=>window.__SCX30_APP__.state.crawlMode),false);
+ await page.click('#btn-open-vr');assert.equal(await page.locator('#vr-stage canvas').count(),1);assert.equal(sockets.length,before);
+ assert.deepEqual(errors,[]);assert.deepEqual(await page.evaluate(()=>window.__VR__.consoleErrors),[]);
+ await page.goto(server.url+'/vr.html?test=1');await page.waitForFunction(()=>window.__SCX30_APP__?.vr.active,{},{timeout:30000});assert(page.url().includes('view=vr'));
+ console.log('PASS integrated VR: one page, no extra socket, shared map/paint/aids, fused sphere, XR driving pump, controls, clear map, fall recovery, exit/re-entry and legacy redirect',JSON.stringify({initial,driven,fall}));
+}finally{await browser?.close();await server.close();}})().catch(e=>{console.error(e);process.exitCode=1;});

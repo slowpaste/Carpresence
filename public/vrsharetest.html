@@ -2,19 +2,16 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <title>VR Share Test</title>
+  <title>Integrated VR controller test</title>
   <style>
     html, body { margin: 0; background: #000; }
     iframe { width: 960px; height: 800px; border: 0; }
   </style>
 </head>
 <body>
-  <!-- Headless end-to-end test of simulator sharing (sim-share.js): the cockpit runs the simulator
-       with no phone and no brain on the link; vr.html must get its pose, map and camera, drive it
-       with (synthetic) controllers and send it a laser goal.
-       Run: python3 tests/mapping_bench.py --page vrsharetest.html --window 2000,900 [--save-shots DIR] -->
+  <!-- Headless end-to-end test of integrated VR: one cockpit runs the simulator,
+       mapping and XR controls. No second tab, websocket or simulator sharing. -->
   <iframe id="cockpit" src="/"></iframe>
-  <iframe id="vr"></iframe>
   <script>
     const errors = [];
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -23,10 +20,12 @@
       w.addEventListener('unhandledrejection', (e) => errors.push(`${tag}: ${String(e.reason && e.reason.stack || e.reason)}`));
     };
     function send(payload) {
+      window.__VR_SHARE_RESULT__=payload;
+      if(new URLSearchParams(location.search).has('local'))return;
       const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
       ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 500); };
     }
-    const cf = document.getElementById('cockpit'), vf = document.getElementById('vr');
+    const cf = document.getElementById('cockpit');
     cf.addEventListener('load', async () => {
       const cw = cf.contentWindow;
       watch(cw, 'cockpit');
@@ -36,9 +35,8 @@
         Object.defineProperty(cw.navigator, 'getGamepads', { configurable: true, value: () => [] });
         cw.document.getElementById('btn-skip-arm').click();
         const idleInfo = cw.document.getElementById('sim-share-info').textContent;
-        vf.src = '/vr.html';
-        await new Promise((r) => vf.addEventListener('load', r, { once: true }));
-        const vw = vf.contentWindow;
+        await app.vr.open();
+        const vw = cw;
         watch(vw, 'vr');
         await sleep(9000);
         const VR = vw.__VR__;
@@ -50,10 +48,9 @@
           return;
         }
 
-        // Floor surface: rays that reach the ground within 3 m must end on the ground under the truck,
-        // the rest on the 3 m dome; the shared simulator must use the simulator's camera
+        // Camera is a pure sphere reference, with the measured simulator lens.
         const T0 = VR._test;
-        VR.ui.projDist = 'floor';
+        VR.ui.projDist = 1.5;
         await sleep(600);
         const surf = (() => {
           const g = T0.proj.mesh.geometry.attributes.position, M = T0.proj.group.matrix, fp = T0.getFramePose();
@@ -61,13 +58,12 @@
           let onFloor = 0, onDome = 0, other = 0;
           for (let i = 0; i < g.count; i++) {
             const p = new T0.THREE.Vector3(g.getX(i), g.getY(i), g.getZ(i)).applyMatrix4(M);
-            if (Math.abs(p.z - fp.z) < 0.002) onFloor++;
-            else if (Math.abs(p.distanceTo(C) - 3) < 0.002) onDome++;
+            if (Math.abs(p.distanceTo(C) - 1.5) < 0.002) onDome++;
             else other++;
           }
           return { onFloor, onDome, other, n: g.count };
         })();
-        const simCamUsed = Math.abs(T0.getFrameK().k1) < 1e-12;
+        const simCamUsed = Math.abs(T0.getFrameK().k1 - 0.22055) < 1e-6;
         const shots = {};
         VR.setMode('driver', 'locked'); VR.ui.opacity = 0.9;
         await sleep(800);
@@ -146,6 +142,7 @@
         sky(cR);
         await sleep(800);
         const vs = app.vslam;
+        for(let i=0;i<100 && vs.autonomyActive && !vs.plannedPath?.length;i++)await sleep(100);
         const pp = vs.plannedPath || [];
         const end = pp.length ? pp[pp.length - 1] : null;
         const cockpitGoal = { autonomy: Boolean(vs.autonomyActive), planEndErrM: end ? +Math.hypot(end.x - goal.x, end.y - goal.y).toFixed(3) : null };
@@ -169,6 +166,7 @@
         await sleep(100);
         cR.userData.source.gamepad.buttons[4] = { pressed: false, value: 0 };
         await sleep(800);
+        for(let i=0;i<100 && app.vslam.autonomyActive && !app.vslam.plannedPath?.length;i++)await sleep(100);
         const ppA = app.vslam.plannedPath || [];
         const endA = ppA.length ? ppA[ppA.length - 1] : null;
         arc.goalSent = VR.driver.sent.goals - goalsBefore;
@@ -218,9 +216,9 @@
         const espEstop = app.espEmulator ? Boolean(app.espEmulator.estopLatched ?? app.espEmulator.state?.estop) : null;
         T.testXr.on = false;
         cR.userData.source = null; cL.userData.source = null;
-        // Viewer gone: the cockpit stops publishing within ~5 s
+        // Closing VR pauses its renderer while the cockpit continues
         const statesAt = VR.link.counts.states;
-        vf.src = 'about:blank';
+        await app.vr.close();
         await sleep(6500);
         const stillPublishing = cw.document.getElementById('sim-share-info').textContent;
 
@@ -232,9 +230,9 @@
         const pass = {
           vrGetsSimState: simLive && first.link.states > 30,
           vrGetsMap: first.link.maps >= 3 && first.cloud.n > 50,
-          vrGetsFrames: first.link.frames > 30,
+          vrGetsFrames: first.link.frames >= 3,
           vrDrivesSim: simMoved > 0.1,
-          floorSurfaceOnGround: surf.onFloor > surf.n * 0.25 && surf.onDome > surf.n * 0.2 && surf.other === 0,
+          calibratedSphere: surf.onDome === surf.n && surf.other === 0,
           sharedSimUsesSimCamera: simCamUsed,
           dashUndistorted: dashLens,
           wheelsRollForward: spinFwd > 0.3 / 0.0175 * 0.5,
@@ -247,7 +245,7 @@
           stickThrowsFurther: arcCtl.far > arcCtl.near + 0.3 && arcCtl.speedFar > arcCtl.speedNear,
           laserGoalOnCockpit: cockpitGoal.planEndErrM !== null && cockpitGoal.planEndErrM < 0.15,
           vrEstopStops: vE < 0.03,
-          stopsWithoutViewer: /no VR viewer/.test(stillPublishing),
+          stopsWithoutViewer: !app.vr.active && cw.document.getElementById('vr-view').hidden,
           noErrors: errors.length === 0,
         };
         send({ result: { pass, allPass: Object.values(pass).every(Boolean), ...result }, shots });

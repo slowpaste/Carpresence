@@ -181,7 +181,7 @@ class RunRecorder(baseDir: File, private val statusJson: () -> String) {
                 ZipOutputStream(pout).use { zos ->
                     zos.setLevel(0)
                     folder.walkTopDown().filter { it.isFile }.forEach { file ->
-                        zos.putNextEntry(ZipEntry("$name/" + file.relativeTo(folder).path))
+                        zos.putNextEntry(ZipEntry("$name/" + file.relativeTo(folder).invariantSeparatorsPath))
                         file.inputStream().use { it.copyTo(zos as OutputStream, 1 shl 16) }
                         zos.closeEntry()
                     }

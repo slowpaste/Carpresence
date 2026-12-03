@@ -20,7 +20,8 @@ import kotlin.math.sin
  * centre (screen up = truck forward, screen right = truck right), black in the middle.
  *
  * Layers, lowest first:
- *  - link: green breathing = online, truck connected; blue comet = looking for the truck (BLE);
+ *  - link: blue breathing = online, truck connected; blue comet = looking for the truck (BLE). The blue is
+ *    the SCX30 Bronco's paint (hue 214°, sampled from Axial's AXI-2048T1 photo, brightened to glow);
  *    amber pulse = connecting to the server; dim red = no network; brighter while someone drives
  *  - 360° proximity: red toward anything within 25 cm of the body, flashing under 4 cm
  *  - tilt: amber on the downhill side from 10°, flashing red from 20°
@@ -90,12 +91,13 @@ class StatusRingView(ctx: Context) : View(ctx) {
             }
             // Link
             when (link) {
-                // A real green that clearly breathes (a steady dim tint just looked like a grey LCD black)
-                Link.READY -> mix(0, 220, 70, (if (driving) 0.45 else 0.10) + (if (driving) 0.10 else 0.22) * (0.5 + 0.5 * sin(t * 1.6)))
+                // The truck's blue (as the comet while looking for it), clearly breathing: a steady
+                // dim tint just looked like a grey LCD black
+                Link.READY -> mix(BRONCO_R, BRONCO_G, BRONCO_B, (if (driving) 0.45 else 0.10) + (if (driving) 0.10 else 0.22) * (0.5 + 0.5 * sin(t * 1.6)))
                 Link.NO_TRUCK -> {
                     val head = (t * 1.4) % (2 * PI)
                     var d = abs(alpha - head); if (d > PI) d = 2 * PI - d
-                    mix(59, 130, 246, 0.10 + 0.7 * exp(-d * d * 3))
+                    mix(BRONCO_R, BRONCO_G, BRONCO_B, 0.10 + 0.7 * exp(-d * d * 3))
                 }
                 Link.CONNECTING -> mix(245, 158, 11, 0.12 + 0.18 * (0.5 + 0.5 * sin(t * 4)))
                 Link.OFFLINE -> mix(185, 28, 28, 0.10 + 0.06 * sin(t * 1.2))
@@ -136,15 +138,87 @@ class StatusRingView(ctx: Context) : View(ctx) {
         c.drawRect(0f, 0f, w, h, paint)
         // Dark under the lidar's footprint (the visible rim starts at its edge)
         c.drawCircle(cx, cy, min(w, h) * HOLE, hole)
+        leak?.invalidate()
         postInvalidateOnAnimation()
     }
 
+    /** Drawn above this view's top edge by [GlowLeak], so the glow fades into the screen above. */
+    var leak: View? = null
+
+    /** The ring's colour where it meets the top edge at [x] (this view's coordinates). */
+    fun colorAtTop(x: Float): Int {
+        if (width == 0) return Color.BLACK
+        var a = atan2(-height / 2.0, x - width / 2.0)      // sweep angle: 0 = right, clockwise
+        if (a < 0) a += 2 * PI
+        val f = a / (2 * PI) * N
+        val i = f.toInt().coerceIn(0, N - 1)
+        val j = (i + 1) % N
+        val k = (f - i).toFloat()
+        val c0 = colors[i]; val c1 = colors[j]
+        fun ch(sh: Int) = (((c0 shr sh) and 0xff) * (1 - k) + ((c1 shr sh) and 0xff) * k).toInt()
+        return Color.rgb(ch(16), ch(8), ch(0))
+    }
+
     companion object {
+        // The truck's blue: #2674d9 (Axial SCX30 Ford Bronco, blue AXI-2048T1)
+        const val BRONCO_R = 38; const val BRONCO_G = 116; const val BRONCO_B = 217
         const val N = 96
         const val NEAR = 0.25   // m: starts glowing
         const val TOUCH = 0.04  // m: flashing
         const val TILT_WARN = 10.0   // deg: amber starts
         const val TILT_DANGER = 20.0 // deg: flashing red
         const val HOLE = 0.40f  // fraction of the short side kept black in the middle
+    }
+}
+
+/**
+ * The status ring's glow leaking up into the screen above it (no hard line where the ring's half
+ * ends): each column continues the ring's colour at that point of its edge, fading out upward.
+ * Exactly the ring's colour at the seam, so there is no step, then a quick fade and a long soft
+ * tail (the QR code above only gets a faint tint). Takes no touches.
+ */
+class GlowLeak(ctx: Context, private val ring: StatusRingView) : View(ctx) {
+    private val band = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val fade = Paint().apply { xfermode = android.graphics.PorterDuffXfermode(android.graphics.PorterDuff.Mode.DST_IN) }
+    private val cols = IntArray(SAMPLES)
+    private val pos = FloatArray(SAMPLES) { it / (SAMPLES - 1f) }
+    private var fadeH = -1f
+    /** Kept clear of the glow while showing (the QR code: full contrast for cameras). */
+    var exclude: View? = null
+    private val ex = android.graphics.Rect()
+    private val me = android.graphics.Rect()
+
+    init { isClickable = false; isFocusable = false; ring.leak = this }
+
+    override fun onDraw(c: Canvas) {
+        val w = width.toFloat(); val h = height.toFloat()
+        val reach = minOf(h, resources.displayMetrics.density * REACH_DP)
+        val top = h - reach
+        for (i in 0 until SAMPLES) cols[i] = ring.colorAtTop(pos[i] * ring.width)
+        val outer = c.save()
+        exclude?.let { v ->
+            if (v.isShown && v.getGlobalVisibleRect(ex) && getGlobalVisibleRect(me)) {
+                ex.offset(-me.left, -me.top)
+                c.clipOutRect(ex)
+            }
+        }
+        val layer = c.saveLayer(0f, top, w, h, null)
+        band.shader = android.graphics.LinearGradient(0f, 0f, w, 0f, cols, pos, android.graphics.Shader.TileMode.CLAMP)
+        c.drawRect(0f, top, w, h, band)
+        if (fadeH != reach) {
+            fadeH = reach
+            // Strong right at the edge, then a long soft tail
+            fade.shader = android.graphics.LinearGradient(0f, h, 0f, top,
+                intArrayOf(0xFF000000.toInt(), 0x8C000000.toInt(), 0x2E000000, 0x10000000, 0x00000000), floatArrayOf(0f, 0.12f, 0.35f, 0.6f, 1f),
+                android.graphics.Shader.TileMode.CLAMP)
+        }
+        c.drawRect(0f, top, w, h, fade)
+        c.restoreToCount(layer)
+        c.restoreToCount(outer)
+    }
+
+    companion object {
+        const val SAMPLES = 24
+        const val REACH_DP = 110f
     }
 }

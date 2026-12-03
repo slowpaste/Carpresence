@@ -38,7 +38,6 @@ class MainActivity : Activity() {
 
     private lateinit var status: TextView
     private lateinit var runBtn: Button
-    private lateinit var brainBtn: Button
     private lateinit var levelBtn: Button
     private lateinit var flipBtn: Button
     private lateinit var swayBtn: Button
@@ -50,11 +49,28 @@ class MainActivity : Activity() {
     private var faceLoaded = false
     private lateinit var idle: LinearLayout
     private lateinit var qrImage: android.widget.ImageView
+    private lateinit var qrCap: TextView
+    // Which QR the screen shows; tapping it switches. DIRECT: the truck's own Wi-Fi (no relay,
+    // no internet); NORMAL: the relay pairing link or this phone's address, as before.
+    private enum class QrMode { DIRECT, NORMAL }
+    private val TOUCH_LOCK_TILT_DEG = 50.0
+    private val TOUCH_UNLOCK_DELAY_MS = 1500L
+    private val QR_PEEK_MS = 20_000L
+    private var directStep = 1 // which direct code shows: 1 join the Wi-Fi, 2 open the cockpit
+    private var qrMode = QrMode.DIRECT
     private lateinit var qrUrl: TextView
     private lateinit var qrSub: TextView
     private lateinit var line: TextView
     private var shownQrUrl: String? = null
     private var inCall = false
+    // An AI agent is on the screen (its dot face, bubbles): the QR gives way like in a call
+    private var agentShown = false
+    private var peekUntilMs = 0L
+    private var voice: AgentVoice? = null
+    private lateinit var aiVoiceBtn: Button
+    private lateinit var aiListenBtn: Button
+    private var swayFeedNs = 0L
+    private var hintFeedNs = 0L
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences(TruckService.PREFS, MODE_PRIVATE) }
 
@@ -82,7 +98,8 @@ class MainActivity : Activity() {
         val frame = FrameLayout(this).apply { setBackgroundColor(Color.BLACK) }
         val vis = TruckService.VISIBLE_FRACTION
         screen.addView(frame, LinearLayout.LayoutParams(-1, 0, vis))
-        screen.addView(StatusRingView(this), LinearLayout.LayoutParams(-1, 0, 1f - vis))
+        val ring = StatusRingView(this)
+        screen.addView(ring, LinearLayout.LayoutParams(-1, 0, 1f - vis))
 
         face = WebView(this).apply {
             settings.javaScriptEnabled = true
@@ -94,6 +111,8 @@ class MainActivity : Activity() {
                     android.util.Log.w("MainActivity", "face renderer gone (crash=${detail.didCrash()})")
                     faceLoaded = false
                     inCall = false
+                    agentShown = false
+                    voice?.stopSpeaking(); voice?.stopListening()
                     idle.visibility = View.VISIBLE
                     return true
                 }
@@ -118,15 +137,44 @@ class MainActivity : Activity() {
                 @JavascriptInterface fun setInCall(on: Boolean) = runOnUiThread {
                     if (!on) TruckService.instance?.setMainCamera(true) // never leave the driving camera off after a call
                     inCall = on
-                    idle.visibility = if (on) View.GONE else View.VISIBLE
+                    updateIdle()
                     // Only a call starting covers the menu: the page also reports "not in a call"
                     // on every failed reconnect (each second while the link is stopped), which
                     // used to keep shutting the menu
                     if (on) panel.visibility = View.GONE
                     routeToSpeaker(on)
                 }
+                /** The AI's face is showing: the QR code gives way (a tap brings it back for a while). */
+                @JavascriptInterface fun setAgent(on: Boolean) = runOnUiThread { agentShown = on; if (!on) peekUntilMs = 0L; updateIdle() }
+                @JavascriptInterface fun peekQr() = runOnUiThread {
+                    peekUntilMs = android.os.SystemClock.uptimeMillis() + QR_PEEK_MS
+                    updateIdle(); main.postDelayed({ updateIdle() }, QR_PEEK_MS + 50)
+                }
+                @JavascriptInterface fun aiVoiceOn() = prefs.getBoolean(AgentVoice.KEY_VOICE, true)
+                @JavascriptInterface fun aiListenOn() = prefs.getBoolean(AgentVoice.KEY_LISTEN, true) && !inCall
+                /** Speaks aloud; false when the voice is switched off or unavailable. */
+                @JavascriptInterface fun speak(id: String, text: String): Boolean {
+                    if (!prefs.getBoolean(AgentVoice.KEY_VOICE, true)) return false
+                    val v = voice ?: return false
+                    val r = java.util.concurrent.FutureTask { v.speak(id, text) }
+                    runOnUiThread(r)
+                    return runCatching { r.get(2, java.util.concurrent.TimeUnit.SECONDS) }.getOrDefault(false)
+                }
+                @JavascriptInterface fun stopSpeaking() = runOnUiThread { voice?.stopSpeaking() }
+                @JavascriptInterface fun listen(id: String, maxS: Double) = runOnUiThread {
+                    val why = when {
+                        !prefs.getBoolean(AgentVoice.KEY_LISTEN, true) -> "listening is switched off on the truck"
+                        inCall -> "the microphone is in a call"
+                        checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED -> "no microphone permission"
+                        else -> null
+                    }
+                    if (why != null) toFace(JSONObject().put("ev", "listen_done").put("id", id).put("error", why))
+                    else voice?.listen(id, maxS)
+                }
+                @JavascriptInterface fun stopListening() = runOnUiThread { voice?.stopListening() }
             }, "Android")
         }
+        voice = AgentVoice(this) { toFace(it) }
         frame.addView(face, FrameLayout.LayoutParams(-1, -1))
 
         // The QR to drive: drawn natively so it shows even if the WebView is not working; upside
@@ -135,17 +183,34 @@ class MainActivity : Activity() {
         idle = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setBackgroundColor(Color.parseColor("#0b1220"))
+            setBackgroundColor(Color.parseColor("#030912")) // about the status ring's resting glow
             setPadding(dp(6), dp(6), dp(6), dp(4))
             rotation = 180f
         }
+        // One code with an optional caption. Tap: direct ⇄ normal. Hold: in direct, 1/2 Join Wi-Fi
+        // ⇄ 2/2 Open cockpit (the app can't tell when someone has joined, so it doesn't advance itself)
         qrImage = android.widget.ImageView(this).apply { setBackgroundColor(Color.WHITE); scaleType = android.widget.ImageView.ScaleType.FIT_CENTER }
-        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(4) })
+        // The whole area, so it also works while no code shows (starting, failed, no permission)
+        idle.setOnClickListener {
+            qrMode = if (qrMode == QrMode.DIRECT) QrMode.NORMAL else QrMode.DIRECT
+            directStep = 1
+            shownQrUrl = null; refresh()
+        }
+        idle.setOnLongClickListener {
+            if (qrMode != QrMode.DIRECT) return@setOnLongClickListener false
+            directStep = if (directStep == 1) 2 else 1
+            shownQrUrl = null; refresh(); true
+        }
+        qrCap = label(14f, "#e2e8f0", bold = true).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+        idle.addView(qrImage, LinearLayout.LayoutParams(-1, 0, 1f).apply { bottomMargin = dp(2) })
+        idle.addView(qrCap)
         qrUrl = label(16f, "#7dd3fc", bold = true).apply { gravity = Gravity.CENTER }
         qrSub = label(11f, "#94a3b8").apply { gravity = Gravity.CENTER }
         line = label(11f, "#cbd5e1").apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) }
         idle.addView(qrUrl) // qrSub / line are kept up to date but not shown
         frame.addView(idle, FrameLayout.LayoutParams(-1, -1))
+        // The ring's glow fades up into this half (over the face and the QR; the menu covers it)
+        frame.addView(GlowLeak(this, ring).apply { exclude = qrImage }, FrameLayout.LayoutParams(-1, -1))
 
         // Settings: same top-half area
         val box = LinearLayout(this).apply {
@@ -153,10 +218,11 @@ class MainActivity : Activity() {
             setPadding(dp(8), dp(8), dp(8), dp(8))
         }
         runBtn = smallButton("") { toggleService() }
-        brainBtn = smallButton("") { toggleBrain() }
         levelBtn = smallButton("Level") { TruckService.instance?.calibrateLevel() }
         flipBtn = smallButton("") { cycleFlip() }
         swayBtn = smallButton("") { cycleSway() }
+        aiVoiceBtn = smallButton("") { toggleAi(AgentVoice.KEY_VOICE) }
+        aiListenBtn = smallButton("") { toggleAi(AgentVoice.KEY_LISTEN) }
         val closeBtn = smallButton("Close") { panel.visibility = View.GONE }
         fun row(vararg b: View) = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; b.forEach { addView(it) } }
         // Status first, buttons last: upside down that puts the buttons along the screen's top edge
@@ -164,7 +230,7 @@ class MainActivity : Activity() {
         // the status lines scroll, so however long they get the buttons stay put.
         status = label(10f, "#cbd5e1", mono = true).apply { setPadding(0, 0, 0, dp(6)) }
         box.addView(android.widget.ScrollView(this).apply { addView(status) }, LinearLayout.LayoutParams(-1, 0, 1f))
-        box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, brainBtn, closeBtn))
+        box.addView(row(aiVoiceBtn, aiListenBtn)); box.addView(row(swayBtn)); box.addView(row(levelBtn, flipBtn)); box.addView(row(runBtn, closeBtn))
         // Upside down, like the face: it's used from the hood end (touch follows the rotation)
         panel = box.apply { setBackgroundColor(Color.parseColor("#f00b1220")); visibility = View.GONE; rotation = 180f }
         frame.addView(panel, FrameLayout.LayoutParams(-1, -1))
@@ -195,6 +261,38 @@ class MainActivity : Activity() {
         })
     }
 
+    // Touch lock: while the truck is held tipped or upside down (e.g. to plug in its battery), and
+    // for 1.5 s after it is back upright, the screen ignores touches so the hands holding it
+    // can't switch codes, open settings or stop the link. Tilt is the phone's own IMU
+    // (TruckService.surroundings), so it works with the truck's electronics unpowered.
+    private var touchLockUntilMs = 0L
+    private var swallowing = false
+    private var gestureLive = false
+
+    private fun touchLocked(): Boolean {
+        val tilt = TruckService.instance?.surroundings?.tilt()?.first ?: return false
+        val now = android.os.SystemClock.uptimeMillis()
+        if (Math.toDegrees(tilt) > TOUCH_LOCK_TILT_DEG) touchLockUntilMs = now + TOUCH_UNLOCK_DELAY_MS
+        return now < touchLockUntilMs
+    }
+
+    override fun dispatchTouchEvent(ev: android.view.MotionEvent): Boolean {
+        val action = ev.actionMasked
+        if (action == android.view.MotionEvent.ACTION_DOWN) swallowing = touchLocked()
+        if (!swallowing && touchLocked()) {
+            // Locked mid-gesture: cancel it so a press or long press doesn't complete
+            swallowing = true
+            if (gestureLive) {
+                val cancel = android.view.MotionEvent.obtain(ev).apply { setAction(android.view.MotionEvent.ACTION_CANCEL) }
+                super.dispatchTouchEvent(cancel); cancel.recycle()
+            }
+        }
+        val end = action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_CANCEL
+        if (swallowing) { if (end) { swallowing = false; gestureLive = false }; return true }
+        gestureLive = !end
+        return super.dispatchTouchEvent(ev)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) { super.onWindowFocusChanged(hasFocus); if (hasFocus) hideSystemBars() }
 
     private fun hideSystemBars() {
@@ -207,7 +305,26 @@ class MainActivity : Activity() {
         }
     }
 
-    override fun onDestroy() { main.removeCallbacksAndMessages(null); face.destroy(); super.onDestroy() }
+    override fun onDestroy() { main.removeCallbacksAndMessages(null); voice?.close(); voice = null; face.destroy(); super.onDestroy() }
+
+    /** The QR screen shows unless a call or the AI's face has the screen (a tap on the face peeks it). */
+    private fun updateIdle() {
+        val peek = android.os.SystemClock.uptimeMillis() < peekUntilMs
+        idle.visibility = if ((inCall || agentShown) && !peek) View.GONE else View.VISIBLE
+    }
+
+    /** An event for the AI's face page (agent-face.js). */
+    private fun toFace(ev: JSONObject) {
+        if (faceLoaded) face.evaluateJavascript("window.agentNative&&agentNative(${ev})", null)
+    }
+
+    private fun toggleAi(key: String) {
+        val on = !prefs.getBoolean(key, true)
+        prefs.edit().putBoolean(key, on).apply()
+        if (!on && key == AgentVoice.KEY_VOICE) voice?.stopSpeaking()
+        if (!on && key == AgentVoice.KEY_LISTEN) voice?.stopListening()
+        refresh()
+    }
 
     /**
      * WebRTC switches Android into call-audio mode, which can route the operator's voice to the
@@ -239,40 +356,68 @@ class MainActivity : Activity() {
         return if (srv.isNull("httpsPort")) "http://$ip:${srv.getInt("port")}/" else "https://$ip:${srv.getInt("httpsPort")}/"
     }
 
-    private fun showQr(url: String?, stopped: Boolean = false) {
-        val key = if (stopped) "stopped" else url
-        if (key == shownQrUrl) return
-        shownQrUrl = key
-        if (stopped) {
-            // Stop link shut everything down (truck BLE, relay, server, brain, sensors): say so,
-            // rather than "Connecting…", which read as if it were still trying
-            qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
-            qrUrl.text = "Link stopped"; qrSub.text = "Settings → Start link"
-            return
-        }
-        if (url == null) {
-            qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE
-            qrUrl.text = "Connecting…"; qrSub.text = "Waiting for Wi-Fi or mobile data"
-            return
-        }
-        val m = com.google.zxing.qrcode.QRCodeWriter().encode(url, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0,
+    private fun qrDrawable(text: String): android.graphics.drawable.Drawable {
+        val m = com.google.zxing.qrcode.QRCodeWriter().encode(text, com.google.zxing.BarcodeFormat.QR_CODE, 0, 0,
             mapOf(com.google.zxing.EncodeHintType.MARGIN to 2))
         val bmp = android.graphics.Bitmap.createBitmap(m.width, m.height, android.graphics.Bitmap.Config.ARGB_8888)
         for (y in 0 until m.height) for (x in 0 until m.width) bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
-        qrImage.setImageDrawable(android.graphics.drawable.BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) })
-        qrImage.scaleType = android.widget.ImageView.ScaleType.FIT_CENTER
-        qrImage.visibility = View.VISIBLE
-        val pairing = url.contains("/pair#k=")
-        // The address people can also type: host only (the pairing key itself is only in the QR)
-        qrUrl.text = (if (pairing) url.substringBefore("/pair#") else url).removePrefix("https://").removeSuffix("/")
-        qrSub.text = when {
-            pairing -> "Scan: drive now, no login · or open the address and log in"
-            url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172.") ->
-                "Same Wi-Fi only · accept the certificate warning once"
-            else -> "Open the address and log in"
-        }
+        return android.graphics.drawable.BitmapDrawable(resources, bmp).apply { setFilterBitmap(false) }
     }
 
+    /** Shows one code (content to caption, or none) and the address line; redraws only on change. */
+    private fun render(code: Pair<String, String?>?, address: String, sub: String) {
+        val key = "${code?.first}~${code?.second}|$address"
+        if (key == shownQrUrl) return
+        shownQrUrl = key
+        if (code == null) { qrImage.setImageDrawable(null); qrImage.visibility = View.INVISIBLE; qrCap.visibility = View.GONE }
+        else {
+            qrImage.setImageDrawable(qrDrawable(code.first)); qrImage.visibility = View.VISIBLE
+            qrCap.text = code.second ?: ""; qrCap.visibility = if (code.second == null) View.GONE else View.VISIBLE
+        }
+        qrUrl.text = address; qrSub.text = sub
+    }
+
+    private fun showQr(url: String?, stopped: Boolean = false) {
+        // Stop link shut everything down (truck BLE, relay, server, brain, sensors): say so,
+        // rather than "Connecting…", which read as if it were still trying
+        if (stopped) return render(null, "Link stopped", "Settings → Start link")
+        if (url == null) return render(null, "Connecting…", "Waiting for Wi-Fi or mobile data")
+        val pairing = url.contains("/pair#k=")
+        // The address people can also type: host only (the pairing key itself is only in the QR)
+        render(url to null, (if (pairing) url.substringBefore("/pair#") else url).removePrefix("https://").removeSuffix("/"),
+            when {
+                pairing -> "Scan: drive now, no login · or open the address and log in"
+                url.startsWith("https://192.") || url.startsWith("https://10.") || url.startsWith("https://172.") ->
+                    "Same Wi-Fi only · accept the certificate warning once"
+                else -> "Open the address and log in"
+            })
+    }
+
+    /**
+     * Direct: the truck's own Wi-Fi. Two codes, one at a time (the screen only fits one); holding
+     * the screen switches: 1 joins it (phone cameras offer to join a Wi-Fi QR code), 2 opens the
+     * cockpit on it. A new network name and password every time it starts.
+     */
+    private fun showDirect(st: JSONObject?) {
+        if (!wifiPermitted()) return render(null, "Allow Nearby Wi-Fi devices", "Needed for the truck's own Wi-Fi · tap for the normal code")
+        val info = DirectHotspot.info
+        if (info == null) {
+            val err = DirectHotspot.error
+            return render(null, if (err != null) "Truck Wi-Fi: $err" else "Starting the truck's Wi-Fi…", "Tap for the normal code")
+        }
+        val join = DirectHotspot.wifiQr(info) to "1/2 · Join Wi-Fi"
+        val ip = DirectHotspot.address() ?: return render(join, info.ssid, "Join, then wait for the second code")
+        val srv = st?.optJSONObject("server")
+        val url = if (srv == null || srv.isNull("httpsPort")) "http://$ip:${TruckService.PORT}/" else "https://$ip:${srv.getInt("httpsPort")}/"
+        val second = directStep == 2
+        render(if (second) url to "2/2 · Open cockpit" else join,
+            if (second) url.removePrefix("https://").removePrefix("http://").removeSuffix("/") else info.ssid,
+            "Scan 1 to join the truck's Wi-Fi, hold for 2 and scan it · accept the certificate warning once")
+    }
+
+    private fun wifiPermitted() = if (Build.VERSION.SDK_INT >= 33)
+        checkSelfPermission(Manifest.permission.NEARBY_WIFI_DEVICES) == PackageManager.PERMISSION_GRANTED
+    else checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private fun needed(): Array<String> = buildList {
         add(Manifest.permission.CAMERA)
@@ -280,6 +425,9 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 31) { add(Manifest.permission.BLUETOOTH_SCAN); add(Manifest.permission.BLUETOOTH_CONNECT) }
         else add(Manifest.permission.ACCESS_FINE_LOCATION)
         if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.POST_NOTIFICATIONS)
+        // The truck's own Wi-Fi (DirectHotspot)
+        if (Build.VERSION.SDK_INT >= 33) add(Manifest.permission.NEARBY_WIFI_DEVICES)
+        else if (Build.VERSION.SDK_INT >= 31) add(Manifest.permission.ACCESS_FINE_LOCATION)
     }.toTypedArray()
 
     private fun missing() = needed().filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
@@ -335,7 +483,19 @@ class MainActivity : Activity() {
             val svc = TruckService.instance
             val m = svc?.motion?.takeIf { android.os.SystemClock.elapsedRealtime() - svc.motionMs < 200 }
             val level = swayLevel()
-            if (level == Sway.StrengthLevel.OFF) {
+            if (agentShown && !inCall) {
+                // The AI's face has the screen: the screen holds still and the dot itself feels the
+                // truck (agent-body.js), so it can hit the screen's edges, tumble and look around
+                if (face.scaleX != 1f || face.translationX != 0f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f; sway.reset() }
+                if (faceLoaded && ns - swayFeedNs > 30_000_000L) {
+                    swayFeedNs = ns
+                    if (m != null) face.evaluateJavascript("window.motionIn&&motionIn(${m[0]},${m[1]},${m[2]},${m[3]},${m[4]},${m[5]},${level.gain})", null)
+                    if (ns - hintFeedNs > 200_000_000L) {
+                        hintFeedNs = ns
+                        svc?.faceHint?.let { face.evaluateJavascript("window.hintIn&&hintIn($it)", null) }
+                    }
+                }
+            } else if (level == Sway.StrengthLevel.OFF) {
                 if (face.scaleX != 1f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f }
             } else {
                 sway.step(dt, m?.copyOfRange(0, 3), m?.copyOfRange(3, 6))
@@ -343,6 +503,12 @@ class MainActivity : Activity() {
                 val p = sway.pose(level, pxPerM, Sway.LIMIT_FRACTION * minOf(face.width, face.height))
                 face.translationX = p.dxPx; face.translationY = p.dyPx; face.rotation = p.rotDeg
                 face.scaleX = Sway.OVERSCAN * p.zoom; face.scaleY = Sway.OVERSCAN * p.zoom
+                // The AI's dot and bubbles also jiggle inside the swaying screen: give the page the
+                // screen's motion (~30 Hz; the page derives the jolts from it)
+                if (agentShown && faceLoaded && ns - swayFeedNs > 30_000_000L) {
+                    swayFeedNs = ns
+                    face.evaluateJavascript("window.swayIn&&swayIn(${p.dxPx},${p.dyPx},${p.rotDeg},${p.zoom})", null)
+                }
             }
             android.view.Choreographer.getInstance().postFrameCallback(this)
         }
@@ -355,28 +521,24 @@ class MainActivity : Activity() {
         CameraSource.Flip.valueOf(prefs.getString(TruckService.KEY_CAM_FLIP, null) ?: TruckService.DEFAULT_FLIP.name)
     }.getOrDefault(TruckService.DEFAULT_FLIP)
 
-    private fun brainOn() = prefs.getBoolean(TruckService.KEY_BRAIN, true)
-
-    private fun toggleBrain() {
-        prefs.edit().putBoolean(TruckService.KEY_BRAIN, !brainOn()).apply()
-        if (TruckService.instance != null) {
-            stopService(Intent(this, TruckService::class.java))
-            main.postDelayed({ startLink() }, 600)
-        }
-    }
-
     private fun refresh() {
         // Load the screen page once the service's server is up (and again after a restart)
         if (TruckService.latestStatus != null && !faceLoaded) {
             faceLoaded = true
             face.loadUrl("http://127.0.0.1:${TruckService.PORT}/face.html")
         } else if (TruckService.latestStatus == null) faceLoaded = false
-        brainBtn.text = if (brainOn()) "SLAM: phone" else "SLAM: elsewhere"
         flipBtn.text = "Camera: ${currentFlip().label}"
         swayBtn.text = "Picture sway: ${swayLevel().label}"
+        aiVoiceBtn.text = "AI voice: ${if (prefs.getBoolean(AgentVoice.KEY_VOICE, true)) "on" else "off"}"
+        aiListenBtn.text = "AI listening: ${if (prefs.getBoolean(AgentVoice.KEY_LISTEN, true)) "on" else "off"}"
         levelBtn.isEnabled = TruckService.latestStatus != null
         val st: JSONObject? = TruckService.latestStatus
-        if (!inCall) showQr(driveUrl(st), stopped = st == null && TruckService.instance == null && missing().isEmpty())
+        // The truck's own Wi-Fi runs while the direct code is showing and the link is up
+        if (qrMode == QrMode.DIRECT && st != null && wifiPermitted()) { DirectHotspot.ensure(this); DirectHotspot.address() } else DirectHotspot.stop()
+        if (!inCall) {
+            val stopped = st == null && TruckService.instance == null && missing().isEmpty()
+            if (qrMode == QrMode.DIRECT && !stopped) showDirect(st) else showQr(driveUrl(st), stopped = stopped)
+        }
         runBtn.text = if (st != null) "Stop link" else "Start link"
         line.text = summary(st)
         if (st == null) {

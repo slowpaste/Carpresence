@@ -1,6 +1,6 @@
 /*
  * Axial SCX30 + GOUPRC GP-M32 30A ESC + Seeed Studio XIAO ESP32-C6
- * + 4x TOF400C (VL53L1X 4m Laser Ranging) BLE RC Receiver Firmware
+ * + 3x TOF400C (VL53L1X 4m Laser Ranging) + VL53L7CX 8x8 front BLE RC Receiver Firmware
  *
  * Pinout on Seeed Studio XIAO ESP32-C6 (README "Hardware Wiring" has the full table):
  *   D0  (GPIO0)  -> D500 PWM (optional speed control; not driven yet: input = its own 10 Hz)
@@ -11,9 +11,9 @@
  *   D5  (GPIO23) -> Shared I2C SDA (TOF400Cs + front board)  [this harness: SDA on D5]
  *   D6  (GPIO16) -> Right TOF400C XSHUT (Reassigned to I2C 0x31)
  *   D7  (GPIO17) -> Rear  TOF400C XSHUT (Reassigned to I2C 0x32)
- *   D8  (GPIO19) -> Front-Low TOF400C XSHUT (optional, Reassigned to I2C 0x33)
+ *   D8  (GPIO19) -> free
  *   D9  (GPIO20) -> D500 Tx (Serial1 RX, 230400 baud)
- *   D10 (GPIO18) -> 8x8 VL53L5CX XSHUT (held LOW = off until the firmware reads it)
+ *   D10 (GPIO18) -> front board enable: 8x8 VL53L7CX LPn (or the older VL53L3CX's XSHUT)
  *   3V3 (Pin 12) -> TOF400C VIN pins + 8x8 VIN (Safe 3.3V logic domain)
  *   5V  (Pin 14) -> GP-M32 ESC 5V BEC (red) + servo middle wire + D500 P5V (common 5V bus)
  *   GND (Pin 13) -> Common Ground (ESC + servo + D500 + TOF400Cs + 8x8)
@@ -28,6 +28,7 @@
 #include <BLEUtils.h>
 #include <BLE2902.h>
 #include <ESP32Servo.h>
+#include "tof8_config.h"
 
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
 #define CONTROL_CHAR_UUID   "beb5483e-36e1-4688-b7f5-ea07361b26a8"
@@ -36,6 +37,7 @@
 // (each = bytes 2..45 of a checksummed LD packet: speed u16, start angle u16, 12 x (mm u16, intensity u8),
 // end angle u16, the D500's timestamp u16 (ms, wraps at 30000): the phone maps it onto its own clock)
 #define LIDAR_CHAR_UUID     "6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4"
+#define TOF8_CHAR_UUID      "c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4"
 
 // XIAO ESP32-C6 PWM & I2C / XSHUT Pins
 constexpr int PIN_ESC_THROTTLE = D1;
@@ -45,7 +47,6 @@ constexpr int PIN_I2C_SDA      = D5; // this harness: sensor SDA is on D5, SCL o
 constexpr int PIN_I2C_SCL      = D4;
 constexpr int PIN_XSHUT_RIGHT  = D6;
 constexpr int PIN_XSHUT_REAR   = D7;
-constexpr int PIN_XSHUT_FRONT  = D8;
 constexpr int PIN_L5CX_LPN     = D10; // 8x8 VL53L5CX enable (board pin "XSHUT"): held LOW (off) so it can't answer at 0x29 while the ToFs are readdressed
 constexpr int PIN_D500_UART_RX = D9; // D500 360° LiDAR TX (230400 baud, 3.3V UART) -> XIAO D9 (GPIO20)
 constexpr int PIN_STATUS_LED   = LED_BUILTIN;
@@ -54,7 +55,6 @@ constexpr int PIN_STATUS_LED   = LED_BUILTIN;
 constexpr uint8_t I2C_ADDR_LEFT  = 0x30;
 constexpr uint8_t I2C_ADDR_RIGHT = 0x31;
 constexpr uint8_t I2C_ADDR_REAR  = 0x32;
-constexpr uint8_t I2C_ADDR_FRONT = 0x33;
 
 // Safety & Timing Constants
 constexpr uint32_t ESC_ARM_DELAY_MS       = 3000;
@@ -87,6 +87,8 @@ Servo steerServo;
 enum class FrontChip { NONE, L3CX, L5CX, OTHER };
 FrontChip probeFrontBoard();
 void initFrontL3cx();
+void initFrontTof8();
+void pollFrontTof8();
 
 void writeEsc(int us)   { escServo.writeMicroseconds(REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us); }
 void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us); }
@@ -94,18 +96,15 @@ void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_N
 VL53L1X tofLeft;
 VL53L1X tofRight;
 VL53L1X tofRear;
-VL53L1X tofFront;
 
 bool tofLeftOnline  = false;
 bool tofRightOnline = false;
 bool tofRearOnline  = false;
-bool tofFrontOnline = false;
 
 uint16_t distLeftMm  = 4000;
 uint16_t distRightMm = 4000;
 uint16_t distRearMm  = 4000;
-uint16_t distFrontMm = 4000;
-// Front board on D10 (a VL53L3CX until the VL53L7CX arrives), moved to 0x34
+// Older front board on D10 (VL53L3CX, before the 8x8), moved to 0x34; still detected if refitted
 VL53LX frontL3cx(&Wire, PIN_L5CX_LPN);
 bool frontL3cxOnline = false;
 uint16_t distFrontL3cxMm = 0;           // nearest real target, 0 = nothing
@@ -177,6 +176,17 @@ BLECharacteristic* pControlChar   = nullptr;
 BLECharacteristic* pTelemetryChar = nullptr;
 BLECharacteristic* pLidarChar     = nullptr;
 BLE2902*           pLidarCccd     = nullptr;
+BLECharacteristic* pTof8Char = nullptr;
+BLE2902* pTof8Cccd = nullptr;
+#if CARPRESENCE_TOF8_MODEL
+Tof8Sensor frontTof8(&Wire, PIN_L5CX_LPN);
+Tof8Results tof8Results; // large ULD result buffer: keep it out of the loop stack
+bool tof8Online = false;
+uint8_t tof8Seq = 0;
+uint32_t tof8Frames = 0;   // frames read since boot (status line shows the rate)
+uint16_t tof8NearestMm = 0; // nearest valid zone in the last frame, 0 = none
+uint8_t tof8ValidZones = 0;
+#endif
 
 extern volatile bool bleConnected; // defined with the other state below
 void publishLidarBatch() {
@@ -255,15 +265,13 @@ bool initSingleToF(VL53L1X& sensor, int xshutPin, uint8_t newAddr, const char* l
 }
 
 void initPerimeterToFSensors() {
-  // 1. Hold all 4 TOF400C sensors in hardware shutdown (XSHUT = LOW)
+  // 1. Hold the 3 TOF400C sensors in hardware shutdown (XSHUT = LOW)
   pinMode(PIN_XSHUT_LEFT, OUTPUT);
   pinMode(PIN_XSHUT_RIGHT, OUTPUT);
   pinMode(PIN_XSHUT_REAR, OUTPUT);
-  pinMode(PIN_XSHUT_FRONT, OUTPUT);
   digitalWrite(PIN_XSHUT_LEFT, LOW);
   digitalWrite(PIN_XSHUT_RIGHT, LOW);
   digitalWrite(PIN_XSHUT_REAR, LOW);
-  digitalWrite(PIN_XSHUT_FRONT, LOW);
   // The 8x8 shares the bus and also boots at 0x29: keep it off (most boards pull LPn high)
   pinMode(PIN_L5CX_LPN, OUTPUT);
   digitalWrite(PIN_L5CX_LPN, LOW);
@@ -279,6 +287,30 @@ void initPerimeterToFSensors() {
     Serial.println("  (1 = board pulls it up = wired and powered)");
     for (int i = 2; i < 6; i++) { pinMode(pins[i], OUTPUT); digitalWrite(pins[i], LOW); }
   }
+  // Bus clear: a sensor cut off mid-read (the XIAO reset, the sensor didn't) keeps SDA low and
+  // the whole bus is dead. Clocking SCL until it lets go, then a STOP, frees it. If SDA stays low
+  // after 9 clocks, nothing is holding it: the SDA wire is off (or shorted to GND).
+  // (SDA sensed against the weak pull-down: a wire that's off reads a firm 0, not a floating pin)
+  pinMode(PIN_I2C_SDA, INPUT_PULLDOWN);
+  pinMode(PIN_I2C_SCL, INPUT);
+  delay(1);
+  if (digitalRead(PIN_I2C_SDA) == LOW) {
+    int clocks = 0;
+    pinMode(PIN_I2C_SCL, OUTPUT_OPEN_DRAIN);
+    while (clocks < 9 && digitalRead(PIN_I2C_SDA) == LOW) {
+      digitalWrite(PIN_I2C_SCL, LOW); delayMicroseconds(5);
+      digitalWrite(PIN_I2C_SCL, HIGH); delayMicroseconds(5);
+      clocks++;
+    }
+    const bool freed = digitalRead(PIN_I2C_SDA) == HIGH;
+    if (freed) { // STOP: SDA low -> high while SCL is high
+      pinMode(PIN_I2C_SDA, OUTPUT_OPEN_DRAIN); digitalWrite(PIN_I2C_SDA, LOW); delayMicroseconds(5);
+      digitalWrite(PIN_I2C_SDA, HIGH); delayMicroseconds(5);
+    }
+    pinMode(PIN_I2C_SDA, INPUT); pinMode(PIN_I2C_SCL, INPUT);
+    Serial.printf(freed ? "[SCX30] I2C: SDA was held low by a sensor, freed after %d clocks\n"
+                        : "[SCX30] I2C: SDA stays low after %d clocks: SDA wire off at D5 or shorted to GND\n", clocks);
+  }
   Wire.setBufferSize(256);  // the VL53L3CX driver reads up to 256 bytes at a time
   Wire.begin(PIN_I2C_SDA, PIN_I2C_SCL);
   Wire.setClock(400000); // 400 kHz Fast-Mode I2C
@@ -287,9 +319,10 @@ void initPerimeterToFSensors() {
   tofLeftOnline  = initSingleToF(tofLeft,  PIN_XSHUT_LEFT,  I2C_ADDR_LEFT,  "LEFT (+60 deg)");
   tofRightOnline = initSingleToF(tofRight, PIN_XSHUT_RIGHT, I2C_ADDR_RIGHT, "RIGHT (-60 deg)");
   tofRearOnline  = initSingleToF(tofRear,  PIN_XSHUT_REAR,  I2C_ADDR_REAR,  "REAR (180 deg)");
-  tofFrontOnline = initSingleToF(tofFront, PIN_XSHUT_FRONT, I2C_ADDR_FRONT, "FRONT-LOW (0 deg)");
-  if (probeFrontBoard() == FrontChip::L3CX) initFrontL3cx();
-  // What's on the bus now (expect 0x30 0x31 0x32; the 8x8 is off again)
+  const FrontChip front = probeFrontBoard();
+  if (front == FrontChip::L3CX) initFrontL3cx();
+  else if (front == FrontChip::L5CX) initFrontTof8();
+  // What's on the bus now (expect 0x30 0x31 0x32, plus 0x35 when the 8x8 is running)
   Serial.print("[SCX30] I2C scan:");
   int found = 0;
   for (uint8_t ad = 1; ad < 127; ad++) {
@@ -316,7 +349,25 @@ FrontChip probeFrontBoard() {
   digitalWrite(PIN_L5CX_LPN, HIGH);
   delay(20);
   Wire.beginTransmission(0x29);
-  if (Wire.endTransmission() != 0) {
+  bool at29 = Wire.endTransmission() == 0;
+#if CARPRESENCE_TOF8_MODEL
+  // A XIAO reset doesn't power-cycle the 8x8, so it keeps the 0x35 an earlier boot gave it (and
+  // LPn low doesn't silence it while it's still ranging): move it back to 0x29 the way the ST
+  // driver's set_i2c_address() does (page 0, register 0x0004 = 7-bit address, back to page 2).
+  if (!at29) {
+    Wire.beginTransmission(0x35);
+    if (Wire.endTransmission() == 0) {
+      const uint8_t steps[3][3] = {{0x7F, 0xFF, 0x00}, {0x00, 0x04, 0x29}, {0x7F, 0xFF, 0x02}};
+      uint8_t dev = 0x35;
+      for (auto& s : steps) { Wire.beginTransmission(dev); Wire.write(s, 3); Wire.endTransmission(); if (s[1] == 0x04) dev = 0x29; }
+      delay(5);
+      Wire.beginTransmission(0x29);
+      at29 = Wire.endTransmission() == 0;
+      Serial.printf("[SCX30] 8x8 (D10): still at 0x35 from an earlier boot, moved back to 0x29: %s\n", at29 ? "ok" : "failed");
+    }
+  }
+#endif
+  if (!at29) {
     Serial.println("[SCX30] 8x8 (D10): nothing answers at 0x29 (check VCC/GND/SDA/SCL/XSHUT)");
     digitalWrite(PIN_L5CX_LPN, LOW);
     return FrontChip::NONE;
@@ -335,7 +386,7 @@ FrontChip probeFrontBoard() {
     Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x00); Wire.endTransmission();
     bool ok = readReg16(0x0000, id, 2);
     Wire.beginTransmission(0x29); Wire.write(0x7F); Wire.write(0xFF); Wire.write(0x02); Wire.endTransmission();
-    if (ok && id[0] == 0xF0 && id[1] == 0x02) { Serial.println("[SCX30] front board (D10): VL53L5CX/L7CX found (8x8) - firmware support still to come"); kind = FrontChip::L5CX; }
+    if (ok && id[0] == 0xF0 && id[1] == 0x02) { Serial.println("[SCX30] front board (D10): VL53L5CX/L7CX family found (8x8)"); kind = FrontChip::L5CX; }
     else Serial.printf("[SCX30] front board (D10): unknown chip at 0x29 (id %02X %02X)\n", id[0], id[1]);
   }
   digitalWrite(PIN_L5CX_LPN, LOW);
@@ -354,6 +405,72 @@ void initFrontL3cx() {
   }
   frontL3cxOnline = true;
   Serial.printf("[SCX30] front VL53L3CX online at I2C 0x%02X (short mode, 33 ms)\n", I2C_ADDR_FRONT_L3CX);
+}
+
+void initFrontTof8() {
+#if CARPRESENCE_TOF8_MODEL
+  // Setup uploads the sensor's firmware over I2C and now and then fails once (seen on the first
+  // boot after the harness plug was reseated), so try a few times. A retry is safe: the driver
+  // remembers the 0x35 it already gave the sensor, and init_sensor() reboots it either way.
+  frontTof8.begin();
+  const char* failedAt = nullptr;
+  for (int attempt = 1; attempt <= 3; attempt++) {
+    failedAt = frontTof8.init_sensor(0x35 << 1) != 0 ? "init"
+             : frontTof8.TOF8_FN(set_resolution)(64) != 0 ? "resolution"
+             : frontTof8.TOF8_FN(set_ranging_frequency_hz)(5) != 0 ? "frequency"
+             : frontTof8.TOF8_FN(start_ranging)() != 0 ? "start" : nullptr;
+    if (!failedAt) break;
+    Serial.printf("[SCX30] 8x8 setup attempt %d failed at %s\n", attempt, failedAt);
+    delay(50);
+  }
+  if (failedAt) {
+    digitalWrite(PIN_L5CX_LPN, LOW);
+    Serial.println("[SCX30] 8x8 init failed: check selected model and wiring");
+    return;
+  }
+  tof8Online = true;
+  Serial.println("[SCX30] 8x8 online, 64 zones at 5 Hz, I2C 0x35");
+#else
+  Serial.println("[SCX30] 8x8 fitted: select CARPRESENCE_TOF8_MODEL=5 or 7 and install its STM32duino library");
+#endif
+}
+
+void pollFrontTof8() {
+#if CARPRESENCE_TOF8_MODEL
+  if (!tof8Online) return;
+  Wire.beginTransmission(0x35);
+  if (Wire.endTransmission() != 0) { tof8Online = false; return; }
+  uint8_t ready = 0;
+  if (frontTof8.TOF8_FN(check_data_ready)(&ready) != 0 || !ready) return;
+  if (frontTof8.TOF8_FN(get_ranging_data)(&tof8Results) != 0) return;
+  tof8Frames++;
+  uint8_t packet[202] = {0x54, 0x38, 1, tof8Seq++};
+  const uint32_t stamp = millis();
+  for (int i = 0; i < 4; ++i) packet[4 + i] = (stamp >> (i * 8)) & 0xFF;
+  packet[8] = TOF8_FOV_CENTIDEG & 0xFF; packet[9] = TOF8_FOV_CENTIDEG >> 8;
+  for (int row = 0; row < 8; ++row) for (int col = 0; col < 8; ++col) {
+    int r = TOF8_FLIP_ROWS ? 7 - row : row;
+    int c = TOF8_FLIP_COLUMNS ? 7 - col : col;
+    for (int turn = 0; turn < TOF8_QUARTER_TURNS; ++turn) { const int old = r; r = 7 - c; c = old; }
+    const int src = r * 8 + c, dst = row * 8 + col;
+    uint16_t best = 0; uint8_t status = 255;
+    for (int t = 0; t < TOF8_TARGETS && t < tof8Results.nb_target_detected[src]; ++t) {
+      const int i = src * TOF8_TARGETS + t;
+      const int mm = tof8Results.distance_mm[i];
+      if (tof8Results.target_status[i] == 5 && mm >= 60 && mm <= 2500 && (!best || mm < best)) { best = mm; status = 5; }
+    }
+    packet[10 + dst * 2] = best & 0xFF; packet[11 + dst * 2] = best >> 8;
+    packet[138 + dst] = status;
+  }
+  uint16_t nearest = 0; uint8_t valid = 0;
+  for (int z = 0; z < 64; ++z) if (packet[138 + z] == 5) {
+    const uint16_t mm = packet[10 + z * 2] | (packet[11 + z * 2] << 8);
+    valid++; if (!nearest || mm < nearest) nearest = mm;
+  }
+  tof8NearestMm = nearest; tof8ValidZones = valid;
+  if (!bleConnected || !pTof8Char || !pTof8Cccd->getNotifications()) return;
+  pTof8Char->setValue(packet, sizeof(packet)); pTof8Char->notify();
+#endif
 }
 
 // The ST driver retries a failed I2C read forever, which would freeze the control loop: only
@@ -396,10 +513,6 @@ void pollPerimeterToFSensors() {
   if (tofRearOnline && tofRear.dataReady()) {
     uint16_t mm = tofRear.read(false);
     if (!tofRear.timeoutOccurred() && mm > 0) distRearMm = mm;
-  }
-  if (tofFrontOnline && tofFront.dataReady()) {
-    uint16_t mm = tofFront.read(false);
-    if (!tofFront.timeoutOccurred() && mm > 0) distFrontMm = mm;
   }
 }
 
@@ -629,6 +742,8 @@ void setup() {
   pLidarChar = pService->createCharacteristic(LIDAR_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
   pLidarCccd = new BLE2902();
   pLidarChar->addDescriptor(pLidarCccd);
+  pTof8Char = pService->createCharacteristic(TOF8_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
+  pTof8Cccd = new BLE2902(); pTof8Char->addDescriptor(pTof8Cccd);
 
   pService->start();
 
@@ -676,6 +791,7 @@ void loop() {
     lastTofPollMs = now;
     pollPerimeterToFSensors();
     pollFrontL3cx();
+    pollFrontTof8();
   }
 
   if (now - lastPwmTickMs >= PWM_TICK_MS) {
@@ -706,13 +822,22 @@ void loop() {
                   static_cast<unsigned long>(d500BadCrc),
                   static_cast<unsigned long>(lidarNotifies - lastNotifies));
     lastGood = d500GoodPackets; lastNotifies = lidarNotifies;
-    Serial.printf("[SCX30] %s ble=%s rx=%uHz esc=%dus steer=%dus tof=%d%d%d%d d500=%s\n",
+    Serial.printf("[SCX30] %s ble=%s rx=%uHz esc=%dus steer=%dus tof=%d%d%d d500=%s\n",
                   kStateNames[static_cast<uint8_t>(sysState)], bleConnected ? "connected" : "advertising",
                   measuredRxHz, currentEscUs, currentSteerUs,
-                  tofLeftOnline, tofRightOnline, tofRearOnline, tofFrontOnline, d500Online ? "online" : "none");
+                  tofLeftOnline, tofRightOnline, tofRearOnline, d500Online ? "online" : "none");
     Serial.printf("[SCX30] link: failsafe entries %u, longest frame gap %lu ms (since last telemetry)\n",
                   failsafeTrips, static_cast<unsigned long>(maxGapMs));
-    Serial.printf("[SCX30] mm left=%u right=%u rear=%u front3cx=%s%u\n", distLeftMm, distRightMm, distRearMm,
-                  frontL3cxOnline ? "" : "offline/", distFrontL3cxMm);
+    char front[64] = "front=none";
+#if CARPRESENCE_TOF8_MODEL
+    static uint32_t lastTof8Frames = 0;
+    if (tof8Online)
+      snprintf(front, sizeof(front), "front8x8=%luHz nearest=%u (%u/64 zones)",
+               static_cast<unsigned long>(tof8Frames - lastTof8Frames), tof8NearestMm, tof8ValidZones);
+    else if (tof8Frames) snprintf(front, sizeof(front), "front8x8=offline");
+    lastTof8Frames = tof8Frames;
+#endif
+    if (frontL3cxOnline) snprintf(front, sizeof(front), "front3cx=%u", distFrontL3cxMm);
+    Serial.printf("[SCX30] mm left=%u right=%u rear=%u %s\n", distLeftMm, distRightMm, distRearMm, front);
   }
 }

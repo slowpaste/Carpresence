@@ -1,5 +1,5 @@
 /**
- * Controls for splat-capture.js, shared by the cockpit's Capture menu and desktop.html.
+ * Controls for measured point colours and offline capture in the regular cockpit.
  * Expects the elements chk-cam-colour, btn-capture, btn-capture-clear, btn-capture-folder,
  * btn-capture-zip and capture-info in the page.
  */
@@ -75,7 +75,6 @@ export function wireCaptureUi({ capture, layers, available = () => true, unavail
     const parts = [
       `${s.keyframes} frames`,
       `${s.points.toLocaleString()} points`,
-      `${s.floorCells.toLocaleString()} floor cells`,
     ];
     if (s.folder) parts.push(`→ ${s.folder}${s.pendingWrites ? ` (writing ${s.pendingWrites})` : ''}`);
     info.textContent = parts.join(' · ') + (s.error ? ` · error: ${s.error}` : '') + (note ? ` · ${note}` : '');

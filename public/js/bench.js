@@ -14,7 +14,7 @@
 
 import { SyntheticSCX30World, ARENA_HALF_SIZE, ANNEX_NORTH_Y, DOORWAY_X_MIN, DOORWAY_X_MAX } from './sim-world.js';
 import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { gauss, gtSurfaceDistance, perturbScans as perturbScansWith, realisticD500, rand as gaussRand, reseed } from './bench-common.js';
+import { MAPPING_ROUTE, gauss, gtSurfaceDistance, perturbScans as perturbScansWith, realisticD500, rand as gaussRand, reseed } from './bench-common.js';
 import { MotionHistory, prepareD500 } from './lidar-prep.js';
 import { SplatCapture } from './splat-capture.js';
 import { setCameraCalOverride, simCameraCal } from './camera-model.js';
@@ -43,12 +43,7 @@ const LIDAR_N = parseInt(params.get('lidarN') || '450', 10);
 const out = document.getElementById('out');
 const log = (s) => { out.textContent += `${s}\n`; };
 
-const LAP = [
-  [-0.6, -1.55], [0.9, -1.6], [1.55, -1.2], [1.55, 0.2], [1.5, 1.5], [0.4, 1.55],
-  [-0.95, 1.5], [-0.95, 2.6], [-1.4, 3.6], [-0.9, 4.15], [0.3, 4.15], [1.5, 4.1],
-  [1.5, 2.6], [0.3, 2.5], [-0.95, 2.45], [-0.95, 1.45], [-1.72, 1.2], [-1.72, -0.6],
-  [-1.2, -1.25],
-];
+const LAP = MAPPING_ROUTE;
 const LAPS = parseInt(params.get('laps') || '2', 10);
 const ROUTE = Array.from({ length: LAPS }, () => LAP).flat();
 // Pose "hiccups": kick=t:dx:dy:dthDeg[,t:...] shifts the SLAM pose (not the truck) at sim time t,
@@ -201,6 +196,8 @@ async function run() {
   progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
   let frameNo = 0;
   const sim = new SyntheticSCX30World();
+  sim.cameraModel = params.get('simlens') === 'ideal' ? 'ideal' : 'real';
+  setCameraCalOverride(simCameraCal(sim.cameraModel));
   const vslam = new MonocularIMUVSLAM();
   if (params.get('seed')) {
     // Different noise realisation for both the bench perturbations and the simulator IMU
@@ -234,7 +231,7 @@ async function run() {
   cam.height = 300;
   const camCtx = cam.getContext('2d');
   const capture = USE_CAPTURE ? new SplatCapture() : null;
-  if (capture) { setCameraCalOverride(simCameraCal()); vslam.colorCloud = capture; capture.start(); }
+  if (capture) { vslam.colorCloud = capture; capture.start(); }
 
   let wp = 0;
   if (params.get('matchEven') === '0') vslam.mapConfig.matchEven = false;
@@ -444,6 +441,8 @@ async function run() {
     routeCompleted: wp >= ROUTE.length,
     waypointsReached: wp,
     camera: USE_CAMERA,
+    cameraModel: sim.cameraModel,
+    cameraCalibration: simCameraCal(sim.cameraModel),
     noise: USE_NOISE,
     wallMs: Math.round(performance.now() - t0),
     meanProcMs: +(procMs / Math.max(1, errN)).toFixed(3),

@@ -1,9 +1,18 @@
 /**
- * Shared helpers for the headless benches: deterministic noise, ground-truth geometry of the
+ * Shared simulator/benchmark helpers: deterministic noise, ground-truth geometry of the
  * living-room + annex scene, and range-sensor perturbation.
  */
 
 import { ARENA_HALF_SIZE, ANNEX_NORTH_Y, DOORWAY_X_MIN, DOORWAY_X_MAX, VEHICLE_RADIUS } from './sim-world.js';
+import { roomBoxClearance } from './sim-room.js';
+
+// Scripted survey route: waypoints avoid the book stack, box and sofa footprint.
+// This is test driving only, not information supplied to navigation or SLAM.
+export const MAPPING_ROUTE = [
+  [-0.6, -1.44], [0.45, -1.5], [0.9, -1.43], [1.43, -1.2], [1.43, 0.2], [1.5, 1.5], [0.4, 1.55],
+  [-0.95, 1.5], [-0.95, 2.6], [-1.4, 3.6], [-0.9, 4.15], [0.3, 4.15], [1.5, 4.1],
+  [1.5, 2.6], [0.3, 2.5], [-0.95, 2.45], [-0.95, 1.45], [-1.72, 1.2], [-1.72, -0.6], [-1.2, -1.25],
+];
 
 // Deterministic gaussian noise for sensor perturbation (identical across code versions)
 let seed = 987654321;
@@ -38,11 +47,7 @@ export function gtSurfaceDistance(sim, x, y) {
   for (const o of sim.obstacles) {
     d = Math.min(d, Math.max(0, Math.hypot(x - o.x, y - o.y) - o.radius * 0.92));
   }
-  if (sim.preset === 'living_room') {
-    const dx = Math.max(1.58 - x, 0, x - 1.96);
-    const dy = Math.max(-0.88 - y, 0, y - 0.68);
-    d = Math.min(d, Math.hypot(dx, dy));
-  }
+  for (const b of sim.groundRoomSolids || []) d = Math.min(d, Math.max(0, roomBoxClearance(b, x, y)));
   return d;
 }
 
@@ -64,25 +69,26 @@ export function gtCollisionClearance(sim, x, y) {
   };
   d = Math.min(d, box(-S - 1, DOORWAY_X_MIN + r), box(DOORWAY_X_MAX - r, S + 1));
   for (const o of sim.obstacles) d = Math.min(d, Math.hypot(x - o.x, y - o.y) - o.radius - r);
+  for (const b of sim.groundRoomSolids || []) d = Math.min(d, roomBoxClearance(b, x, y, r));
   return d;
 }
 
-export function perturbScans(d500, perim, tof, enabled = true) {
+export function perturbScans(d500, perim, tof, enabled = true, gaussian = gauss) {
   if (!enabled) return;
 
   if (d500) {
     for (const r of d500) {
-      if (r.hit) r.distM = Math.max(0.03, r.distM + gauss() * (0.008 + 0.004 * r.distM));
+      if (r.hit) r.distM = Math.max(0.03, r.distM + gaussian() * (0.008 + 0.004 * r.distM));
     }
   }
   if (perim) {
     for (const k of Object.keys(perim)) {
       const b = perim[k];
-      if (b.hit) b.distM = Math.max(0.03, b.distM + gauss() * 0.012);
+      if (b.hit) b.distM = Math.max(0.03, b.distM + gaussian() * 0.012);
     }
   }
   if (tof) {
-    for (const z of tof) z.distM = Math.max(0.03, z.distM + gauss() * 0.01);
+    for (const z of tof) z.distM = Math.max(0.03, z.distM + gaussian() * 0.01);
   }
 }
 
@@ -96,7 +102,7 @@ export function perturbScans(d500, perim, tof, enabled = true) {
  * now and then a batch of packets is lost (a gap). Rays in measurement order, with tOff and i;
  * rays.t = when the last point was measured (hist clock), rays.count = points sent.
  */
-export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, rand = Math.random, off = [] } = {}) {
+export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, rand = Math.random, gaussian = gauss, off = [] } = {}) {
   if (off.includes('lag')) lagS = 0;
   if (off.includes('sweep')) dur = 0;
   const flaw = (k) => !off.includes(k);
@@ -144,8 +150,8 @@ export function realisticD500(sim, hist, t, { n = 450, dur = 0.1, lagS = 0.05, r
     if (flaw('drop') && r.hit && rand() < 0.015) continue; // no return
     r.tOff = -dur * (1 - (j + 1) / N);
     if (r.hit) {
-      if (flaw('weak') && rand() < 0.03) { r.i = 2 + Math.floor(rand() * 6); r.distM = Math.max(0.05, r.distM + gauss() * 0.25); }
-      else r.i = Math.max(20, Math.round(220 - 25 * r.distM + gauss() * 15));
+      if (flaw('weak') && rand() < 0.03) { r.i = 2 + Math.floor(rand() * 6); r.distM = Math.max(0.05, r.distM + gaussian() * 0.25); }
+      else r.i = Math.max(20, Math.round(220 - 25 * r.distM + gaussian() * 15));
     }
     rays.push(r);
   }

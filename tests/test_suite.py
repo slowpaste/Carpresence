@@ -39,10 +39,18 @@ def test_http_assets():
         ("/js/bench.js", "javascript"),
         ("/js/bench-common.js", "javascript"),
         ("/js/navigation.js", "javascript"),
+        ("/js/vehicle-kinematics.js", "javascript"),
         ("/js/navbench.js", "javascript"),
         ("/navbench.html", "text/html"),
         ("/bench.html", "text/html"),
         ("/uitest.html", "text/html"),
+        ("/js/tof8x8.js", "javascript"),
+        ("/js/frame-stamp.js", "javascript"),
+        ("/js/ray-scene.js", "javascript"),
+        ("/js/sim-sensors.js", "javascript"),
+        ("/js/range-paint-stream.js", "javascript"),
+        ("/js/sim-room.js", "javascript"),
+        ("/js/visual-frames.js", "javascript"),
     ]
     for path, expected_ctype in routes:
         url = f"http://{HOST}:{PORT}{path}"
@@ -72,6 +80,10 @@ def test_firmware_protocol_consistency():
     for u in uuids:
         assert u in ino_text, f"UUID {u} missing from Arduino firmware"
         assert u in proto_text, f"UUID {u} missing from protocol.js"
+    tof8_uuid = 'c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4'
+    for path in ('public/js/tof8x8.js', 'android/app/src/main/java/com/teleplisence/truck/BleLink.kt'):
+        assert tof8_uuid in (PROJECT_DIR / path).read_text(), f'8x8 UUID missing from {path}'
+    assert tof8_uuid in ino_text, '8x8 UUID missing from Arduino firmware'
 
     # Verify 8-byte CRC8 XOR packet invariants in Python matching protocol.js & .ino
     pkt = bytearray([0xA5, 0x2A, 0xF4, 0x01, 0xE8, 0x03, 0x83, 0x00])

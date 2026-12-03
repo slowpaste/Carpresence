@@ -10,10 +10,10 @@
  */
 
 import { SPEC, LAYOUT } from './vehicle-spec.js';
+import { advanceMidpoint, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
 
 export const BODY_HALF_LENGTH = SPEC.lengthM / 2;
 export const BODY_HALF_WIDTH = SPEC.widthM / 2;
-const PIVOT_X = -SPEC.wheelbaseM / 2; // the fixed rear axle: the truck turns about it, not its middle
 
 // Perimeter ToFs (measured: left +60°, right −60°, rear 180°, front 0°, lenses 38-44 mm up). Their raw readings
 // below ~40 mm are not trustworthy (VL53L1X minimum range).
@@ -149,6 +149,7 @@ export function clearances(points) {
  * The arc is the rear axle's; the body swings about it (the nose sweeps outward).
  */
 export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01) {
+  const nextPose = [0,0,0];
   const reach = maxDist + BODY_HALF_LENGTH + 0.1;
   const near = [];
   for (const p of points) {
@@ -159,13 +160,9 @@ export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, s
   for (let u = step; u <= maxDist + 1e-9; u += step) {
     const s = dir * u;
     const th = kappa * s;
-    let px;
-    let py;
-    if (Math.abs(kappa) < 1e-6) { px = s; py = 0; } else { px = Math.sin(th) / kappa; py = (1 - Math.cos(th)) / kappa; }
+    const [px,py] = advanceMidpoint(0,0,0,s,th,MIDPOINT_OFFSET_M,nextPose);
     const c = Math.cos(th);
     const sn = Math.sin(th);
-    px += PIVOT_X * (1 - c); // rear axle → body centre
-    py -= PIVOT_X * sn;
     for (const [x, y, d0] of near) {
       const dx = x - px;
       const dy = y - py;

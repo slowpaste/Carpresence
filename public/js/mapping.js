@@ -27,6 +27,28 @@ const Q_MIN = -32;  // -2.0
 const Q_MAX = 56;   // +3.5
 export const OCC_Q = 7; // voxel counts as occupied above +0.44 log-odds
 
+/** Shared local/replica address for explicit, height-specific cleared-surface evidence. */
+export function surfaceCell(map, x, y, z) {
+  const gx = Math.floor((x - map.originX + map.half) / map.res);
+  const gy = Math.floor((y - map.originY + map.half) / map.res);
+  const gz = Math.floor((z - Z_MIN) / Z_RES);
+  return gx < 0 || gy < 0 || gx >= map.dim || gy >= map.dim || gz < 0 || gz >= Z_DIM
+    ? -1 : (gy * map.dim + gx) * Z_DIM + gz;
+}
+
+/** Preserve paint near a surviving measured surface, allowing one cell of registration error. */
+export function surfaceWasCleared(map, x, y, z) {
+  const cell = surfaceCell(map,x,y,z);
+  if (!map.clearedSurfaces?.has(cell)) return false;
+  const col = Math.floor(cell/Z_DIM), gx = col%map.dim, gy = Math.floor(col/map.dim), gz = cell%Z_DIM;
+  for (let dy=-1;dy<=1;dy++) for (let dx=-1;dx<=1;dx++) for (let dz=-1;dz<=1;dz++) {
+    if(gx+dx<0||gy+dy<0||gx+dx>=map.dim||gy+dy>=map.dim||gz+dz<0||gz+dz>=Z_DIM)continue;
+    const near=((gy+dy)*map.dim+gx+dx)*Z_DIM+gz+dz;
+    if (map.lo ? map.lo[near]>OCC_Q : map.occupiedSurfaceCells?.has(near)) return false;
+  }
+  return true;
+}
+
 export class VoxelMap {
   constructor(gridDim, resM) {
     this.dim = gridDim;
@@ -39,6 +61,9 @@ export class VoxelMap {
     this.lo = new Int8Array(nVox);
     this.hits = new Uint8Array(nVox);
     this.frac = new Uint8Array(nVox); // mean hit height inside voxel (0..255 of Z_RES)
+    // Observed height interval, independent of the rendering centroid. A floor return
+    // must not become a 4 cm tall obstacle, nor may averaging hide a thin raised edge.
+    this.heightSpan = new Uint16Array(nVox); // low byte min fraction, high byte max fraction
 
     // Derived 2D layers (aliased by the VSLAM as logOdds / maxHeightGrid / minHeightGrid)
     this.logOdds2D = new Float32Array(nCol);
@@ -49,18 +74,24 @@ export class VoxelMap {
     this.colFy = new Uint8Array(nCol).fill(128);
     this.colHits = new Uint8Array(nCol);
     this.groundZ = new Float32Array(nCol).fill(NaN);
+    // Routing preference only: fraction of the vehicle-height column not observed free.
+    // A horizontal free ray must not imply clearance at the other heights.
+    this.clearanceRisk = new Float32Array(nCol).fill(1);
     this.defaultGround = 0;
 
     this._dirty = new Uint8Array(nCol);
     this._dirtyList = new Int32Array(nCol);
     this._dirtyCount = 0;
     this.version = 0;
+    this.clearedSurfaces = new Set();
   }
 
   clear() {
+    this.clearedSurfaces.clear();
     this.lo.fill(0);
     this.hits.fill(0);
     this.frac.fill(0);
+    this.heightSpan.fill(0);
     this.logOdds2D.fill(0);
     this.maxZ.fill(0);
     this.minZ.fill(99);
@@ -69,6 +100,7 @@ export class VoxelMap {
     this.colFy.fill(128);
     this.colHits.fill(0);
     this.groundZ.fill(NaN);
+    this.clearanceRisk.fill(1);
     this._dirty.fill(0);
     this._dirtyCount = 0;
     this.version++;
@@ -84,6 +116,24 @@ export class VoxelMap {
   groundAt(col) {
     const g = this.groundZ[col];
     return Number.isNaN(g) ? this.defaultGround : g;
+  }
+
+  /** Observed active-grid extent, independent of whether a map view has been rendered. */
+  observedBounds() {
+    const cache=this._observedBounds;
+    if(cache?.version===this.version && cache.x===this.originX && cache.y===this.originY) return cache.bounds;
+    let x0=this.dim,y0=this.dim,x1=-1,y1=-1;
+    for(let i=0;i<this.logOdds2D.length;i++) {
+      if(!this.colOcc[i] && this.logOdds2D[i]===0 && this.maxZ[i]===0 && !Number.isFinite(this.groundZ[i])) continue;
+      const x=i%this.dim,y=Math.floor(i/this.dim);
+      x0=Math.min(x0,x);y0=Math.min(y0,y);x1=Math.max(x1,x);y1=Math.max(y1,y);
+    }
+    const bounds=x1<0 ? null : {
+      minX:this.originX-this.half+x0*this.res,maxX:this.originX-this.half+(x1+1)*this.res,
+      minY:this.originY-this.half+y0*this.res,maxY:this.originY-this.half+(y1+1)*this.res,
+    };
+    this._observedBounds={version:this.version,x:this.originX,y:this.originY,bounds};
+    return bounds;
   }
 
   worldToCol(wx, wy) {
@@ -187,10 +237,16 @@ export class VoxelMap {
     if (gx < 0 || gy < 0 || gx >= this.dim || gy >= this.dim || gz < 0 || gz >= Z_DIM) return;
     const col = gy * this.dim + gx;
     const v = col * Z_DIM + gz;
-    const nv = this.lo[v] + q;
+    const previousLo = this.lo[v];
+    const nv = previousLo + q;
     this.lo[v] = nv > Q_MAX ? Q_MAX : nv;
     const fr = Math.round((zc - gz) * 255);
     const h = this.hits[v];
+    const low = Math.floor((zc - gz) * 255), high = Math.ceil((zc - gz) * 255);
+    const span = this.heightSpan[v];
+    // Several free-space observations retire the old interval along with its surface.
+    this.heightSpan[v] = h === 0 || previousLo <= -12 ? low | (high << 8)
+      : Math.min(span & 255, low) | (Math.max(span >>> 8, high) << 8);
     if (h === 0) {
       this.frac[v] = fr;
     } else {
@@ -226,9 +282,12 @@ export class VoxelMap {
       const zc = Z_MIN + (l + 0.5) * Z_RES;
       if (zc < g + BAND_LO || zc > g + 0.10) continue;
       const v = col * Z_DIM + l;
+      const span = this.heightSpan[v], reset = this.hits[v] === 0 || this.lo[v] <= -12;
       const nv = this.lo[v] + Math.round(Q_HIT * strength);
       this.lo[v] = nv > Q_MAX ? Q_MAX : nv;
       if (this.hits[v] === 0) this.frac[v] = 128;
+      this.heightSpan[v] = reset ? 128 | (128 << 8)
+        : Math.min(span & 255, 128) | (Math.max(span >>> 8, 128) << 8);
       if (this.hits[v] < 255) this.hits[v]++;
     }
     this._markDirty(col);
@@ -276,6 +335,21 @@ export class VoxelMap {
     this.version++;
   }
 
+  /** Measured occupied interval, independent of the estimated floor/navigation band. */
+  hasOccupiedHeight(col, low, high) {
+    const first=Math.max(0,Math.floor((low-Z_MIN)/Z_RES));
+    const last=Math.min(Z_DIM-1,Math.floor((high-Z_MIN)/Z_RES));
+    for(let l=first;l<=last;l++) {
+      const i=col*Z_DIM+l;
+      if(this.lo[i]<=OCC_Q)continue;
+      const span=this.heightSpan[i],measured=this.hits[i]>0;
+      const zLow=Z_MIN+(l+(measured?(span&255)/255:.5))*Z_RES;
+      const zHigh=Z_MIN+(l+(measured?(span>>>8)/255:.5))*Z_RES;
+      if(zHigh>=low&&zLow<=high)return true;
+    }
+    return false;
+  }
+
   _updateColumn(col) {
     const base = col * Z_DIM;
     const g = this.groundAt(col);
@@ -287,19 +361,35 @@ export class VoxelMap {
     let topZ = 0;
     let botZ = 99;
     let occCount = 0;
+    let bandLevels = 0, freeLevels = 0;
+    const groundKnown = Number.isFinite(this.groundZ[col]);
     for (let l = 0; l < Z_DIM; l++) {
       const q = this.lo[base + l];
-      if (q === 0) continue;
       const zc = Z_MIN + (l + 0.5) * Z_RES;
+      if (groundKnown && zc >= bandLo && zc <= bandHi) {
+        bandLevels++;
+        if (q <= -12) freeLevels++;
+      }
+      // A prior measured endpoint, now contradicted by several free-space rays.
+      // Unknown cells and free rays at other heights cannot retire its paint.
+      if (q <= -12 && this.hits[base + l] > 0) this.clearedSurfaces.add(base + l);
+      else this.clearedSurfaces.delete(base + l);
+      if (q === 0) continue;
       if (q > OCC_Q) {
         occCount++;
-        if (zc >= bandLo) {
-          const z = Z_MIN + (l + this.frac[base + l] / 255) * Z_RES;
-          if (z > topZ) topZ = z;
-          if (z < botZ) botZ = z;
+        const span = this.heightSpan[base + l];
+        const zLo = this.hits[base + l] ? Z_MIN + (l + (span & 255) / 255) * Z_RES : zc;
+        const zHi = this.hits[base + l] ? Z_MIN + (l + (span >>> 8) / 255) * Z_RES : zc;
+        if (zHi >= bandLo) {
+          if (zHi > topZ) topZ = zHi;
+          if (Math.max(zLo, bandLo) < botZ) botZ = Math.max(zLo, bandLo);
         }
-      }
-      if (zc >= bandLo && zc <= bandHi) {
+        if (zHi >= bandLo && zLo <= bandHi) {
+          known = true;
+          if (q > maxBand) maxBand = q;
+          if (q < minBand) minBand = q;
+        }
+      } else if (zc >= bandLo && zc <= bandHi) {
         known = true;
         if (q > maxBand) maxBand = q;
         if (q < minBand) minBand = q;
@@ -311,11 +401,19 @@ export class VoxelMap {
     this.maxZ[col] = topZ;
     this.minZ[col] = botZ;
     this.colOcc[col] = occCount;
+    this.clearanceRisk[col] = bandLevels ? 1 - freeLevels / bandLevels : 1;
   }
 
   /** Shifts all layers by whole cells (sliding window). Positive shift moves the window +x/+y. */
   shift(shiftCellsX, shiftCellsY) {
     const dim = this.dim;
+    const cleared = new Set();
+    for (const cell of this.clearedSurfaces) {
+      const col = Math.floor(cell / Z_DIM), z = cell % Z_DIM;
+      const x = col % dim - shiftCellsX, y = Math.floor(col / dim) - shiftCellsY;
+      if (x >= 0 && y >= 0 && x < dim && y < dim) cleared.add((y * dim + x) * Z_DIM + z);
+    }
+    this.clearedSurfaces = cleared;
     const shiftArr = (arr, stride, fillVal) => {
       const next = new arr.constructor(arr.length);
       if (fillVal !== 0) next.fill(fillVal);
@@ -334,6 +432,7 @@ export class VoxelMap {
     this.lo = shiftArr(this.lo, Z_DIM, 0);
     this.hits = shiftArr(this.hits, Z_DIM, 0);
     this.frac = shiftArr(this.frac, Z_DIM, 0);
+    this.heightSpan = shiftArr(this.heightSpan, Z_DIM, 0);
     this.logOdds2D = shiftArr(this.logOdds2D, 1, 0);
     this.maxZ = shiftArr(this.maxZ, 1, 0);
     this.minZ = shiftArr(this.minZ, 1, 99);
@@ -342,6 +441,7 @@ export class VoxelMap {
     this.colFy = shiftArr(this.colFy, 1, 128);
     this.colHits = shiftArr(this.colHits, 1, 0);
     this.groundZ = shiftArr(this.groundZ, 1, NaN);
+    this.clearanceRisk = shiftArr(this.clearanceRisk, 1, 1);
     this._dirty.fill(0);
     this._dirtyCount = 0;
     this.originX += shiftCellsX * this.res;
@@ -373,7 +473,7 @@ export class VoxelMap {
           const q = this.lo[base + l];
           if (q <= OCC_Q) continue;
           const z = Z_MIN + (l + this.frac[base + l] / 255) * Z_RES;
-          cb(wx, wy, z, q / LO_Q, z < g + BAND_LO);
+          cb(wx, wy, z, q / LO_Q, z < g + BAND_LO, base + l);
         }
       }
     }
@@ -493,7 +593,7 @@ export class LikelihoodField {
    * Builds the field from occupied 2D cells placed at their sub-cell hit centroids, so the field
    * can be finer than the map grid (no half-cell bias in scan matching).
    */
-  buildFromGridCentroids(logOdds, fx, fy, gridDim, gridX0, gridY0, gridRes, cx, cy, occThresh = 0.6, sigmaM = 0.05) {
+  buildFromGridCentroids(logOdds, fx, fy, gridDim, gridX0, gridY0, gridRes, cx, cy, occThresh = 0.6, sigmaM = 0.05, acceptColumn = null) {
     this._beginGrid(cx, cy);
     const halfW = (this.size * this.res) / 2;
     const gx0 = Math.max(0, Math.floor((cx - halfW - gridX0) / gridRes));
@@ -503,7 +603,7 @@ export class LikelihoodField {
     for (let gy = gy0; gy <= gy1; gy++) {
       for (let gx = gx0; gx <= gx1; gx++) {
         const col = gy * gridDim + gx;
-        if (logOdds[col] <= occThresh) continue;
+        if (logOdds[col] <= occThresh || acceptColumn && !acceptColumn(col)) continue;
         this._markWorld(gridX0 + (gx + fx[col] / 255) * gridRes, gridY0 + (gy + fy[col] / 255) * gridRes);
       }
     }

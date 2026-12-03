@@ -74,7 +74,9 @@
     </div>
     <div id="step-result" class="sec">
       <h2>4 · Result</h2>
-      <p>Saved in this browser for this address (the cockpit and desktop.html opened from here use it). To use it everywhere, paste it into <code>CAMERA_CAL</code> in <code>public/js/vehicle-spec.js</code>.</p>
+      <p>Saved in this browser. Apply it to the phone so motion estimation and point colours use the same calibration. Applying stops driving and clears the map.</p>
+      <div class="row"><button class="btn" id="res-apply-phone" disabled>Apply to phone</button></div>
+      <p id="res-phone-status">Connect the phone to apply this calibration.</p>
       <div id="result"></div>
       <div class="row"><button class="btn btn-small" id="res-copy">Copy for vehicle-spec.js</button><button class="btn btn-small" id="res-download">Download JSON</button><button class="btn btn-small" id="res-forget">Forget saved</button></div>
     </div>

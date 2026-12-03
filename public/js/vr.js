@@ -42,18 +42,23 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { XRControllerModelFactory } from 'three/addons/webxr/XRControllerModelFactory.js';
 import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
 import { VrLink, FRAME_POSE_LAG_MS } from './vr-data.js';
-import { PointCloud, CameraColours, TruckModel, CameraProjection, Polyline } from './vr-world.js';
+import { TruckModel, CameraProjection, Polyline } from './vr-world.js';
+import { PointCloud } from './vr-cloud.js';
 import { Dashboard, DASH_H_M, DASH_W_M } from './vr-dash.js';
 import { cameraCal, forFrame, mountAxes, setCameraCalOverride, simCameraCal } from './camera-model.js';
 import { cameraPose } from './splat-capture.js';
 import { VrDriver } from './vr-drive.js';
 import { GamepadController } from './gamepad.js';
+import { drawTofZoneOverlay } from './tof-overlay.js';
 
+/** Mount once inside the cockpit without opening a second connection. */
+export function mountVR(options = {}) {
+let active = true;
 // Unlit scene in display (sRGB) values end to end: no colour conversions anywhere
 THREE.ColorManagement.enabled = false;
 
 const params = new URLSearchParams(location.search);
-if (params.get('sim') === '1') setCameraCalOverride(simCameraCal());
+if (params.get('sim') === '1') setCameraCalOverride(simCameraCal('real'));
 // ?test=1 (vrtest.html): collect console errors (shader compile errors only go there)
 const consoleErrors = [];
 if (params.get('test') === '1') {
@@ -65,22 +70,22 @@ const RENDER_DELAY_MS = 150;     // sample the pose history this far back (brain
 const GOD_SCALES = [1 / 50, 1 / 20, 1 / 10, 1 / 5, 1 / 2, 1];
 const DRIVER_SCALES = [1, 4, 16];
 const TAUS = [0.3, 0.8, 2];
-const OPACITIES = [0.3, 0.6, 0.9];
-const DISTANCES = [0.5, 1, 2, 4, 'floor']; // 'floor': on the ground, then a dome (CameraProjection.setSurface)
-const FLOOR_DOME_M = 3;
+const OPACITIES = [0.3, 0.6, 0.85, 1];
+const DISTANCES = [0.5, 1, 1.5, 2, 4];
 const SIZES = [0.03, 0.045, 0.07];
 const VARIANTS = ['smooth', 'locked', 'raw'];
 const VARIANT_LABEL = { smooth: 'smoothed', locked: 'locked, level', raw: 'raw (bounces)' };
-const SETTINGS_KEY = 'teleplisence.vr.v1';
+const SETTINGS_KEY = 'teleplisence.vr.v2';
 
 const ui = {
-  mode: 'god', variant: 'smooth', proj: true, opacity: 0.6, projDist: 1, paint: false, colour: 'height',
+  mode: 'god', variant: 'smooth', view: 'map', proj: false, opacity: 0.85, projDist: 1.5, colour: 'camera', tof: true,
   trail: true, floor: true, tau: 0.8, driverScale: 1, pointSize: 0.045, drive: true,
   driverLift: 0,      // driver view: your eyes this far above the truck's camera (m, your scale)
   pointer: 'arc',     // 'arc' | 'straight' (right thumbstick click): how rays reach the ground (goals)
   arcSpeed: 5,        // arc launch speed (m/s, scene): right stick forward throws further
 };
 try { Object.assign(ui, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch { /* defaults */ }
+ui.view='map';ui.proj=true;
 if (params.get('mode')) ui.mode = params.get('mode') === 'driver' ? 'driver' : 'god';
 if (VARIANTS.includes(params.get('variant'))) ui.variant = params.get('variant');
 const save = () => { try { localStorage.setItem(SETTINGS_KEY, JSON.stringify(ui)); } catch { /* private mode */ } };
@@ -93,7 +98,7 @@ renderer.setPixelRatio(Math.min(2, window.devicePixelRatio || 1));
 renderer.setSize(window.innerWidth, window.innerHeight);
 renderer.outputColorSpace = THREE.LinearSRGBColorSpace;
 renderer.xr.enabled = true;
-document.getElementById('stage').appendChild(renderer.domElement);
+(options.host || document.getElementById('stage')).appendChild(renderer.domElement);
 
 const scene = new THREE.Scene();
 scene.background = new THREE.Color(0x05080f);
@@ -116,13 +121,13 @@ const frameTex = new THREE.CanvasTexture(frameCanvas);
 frameTex.generateMipmaps = false;
 frameTex.minFilter = THREE.LinearFilter;
 
-const link = new VrLink();
-const driver = new VrDriver(link);
+const link = options.link || new VrLink();
+const driver = options.driver || new VrDriver(link);
 driver.enabled = ui.drive;
-link.onJson = (msg) => driver.onMessage(msg);
-const pad = new GamepadController();
-const cloud = new PointCloud(frameTex);
-const colours = new CameraColours();
+if(!options.driver)link.onJson = (msg) => driver.onMessage(msg);
+const pad = options.pad || new GamepadController();
+const cloud = new PointCloud();
+const colours = link.capture;
 const truck = new TruckModel();
 const proj = new CameraProjection(frameTex);
 const trail = new Polyline(0x38bdf8);
@@ -131,7 +136,7 @@ const grid = new THREE.GridHelper(16, 32, 0x334155, 0x1e293b);
 grid.rotation.x = Math.PI / 2; // GridHelper lies in its x-z plane → robot x-y
 grid.material.transparent = true;
 grid.material.opacity = 0.5;
-mapFrame.add(grid, cloud.points, trail.line, plan.line, truck.group, truck.footprint, truck.sensors, proj.group);
+mapFrame.add(grid, cloud.floorPoints, cloud.points, trail.line, plan.line, truck.group, truck.footprint, truck.sensors, proj.group);
 
 // Goal markers (robot coordinates): where a ray points on the ground, and the goal sent
 function ringMarker(color, r) {
@@ -168,9 +173,9 @@ function groundHit(origin, dir) {
 }
 function sendGoal(g) {
   if (!g) return false;
-  driver.goTo(g.x, g.y);
+  const sent=driver.goTo(g.x, g.y);
   dash.dirty = true;
-  return true;
+  return sent;
 }
 
 // ---- View state ------------------------------------------------------------------------------
@@ -181,7 +186,8 @@ let godInit = false, godTouched = false;
 let godScaleIdx = 2;
 const smooth = { p: null };
 const flatLook = { yaw: 0, pitch: 0 };
-let shownFrame = null, frameK = null, camPoseFrame = null, accumulatedSeq = -1, lastAccum = -1e9;
+let shownFrame = null, frameK = null, camPoseFrame = null, lastOverlayKey = '';
+let lastColourStamp = '';
 let lastCloudSeq = -1, lastCloudBuild = -1e9, cloudDirty = true, lastPlanStates = -1;
 let needRecenter = 0;
 let pTrueNow = null;
@@ -309,20 +315,21 @@ const dash = new Dashboard(frameTex, {
       `${cloud.nVox} voxels${ui.floor ? ` + ${cloud.nFloor} floor` : ''}${ui.colour === 'camera' ? ` (${cloud.coloured || 0} coloured)` : ''}`,
       `frames ${link.counts.frames}`,
       p ? `pose ${p.x.toFixed(2)}, ${p.y.toFixed(2)} m` : 'no pose',
-      driver.label,
+      driver.label, link.brain?.navigationResult || '',
     ];
     return {
       mode: ui.mode,
       modeLabel: ui.mode === 'god' ? 'GOD VIEW (tabletop)' : `DRIVER · ${VARIANT_LABEL[ui.variant]}`,
-      status: st, lines, heading: p ? p.theta : null, hasFrame: Boolean(shownFrame),
+      status: st, lines, heading: p ? p.theta : null, hasFrame: Boolean(shownFrame),showCamera:false,recovery:options.recovery?.status(),
     };
   },
   buttons: [
-    { id: 'proj', label: () => `Projection\n${onOff(ui.proj)}`, active: () => ui.proj, onClick: () => { ui.proj = !ui.proj; save(); } },
+    {id:'clear-map',label:()=> 'Clear map',onClick:()=>options.clearMap?.()},
+    {id:'recover',label:()=>options.recovery?.label() || 'Vehicle upright',
+      active:()=>Boolean(options.recovery?.needed()),onClick:()=>options.recovery?.resume()},
     { id: 'opacity', label: () => `Opacity\n${Math.round(ui.opacity * 100)}%`, onClick: () => { ui.opacity = cycle(OPACITIES, ui.opacity); save(); } },
-    { id: 'dist', label: () => (ui.projDist === 'floor' ? `Image surface\nfloor + ${FLOOR_DOME_M} m dome` : `Image plane\n${ui.projDist} m`), onClick: () => { ui.projDist = cycle(DISTANCES, ui.projDist); save(); } },
-    { id: 'paint', label: () => `Paint points\n${onOff(ui.paint)}`, active: () => ui.paint, onClick: () => { ui.paint = !ui.paint; save(); } },
-    { id: 'colour', label: () => `Colours\n${ui.colour}`, active: () => ui.colour === 'camera', onClick: () => { ui.colour = ui.colour === 'height' ? 'camera' : 'height'; cloud.recolour(ui.colour === 'camera' ? colours : null); save(); } },
+    { id: 'dist', label: () => `Camera sphere\n${ui.projDist} m`, onClick: () => { ui.projDist = cycle(DISTANCES, ui.projDist); save(); } },
+    { id: 'colour', label: () => `Colours\n${ui.colour}`, active: () => ui.colour === 'camera', onClick: () => { ui.colour = ui.colour === 'height' ? 'camera' : 'height'; cloudDirty=true; save(); } },
     { id: 'trail', label: () => `Trail\n${onOff(ui.trail)}`, active: () => ui.trail, onClick: () => { ui.trail = !ui.trail; save(); } },
     { id: 'variant', label: () => `Driver view\n${ui.variant}`, active: () => ui.mode === 'driver', onClick: () => { setMode('driver', cycle(VARIANTS, ui.variant)); } },
     { id: 'tau', label: () => `Smoothing\n${ui.tau} s`, onClick: () => { ui.tau = cycle(TAUS, ui.tau); save(); } },
@@ -348,6 +355,10 @@ const dash = new Dashboard(frameTex, {
     { id: 'lift', label: () => `View height\n${ui.driverLift >= 0 ? '+' : ''}${ui.driverLift.toFixed(2)} m · tap: 0`, active: () => ui.driverLift !== 0, onClick: () => { setLift(0); save(); } },
     { id: 'liftup', label: () => 'View\nup 0.25 m', onClick: () => { setLift(ui.driverLift + 0.25); save(); } },
     { id: 'liftdown', label: () => 'View\ndown 0.25 m', onClick: () => { setLift(ui.driverLift - 0.25); save(); } },
+    { id: 'tof', label: () => `8×8 zones\n${onOff(ui.tof)}`, active: () => ui.tof, onClick: () => {ui.tof=!ui.tof;save();} },
+    { id:'follow',label:()=>`Follow\n${link.brain?.follow?.active?'on':'off'}`,active:()=>Boolean(link.brain?.follow?.active),onClick:()=>driver.follow() },
+    { id:'assist',label:()=>`Driving assist\n${onOff(driver.aids.settings.assist)}`,active:()=>driver.aids.settings.assist,
+      onClick:()=>{driver.aids.settings.assist=!driver.aids.settings.assist;driver.aids.save();} },
   ],
 });
 camera.add(dash.group);
@@ -410,6 +421,7 @@ function mouseGround(ev) {
 let lastMouseEv = null;
 renderer.domElement.addEventListener('pointermove', (ev) => { lastMouseEv = ev; });
 window.addEventListener('pointerup', (ev) => {
+  if(!active)return;
   if (pointer.down && Math.hypot(ev.clientX - pointer.down.x, ev.clientY - pointer.down.y) < 5) {
     const hit = mouseRay(ev);
     if (hit) dash.click(hit.uv);
@@ -426,14 +438,17 @@ renderer.domElement.addEventListener('wheel', (ev) => {
   save();
 }, { passive: false });
 window.addEventListener('keydown', (ev) => {
-  if (ev.target.closest?.('input, textarea')) return;
+  if (!active || ev.target.closest?.('input, textarea')) return;
   const k = ev.key.toLowerCase();
+  if(['v','r','1','2','3','g'].includes(k)){
+    // These are VR view shortcuts, not the cockpit gamepad keyboard mappings.
+    ev.stopImmediatePropagation();if(ev.repeat)return;
+  }
   if (k === 'v') toggleMode();
-  else if (k === 'p') { ui.proj = !ui.proj; save(); dash.dirty = true; }
   else if (k === 'r') resetView();
   else if (['1', '2', '3'].includes(k)) setMode('driver', VARIANTS[Number(k) - 1]);
   else if (k === 'g' && lastMouseEv && !ev.repeat) sendGoal(mouseGround(lastMouseEv));
-});
+}, {capture:true});
 
 function onResize() {
   camera.aspect = window.innerWidth / window.innerHeight;
@@ -673,8 +688,8 @@ renderer.xr.addEventListener('sessionend', () => {
 
 // ---- Enter VR button ------------------------------------------------------------------------------
 
-const vrButton = document.getElementById('btn-vr');
-const vrNote = document.getElementById('vr-note');
+const vrButton = document.getElementById(options.enterId || 'btn-vr');
+const vrNote = document.getElementById(options.noteId || 'vr-note');
 async function setupVrButton() {
   if (!navigator.xr) {
     vrButton.disabled = true;
@@ -719,6 +734,8 @@ function showFrame(f) {
     dash.setFrameAspect(f.w / f.h);
   }
   try { frameCtx.drawImage(f.bmp, 0, 0); } catch { return; } // bitmap already closed
+  if(ui.tof && performance.now()-link.tofAt<600)
+    drawTofZoneOverlay(frameCtx,link.vslam.projectedTofZones,0,0,f.w,f.h);
   frameTex.needsUpdate = true;
   shownFrame = f;
   frameK = forFrame(cameraCal(), f.w, f.h);
@@ -744,21 +761,25 @@ let lastDriveLabel = '';
 let framePoseForGround = null;
 // Which camera the pictures come from: the simulator renders the estimated one (?sim=1, or a
 // cockpit sharing its simulator); the real truck's is camera-model.js's calibration
-let simCal = params.get('sim') === '1';
+let selectedCalKey = '';
 const testXr = { on: false }; // vrtest.html: run the XR input path with synthetic controllers
 
 function tick() {
+  if(!active)return;
   const now = performance.now();
   const dt = Math.min(0.1, Math.max(0, (now - lastT) / 1000));
   lastT = now;
   frameCount++;
   const presenting = renderer.xr.isPresenting;
+  if(presenting || testXr.on)options.onXRFrame?.(now);
   if (presenting && needRecenter > 0 && --needRecenter === 0) { recenter(); if (!godTouched) resetGod(); placeDash(); }
 
   const wantSim = params.get('sim') === '1' || Boolean(link.brain?.sim);
-  if (wantSim !== simCal) {
-    simCal = wantSim;
-    setCameraCalOverride(wantSim ? simCameraCal() : null);
+  const selectedCal=link.cameraCalibration || (wantSim?simCameraCal('real'):null);
+  const calKey=JSON.stringify(selectedCal);
+  if (calKey !== selectedCalKey) {
+    selectedCalKey = calKey;
+    setCameraCalOverride(selectedCal);
     if (shownFrame) { frameK = forFrame(cameraCal(), shownFrame.w, shownFrame.h); proj.setIntrinsics(frameK); dash.setLens(frameK); }
   }
   const renderT = now - RENDER_DELAY_MS;
@@ -778,35 +799,26 @@ function tick() {
 
   // Camera frame matched to the render time; its projection at the true pose it was taken from
   const f = link.frameFor(renderT);
-  if (f && f !== shownFrame) showFrame(f);
+  const overlayKey=`${ui.tof}:${now-link.tofAt<600?link.tofAt:'expired'}`;
+  if (f && (f !== shownFrame || overlayKey!==lastOverlayKey)) {showFrame(f);lastOverlayKey=overlayKey;}
+  if(!f)shownFrame=null;
   camPoseFrame = null;
   if (shownFrame && link.hasPose()) {
-    const fp = link.sample(shownFrame.t + FRAME_POSE_LAG_MS);
-    camPoseFrame = cameraPose(fp, fp);
+    const fp = link.poseForFrame(shownFrame);
+    if(fp)camPoseFrame = cameraPose(fp, fp);
     framePoseForGround = fp;
   }
-  dash.camMesh.visible = Boolean(shownFrame);
-  proj.group.visible = Boolean(ui.proj && camPoseFrame);
+  dash.camMesh.visible=false;
+  proj.group.visible = Boolean(camPoseFrame);
   proj.lines.visible = ui.mode === 'god'; // the yellow camera frustum: god view only
   if (camPoseFrame) proj.setPose(camPoseFrame);
   proj.material.opacity = ui.opacity;
-  if (ui.projDist === 'floor' && camPoseFrame) {
-    const cp = camPoseFrame;
-    // The world's up axis in camera axes (x right, y down, z forward), and the lens height
-    const fp = framePoseForGround;
-    proj.setSurface('floor', { groundUp: [cp.right[2], cp.down[2], cp.fwd[2]], heightM: cp.C[2] - (fp?.z || 0), radius: FLOOR_DOME_M });
-  } else {
-    proj.setSurface('plane');
-    proj.setDistance(typeof ui.projDist === 'number' ? ui.projDist : 1);
-  }
-  cloud.setPaint(ui.paint ? 0.85 : 0, camPoseFrame, frameK);
+  proj.setSurface('sphere',{radius:ui.projDist});
 
-  if ((link.mapSeq !== lastCloudSeq && now - lastCloudBuild > 400) || cloudDirty) rebuildCloud(now);
-  if (ui.colour === 'camera' && camPoseFrame && shownFrame.seq !== accumulatedSeq && now - lastAccum > 300 && cloud.n) {
-    accumulatedSeq = shownFrame.seq;
-    lastAccum = now;
-    colours.accumulate(cloud, frameCanvas, camPoseFrame, cameraCal());
-    cloud.recolour(colours);
+  if(!link.shared)link.colourFeed.tick(now,link.vslam);
+  const colourStamp=colours.renderStamp;
+  if (((link.mapSeq !== lastCloudSeq || colourStamp!==lastColourStamp) && now - lastCloudBuild > 250) || cloudDirty) {
+    rebuildCloud(now);lastColourStamp=colourStamp;
   }
   if (link.counts.states !== lastPlanStates) {
     lastPlanStates = link.counts.states;
@@ -820,7 +832,7 @@ function tick() {
   let drive;
   if (presenting || testXr.on) drive = xrInput(dt);
   else {
-    const g = pad.poll();
+    const g=options.driver?{actions:[],steering:0,throttle:0,source:'IDLE'}:pad.poll();
     for (const a of g.actions) {
       if (a === 'estop') driver.toggleEstop();
       else if (a === 'honk') driver.honk();
@@ -834,7 +846,7 @@ function tick() {
       if (a) aimMarker.position.set(a.x, a.y, a.z + 0.005);
     }
   }
-  driver.tick(now, drive.steering, drive.throttle, drive.source || 'VR controllers');
+  if(!options.driver || presenting || testXr.on)driver.tick(now, drive.steering, drive.throttle, drive.source || 'VR controllers');
   if (driver.label !== lastDriveLabel) { lastDriveLabel = driver.label; dash.dirty = true; }
   const g = driver.lastGoal;
   const goalLive = g && (link.brain?.autonomyActive || now - g.t < 3000) && !link.brain?.autoExplore;
@@ -870,8 +882,9 @@ renderer.setAnimationLoop(tick);
 
 // ---- Flat HUD status ----------------------------------------------------------------------------------
 
-const statusEl = document.getElementById('status');
+const statusEl = document.getElementById(options.statusId || 'status');
 setInterval(() => {
+  if(!active)return;
   const s = link.status();
   statusEl.textContent = `${s.text} · ${ui.mode === 'god' ? 'god view' : `driver (${ui.variant})`} · map ${cloud.nVox} voxels · ${link.counts.frames} frames`;
   statusEl.dataset.level = s.level;
@@ -887,7 +900,7 @@ controls.enabled = ui.mode === 'god';
 window.__VR__ = {
   link, ui, cloud, dash, colours, setMode, resetView, toggleMode, consoleErrors, driver,
   /** vrtest.html drives the XR input code with synthetic controllers (no headset in CI). */
-  _test: { THREE, controllers, xrInput, godM, worldRoot, anchor, groundHit, aimMarker, goalMarker, testXr, truck, proj, camera, controls, getFramePose: () => framePoseForGround, getFrameK: () => frameK },
+  _test: { THREE, controllers, xrInput, godM, worldRoot, anchor, groundHit, aimMarker, goalMarker, testXr, truck, proj, camera, controls, frameCanvas, getShownFrame:()=>shownFrame, getFramePose: () => framePoseForGround, getFrameK: () => frameK },
   /** Render now and return the canvas as a PNG data URL (no preserveDrawingBuffer needed). */
   snapshot() { tick(); return renderer.domElement.toDataURL('image/png'); },
   stats() {
@@ -918,3 +931,20 @@ window.__VR__ = {
     };
   },
 };
+
+return {
+  get presenting(){return renderer.xr.isPresenting || testXr.on;},
+  async setActive(on){
+    if(!on){
+      await renderer.xr.getSession()?.end();
+      driver.tick(performance.now(),0,0,'idle');pointer.down=null;lastMouseEv=null;
+      testXr.on=false;
+      for(const c of controllers){releaseGrip(c);c.userData.pressed={};c.userData.trigHeld=false;}
+    }
+    active=on;controls.enabled=on&&ui.mode==='god';
+    renderer.setAnimationLoop(on?tick:null);
+    if(on){lastT=performance.now();onResize();}
+  },
+};
+}
+if(document.getElementById('stage'))mountVR();

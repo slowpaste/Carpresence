@@ -8,9 +8,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
   <link rel="manifest" href="/manifest.webmanifest">
   <title>SCX30 Cockpit</title>
+  <script type="importmap">{"imports":{"three":"https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js","three/addons/":"https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"}}</script>
   <link rel="stylesheet" href="/css/styles.css">
 </head>
-<body>
+<body class="mview-map">
   <button id="btn-mbar" class="mbar-toggle mobile-only" type="button" aria-expanded="false" aria-label="Show the controls" title="Controls">▾</button>
   <header class="topbar">
     <div class="brand">
@@ -41,7 +42,7 @@
       </div>
 
       <a class="btn btn-ghost" href="/phone.html" target="_blank" rel="noopener">Phone bridge ↗</a>
-      <a class="btn btn-ghost" href="/vr.html" target="_blank" rel="noopener" title="3D point cloud, camera projection and driver view, in a VR headset (WebXR) or this browser">VR view ↗</a>
+      <button id="btn-open-vr" class="btn btn-ghost" type="button" title="Fused map in VR or tabletop view">VR view</button>
       <span id="call-controls" class="call-controls">
         <button id="btn-call-speaker" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="The truck's microphone on your speakers" aria-label="Truck sound"></button>
         <button id="btn-call-mic" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="Your microphone on the truck's speaker" aria-label="Microphone"></button>
@@ -57,13 +58,9 @@
   <main class="cockpit">
     <section class="stage-col">
       <div class="stage-toolbar">
-        <div class="seg mobile-only" role="group" aria-label="View">
-          <button id="btn-mview-map" class="seg-btn active" type="button" aria-pressed="true" title="The map with the camera picture in it">Map</button>
+        <div class="seg" role="group" aria-label="View" title="Fused or split view (V)">
+          <button id="btn-mview-map" class="seg-btn active" type="button" aria-pressed="true" title="The map with the camera picture fused into it">Fused</button>
           <button id="btn-mview-split" class="seg-btn" type="button" aria-pressed="false" title="Map and camera side by side">Split</button>
-        </div>
-        <div class="seg desk-only" role="group" aria-label="Main view" title="Which view fills the stage (V)">
-          <button id="btn-primary-camera" class="seg-btn active" type="button" aria-pressed="true">Camera</button>
-          <button id="btn-primary-map" class="seg-btn" type="button" aria-pressed="false">Map</button>
         </div>
         <div class="seg sim-only" role="group" aria-label="Camera" title="Camera perspective (C)">
           <button id="btn-cam-onboard" class="seg-btn active" type="button" aria-pressed="true">Onboard</button>
@@ -77,7 +74,7 @@
           <summary class="btn">Driving</summary>
           <div class="menu-panel driving-panel">
             <div class="menu-heading">Manual driving over lag</div>
-            <label class="check" title="The stick asks for a speed and a turn; the truck holds that speed and slows or stops short of what its lidar and side sensors see"><input id="chk-assist" type="checkbox" checked> Assisted (speed hold + obstacle stop)</label>
+            <label class="check" title="Holds requested speed, slows for obstacles and gently steers away from nearby side walls. Counter-steer to override the gentle push; full stick retains full steering."><input id="chk-assist" type="checkbox" checked> Assisted (gentle steering + speed hold + obstacle stop)</label>
             <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
             <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
             <div class="menu-heading">Autonomy</div>
@@ -96,6 +93,29 @@
               </select>
             </label>
             <p id="speed-curve-info" class="menu-note"></p>
+            <div class="menu-heading">Navigator stops <button id="btn-nav-limits-reset" class="btn btn-small" type="button" title="Back to the built-in limits (10 cm, 62°)">Defaults</button></div>
+            <div class="calib-grid nav-limits-grid">
+              <label class="calib-row" title="Click-to-navigate treats what the 8×8 sees as an obstacle only from this height above the floor. Lower = more cautious (thresholds and floor bumps may block routes); higher = it drives over more. The lidar and the bumper sensors still stop it separately.">
+                <span class="calib-label">Obstacle height <strong id="val-nav-obstacle">10.0 cm</strong></span>
+                <input id="slider-nav-obstacle" type="range" min="0" max="20" step="0.5" value="10">
+              </label>
+              <label class="calib-row" title="Autonomy stops when the truck leans more than this, sideways or front to back.">
+                <span class="calib-label">Tilt limit <strong id="val-nav-tilt">62°</strong></span>
+                <input id="slider-nav-tilt" type="range" min="15" max="65" step="1" value="62">
+              </label>
+            </div>
+            <div id="nav-limits-status" class="tof-cal-status" aria-live="polite"></div>
+            <div class="menu-heading live-only">Truck Wi-Fi</div>
+            <div class="live-only wifi-box">
+              <p id="wifi-info" class="menu-note">Networks the truck phone joins by itself when they're in range.</p>
+              <div id="wifi-list" class="run-log-list"></div>
+              <form id="wifi-form" class="wifi-form" autocomplete="off">
+                <input id="wifi-ssid" type="text" placeholder="Network name" maxlength="32" autocapitalize="off" spellcheck="false" required>
+                <input id="wifi-pass" type="password" placeholder="Password (empty = open network)" maxlength="63" autocomplete="new-password">
+                <button id="btn-wifi-add" class="btn" type="submit">Save to truck</button>
+              </form>
+              <p id="wifi-status" class="menu-note" aria-live="polite"></p>
+            </div>
           </div>
         </details>
 
@@ -104,15 +124,13 @@
           <div class="menu-panel">
             <div class="menu-heading">Camera</div>
             <label class="check"><input id="chk-klt" type="checkbox" checked> Optical-flow features</label>
-            <label class="check sim-only"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
+            <label class="check"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
             <div class="menu-heading">Map</div>
             <label class="check"><input id="chk-scan" type="checkbox" checked> Live scan</label>
             <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
             <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
             <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
-            <label class="check" title="The camera picture in the 3D map (T). Sphere: on a 1.5 m sphere around the camera (it passes through the floor; only the lens's curve is applied). Depth: stopped at the floor and mapped obstacles (experimental).">Camera picture in 3D map
-              <select id="sel-cam-project"><option value="off">off</option><option value="sphere" selected>sphere</option><option value="depth">depth (experimental)</option></select></label>
-            <label class="check cam-project-dist" title="How far from the camera the picture floats in the 3D map">Distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
+            <label class="check cam-project-dist" title="How far from the camera the picture floats in the 3D map">Projection distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
           </div>
         </details>
 
@@ -135,19 +153,16 @@
             </div>
             <p id="run-log-info" class="menu-note live-only">Saved on the phone; download below on the truck's Wi-Fi.</p>
             <div id="run-log-list" class="run-log-list live-only"></div>
-            <p id="capture-info" class="menu-note">Runs where SLAM runs: here in the simulator, on desktop.html when the brain is on another computer, or here from the real truck's camera and published poses when its brain runs on the phone.</p>
-            <div class="menu-heading sim-only">Desktop brain test</div>
-            <label class="check sim-only" title="Send this simulator's camera, IMU, lidar and telemetry to the server as if it were the phone, and drive it with the brain's control frames. Open desktop.html on this server to run the brain there."><input id="chk-sim-truck" type="checkbox"> Be the truck for desktop.html (simulator)</label>
-            <p id="sim-truck-info" class="menu-note sim-only"></p>
-            <div class="menu-heading sim-only">VR view</div>
-            <label class="check sim-only" title="While simulating with no phone on the link, publish the simulated truck (pose, map, camera) to VR viewers on the same login, and let them drive it and set goals."><input id="chk-sim-share" type="checkbox" checked> Share the simulator with VR viewers</label>
+            <p id="capture-info" class="menu-note">Colours measured lidar and ToF points. The phone runs SLAM; this cockpit uses its camera and published poses. No separate computer is needed.</p>
+            <div class="menu-heading sim-only">Remote simulator sharing</div>
+            <label class="check sim-only" title="While simulating with no phone on the link, publish the simulated truck (pose, map, camera) to VR viewers on the same login, and let them drive it and set goals."><input id="chk-sim-share" type="checkbox"> Share the simulator with remote subscribers</label>
             <p id="sim-share-info" class="menu-note sim-only"></p>
           </div>
         </details>
       </div>
 
       <div id="pip-stage" class="pip-stage">
-        <div id="view-camera-box" class="stage-view primary-view">
+        <div id="view-camera-box" class="stage-view">
           <canvas id="camera-canvas" width="800" height="500"></canvas>
           <video id="live-video" autoplay playsinline muted hidden></video>
           <div class="hud-overlay-top">
@@ -156,11 +171,9 @@
             <span id="hud-tilt" class="hud-chip">pitch 0.0° · roll 0.0°</span>
             <span id="hud-lag" class="hud-chip" hidden></span>
           </div>
-          <button id="btn-pip-badge-cam" class="pip-corner-badge" type="button" title="Show the camera in the main view">Camera ⤢</button>
-          <button id="btn-pip-min-cam" class="pip-min-btn" type="button" title="Minimise the camera window (its picture is in the map)" hidden>–</button>
         </div>
 
-        <div id="view-map-box" class="stage-view secondary-pip">
+        <div id="view-map-box" class="stage-view primary-view">
           <canvas id="map-canvas" width="520" height="520"></canvas>
           <div class="map-cam-controls">
             <div class="map-cam-row">
@@ -175,7 +188,7 @@
             </div>
             <div class="seg seg-small" role="group" aria-label="Point colours" title="3D map point colours: from the driving camera, or by height">
               <input id="chk-cam-colour" type="checkbox" hidden>
-              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour the points and floor from the driving camera">Camera</button>
+              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour measured lidar and ToF points from the driving camera">Camera</button>
               <button id="btn-colour-height" class="seg-btn active" type="button" aria-pressed="true" title="Colour the points by height">Height</button>
             </div>
             <div class="seg seg-small" role="group" aria-label="Zoom">
@@ -200,7 +213,9 @@
           <div class="map-overlay-bottom">
             <span id="map-hint-chip" class="hud-chip">Click: drive here · Drag: pan · Wheel: zoom</span>
           </div>
-          <button id="btn-pip-badge-map" class="pip-corner-badge" type="button" title="Show the map in the main view">Map ⤢</button>
+          <button id="btn-map-projection" class="map-projection-btn" type="button" aria-label="Show camera projection" aria-pressed="false" title="Show camera projection" hidden>
+            <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><circle cx="4" cy="12" r="2"/><path d="M6 11 19 4M6 13l13 7M6 12h13"/><ellipse cx="19" cy="12" rx="3" ry="8"/></svg>
+          </button>
         </div>
       </div>
 
@@ -256,7 +271,7 @@
           <label class="switch-row"><input id="sw-d500" type="checkbox" checked><span class="switch"></span>
             <span class="switch-name">D500 360° LiDAR</span><span class="switch-meta">45 g · 290 mA</span></label>
           <label class="switch-row"><input id="sw-tof400c" type="checkbox" checked><span class="switch"></span>
-            <span class="switch-name">4× TOF400C perimeter</span><span class="switch-meta">5 g · 72 mA</span></label>
+            <span class="switch-name">3× TOF400C perimeter</span><span class="switch-meta">4 g · 54 mA</span></label>
           <label class="switch-row"><input id="sw-tof8x8" type="checkbox"><span class="switch"></span>
             <span class="switch-name">8×8 ToF (front)</span><span class="switch-meta">2 g · 35 mA</span></label>
           <label class="switch-row"><input id="sw-camera" type="checkbox" checked><span class="switch"></span>
@@ -269,27 +284,29 @@
         <div id="loadout-budget-text" class="mini-stats"></div>
       </details>
 
-      <details class="section sim-only">
-        <summary><span>8×8 ToF alignment</span><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></summary>
+      <details class="section">
+        <summary><span>8×8 ToF alignment</span><span class="inline-buttons"><button id="btn-tof-floor-cal" class="btn btn-small" type="button" title="Set the truck on flat, open floor, hold it still, then press: measures the pitch and height of the 8×8 from the floor">Calibrate</button><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></span></summary>
         <div class="calib-grid">
           <label class="calib-row">
             <span class="calib-label">Yaw <strong id="val-calib-yaw">0.0°</strong></span>
-            <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.5" value="0">
+            <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.1" value="0">
           </label>
           <label class="calib-row">
             <span class="calib-label">Pitch <strong id="val-calib-pitch">0.0°</strong></span>
-            <input id="slider-tof-pitch" type="range" min="-12" max="12" step="0.5" value="0">
+            <input id="slider-tof-pitch" type="range" min="-30" max="30" step="0.1" value="0">
           </label>
           <label class="calib-row">
             <span class="calib-label">Height trim <strong id="val-calib-offset">0 mm</strong></span>
-            <input id="slider-tof-offset" type="range" min="-35" max="35" step="1" value="0">
+            <input id="slider-tof-offset" type="range" min="-35" max="60" step="1" value="0">
           </label>
           <label class="calib-row">
             <span class="calib-label">FOV <strong id="val-calib-fov">45°</strong></span>
-            <input id="slider-tof-fov" type="range" min="32" max="58" step="1" value="45">
+            <input id="slider-tof-fov" type="range" min="20" max="100" step="1" value="60">
           </label>
         </div>
+        <div id="tof-cal-status" class="tof-cal-status" aria-live="polite"></div>
       </details>
+
 
       <details class="section">
         <summary><span>Link &amp; PWM</span><span id="ble-rate-text" class="summary-meta">50 Hz</span></summary>
@@ -323,7 +340,7 @@
           <span><kbd>T</kbd> 2D/3D</span>
           <span><kbd>C</kbd> camera</span>
           <span><kbd>Space</kbd> E-stop</span>
-          <span>Pad: <kbd>LS</kbd> steer · <kbd>R2</kbd> forward · <kbd>L2</kbd> reverse · <kbd>RS</kbd> orbit · <kbd>L1</kbd><kbd>R1</kbd> zoom · <kbd>R3</kbd> map/car · <kbd>Select</kbd> camera/map</span>
+          <span>Pad: <kbd>LS</kbd> steer · <kbd>R2</kbd> forward · <kbd>L2</kbd> reverse · <kbd>RS</kbd> orbit · <kbd>L1</kbd><kbd>R1</kbd> zoom · <kbd>R3</kbd> map/car · <kbd>Select</kbd> map/split</span>
         </div>
       </div>
     </aside>
@@ -344,5 +361,14 @@
   </div>
 
   <script type="module" src="/js/app.js"></script>
+  <section id="vr-view" hidden aria-label="VR fused map">
+    <div id="vr-stage"></div>
+    <div class="vr-toolbar">
+      <button id="btn-close-vr" class="btn" type="button">Back to cockpit</button>
+      <button id="btn-enter-vr" class="btn" type="button" disabled>Enter VR</button>
+      <span id="vr-status" role="status">Loading VR…</span><span id="vr-note"></span>
+    </div>
+    <p class="vr-help">Drag to look around · V tabletop/driver · R reset view · M crawl · Space E-STOP · Shift+click ground to drive</p>
+  </section>
 </body>
 </html>

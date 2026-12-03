@@ -1,14 +1,13 @@
 /**
  * Camera colours for the map, and Gaussian-splat datasets, from the driving camera.
  *
- * Runs wherever SLAM runs (the simulator in the cockpit, or desktop.html as the truck's brain on
- * a stronger machine). Each tick it gets the camera frame and the SLAM state right after
+ * Runs in the regular cockpit, using local simulator SLAM or the phone's published state. Each tick it gets the camera frame and the SLAM state right after
  * processFrame, and:
  *
  *   - colours this tick's range returns (vslam.lastScanWorld: D500, perimeter ToF, 8×8 zones) by
  *     projecting them into the frame. The truck pitches and rolls on its suspension, so the D500
  *     plane sweeps a band of heights near the floor, not just one ring.
- *   - paints the free floor around the truck the same way (2.5 cm cells on the SLAM ground height).
+ *   - leaves unmeasured floor unpainted; camera-derived obstacle guesses are not depth returns.
  *   - while recording, keeps the sharpest frame each time the truck has moved ~8 cm or turned ~8°
  *     (keyframes), with its camera pose.
  *
@@ -20,7 +19,7 @@
  *   images/00001.jpg …
  *   sparse/0/cameras.bin, images.bin, points3D.bin   COLMAP (PINHOLE camera)
  *   transforms.json                                   nerfstudio / instant-ngp, ply_file_path below
- *   points3D.ply                                      coloured points (lidar + floor), splat init
+ *   points3D.ply                                      coloured measured points, splat init
  *
  * Camera model: camera-model.js (calibrate.html's result when there is one, else the estimates in
  * vehicle-spec.js). Colours are sampled through the lens distortion; keyframes are saved
@@ -28,14 +27,14 @@
  */
 
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
-import { cameraCal, forFrame, mountAxes, distortToPixel, hasDistortion, undistortImage } from './camera-model.js';
+import { cameraCal, forFrame, cornerIntrinsics, cameraPose, distortToPixel, hasDistortion, undistortImage, CAMERA_MODEL_VERSION } from './camera-model.js';
+import { PaintDepth, sampleColour } from './paint-depth.js';
+import { surfaceWasCleared } from './mapping.js';
 
 const POINT_RES_M = 0.02;
-const FLOOR_RES_M = 0.025;
 const SAMPLE_W = 240;           // frames are sampled for colour at this width (aspect kept)
 const COLOUR_EVERY_S = 0.1;     // colour at most 10× a second (each needs a pixel readback)
 const MAX_RANGE_M = 2.5;        // farther returns are too few pixels to colour well
-const FLOOR_RANGE_M = 1.4;
 const EDGE_PX = 2;
 const OCC_LO = 0.65;            // 2D occupancy log-odds that blocks the view (vslam's obstacle level)
 
@@ -44,33 +43,8 @@ export function cameraIntrinsics(w, h, cal = cameraCal()) {
   return forFrame(cal, w, h);
 }
 
-/**
- * Body point/direction → world, the way vslam levels its rays (roll about +x, then nose-up pitch
- * about +y, then yaw), origin at the pose (ground contact, pose.z).
- */
-function bodyToWorld(bx, by, bz, theta, pitch, roll) {
-  const cr = Math.cos(roll), sr = Math.sin(roll), cp = Math.cos(pitch), sp = Math.sin(pitch);
-  const y1 = by * cr - bz * sr;
-  const z1 = by * sr + bz * cr;
-  const x2 = bx * cp - z1 * sp;
-  const z2 = bx * sp + z1 * cp;
-  const ct = Math.cos(theta), st = Math.sin(theta);
-  return [x2 * ct - y1 * st, x2 * st + y1 * ct, z2];
-}
-
-/**
- * Camera pose in the world for a vehicle pose {x, y, z, theta} and attitude {pitch, roll}:
- * centre C and the camera axes in world coordinates (OpenCV: x right, y down, z forward).
- */
-export function cameraPose(pose, attitude, mount = cameraCal().mount) {
-  const th = pose.theta, p = attitude?.pitch || 0, r = attitude?.roll || 0;
-  const o = bodyToWorld(mount.x, mount.y, mount.z, th, p, r);
-  const ax = mountAxes(mount);
-  const fwd = bodyToWorld(ax.fwd[0], ax.fwd[1], ax.fwd[2], th, p, r);
-  const right = bodyToWorld(-ax.left[0], -ax.left[1], -ax.left[2], th, p, r);
-  const down = bodyToWorld(-ax.up[0], -ax.up[1], -ax.up[2], th, p, r);
-  return { C: [pose.x + o[0], pose.y + o[1], (pose.z || 0) + o[2]], right, down, fwd };
-}
+// Preserve the capture API; geometry is also used by visual odometry.
+export { cameraPose } from './camera-model.js';
 
 /** Growable store of colour sums keyed by (anchor, local cell). */
 class Accum {
@@ -78,13 +52,14 @@ class Accum {
     this.res = resM;
     this.index = new Map();
     this.n = 0;
+    this.version = 0;
     this.cap = 0;
     this._grow(4096);
   }
 
-  _grow(cap) {
-    const f64 = (old) => { const a = new Float64Array(cap); if (old) a.set(old); return a; };
-    const i32 = (old) => { const a = new Int32Array(cap); if (old) a.set(old); return a; };
+  _grow(cap, preserve = true) {
+    const f64 = (old) => { const a = new Float64Array(cap); if (preserve && old) a.set(old.subarray(0, Math.min(this.n, cap))); return a; };
+    const i32 = (old) => { const a = new Int32Array(cap); if (preserve && old) a.set(old.subarray(0, Math.min(this.n, cap))); return a; };
     this.lx = f64(this.lx); this.ly = f64(this.ly); this.z = f64(this.z);
     this.r = f64(this.r); this.g = f64(this.g); this.b = f64(this.b); this.w = f64(this.w);
     this.anchor = i32(this.anchor);
@@ -97,8 +72,17 @@ class Accum {
     const ix = Math.round(lx / res) + 1024;
     const iy = Math.round(ly / res) + 1024;
     const iz = Math.round(z / res) + 128;
-    if (ix < 0 || ix > 2047 || iy < 0 || iy > 2047 || iz < 0 || iz > 255) return;
-    const key = ((a * 2048 + ix) * 2048 + iy) * 256 + iz;
+    if (!Number.isInteger(a) || a < 0 || a > 0x7fffffff) return;
+    let key;
+    if (ix >= 0 && ix <= 2047 && iy >= 0 && iy <= 2047 && iz >= 0 && iz <= 255 && a <= 0x7fffff) {
+      key = ((a * 2048 + ix) * 2048 + iy) * 256 + iz;
+    } else {
+      // Live painting uses a fixed world anchor. Keep far-away measured points
+      // without allowing out-of-range digits to alias another packed cell/anchor.
+      if (![ix, iy, iz].every(Number.isSafeInteger)) return;
+      key = `${a}:${ix}:${iy}:${iz}`;
+    }
+    this.version++;
     let i = this.index.get(key);
     if (i === undefined) {
       if (this.n >= this.cap) this._grow(this.cap * 2);
@@ -106,11 +90,49 @@ class Accum {
       this.index.set(key, i);
       this.anchor[i] = a;
     }
+    // Bound observation history and downweight large colour disagreements at boundaries.
+    // A single misprojected frame must not repaint a well observed surface.
+    if (this.w[i] > 2) {
+      const residual = Math.max(Math.abs(r - this.r[i] / this.w[i]), Math.abs(g - this.g[i] / this.w[i]), Math.abs(b - this.b[i] / this.w[i]));
+      w *= Math.min(1, 45 / Math.max(1, residual));
+    }
+    if (this.w[i] > 12) {
+      const f = 12 / this.w[i];
+      for (const arr of [this.lx, this.ly, this.z, this.r, this.g, this.b, this.w]) arr[i] *= f;
+    }
     this.lx[i] += lx * w; this.ly[i] += ly * w; this.z[i] += z * w;
     this.r[i] += r * w; this.g[i] += g * w; this.b[i] += b * w; this.w[i] += w;
+    return key;
   }
 
-  clear() { this.index.clear(); this.n = 0; this.w.fill(0); this.lx.fill(0); this.ly.fill(0); this.z.fill(0); this.r.fill(0); this.g.fill(0); this.b.fill(0); }
+  clear() {
+    this.version++; this.index.clear(); this.n = 0;
+    // A reset has no observations to preserve; release buffers grown for old history.
+    if (this.cap > 4096) this._grow(4096, false);
+    else for (const arr of [this.lx,this.ly,this.z,this.r,this.g,this.b,this.w]) arr.fill(0);
+  }
+
+  retain(keep) {
+    let n = 0;
+    const arrays = [this.lx,this.ly,this.z,this.r,this.g,this.b,this.w,this.anchor];
+    for (const [key,i] of this.index) {
+      if (!keep(i)) { this.index.delete(key); continue; }
+      if (n !== i) {
+        for (const arr of arrays) arr[n] = arr[i];
+        this.index.set(key,n);
+      }
+      n++;
+    }
+    if (n === this.n) return 0;
+    const removed = this.n - n;
+    this.n = n; this.version++;
+    if (this.cap > 4096 && n <= this.cap / 4) {
+      // Retire only unused capacity, retaining headroom to avoid resize churn.
+      const cap = Math.max(4096, 2 ** Math.ceil(Math.log2(Math.max(1, n * 2))));
+      this._grow(cap);
+    } else for (const arr of arrays) arr.fill(0,n,n+removed);
+    return removed;
+  }
 }
 
 export class SplatCapture {
@@ -120,7 +142,6 @@ export class SplatCapture {
       metaEveryS: 10, ...opts,
     };
     this.points = new Accum(POINT_RES_M);
-    this.floor = new Accum(FLOOR_RES_M);
     this.recording = false;
     this.keyframes = [];      // {name, blob|null, w, h, anchor, rel:{dx,dy,dth}, z, pitch, roll, t, sharp}
     this.dir = null;          // FileSystemDirectoryHandle while saving into a folder
@@ -135,22 +156,34 @@ export class SplatCapture {
     this._pendingWrites = 0;
     this._lastMetaT = 0;
     this.lastError = null;
-    this.stats = { colourTicks: 0, colouredHits: 0, sharpLast: 0 };
+    this.stats = { colourTicks: 0, colouredHits: 0, tofHits: 0, sharpLast: 0 };
     this._sample = null;
     this._pending = [];       // x, y, z of range returns waiting for the next colour tick
+    this._pendingSources = [];
+    this.generation = 0;
+    this._frameId = null;
   }
 
   // ---- State -----------------------------------------------------------------------------
 
   clear() {
+    this.generation++;
+    this._frameId = null;
+    this._lastColourT = -1;
     this._pending = [];
+    this._pendingSources = [];
+    this._pendingAt = undefined;
     this.points.clear();
-    this.floor.clear();
+    this._worldCache = null;
+    this._kfArr = null;
     this.keyframes = [];
     this._anchors = [];
     this._anchorOf = new Map();
     this._lastKey = null;
     this._cand = null;
+    this._paintMap = null;
+    this._pruneKey = null;
+    this._pruneMap = null;
   }
 
   start() { this.recording = true; this._lastKey = null; this._cand = null; }
@@ -167,12 +200,13 @@ export class SplatCapture {
       state: shown,
       keyframes: this.keyframes.length,
       points: this.points.n,
-      floorCells: this.floor.n,
+      floorCells: 0, // capture-summary compatibility; unmeasured floor is never generated
       folder: this.dirName || null,
       pendingWrites: this._pendingWrites,
       error: this.lastError,
       colourTicks: this.stats.colourTicks,
       colouredHits: this.stats.colouredHits,
+      tofHits: this.stats.tofHits,
     };
   }
 
@@ -182,21 +216,39 @@ export class SplatCapture {
    * frame: canvas / ImageBitmap / video with the camera picture SLAM just processed.
    * t: seconds (any clock, monotonic). scanFresh: vslam.lastScanWorld holds this tick's returns.
    */
-  update(frame, vslam, { t, scanFresh = true } = {}) {
+  update(frame, vslam, { t, scanFresh = true, frameId = null, frameAgeMs = 0 } = {}) {
+    if (vslam?.mapLost) {
+      this._pending.length = 0;
+      this._pendingSources.length = 0;
+      this._pendingAt = undefined;
+      this.stats.lostFrames = (this.stats.lostFrames || 0) + 1;
+      return;
+    }
     if (!frame || !vslam?.keyframes?.length) return;
     if (this._kfArr !== vslam.keyframes) {
       // Map cleared / SLAM reset: what was anchored to the old keyframes has nothing to sit on
       if (this._kfArr) this.clear();
       this._kfArr = vslam.keyframes;
     }
+    this._paintMap = vslam.voxelMap;
+    if (this._pendingAt !== undefined && t - this._pendingAt > 0.25) {
+      this._pending.length = 0; this._pendingSources.length = 0;
+    }
     // Range returns queue up between colour ticks (the lidar and the colouring run at different
     // rates); they are world points, so colouring them a few tens of ms later is fine
     if (scanFresh && vslam.lastScanWorld?.length) {
       const sw = vslam.lastScanWorld;
-      for (let i = 0; i < sw.length && this._pending.length < 60000; i += 5) this._pending.push(sw[i], sw[i + 1], sw[i + 2]);
+      if (!this._pending.length) this._pendingAt = t;
+      for (let i = 0; i < sw.length && this._pending.length < 60000; i += 5) {
+        if (![0, 1, 2].includes(sw[i + 4]) || !sw.slice(i, i + 3).every(Number.isFinite)) continue;
+        this._pending.push(sw[i], sw[i + 1], sw[i + 2]); this._pendingSources.push(sw[i + 4]);
+      }
     }
+    // Keep range returns for the next fresh image, but never paint an old image at a new pose.
+    if (frameAgeMs > 250 || (frameId !== null && frameId === this._frameId)) return;
     if (t - this._lastColourT < COLOUR_EVERY_S) return;
     this._lastColourT = t;
+    this._frameId = frameId;
     const fw = frame.videoWidth || frame.width;
     const fh = frame.videoHeight || frame.height;
     if (!fw || !fh) return;
@@ -218,17 +270,29 @@ export class SplatCapture {
 
     // Range returns since the last colour tick
     const pend = this._pending;
+    this._depth = new PaintDepth(img.w, img.h);
+    for (let i = 0; i < pend.length; i += 3) {
+      const dx = pend[i] - cam.C[0], dy = pend[i + 1] - cam.C[1], dz = pend[i + 2] - cam.C[2];
+      const z = dx * cam.fwd[0] + dy * cam.fwd[1] + dz * cam.fwd[2];
+      if (z <= 0.06) continue;
+      const [u, v] = distortToPixel((dx * cam.right[0] + dy * cam.right[1] + dz * cam.right[2]) / z,
+        (dx * cam.down[0] + dy * cam.down[1] + dz * cam.down[2]) / z, K);
+      this._depth.add(u, v, z);
+    }
     for (let i = 0; i < pend.length; i += 3) {
       const c = this._colourAt(pend[i], pend[i + 1], pend[i + 2], cam, K, img, vslam, 0.06);
       if (!c) continue;
       const [lx, ly] = toLocal(pend[i], pend[i + 1]);
       this.points.add(a, lx, ly, pend[i + 2], c[0], c[1], c[2], c[3]);
       this.stats.colouredHits++;
+      if (this._pendingSources[i / 3] === 2) this.stats.tofHits++;
     }
     pend.length = 0;
+    this._pendingSources.length = 0;
 
-    // Free floor in front of the camera
-    this._paintFloor(a, vslam, cam, K, img, toLocal);
+    // No camera projection onto inferred floor: only measured range returns receive colour.
+    // Reconcile after insertion too: a delayed JPEG may refer to a surface already cleared.
+    void this.renderStamp;
 
     if (this.recording) this._keyframeTick(frame, fw, fh, vslam, kfObj, a, t, sharp);
     if (this.dir && t - this._lastMetaT > this.opts.metaEveryS) {
@@ -281,44 +345,13 @@ export class SplatCapture {
     const yc = dx * cam.down[0] + dy * cam.down[1] + dz * cam.down[2];
     const [u, v] = distortToPixel(xc / zc, yc / zc, K);
     if (u < EDGE_PX || v < EDGE_PX || u >= img.w - EDGE_PX || v >= img.h - EDGE_PX) return null;
+    if (this._depth && !this._depth.visible(u, v, zc)) return null;
     if (occluded(vslam, cam.C, wx, wy, wz, stopShortM)) return null;
-    const p = ((v | 0) * img.w + (u | 0)) * 4;
-    const d = img.data;
+    const rgb = sampleColour(img, u, v);
     // Nearer and more central views count for more (finer pixels, less lens fall-off)
     const edge = Math.min(u, img.w - u, v, img.h - v) / (0.5 * img.h);
     const w = Math.min(1, edge * 2) / (0.25 + zc);
-    return [d[p], d[p + 1], d[p + 2], w];
-  }
-
-  _paintFloor(a, vslam, cam, K, img, toLocal) {
-    const R = FLOOR_RANGE_M;
-    const cx = cam.C[0] + cam.fwd[0] * R * 0.5;
-    const cy = cam.C[1] + cam.fwd[1] * R * 0.5;
-    const x0w = vslam.gridOriginX - MAP_HALF_M;
-    const y0w = vslam.gridOriginY - MAP_HALF_M;
-    const gx0 = Math.max(0, Math.floor((cx - R * 0.6 - x0w) / GRID_RES_M));
-    const gx1 = Math.min(GRID_DIM - 1, Math.floor((cx + R * 0.6 - x0w) / GRID_RES_M));
-    const gy0 = Math.max(0, Math.floor((cy - R * 0.6 - y0w) / GRID_RES_M));
-    const gy1 = Math.min(GRID_DIM - 1, Math.floor((cy + R * 0.6 - y0w) / GRID_RES_M));
-    const vm = vslam.voxelMap;
-    const sub = GRID_RES_M / FLOOR_RES_M; // 2 × 2 floor samples per map cell
-    for (let gy = gy0; gy <= gy1; gy++) {
-      for (let gx = gx0; gx <= gx1; gx++) {
-        const col = gy * GRID_DIM + gx;
-        if (vslam.logOdds[col] >= -0.3) continue; // only floor the map has seen free
-        const gz = vm.groundAt(col);
-        for (let sy = 0; sy < sub; sy++) {
-          for (let sx = 0; sx < sub; sx++) {
-            const wx = x0w + gx * GRID_RES_M + (sx + 0.5) * FLOOR_RES_M;
-            const wy = y0w + gy * GRID_RES_M + (sy + 0.5) * FLOOR_RES_M;
-            const c = this._colourAt(wx, wy, gz, cam, K, img, vslam, 0);
-            if (!c) continue;
-            const [lx, ly] = toLocal(wx, wy);
-            this.floor.add(a, lx, ly, gz, c[0], c[1], c[2], c[3]);
-          }
-        }
-      }
-    }
+    return [...rgb, w];
   }
 
   _keyframeTick(frame, fw, fh, vslam, kfObj, a, t, sharp) {
@@ -376,24 +409,55 @@ export class SplatCapture {
 
   // ---- Map view --------------------------------------------------------------------------
 
+  /** Changes only when colour evidence, anchor membership or a corrected pose changes. */
+  get renderStamp() {
+    const poses = this._anchorPoses();
+    const anchors = poses.map(p => p ? `${p.x},${p.y},${p.theta}` : '-').join(';');
+    const map = this._paintMap;
+    const pruneKey = `${this.generation}:${this.points.version}:${map?.version}:${map?.originX}:${map?.originY}:${anchors}`;
+    if ((this._pruneMap !== map || this._pruneKey !== pruneKey) && map?.clearedSurfaces?.size) {
+      const acc = this.points;
+      const removed = acc.retain(i => {
+        const ap = poses[acc.anchor[i]], w = acc.w[i];
+        if (!ap || !w) return true;
+        const lx = acc.lx[i]/w, ly = acc.ly[i]/w;
+        return !surfaceWasCleared(map,ap.x+lx*ap.c-ly*ap.s,ap.y+lx*ap.s+ly*ap.c,acc.z[i]/w);
+      });
+      this.stats.retiredHits = (this.stats.retiredHits || 0) + removed;
+    }
+    this._pruneKey = `${this.generation}:${this.points.version}:${map?.version}:${map?.originX}:${map?.originY}:${anchors}`;
+    this._pruneMap = map;
+    return `${this.generation}:${this.points.version}:` + anchors;
+  }
+
+  _worldPoints(minW) {
+    const key = `${this.renderStamp}:${minW}`;
+    if (this._worldCache?.key === key) return this._worldCache.points;
+    const poses = this._anchorPoses(), acc = this.points, points = new Float32Array(acc.n * 6);
+    let n = 0;
+    for (let i=0;i<acc.n;i++) {
+      const w=acc.w[i],ap=poses[acc.anchor[i]];
+      if(w<minW||!ap)continue;
+      const lx=acc.lx[i]/w,ly=acc.ly[i]/w;
+      // Avoid a temporary six-element array for every measured point.
+      points[n]=ap.x+lx*ap.c-ly*ap.s; points[n+1]=ap.y+lx*ap.s+ly*ap.c;
+      points[n+2]=acc.z[i]/w; points[n+3]=acc.r[i]/w; points[n+4]=acc.g[i]/w; points[n+5]=acc.b[i]/w;
+      n+=6;
+    }
+    this._worldCache = {key,points:points.subarray(0,n)};
+    return this._worldCache.points;
+  }
+
   /**
    * Calls cb(x, y, z, r, g, b, isFloor) for every coloured cell inside the box (world metres),
    * at its anchor's current pose.
    */
   forEachColoured(x0, y0, x1, y1, cb, { minW = 0.4 } = {}) {
-    const poses = this._anchorPoses();
-    for (const [acc, isFloor] of [[this.floor, true], [this.points, false]]) {
-      for (let i = 0; i < acc.n; i++) {
-        const w = acc.w[i];
-        if (w < minW) continue;
-        const ap = poses[acc.anchor[i]];
-        if (!ap) continue;
-        const lx = acc.lx[i] / w, ly = acc.ly[i] / w;
-        const x = ap.x + lx * ap.c - ly * ap.s;
-        const y = ap.y + lx * ap.s + ly * ap.c;
-        if (x < x0 || x > x1 || y < y0 || y > y1) continue;
-        cb(x, y, acc.z[i] / w, acc.r[i] / w, acc.g[i] / w, acc.b[i] / w, isFloor);
-      }
+    const points = this._worldPoints(minW);
+    for(let i=0;i<points.length;i+=6){
+      const x=points[i],y=points[i+1];
+      if(x<x0||x>x1||y<y0||y>y1)continue;
+      cb(x,y,points[i+2],points[i+3],points[i+4],points[i+5],false);
     }
   }
 
@@ -448,7 +512,9 @@ export class SplatCapture {
         created: new Date().toISOString(),
         keyframes: frames.length,
         points: pts.length / 6,
-        camera: { pinhole: { w: K.w, h: K.h, fx: K.fx, fy: K.fy, cx: K.cx, cy: K.cy }, images: 'undistorted', calibration: cameraCal() },
+        camera: { pinhole: { w: K.w, h: K.h, fx: K.fx, fy: K.fy, cx: K.cx, cy: K.cy },
+          modelVersion: CAMERA_MODEL_VERSION, pixelCoordinates: 'opencv-integer-centres', exportPixelCoordinates: 'image-corner',
+          images: 'undistorted', calibration: cameraCal() },
         frame: 'world: metres, z up (SLAM map frame)',
       }, null, 1)) },
     ];
@@ -568,6 +634,7 @@ function utf8(s) { return new TextEncoder().encode(s); }
 
 /** nerfstudio / instant-ngp transforms.json: camera-to-world in OpenGL axes (x right, y up, z back). */
 function nerfstudioTransforms(frames, K) {
+  K = cornerIntrinsics(K);
   return {
     camera_model: 'OPENCV',
     fl_x: K.fx, fl_y: K.fy, cx: K.cx, cy: K.cy, w: K.w, h: K.h,
@@ -624,6 +691,7 @@ class Bin {
 }
 
 function colmapCameras(K) {
+  K = cornerIntrinsics(K);
   const b = new Bin();
   b.u64(1);
   b.i32(1); b.i32(1); // camera 1, PINHOLE
