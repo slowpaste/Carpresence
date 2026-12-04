@@ -52,6 +52,9 @@ export const TRAILER = {
     maxWidth: 0.03,          // near face only (edge returns mixed with what's behind read deeper)
     trackM: 0.035,           // how far it may move between turns (10 Hz) and still be the same pole
     radiusTolM: 0.02,        // reacquiring: this close to the learned distance from the hitch
+    holdRad: 4 * Math.PI / 180, // standing still, sightings this far apart are the same angle
+    swingPerM: 12,           // rad of trailer swing per metre driven, at most (short trailer, full lock)
+    rejectTurns: 10,         // a jump seen steadily this many turns (1 s) is taken as real
   },
 };
 
@@ -219,7 +222,15 @@ export class TrailerTracker {
     this.misses = 0;
     this._straight = { dist: 0, samples: [] };
     this.dirty = false;
+    this._travel = null;   // m driven since the last accepted sighting (null: not told, no rate check)
+    this._rejects = 0;
+    this.debug = null;     // last turn: candidates (angle°, mm from hitch, points) and what was done
   }
+
+  /** Distance the truck drove (any direction) since the last call. With it, the angle may only
+   * change as fast as driving can swing the trailer; a bigger jump is a misread (another part of
+   * the trailer, something behind) and is held off. */
+  addTravel(ds) { this._travel = (this._travel ?? 0) + Math.abs(ds || 0); }
 
   toJSON() { return { zero: this.zero, radius: this.radius }; }
   static fromJSON(j, T = TRAILER) {
@@ -277,9 +288,10 @@ export class TrailerTracker {
     let pick = null;
     // Lost for 3 turns (hand in the way, a bump): look for it again by its distance from the hitch
     const tracking = this.pole && nowS - this.pole.t < 1 && this.misses < 3;
+    const atRadius = (p) => this.radius === null || Math.abs(p.fromHitch - this.radius) <= P.radiusTolM * 1.5;
     if (tracking) {
       let best = P.trackM;
-      for (const p of poles) { const d = Math.hypot(p.x - this.pole.x, p.y - this.pole.y); if (d < best) { best = d; pick = p; } }
+      for (const p of poles) { if (!atRadius(p)) continue; const d = Math.hypot(p.x - this.pole.x, p.y - this.pole.y); if (d < best) { best = d; pick = p; } }
     } else if (this.radius !== null) {
       let best = Infinity;
       const want = this.bearing ?? this.zero ?? 0;
@@ -293,7 +305,20 @@ export class TrailerTracker {
       for (const p of poles) if (p.fromHitch < best) { best = p.fromHitch; pick = p; }
     }
     const drop = new Set();
+    let verdict = pick ? 'ok' : 'none';
+    if (pick && this.bearing !== null && this._travel !== null) {
+      // Standing still it can't swing; driving, by up to about 12 rad per metre on this short trailer
+      const gate = P.holdRad + this._travel * P.swingPerM;
+      if (Math.abs(wrap(Math.atan2(pick.y, T.hitchX - pick.x) - this.bearing)) > gate && ++this._rejects < P.rejectTurns) {
+        for (const i of pick.idx) drop.add(i);
+        pick = null; verdict = 'jump held off';
+      }
+    }
+    const zeroRef = this.zero ?? 0;
+    this.debug = { cands: poles.map((p) => [+((wrap(Math.atan2(p.y, T.hitchX - p.x) - zeroRef)) * 180 / Math.PI).toFixed(1), Math.round(p.fromHitch * 1000), p.n]), verdict };
     if (pick) {
+      this._rejects = 0;
+      if (this._travel !== null) this._travel = 0;
       this.pole = { x: pick.x, y: pick.y, t: nowS };
       this.bearing = Math.atan2(pick.y, T.hitchX - pick.x);
       this.radius = this.radius === null ? pick.fromHitch : this.radius + 0.05 * (pick.fromHitch - this.radius);

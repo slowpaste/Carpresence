@@ -141,6 +141,23 @@ const assert = require('node:assert/strict');
   t2.update(turn(15 * DEG, { zero: 0 }), 0.1);
   assert(Math.abs(t2.phi) < 0.5 * DEG);
 
+  // Misreads: with travel reported, a jump the truck couldn't have swung the trailer through is held
+  // off (standing still: not at all); a second pole-like thing at another distance from the hitch
+  // isn't followed; a jump seen steadily (~1.3 s) is taken
+  const t4 = new T.TrailerTracker();
+  let t4s = 0;
+  t4.addTravel(0); t4.update(turn(0), t4s); t4.setStraight(t4s);
+  for (let i = 0; i < 20; i++) {
+    t4s += 0.1; t4.addTravel(0);
+    t4.update(turn(i % 2 ? 9 * DEG : 0), t4s);   // flickers between two readings, standing still
+    assert(Math.abs(t4.phi) < 0.5 * DEG, `standing still, a 9° flicker is held off: ${t4.phi / DEG}`);
+  }
+  for (let i = 0; i < 4; i++) { t4s += 0.1; t4.addTravel(0.03); t4.update(turn((i + 1) * 5 * DEG), t4s); }
+  assert(Math.abs(t4.phi - 20 * DEG) < 0.5 * DEG, `driving, it follows a real swing: ${t4.phi / DEG}`);
+  for (let i = 0; i < 15; i++) { t4s += 0.1; t4.addTravel(0); t4.update(turn(-30 * DEG), t4s); }
+  assert(Math.abs(t4.phi + 30 * DEG) < 0.5 * DEG, `a jump seen steadily (~1.3 s) is taken: ${t4.phi / DEG}`);
+  assert(t4.debug && Array.isArray(t4.debug.cands), 'reports its candidates');
+
   // Zero learning: forward and straight for 35 cm
   const t3 = new T.TrailerTracker();
   let tt = 0, learned = false;

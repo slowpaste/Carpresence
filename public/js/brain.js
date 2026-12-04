@@ -292,12 +292,13 @@ function trailerStep(now, dt, imu) {
   if (trailer.on) {
     const v = vslam.pose.v || 0;
     const k = Math.abs(v) > 0.02 ? (imu.gyro.z || 0) / v : 0;
+    trailer.tracker.addTravel(v * dt);
     if (trailer.tracker.learnStraight(v * dt, k, nowS)) log(`trailer: straight angle learned (${(trailer.tracker.zero * 180 / Math.PI).toFixed(1)}°)`);
     const T = trailer.tracker;
     const fresh = T.fresh(nowS);
     const j = trailer.jack.state(T.phi ?? 0, fresh);
     trailer.state = { phi: fresh ? T.phi : 0, fresh, jackknife: j.jackknife, byAngle: j.byAngle, byToF: j.byToF,
-      seen: !!T.pole && nowS - T.pole.t < 0.5, zeroKnown: T.zero !== null };
+      seen: !!T.pole && nowS - T.pole.t < 0.5, zeroKnown: T.zero !== null, debug: T.debug };
   } else trailer.state = null;
   vslam.trailer = trailer.state;
   if (trailer.tracker.takeDirty()) saveTrailer();
@@ -654,6 +655,7 @@ function publish(now) {
           phiDeg: +(trailer.state.phi * 180 / Math.PI).toFixed(1), fresh: trailer.state.fresh, seen: trailer.state.seen,
           zeroKnown: trailer.state.zeroKnown, jackknife: trailer.state.jackknife, byAngle: trailer.state.byAngle, byToF: trailer.state.byToF,
           maxDeg: +(TRAILER.maxRefRad * 180 / Math.PI).toFixed(1), jackknifeDeg: +(TRAILER.jackknifeRad * 180 / Math.PI).toFixed(1),
+          poleCands: trailer.state.debug?.cands?.slice(0, 6) || [], poleVerdict: trailer.state.debug?.verdict || null,
         } : null,
         speedCurve: speedCurve.summary(),
         motion: motion.summary(),
