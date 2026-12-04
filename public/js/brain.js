@@ -91,7 +91,8 @@ const assist = new AssistDriver(vslam.vehicle);
 const trailer = (() => {
   let j = null;
   try { j = JSON.parse(localStorage.getItem(TRAILER_KEY) || 'null'); } catch { /* none */ }
-  return { on: j?.on === true, tracker: TrailerTracker.fromJSON(j), jack: new JackknifeWatch(), fwSentMs: -1e9, offSends: 0, state: null };
+  // Hitched unless switched off: the truck's main battery rides on the trailer
+  return { on: j?.on !== false, tracker: TrailerTracker.fromJSON(j), jack: new JackknifeWatch(), fwSentMs: -1e9, offSends: 0, state: null };
 })();
 const saveTrailer = () => { try { localStorage.setItem(TRAILER_KEY, JSON.stringify({ on: trailer.on, ...trailer.tracker.toJSON() })); } catch { /* storage off */ } };
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).

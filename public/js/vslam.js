@@ -3030,6 +3030,7 @@ export class MonocularIMUVSLAM {
     this.navigationResult = null;
     this.autonomyActive = true;
     if (isNewGoal || reason === 'new goal') {
+      this._jackReplans = 0;
       this._waypointCollisions = 0;
       this._navArriveTries = 0;
       this._navLastStopPose = null;
@@ -4273,7 +4274,16 @@ export class MonocularIMUVSLAM {
     // Reversing with the trailer: it leads, so the trailer controller turns the path's curvature
     // into the angle to hold it at. Never into a jackknife, and not blind.
     if (dir < 0 && this.trailer) {
-      if (this.trailer.jackknife) return this._navStop('trailer-jackknife');
+      if (this.trailer.jackknife) {
+        // Folded past what reversing can follow (often just a tight forward turn before a cusp):
+        // plan again, which is forward-only while it's folded and straightens it; a few tries
+        if ((this._jackReplans = (this._jackReplans || 0) + 1) <= 3) {
+          this.navMessage = 'trailer angled too far to back up: going forward first';
+          this.planPathTo(this.goal.x, this.goal.y, { reason: 'trailer angled' });
+          return this._navHold();
+        }
+        return this._navStop('trailer-jackknife');
+      }
       if (!this.trailer.fresh) {
         this._trailerWaitS = (this._trailerWaitS || 0) + dt;
         if (this._trailerWaitS > 1) return this._navStop('trailer-unseen');

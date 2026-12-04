@@ -556,7 +556,9 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
           if (c < minC) minC = c;
           if (trailer) {
             phi = propagatePhi(phi, k, h);
-            if (Math.abs(phi) > phiLimit) { ok = false; break; }
+            // Only reversing can fold it: forward, a full-lock turn settles it at its steady angle
+            // (~24° on this short trailer, past the reversing limit) and straightening pulls it back
+            if (dir < 0 && Math.abs(phi) > phiLimit) { ok = false; break; }
             const needT = lenHere < escapeLen ? Math.min(margin, trailerEscape + escapeGain * lenHere) : margin;
             if (trailerRoom(x, y, th, phi) < needT) { ok = false; break; }
           }

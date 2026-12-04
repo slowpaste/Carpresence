@@ -51,10 +51,26 @@ const assert = require('node:assert/strict');
   c = check(field, plan, 10 * DEG);
   assert(c.worstRoom >= 0.019, `trailer clear of the posts: ${c.worstRoom}`);
 
+  // 5. Already angled past the reversing limit (after a tight turn) and no reversing allowed: a
+  // sharp turn forward is still planned. Forward, the trailer settles at its steady angle (~24° at
+  // full lock on this short trailer); only reversing can fold it, so the limit is for reversing.
+  // A wall 0.42 m ahead and the goal to the left: only a full-lock forward turn gets there, which
+  // swings the trailer well past the reversing limit (the planner refused it before)
+  const walled = new ClearanceField(dim, res).build((i) => {
+    const cx = x0 + ((i % dim) + 0.5) * res;
+    if (i % dim === 0 || i % dim === dim - 1 || i < dim || i >= dim * (dim - 1)) return true;
+    return cx >= 0.42 && cx <= 0.5;
+  }, x0, y0);
+  plan = planHybridAStar(walled, { x: 0, y: 0, theta: 0 }, { x: 0.05, y: 0.45 }, { trailer: { phi: 0, noReverse: true }, budgetMs: 4000, maxExpansions: 400000 });
+  assert(plan && plan.segments.every((s) => s.dir > 0), 'a sharp forward turn with the trailer, no reversing');
+  c = check(walled, plan, 0);
+  assert(c.worstPhi > T.TRAILER.maxRefRad + 5 * DEG, `the turn takes the trailer past the reversing limit: ${c.worstPhi / DEG}`);
+  assert(c.worstRoom >= 0.019, `trailer clear of the wall: ${c.worstRoom}`);
+
   // 4. Without a trailer the planner is unchanged (same answer with opts.trailer absent / null)
   const a = planHybridAStar(fieldWith([]), { x: 0, y: 0, theta: 0 }, { x: 0.6, y: 0.3 }, {});
   const b = planHybridAStar(fieldWith([]), { x: 0, y: 0, theta: 0 }, { x: 0.6, y: 0.3 }, { trailer: null });
   assert(a && b && Math.abs(a.cost - b.cost) < 1e-9);
 
-  console.log('PASS trailer planning: reverse curvature limit, trailer angle, footprint clearance, noReverse', { reverse: +c.reverse.toFixed(2) });
+  console.log('PASS trailer planning: reverse curvature limit, trailer angle, footprint clearance, noReverse, sharp forward turns while angled', { reverse: +c.reverse.toFixed(2) });
 })().catch((e) => { console.error(e); process.exitCode = 1; });

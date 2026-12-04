@@ -771,7 +771,10 @@ function showTrailer(t) {
   vslam.trailerView = t ? { phi: t.fresh ? t.phiDeg * Math.PI / 180 : 0, known: t.fresh && t.zeroKnown, jackknife: t.jackknife } : null;
   if (!t) { hudTrailer.hidden = true; if (performance.now() - trailerSentMs > 1500) trailerStatus.textContent = ''; return; }
   let text, warn = true;
-  if (t.jackknife) text = `Trailer jackknifed${t.byAngle ? ` (${Math.round(t.phiDeg)}°)` : ''} · pull forward`;
+  // Past the angle reversing can follow is normal in a tight forward turn (~24° at full lock on
+  // this short trailer): only the rear sensor losing it is a real fold
+  if (t.jackknife) text = t.byToF ? 'Trailer jackknifed (rear sensor lost it) · pull forward'
+    : `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}° · too angled to back up (forward straightens it)`;
   else if (!t.seen) text = 'Trailer pole not seen · no reversing';
   else if (!t.zeroKnown) text = 'Trailer: drive forward straight ~40 cm';
   else { text = `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}°`; warn = false; }
@@ -1746,7 +1749,7 @@ const MANEUVER_LABELS = {
   CUSP: ['Changing direction', '#f59e0b'],
   SETTLE: ['Stopping', '#38bdf8'],
   BLOCKED: ['No path yet', '#f43f5e'],
-  TRAILER_JACKKNIFE: ['Trailer jackknifed · pull forward', '#f43f5e'],
+  TRAILER_JACKKNIFE: ['Trailer too angled to back up · drive forward to straighten it', '#f43f5e'],
   TRAILER_UNSEEN: ['Trailer pole not seen', '#f43f5e'],
   BLIND: ['Waiting for its sensors', '#f43f5e'],
   ESCAPE: ['Easing out of a tight spot', '#f59e0b'],
