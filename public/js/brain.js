@@ -526,9 +526,12 @@ function tick() {
   if (st.tofFresh && !perimeterToF) st.rangeInput.rejected.perimeter++;
   st.tofFresh = false;
   vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
-  const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? depthConfirm.filter(prepareTof8(st.tof8Data, motionHist), st.tof8Data?.t) : null;
-  if (tofZones?.length) st.tof8UsableMs = now - (Number.isFinite(st.tof8Data.t) ? Math.max(0, motionHist.latest - st.tof8Data.t) * 1000 : 0);
-  if (st.tof8Fresh && !tofZones?.length) st.rangeInput.rejected.depth++;
+  const tofFrame = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
+  // The sensor is working while current frames with valid zones arrive; how many of them the
+  // frame-to-frame check passes (fewer while braking or turning) is no sign of it failing
+  const tofZones = tofFrame ? depthConfirm.filter(tofFrame, st.tof8Data?.t) : null;
+  if (tofFrame?.length) st.tof8UsableMs = now - (Number.isFinite(st.tof8Data.t) ? Math.max(0, motionHist.latest - st.tof8Data.t) * 1000 : 0);
+  if (st.tof8Fresh && !tofFrame?.length) st.rangeInput.rejected.depth++;
   st.tof8Fresh = false;
   // Lidar: weak returns, edge ghosts and strays out, broken turns flagged, every point moved to now
   let d500 = null;
