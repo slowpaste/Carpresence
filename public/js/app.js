@@ -1017,17 +1017,24 @@ function validateTofFloorCal(run) {
   const obs = tofCalibrationObservation();
   const changed = !obs.error && (obs.live !== run.live || obs.frame !== run.frame ||
     JSON.stringify(obs.calibration) !== JSON.stringify(run.calibration));
-  // Attitude moved: the smoothed attitude against the average so far. Single IMU samples shake by
-  // more than half a degree with the lidar spinning, though the truck stands still; a truck that
-  // is really moved or leant on shifts the average past 1° within about a second.
+  // Attitude moved: the smoothed attitude against where it settled (the average of the first three
+  // frames, then fixed). Single IMU samples shake by more than half a degree with the lidar
+  // spinning, though the truck stands still; a truck that is really moved or leant on takes the
+  // smoothed attitude past 1° within about a second.
   let tilted = false;
   if (!obs.error) {
     const a = obs.attitude, e = run.attEma ||= { pitch: a.pitch, roll: a.roll };
     e.pitch += (a.pitch - e.pitch) * .15; e.roll += (a.roll - e.roll) * .15;
-    const base = run.cal.frames >= 3 ? { pitch: run.pitchSum / run.cal.frames, roll: run.rollSum / run.cal.frames } : run.attitude;
+    if (!run.attBase && run.cal.frames >= 3) run.attBase = { pitch: run.pitchSum / run.cal.frames, roll: run.rollSum / run.cal.frames };
+    const base = run.attBase || run.attitude;
     tilted = Math.hypot(e.pitch - base.pitch, e.roll - base.roll) > Math.PI / 180;
   }
   const error = obs.error || (changed ? 'the mapping frame or alignment changed; start again' : tilted ? 'body attitude changed; hold the truck still and start again' : null);
+  // A short pause in the brain's state (a relay hiccup) only skips frames; past 2 s it gives up
+  if (obs.error && /^waiting for/.test(obs.error)) {
+    run.waitSince ??= performance.now();
+    if (performance.now() - run.waitSince < 2000) return null;
+  } else run.waitSince = null;
   if (error) { cancelTofFloorCal(error); return null; }
   return obs;
 }
@@ -1038,14 +1045,17 @@ function feedTofFloorCal(zones, stamp = null) {
   if (!obs) return;
   if (performance.now() - run.startedMs < 300) return;
   if (obs.live) {
-    // Raw delivery can repeat a frame. Its identity and acquisition time must
-    // advance; a repeated picture is not another independent floor measurement.
-    const t = stamp?.t, ref = obs.sensorMs / 1000;
-    if (!Number.isFinite(t) || !Number.isFinite(ref) || t < run.sensorMs / 1000 + .3 || ref - t > .6 || t - ref > .2 || t <= run.lastT) return;
+    // Each hardware frame once, in order: a repeated picture is not another floor measurement.
+    // No freshness window: late frames (relay, a backed-up link) are fine, as the truck is checked
+    // still on every one. Only frames taken from 0.3 s after the button press (same phone clock),
+    // so a backlog from before it doesn't count.
+    const t = stamp?.t;
+    if (!Number.isFinite(t) || t < run.sensorMs / 1000 + .3 || t <= run.lastT) return;
     const key = Number.isFinite(stamp.xiaoMs) && Number.isFinite(stamp.seq) ? `${stamp.xiaoMs}:${stamp.seq}` : `t:${t}`;
     if (run.keys.has(key)) return;
     run.keys.add(key); run.lastT = t;
   }
+  run.armIdle();
   run.pitchSum += obs.attitude.pitch; run.rollSum += obs.attitude.roll;
   run.cal.add(zones);
   setTofCalStatus(`Measuring the floor… ${run.cal.frames}/${run.cal.target}: keep the truck still`);
@@ -1082,7 +1092,7 @@ btnTofFloorCal.addEventListener('click', (e) => {
   e.preventDefault(); // don't toggle the <details>
   if (state.tofFloorCal) return;
   const live = state.mode === 'live';
-  if (live && !(performance.now() - (state.liveTof8Ms ?? -1e9) < 1500)) {
+  if (live && !(performance.now() - (state.liveTof8RxMs ?? -1e9) < 1500)) {
     setTofCalStatus('No 8×8 frames from the truck: is it on and connected?', 'bad'); return;
   }
   if (!live && !vslam.sensorConfig.frontTof8x8) {
@@ -1093,12 +1103,20 @@ btnTofFloorCal.addEventListener('click', (e) => {
   const cal = new Tof8FloorCalibration({ frames: 15 });
   state.tofFloorCal = {
     cal, ...obs, startedMs: performance.now(), keys: new Set(), lastT: -Infinity, pitchSum: 0, rollSum: 0,
-    timer: setTimeout(() => {
-      if (state.tofFloorCal?.cal !== cal) return;
-      state.tofFloorCal = null; btnTofFloorCal.disabled = false;
-      setTofCalStatus(`Not calibrated: the 8×8 frames stopped (${cal.frames}/${cal.target}).`, 'bad');
-    }, 8000),
+    timer: 0,
+    // Gives up after 5 s without a new frame, or 30 s in all (frames can come in bursts over the relay)
+    armIdle() {
+      clearTimeout(this.timer);
+      const left = Math.min(5000, 30000 - (performance.now() - this.startedMs));
+      this.timer = setTimeout(() => {
+        if (state.tofFloorCal?.cal !== cal) return;
+        state.tofFloorCal = null; btnTofFloorCal.disabled = false;
+        const idle = performance.now() - this.startedMs < 29900;
+        setTofCalStatus(`Not calibrated: the 8×8 frames stopped (${idle ? 'none new for 5 s' : 'too few in 30 s'}, ${cal.frames}/${cal.target}).`, 'bad');
+      }, Math.max(0, left));
+    },
   };
+  state.tofFloorCal.armIdle();
   btnTofFloorCal.disabled = true;
   setTofCalStatus('Measuring the floor… keep the truck still');
 });
@@ -1551,12 +1569,17 @@ function connectLiveRelay() {
       // The phone's 8x8 frames: project the valid zones into the camera picture with the current
       // alignment, for the camera overlay (the brain on the phone does the mapping)
       if (msg.type === 'tof8x8' && msg.data) {
+        // Floor calibration first: the truck stands still, so a frame that arrives late (relay,
+        // a backed-up link) is still a good measurement; the overlay below wants fresh ones only
+        if (Array.isArray(msg.data.distancesMm) && msg.data.distancesMm.length === 64) {
+          state.liveTof8RxMs = performance.now();   // frames arrive (late or not): calibration can start
+          if (state.tofFloorCal) feedTofFloorCal(validTofZones(msg.data), msg.data);
+        }
         const clocks = [state.liveImu?.t, aids.brain?.sensorTimeMs / 1000].filter(t => Number.isFinite(t) && t > 0);
         if (!liveDepthFrames.accept(msg.data, clocks.length ? Math.max(...clocks) : null)) return;
         const zones = validTofZones(msg.data);
         vslam.projectToFZones(zones, 0, 0); state.liveTof8Ms = performance.now();
         if(vrLink)vrLink.tofAt=state.liveTof8Ms;
-        feedTofFloorCal(zones, msg.data);
         return;
       }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }

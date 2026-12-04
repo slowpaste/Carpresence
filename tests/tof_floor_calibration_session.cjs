@@ -27,18 +27,18 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
       }
       return {distancesMm,status};
     });
-    let esc=1500,roll=0,seq=0,duplicate=false,lastDepth;
+    let esc=1500,roll=0,seq=0,duplicate=false,lag=0,lastDepth;
     const start=performance.now(),time=()=>1000+(performance.now()-start)/1000;
     const send=m=>phone.send(JSON.stringify(m));
     timers.push(setInterval(()=>send({type:'imu',data:{t:time(),gyro:{x:0,y:0,z:0},accel:{x:0,y:9.81*Math.sin(roll),z:9.81*Math.cos(roll)}}}),16));
     timers.push(setInterval(()=>send({type:'ble_telemetry',data:{escPwmUs:esc,servoPwmUs:1500,leftCm:255,rightCm:255,rearCm:255,frontCm:255}}),50));
     timers.push(setInterval(()=>send({type:'lidar',t:time(),dur:.1,a:Array.from({length:450},(_,i)=>i*80),d:Array(450).fill(1000),i:Array(450).fill(220)}),100));
     timers.push(setInterval(()=>{
-      if(!duplicate)lastDepth={type:'tof8x8',data:{...floor,fovDeg:60,t:time(),seq:++seq%256,xiaoMs:Math.round((time()-1000)*1000)}};
+      if(!duplicate)lastDepth={type:'tof8x8',data:{...floor,fovDeg:60,t:time()-lag,seq:++seq%256,xiaoMs:Math.round((time()-lag-1000)*1000)}};
       if(lastDepth)send(lastDepth);
     },200));
     await cockpit.goto(server.url+'/');await cockpit.locator('#btn-mode-live').click();
-    await cockpit.waitForFunction(()=>window.__SCX30_APP__.state.liveTof8Ms&&window.__SCX30_APP__.aids.brain?.sensorTimeMs);
+    await cockpit.waitForFunction(()=>window.__SCX30_APP__.state.liveTof8RxMs&&window.__SCX30_APP__.aids.brain?.sensorTimeMs);
     await cockpit.locator('details:has(#btn-tof-floor-cal) > summary > span').first().click();
     const button=cockpit.locator('#btn-tof-floor-cal');
     const saved=()=>brain.evaluate(()=>({frame:window.__BRAIN__.st.mapFrame,cal:{...window.__BRAIN__.vslam.tofCalibration}}));
@@ -65,7 +65,8 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     await cockpit.waitForFunction(()=>!window.__SCX30_APP__.state.tofFloorCal);
     assert((await cockpit.locator('#tof-cal-status').innerText()).includes('attitude changed'));await unchanged();
     roll=0;await startCollection();
-    await brain.evaluate(()=>{window.__BRAIN__.st.lastStateMs=performance.now()+2000;});
+    // A brain-state pause under 2 s only skips frames (relay hiccups); a longer one aborts
+    await brain.evaluate(()=>{window.__BRAIN__.st.lastStateMs=performance.now()+3500;});
     await cockpit.waitForFunction(()=>!window.__SCX30_APP__.state.tofFloorCal);
     assert((await cockpit.locator('#tof-cal-status').innerText()).includes('current vehicle motion'));await unchanged();
     await brain.evaluate(()=>{window.__BRAIN__.st.lastStateMs=0;});await delay(200);
@@ -78,7 +79,9 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     assert((await cockpit.evaluate(()=>window.__SCX30_APP__.state.tofFloorCal?.cal.frames))<2,'repeated depth cannot become fifteen samples');
     await cockpit.waitForFunction(()=>!window.__SCX30_APP__.state.tofFloorCal,null,{timeout:9000});
     assert((await cockpit.locator('#tof-cal-status').innerText()).includes('frames stopped'));await unchanged();
-    duplicate=false;await delay(250);await startCollection();
+    // Frames arriving 0.9 s late (relay, a backed-up link): too old for the overlay, still counted
+    duplicate=false;lag=.9;await delay(250);await startCollection();
+    await brain.evaluate(()=>{window.__BRAIN__.st.lastStateMs=performance.now()+1000;}); // 1 s pause: rides it out
     await cockpit.waitForFunction(()=>document.getElementById('tof-cal-status').textContent.startsWith('Calibrated from'),null,{timeout:6000});
     await brain.waitForFunction(old=>window.__BRAIN__.st.mapFrame!==old,initial.frame);
     const applied=await saved();assert(Math.abs(applied.cal.pitchDeg-3.5)<.3,JSON.stringify(applied));
@@ -91,7 +94,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     assert((await cockpit.locator('#tof-cal-status').innerText()).includes('view mode changed'));
     assert.deepEqual(await saved(),applied,'switching view cannot apply a mixed calibration to the phone');
     assert.deepEqual(errors,[]);
-    console.log('PASS floor calibration refuses driving, aborts motion/attitude/stale-state/map/mode changes, rejects repeated frames, and applies stationary pitch/height through real phone',JSON.stringify(applied.cal));
+    console.log('PASS floor calibration refuses driving, aborts motion/attitude/stale-state/map/mode changes, rejects repeated frames, accepts late frames, rides out a short brain pause, and applies stationary pitch/height through real phone',JSON.stringify(applied.cal));
   }finally{
     for(const timer of timers)clearInterval(timer);
     phone?.close();await browser?.close();await server.close();
