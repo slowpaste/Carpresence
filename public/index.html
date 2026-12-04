@@ -41,7 +41,6 @@
         <button id="btn-speed-full" class="seg-btn" type="button" aria-pressed="false">Full</button>
       </div>
 
-      <a class="btn btn-ghost" href="/phone.html" target="_blank" rel="noopener">Phone bridge ↗</a>
       <button id="btn-open-vr" class="btn btn-ghost" type="button" title="Fused map in VR or tabletop view">VR view</button>
       <span id="call-controls" class="call-controls">
         <button id="btn-call-speaker" class="btn btn-ghost call-toggle off" type="button" aria-pressed="false" title="The truck's microphone on your speakers" aria-label="Truck sound"></button>
@@ -78,14 +77,28 @@
             <label class="check" title="With Assisted on: the stick asks for a speed, held by feedback on the measured speed whatever the slope or battery. Off: the stick's throttle goes through as in unassisted driving, and assist only cuts it for obstacles."><input id="chk-hold-speed" type="checkbox"> Hold speed</label>
             <label class="check" title="What the trigger's travel maps to. Even speed: speed grows evenly with the travel, from the ESC curve the truck has learned (the ESC barely moves the truck at small pulses, then speeds up steeply). Linear pulse: the ESC pulse grows evenly with the travel, like a hobby receiver.">Throttle response
               <select id="sel-throttle-response"><option value="even">Even speed</option><option value="linear">Linear pulse</option></select></label>
+            <div class="menu-heading">Gamepad dead zones</div>
+            <p class="menu-note">"now" is the axis reading this moment: with a hand off the gamepad, set each dead zone a little above it.</p>
             <div class="calib-grid">
-              <label class="calib-row" title="How far a trigger must be pressed before the truck moves. The rest of the travel then covers the full speed range, starting from zero (no jump at the edge). Raise it if the truck creeps with the triggers released.">
-                <span class="calib-label">Trigger dead zone <strong id="val-dz-trigger">2%</strong></span>
-                <input id="slider-dz-trigger" type="range" min="0" max="20" step="1" value="2">
-              </label>
               <label class="calib-row" title="How far the steering stick must move before the wheels turn. Sticks rest a little off centre; too small and the wheels twitch with the stick released.">
-                <span class="calib-label">Stick dead zone <strong id="val-dz-stick">11%</strong></span>
-                <input id="slider-dz-stick" type="range" min="0" max="30" step="1" value="11">
+                <span class="calib-label">Steering (left stick) <strong id="val-dz-steer"></strong> <span id="raw-dz-steer" class="menu-note"></span></span>
+                <input id="slider-dz-steer" type="range" min="0" max="30" step="1">
+              </label>
+              <label class="calib-row" title="How far R2 must be pressed before the truck moves forward. The rest of the travel then covers the full speed range from zero (no jump at the edge). Raise it if the truck creeps with the trigger released.">
+                <span class="calib-label">Forward trigger (R2) <strong id="val-dz-r2"></strong> <span id="raw-dz-r2" class="menu-note"></span></span>
+                <input id="slider-dz-r2" type="range" min="0" max="30" step="1">
+              </label>
+              <label class="calib-row" title="How far L2 must be pressed before the truck brakes or reverses. Raise it if the truck creeps backwards with the trigger released.">
+                <span class="calib-label">Reverse trigger (L2) <strong id="val-dz-l2"></strong> <span id="raw-dz-l2" class="menu-note"></span></span>
+                <input id="slider-dz-l2" type="range" min="0" max="30" step="1">
+              </label>
+              <label class="calib-row" title="How far the right stick must move sideways before the view turns.">
+                <span class="calib-label">View stick sideways (right stick X) <strong id="val-dz-lookX"></strong> <span id="raw-dz-lookX" class="menu-note"></span></span>
+                <input id="slider-dz-lookX" type="range" min="0" max="40" step="1">
+              </label>
+              <label class="calib-row" title="How far the right stick must move up or down before the view tilts.">
+                <span class="calib-label">View stick up/down (right stick Y) <strong id="val-dz-lookY"></strong> <span id="raw-dz-lookY" class="menu-note"></span></span>
+                <input id="slider-dz-lookY" type="range" min="0" max="40" step="1">
               </label>
             </div>
             <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>

@@ -18,9 +18,9 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
            ▲
            │ Wi-Fi or 4G LTE (Tailscale / Reverse Proxy / LAN HTTPS)
            ▼
-[Bluefox NX1 Chrome (/phone.html)]
-   ├── Streams Rear Camera (WebRTC + JPEG fallback) & DeviceMotionEvent IMU
-   └── Relays 8-byte Control Frames over WebBluetooth (GATT WriteNR, 50 Hz)
+[Bluefox NX1 phone app (android/)]
+   ├── Streams the camera & IMU, runs the brain (SLAM + navigation)
+   └── Relays 8-byte Control Frames over BLE (GATT WriteNR, 50 Hz)
            ▲
            │ Bluetooth Low Energy (BLE)
            ▼
@@ -29,7 +29,7 @@ A complete browser-based telepresence driving, BLE RC bridge, **Monocular + IMU 
    └── D2 -> Axial SX112 Steering Servo PWM (50 Hz, 1150..1850 µs endpoint clamp)
 ```
 
-### Phone app (recommended): `android/`
+### Phone app: `android/`
 
 **Mount:** the NX1 lies flat on the roof, screen up, its top end over the hood. The main camera
 looks down into a small 45° mirror on the hood (the app un-mirrors and crops the picture to
@@ -319,11 +319,8 @@ Or open `firmware/xiao_esp32c6_ble_rc/xiao_esp32c6_ble_rc.ino` in the **Arduino 
 
 ## Live Hardware Mode (Bluefox NX1 + Wi-Fi or 4G LTE)
 
-Chrome requires **HTTPS** (secure context) for `navigator.bluetooth` and `getUserMedia` when connecting from a phone over LAN Wi-Fi or 4G LTE (e.g., via Tailscale):
-```bash
-python3 server.py --port 8443 --https
-```
-1. On the **Bluefox NX1**, open Chrome to `https://<your-host>:8443/phone.html`.
-2. Tap **Pair SCX30-XIAO-C6 (BLE)** and select `SCX30-XIAO-C6`.
-3. Tap **Start Camera + IMU + Relay**.
-4. On your driving computer, open `https://<your-host>:8443`, choose **Live hardware** in the header, and drive with your gamepad!
+The phone runs the truck app (`android/`, see **Phone app** above; build and install with
+`android/build.sh --install`). It pairs with the XIAO over BLE by itself and serves the cockpit at
+`https://<phone>:8443` on the same network, or connects out to the internet relay (`relay/`) so the
+cockpit is reachable from anywhere. Open the cockpit, wait for **Live** in the header, and drive.
+(The browser-only phone page, `phone.html` with WebBluetooth, has been retired.)

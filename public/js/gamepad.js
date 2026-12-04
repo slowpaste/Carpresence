@@ -31,10 +31,15 @@ export function keyboardSteerStep(steer, dir, speedFrac, dt, K = KB_STEER) {
   return Math.abs(steer) <= back ? 0 : steer - Math.sign(steer) * back;
 }
 
+/** Dead zones per axis (fraction of travel) before any are set in the Driving menu. */
+export const DEFAULT_DEADZONES = { steer: 0.11, lookX: 0.11, lookY: 0.11, r2: 0.02, l2: 0.02 };
+
 export class GamepadController {
-  constructor({ deadzone = 0.11, triggerDeadzone = 0.02 } = {}) {
-    this.deadzone = deadzone;                 // sticks (Driving menu: they rest a little off centre)
-    this.triggerDeadzone = triggerDeadzone;   // triggers
+  constructor({ deadzones = {} } = {}) {
+    // Per axis, as a fraction of its travel (Driving menu → Dead zones): sticks rest a little off
+    // centre, triggers a little pressed. steer = left stick X, lookX / lookY = right stick, r2 / l2.
+    this.deadzones = { ...DEFAULT_DEADZONES, ...deadzones };
+    this.raw = { steer: 0, lookX: 0, lookY: 0, r2: 0, l2: 0 };   // last raw readings, for the menu
     this.keys = new Set();
     this.kbSteer = 0;   // keyboard steering position (keyboardSteerStep)
     this.virtual = { active: false, steering: 0, throttle: 0 };
@@ -105,10 +110,11 @@ export class GamepadController {
     this.virtual.throttle = 0;
   }
 
-  _applyDeadzone(val) {
-    if (Math.abs(val) < this.deadzone) return 0;
+  /** Stick axis: nothing inside its dead zone, then 0 → ±1 over the rest of the travel. */
+  _applyDeadzone(val, dz = DEFAULT_DEADZONES.steer) {
+    if (Math.abs(val) < dz) return 0;
     const sign = Math.sign(val);
-    return (sign * (Math.abs(val) - this.deadzone)) / (1 - this.deadzone);
+    return (sign * Math.min(1, (Math.abs(val) - dz) / (1 - dz)));
   }
 
   /** Keyboard steering back to straight (autonomy took over, VR opened, …). */
@@ -144,8 +150,11 @@ export class GamepadController {
 
     if (activePad) {
       const isStandard = activePad.mapping === 'standard';
-      const leftX = this._applyDeadzone(activePad.axes[0] || 0);
-      const leftY = this._applyDeadzone(activePad.axes[1] || 0);
+      const dz = this.deadzones;
+      const rawLeftX = activePad.axes[0] || 0;
+      const leftX = this._applyDeadzone(rawLeftX, dz.steer);
+      const leftY = this._applyDeadzone(activePad.axes[1] || 0, dz.steer); // not used to drive; only counts as activity
+      let rawRightX = 0, rawRightY = 0;
 
       let rightX = 0;
       let rightY = 0;
@@ -153,14 +162,14 @@ export class GamepadController {
       let l2 = 0;
 
       if (isStandard) {
-        rightX = this._applyDeadzone(activePad.axes[2] || 0);
-        rightY = this._applyDeadzone(activePad.axes[3] || 0);
+        rawRightX = activePad.axes[2] || 0;
+        rawRightY = activePad.axes[3] || 0;
         r2 = activePad.buttons[7]?.value || 0;
         l2 = activePad.buttons[6]?.value || 0;
       } else {
         // Linux raw evdev/DualSense layout: axes[2]=L2 (-1..+1), axes[3]=RightX, axes[4]=RightY, axes[5]=R2
-        rightX = this._applyDeadzone(activePad.axes[3] || 0);
-        rightY = this._applyDeadzone(activePad.axes[4] || 0);
+        rawRightX = activePad.axes[3] || 0;
+        rawRightY = activePad.axes[4] || 0;
         const rawL2 = activePad.axes[2];
         const rawR2 = activePad.axes[5];
         if (typeof rawL2 === 'number' && typeof rawR2 === 'number' && (rawL2 < -0.5 || rawR2 < -0.5)) {
@@ -171,6 +180,10 @@ export class GamepadController {
           l2 = activePad.buttons[6]?.value || 0;
         }
       }
+
+      rightX = this._applyDeadzone(rawRightX, dz.lookX);
+      rightY = this._applyDeadzone(rawRightY, dz.lookY);
+      this.raw = { steer: rawLeftX, lookX: rawRightX, lookY: rawRightY, r2, l2 };
 
       // Left stick steers (sideways only); the triggers drive (R2 forward, L2 reverse / brake), so
       // steering and throttle are fully independent. The right stick drives the view camera.
@@ -185,9 +198,8 @@ export class GamepadController {
         || activePad.buttons.some((b) => b?.pressed);
       // Each trigger: nothing inside its dead zone, then 0 → 1 over the rest of the travel (no
       // jump at the edge)
-      const tdz = this.triggerDeadzone;
-      const trig = (v) => (v > tdz ? Math.min(1, (v - tdz) / (1 - tdz)) : 0);
-      gpThrot = trig(r2) - trig(l2);
+      const trig = (v, tdz) => (v > tdz ? Math.min(1, (v - tdz) / (1 - tdz)) : 0);
+      gpThrot = trig(r2, dz.r2) - trig(l2, dz.l2);
       gpActive = Math.abs(gpSteer) > 0 || Math.abs(gpThrot) > 0;
 
       // Edge-triggered buttons: A(0), B(1), X(2), Y(3), D-Left(14), D-Right(15)

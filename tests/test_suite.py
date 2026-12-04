@@ -27,14 +27,12 @@ WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 def test_http_assets():
     routes = [
         ("/", "text/html"),
-        ("/phone.html", "text/html"),
         ("/css/styles.css", "text/css"),
         ("/js/protocol.js", "javascript"),
         ("/js/sim-world.js", "javascript"),
         ("/js/vslam.js", "javascript"),
         ("/js/gamepad.js", "javascript"),
         ("/js/app.js", "javascript"),
-        ("/js/phone-bridge.js", "javascript"),
         ("/js/mapping.js", "javascript"),
         ("/js/bench.js", "javascript"),
         ("/js/bench-common.js", "javascript"),

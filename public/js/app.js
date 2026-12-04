@@ -1,6 +1,6 @@
 /**
  * Operator cockpit: input (gamepad / keyboard / virtual stick / click-to-drive), binary BLE
- * protocol, ESP32-C6 emulator, synthetic SCX30 world, live phone bridge and the SLAM map.
+ * protocol, ESP32-C6 emulator, synthetic SCX30 world, the live phone app link and the SLAM map.
  */
 
 import {
@@ -162,24 +162,41 @@ const vslam = new MonocularIMUVSLAM();
 vslam.sensorConfig.frontTof8x8 = true;
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();
-// Dead zones (Driving menu), kept in this browser
+// Gamepad dead zones per axis (Driving menu), kept in this browser. The two shared settings of
+// v1 (stick, trigger) carry over to the axes they covered.
 {
-  const KEY = 'teleplisence.deadzones.v1';
-  let saved = {};
-  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch { /* storage off */ }
-  if (Number.isFinite(saved.trigger)) gamepad.triggerDeadzone = saved.trigger;
-  if (Number.isFinite(saved.stick)) gamepad.deadzone = saved.stick;
-  const bind = (id, label, key) => {
-    const el = document.getElementById(id), out = document.getElementById(label);
+  const KEY = 'teleplisence.deadzones.v2', OLD = 'teleplisence.deadzones.v1';
+  const dz = gamepad.deadzones;
+  try {
+    const v2 = JSON.parse(localStorage.getItem(KEY) || 'null');
+    const v1 = v2 ? null : JSON.parse(localStorage.getItem(OLD) || 'null');
+    if (v2) for (const k of Object.keys(dz)) { if (Number.isFinite(v2[k])) dz[k] = v2[k]; }
+    else if (v1) {
+      if (Number.isFinite(v1.stick)) dz.steer = dz.lookX = dz.lookY = v1.stick;
+      if (Number.isFinite(v1.trigger)) dz.r2 = dz.l2 = v1.trigger;
+    }
+  } catch { /* storage off */ }
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(dz)); } catch { /* storage off */ } };
+  const keys = Object.keys(dz);
+  for (const k of keys) {
+    const el = $('slider-dz-' + k), out = $('val-dz-' + k);
     const show = () => { out.textContent = `${el.value}%`; };
-    el.value = String(Math.round(gamepad[key] * 100)); show();
-    el.addEventListener('input', () => {
-      gamepad[key] = +el.value / 100; show();
-      try { localStorage.setItem(KEY, JSON.stringify({ trigger: gamepad.triggerDeadzone, stick: gamepad.deadzone })); } catch { /* storage off */ }
-    });
+    el.value = String(Math.round(dz[k] * 100)); show();
+    el.addEventListener('input', () => { dz[k] = +el.value / 100; show(); save(); });
+  }
+  // Live raw readings while the Driving menu is open (triggers 0..100 %, sticks ± from centre)
+  let timer = 0;
+  const readout = () => {
+    const pad = gamepad.connectedGamepadName && gamepad.gamepadIndex !== null;
+    for (const k of keys) {
+      const v = gamepad.raw[k] || 0;
+      $('raw-dz-' + k).textContent = pad ? `now ${Math.round(Math.abs(v) * 100)}%` : '';
+    }
   };
-  bind('slider-dz-trigger', 'val-dz-trigger', 'triggerDeadzone');
-  bind('slider-dz-stick', 'val-dz-stick', 'deadzone');
+  $('driving-menu').addEventListener('toggle', (e) => {
+    clearInterval(timer);
+    if (e.target.open) { readout(); timer = setInterval(readout, 150); }
+  });
 }
 const aids = new DrivingAids(vslam);
 
@@ -1000,7 +1017,16 @@ function validateTofFloorCal(run) {
   const obs = tofCalibrationObservation();
   const changed = !obs.error && (obs.live !== run.live || obs.frame !== run.frame ||
     JSON.stringify(obs.calibration) !== JSON.stringify(run.calibration));
-  const tilted = !obs.error && Math.hypot(obs.attitude.pitch - run.attitude.pitch, obs.attitude.roll - run.attitude.roll) > .5 * Math.PI / 180;
+  // Attitude moved: the smoothed attitude against the average so far. Single IMU samples shake by
+  // more than half a degree with the lidar spinning, though the truck stands still; a truck that
+  // is really moved or leant on shifts the average past 1° within about a second.
+  let tilted = false;
+  if (!obs.error) {
+    const a = obs.attitude, e = run.attEma ||= { pitch: a.pitch, roll: a.roll };
+    e.pitch += (a.pitch - e.pitch) * .15; e.roll += (a.roll - e.roll) * .15;
+    const base = run.cal.frames >= 3 ? { pitch: run.pitchSum / run.cal.frames, roll: run.rollSum / run.cal.frames } : run.attitude;
+    tilted = Math.hypot(e.pitch - base.pitch, e.roll - base.roll) > Math.PI / 180;
+  }
   const error = obs.error || (changed ? 'the mapping frame or alignment changed; start again' : tilted ? 'body attitude changed; hold the truck still and start again' : null);
   if (error) { cancelTofFloorCal(error); return null; }
   return obs;
@@ -2235,7 +2261,7 @@ function frameStep(nowMs) {
       cameraCtx.font = '600 15px Inter, sans-serif';
       cameraCtx.textAlign = 'center';
       cameraCtx.fillText(
-        state.wsConnected ? 'Waiting for the phone camera stream (/phone.html)…' : 'Connecting to the WebSocket relay…',
+        state.wsConnected ? 'Waiting for the phone app\'s camera stream…' : 'Connecting to the WebSocket relay…',
         W * 0.5,
         H * 0.5
       );

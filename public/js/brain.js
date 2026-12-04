@@ -208,7 +208,7 @@ function connect() {
       case 'control': onOperatorPacket(msg.packet); break;
       case 'drive': onDrive(msg); break;
       case 'brain_cmd': onCommand(msg); break;
-      case 'video_frame': // phone.html bridge (via server.py) sends JPEG data URLs
+      case 'video_frame': // JPEG data URLs (simulator / test harnesses via server.py)
         if (msg.dataUrl) fetch(msg.dataUrl).then((r) => r.blob()).then(onJpeg).catch(() => {});
         break;
       default: break;
