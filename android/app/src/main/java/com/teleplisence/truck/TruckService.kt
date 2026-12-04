@@ -107,10 +107,10 @@ class TruckService : LifecycleService() {
         super.onCreate()
         val prefs = getSharedPreferences(PREFS, MODE_PRIVATE)
 
-        hub = Hub { frame, from, sentAt ->
+        hub = Hub { frame, from, sentAt, plan ->
             if (BleLink.validControl(frame)) {
                 // Paced and kept alive by [pacer] (Wi-Fi delivers in clumps); written by the 20 ms ticker
-                pacer.offer(frame, sentAt, System.currentTimeMillis())
+                pacer.offer(frame, sentAt, System.currentTimeMillis(), plan)
                 if (ControlPacer.isEstop(frame)) pacer.tick(System.currentTimeMillis())?.let { ble.write(it) }
                 controlCount++; lastControlFrom = from; guidance.onControlFrame(frame, from)
                 val t = android.os.SystemClock.elapsedRealtime()

@@ -94,6 +94,11 @@
             <label class="check" title="The lidar tracks the pole on the trailer. Reversing (assisted stick and click-to-drive) then steers the trailer: the stick says where it should go. No reversing while it's jackknifed (pull forward) or its angle is unknown. The rear sensor only watches for a jackknife, and its stop-when-close is off."><input id="chk-trailer" type="checkbox"> Trailer hitched</label>
             <div class="capture-row"><button id="btn-trailer-straight" class="btn btn-small" type="button" title="Line the trailer up behind the truck first. It also learns this by itself after ~40 cm of driving forward straight.">Trailer is straight now</button></div>
             <p id="trailer-status" class="menu-note" aria-live="polite"></p>
+            <div class="menu-heading">Autonomy</div>
+            <label class="check" title="Go to, Explore and Follow steer around what the lidar sees right now, and slow by the room left, instead of waiting for the map"><input id="chk-live-avoid" type="checkbox" checked> Live avoidance</label>
+            <label class="check" title="Where the whole way isn't drivable (yet): go as far as it is and look for the rest; Explore goes to anywhere reachable, then patrols"><input id="chk-partial" type="checkbox" checked> Partial routes and patrol</label>
+            <label class="check" title="A lidar gap: drive on from memory for up to about half a metre, slowing. Lost its place: keep going slowly on what it sees while it looks for itself"><input id="chk-blind" type="checkbox" checked> Keep moving through sensor gaps</label>
+            <label class="check" title="The truck's brain sends the phone the next 0.4 s with every command, so a hiccup follows the path and eases off"><input id="chk-short-plan" type="checkbox" checked> Send short plans</label>
             <div class="menu-heading sim-only">Simulator</div>
             <label class="check sim-only">Link lag (round trip)
               <select id="sel-sim-lag">

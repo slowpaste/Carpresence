@@ -149,6 +149,7 @@ export function clearances(points) {
  * into them, so the truck is never locked in place by something it is already brushing.
  * With `trailer` ({ phi }, trailer.js), the trailer's box is swept too, its angle evolving as it
  * would along the arc (reversing: as the trailer controller holds it).
+ * The arc is the rear axle's; the body swings about it (the nose sweeps outward).
  */
 export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01, trailer = null) {
   const nextPose = [0,0,0];

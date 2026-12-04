@@ -102,10 +102,12 @@ def test_navigation_unit():
     if not gjs:
         print("[SKIP] gjs not installed: navigation unit tests not run")
         return
-    res = subprocess.run([gjs, "-m", "tests/js/navigation_test.js"], cwd=PROJECT_DIR,
-                         capture_output=True, text=True, timeout=120)
-    out = res.stdout + res.stderr
-    assert res.returncode == 0 and "FAIL" not in out, f"navigation unit tests failed:\n{out}"
+    out = ""
+    for f in ("navigation_test.js", "live_avoid_test.js", "autonomy_test.js"):
+        res = subprocess.run([gjs, "-m", f"tests/js/{f}"], cwd=PROJECT_DIR,
+                             capture_output=True, text=True, timeout=120)
+        out += res.stdout + res.stderr
+        assert res.returncode == 0 and "FAIL" not in out, f"navigation unit tests failed:\n{out}"
     print(f"[PASS] navigation unit tests ({out.count('PASS')} checks)")
 
 

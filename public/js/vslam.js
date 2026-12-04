@@ -22,8 +22,11 @@ import { TRAILER, reverseSteerCurvature, propagatePhi } from './trailer.js';
 import { cameraCal, forFrame, cameraPose, pixelToNormalised, distortToPixel } from './camera-model.js';
 import {
   ClearanceField,
+  planHybridAStar,
   planHybridAStarSteps,
   nearestFeasible,
+  reachableFrom,
+  nearestReachable,
   steeringForCurvature,
   curvatureForSteering,
   throttleForSpeed,
@@ -31,6 +34,8 @@ import {
   DEFAULT_VEHICLE,
   footprintClearanceRisk,
 } from './navigation.js';
+import { LIVE, toBody, surprises, pathBlocked, avoid, escapeArc } from './live-avoid.js';
+import { boxDistance, freeDistance } from './proximity.js';
 import {
   TOF8X8_PITCH_DOWN,
   TOF8X8_MOUNT_Z,
@@ -100,6 +105,13 @@ const MAX_KEYFRAMES = 3000;        // pose-graph nodes; rays are bounded separat
 // repeated laps refine instead of stacking slightly-offset copies of every wall.
 const KF_KEEP_PER_PLACE = 2;
 const KF_PRUNE_PROTECT = 15;        // the newest keyframes are never pruned
+// Driving on without the lidar (blindDrive): slows as the distance budget is used up, then stops
+const BLIND_AFTER_S = 0.35;
+const BLIND_MAX_M = 0.5;
+const LOST_SPEED = 0.12;           // m/s while the scan doesn't match the map (avoidance still live)
+const LOST_MAX_M = 1.5;            // ...for at most this far, then it waits (still looking for itself)
+const LOST_GIVE_UP_S = 20;         // lost this long (no scan has matched since): the goal ends
+const NO_ROUTE_GIVE_UP_S = 15;
 const KF_REBUILD_EVERY = 40;        // background prune + rebuild every N keyframes
 const IMU_AHEAD_OF_REAR_AXLE_M = SPEC.wheelbaseM / 2 + IMU_POS[0]; // phone IMU, ahead of the rear axle
 const ATT_GATE_MS2 = 0.6;           // accel innovation at which gravity weight halves
@@ -164,6 +176,10 @@ export class MonocularIMUVSLAM {
     this.mapLost = false;
     this._people = null;
     this.followPerson = null;
+    this._live = { lidar: [], lidarT: -1e9, tof: [], tofT: -1e9, fresh: false }; // live-avoid.js
+    this._liveBlockedT = 0;
+    this._liveReplanned = false;
+    this.liveState = { free: null, swerved: false, limited: false };
     this.pose = {
       x: initialPose.x,
       y: initialPose.y,
@@ -366,7 +382,21 @@ export class MonocularIMUVSLAM {
     if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
     // Trailer hitched (set each tick by the brain): { phi (rad), fresh, jackknife } or null
     if (this.trailer === undefined) this.trailer = null;
-    if (!this.driveConfig) this.driveConfig = { crawl: true };
+    // Autonomy switches (cockpit: Driving menu, Autonomy); false = the behaviour before each
+    if (!this.driveConfig) this.driveConfig = { crawl: true, liveAvoid: true, partialPaths: true, blindDrive: true, shortPlan: true };
+    this._scanAgeS = Infinity;      // since the last lidar turn (Infinity: none since the reset)
+    this._blindDist = 0;            // driven since the last one
+    this._relocCand = null;         // wide-match candidate waiting for a second scan to agree
+    this._navLost = false;
+    this._noRouteSince = null;
+    this._exploreIdleSince = null;
+    this._exploreTryT = 0;
+    this._partials = 0;
+    this._escape = null;
+    this._escapeT = -9;
+    this.navMessage = '';
+    this._exploreSkip = new Map();  // frontiers given up on: key -> nav time until which
+    this._visited = new Map();      // 0.5 m cell -> nav time last driven through (patrol)
     if (!this._navField) this._navField = new ClearanceField(GRID_DIM, GRID_RES_M);
     this.reverseCooldownTimer = 0;
     this.maneuverSteer = 0;
@@ -514,6 +544,9 @@ export class MonocularIMUVSLAM {
     const freshScan = this.sensorConfig.d500Lidar360 ? (groundTruth?.d500Scan || null) : null;
     // A revolution cut short (lost batches, lidar-prep.js) is mapped but doesn't correct the pose
     if (freshScan && groundTruth?.d500Partial) freshScan.partial = true;
+    this._scanAgeS += dtClamped;
+    if (freshScan) { this._scanAgeS = 0; this._blindDist = 0; }
+    else if (this._scanAgeS > BLIND_AFTER_S) this._blindDist += Math.abs(this.pose.v) * dtClamped;
     if (freshScan) { this.lastD500Scan = freshScan; this._d500AgeS = 0; }
     else {
       this._d500AgeS = (this._d500AgeS ?? Infinity) + dtClamped;
@@ -1822,6 +1855,8 @@ export class MonocularIMUVSLAM {
       Math.abs(this.lastControlPrior?.v || 0) > 0.015 ||
       Math.abs(this.lastControlPrior?.omega || 0) > 0.03;
     this.scanMatch.attempted = false;
+    const blindOn = this.driveConfig?.blindDrive !== false;
+    let contradicts = false; // a failed match whose points fall on floor already seen open
     // A tilted scan cuts a different slice of ramps/furniture. A 2D match can
     // look confident while pulling the pose along that new slice. Keep mapping
     // the 3D rays, but coast on camera/IMU/control motion until level again.
@@ -1838,7 +1873,8 @@ export class MonocularIMUVSLAM {
       this._lastMatchPose=null;
       this._odomAcc.pred=0;this._odomAcc.true=0;
     }
-    if (stableScanPlane && (moving || this._clockS - (this._idleScanProbeS ?? -Infinity) >= .5) && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
+    // Lost: keep matching (wider) while stopped too, to find its place again
+    if (stableScanPlane && (moving || (blindOn && this._lostSince !== null) || this._clockS - (this._idleScanProbeS ?? -Infinity) >= .5) && nm >= 10 && this._hasSurroundScanner() && !this._d500Partial) {
       this._idleScanProbeS = this._clockS;
       const even = this.mapConfig.matchEven !== false;
       if (even) nm = this._evenMatchPoints(mp, nm);
@@ -1857,7 +1893,27 @@ export class MonocularIMUVSLAM {
         const m = matchScan(this.likelihood, mp, nm, pred, {
           xyWindow: 0.075, xyStep: 0.015, thWindow: 0.044, thStep: 0.0087, weights: even ? this._matchW : null,
         });
-        const ok = m && m.score > 0.30 && m.inlierFrac > 0.45;
+        let ok = m && m.score > 0.30 && m.inlierFrac > 0.45;
+        // Not matching for a while: look wider (still rolling). Two scans have to agree on the same
+        // correction, from well-constrained geometry, before the pose is moved
+        let reloc = false;
+        if (!ok && blindOn && this._matchFailStreak >= 2) {
+          const wide = this._wideMatch(mp, nm);
+          if (wide) {
+            const ds = { x: wide.x - this.pose.x, y: wide.y - this.pose.y, th: wrapAngle(wide.theta - this.pose.theta) };
+            const p = this._relocCand;
+            if (p && this._clockS - p.t < 2.5 && Math.hypot(ds.x - p.x, ds.y - p.y) < 0.06 && Math.abs(wrapAngle(ds.th - p.th)) < 0.04) {
+              this.pose.x = wide.x;
+              this.pose.y = wide.y;
+              this.pose.theta = wide.theta;
+              this._relocCand = null;
+              this._lastMatchPose = null;
+              this.mapStats.relocalised = (this.mapStats.relocalised || 0) + 1;
+              reloc = ok = true;
+            } else this._relocCand = { ...ds, t: this._clockS };
+          }
+        }
+        if (!ok && blindOn) contradicts = this._contradiction(mp, nm) > 0.2;
         this.scanMatch.ok = Boolean(ok);
         this._matchFailStreak = ok ? 0 : this._matchFailStreak + 1;
         if (ok) this._lastGoodMatchS = this._clockS;
@@ -1866,7 +1922,13 @@ export class MonocularIMUVSLAM {
         if (ok) kfm.matchOk++;
         this.scanMatch.score = m ? m.score : 0;
         this.scanMatch.inlierFrac = m ? m.inlierFrac : 0;
-        if (ok && (moving || Math.hypot(m.x-pred.x,m.y-pred.y) > .03 || Math.abs(wrapAngle(m.theta-pred.theta)) > .0261)) {
+        if (reloc) {
+          this.P[0] = this.P[7] = 0.002;
+          this.P[14] = 0.001;
+          this._odomAcc.pred = this._odomAcc.true = 0;
+          this._pushScanFix({ t: this._clockS, good: false });
+          this._lastMatchPose = { x: this.pose.x, y: this.pose.y };
+        } else if (ok && (moving || Math.hypot(m.x-pred.x,m.y-pred.y) > .03 || Math.abs(wrapAngle(m.theta-pred.theta)) > .0261)) {
           // Information-weighted fusion: correct fully along well-constrained directions, barely
           // along degenerate ones (e.g. a forward-only 8x8 view of a flat wall).
           const H = m.hessian;
@@ -1963,13 +2025,16 @@ export class MonocularIMUVSLAM {
     // including keyframe insertion. Elapsed time is not evidence
     // that the pose recovered: resume only after matching succeeds or the map is reset.
     let lost = false;
-    if (this._hasSurroundScanner() && this._matchFailStreak >= 10) {
+    const misplaced = blindOn && this._matchFailStreak >= 3 && (contradicts || this._lostSince !== null);
+    if (this._hasSurroundScanner() && (this._matchFailStreak >= 10 || misplaced)) {
       if (this._lostSince === null) this._lostSince = this._clockS;
       lost = true;
     } else {
       this._lostSince = null;
     }
-    if (lost) this.mapStats.lostFrames++;
+    // From the first contradicting turn on, nothing is written or recorded at the wrong place
+    const hold = blindOn && (contradicts || (lost && misplaced));
+    if (lost || hold) this.mapStats.lostFrames++;
     this.mapLost = lost;
     if (lost) vm.defaultGround = previousGround;
     if (!lost && this.driveConfig.crawlerAssist !== false && this.sensorConfig.frontTof8x8 && tofZones?.length) {
@@ -2011,10 +2076,12 @@ export class MonocularIMUVSLAM {
       const lex = (ex - kf.pose.x) * kc + (ey - kf.pose.y) * ks;
       const ley = -(ex - kf.pose.x) * ks + (ey - kf.pose.y) * kc;
       const flags = (hit ? 1 : 0) | (cls[i] << 1) | (src << 4);
-      if (!lost && this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags)) {
+      if (!hold && !lost && this._kfRecordRay(kf, lox, loy, oz - kf.z, lex, ley, ez - kf.z, flags)) {
         vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, 1);
       }
     }
+
+    this._updateLive(d500Scan, perimeterToF);
 
     // 4. Robot body occupies its footprint: ground height + clear obstacle band
     const trustedFootprint = this._trustedFootprint();
@@ -2022,6 +2089,43 @@ export class MonocularIMUVSLAM {
     vm.updateDerived();
     this._recomputeExploredBounds();
     this._mapDirtyForRender = true;
+  }
+
+  /**
+   * Fraction of scan points landing (at the current pose) where the map has seen open floor with
+   * nothing mapped beside it. High: the pose is wrong. New territory is unseen, so it doesn't count.
+   */
+  _contradiction(mp, nm) {
+    const c = Math.cos(this.pose.theta), s = Math.sin(this.pose.theta);
+    const lo = this.logOdds;
+    const x0 = this.gridOriginX - MAP_HALF_M, y0 = this.gridOriginY - MAP_HALF_M;
+    let n = 0;
+    for (let i = 0; i < nm; i++) {
+      const gx = Math.floor((this.pose.x + mp[2 * i] * c - mp[2 * i + 1] * s - x0) / GRID_RES_M);
+      const gy = Math.floor((this.pose.y + mp[2 * i] * s + mp[2 * i + 1] * c - y0) / GRID_RES_M);
+      if (gx < 1 || gy < 1 || gx >= GRID_DIM - 1 || gy >= GRID_DIM - 1 || lo[gy * GRID_DIM + gx] > -0.3) continue;
+      let wall = false;
+      for (let dy = -1; dy <= 1 && !wall; dy++) for (let dx = -1; dx <= 1; dx++) if (lo[(gy + dy) * GRID_DIM + gx + dx] > 0.6) { wall = true; break; }
+      if (!wall) n++;
+    }
+    return nm ? n / nm : 0;
+  }
+
+  /** Scan match over a wide window (±30 cm, ±17°; wider when still lost) for a truck that lost its place; null unless clear. */
+  _wideMatch(mp, nm) {
+    const far = this._matchFailStreak >= 8;
+    if (far && this._matchFailStreak % 4) return null; // the wide one is costly
+    const x0 = this.gridOriginX - MAP_HALF_M, y0 = this.gridOriginY - MAP_HALF_M;
+    this._lcFieldCoarse.buildFromGrid(this.logOdds, GRID_DIM, x0, y0, GRID_RES_M, this.pose.x, this.pose.y, 0.6, 0.09);
+    const m = matchScan(this.likelihood, mp, nm, { x: this.pose.x, y: this.pose.y, theta: this.pose.theta }, {
+      xyWindow: far ? 0.6 : 0.30, xyStep: 0.015, thWindow: far ? 0.5 : 0.30, thStep: 0.01, maxCoarsePts: far ? 60 : 90, gnIters: 10,
+      coarseField: this._lcFieldCoarse, coarseXYStep: 0.05, coarseThStep: 0.03,
+    });
+    if (!m || m.score < 0.5 || m.inlierFrac < 0.6 || !m.hessian) return null;
+    const H = m.hessian;
+    const disc = Math.sqrt(Math.max(0, ((H[0] - H[3]) ** 2) / 4 + H[1] * H[1]));
+    const l1 = (H[0] + H[3]) / 2 + disc, l2 = (H[0] + H[3]) / 2 - disc;
+    return l2 / nm > 1.5 && l2 / Math.max(1e-9, l1) > 0.12 ? m : null; // not a corridor
   }
 
   /**
@@ -2375,6 +2479,8 @@ export class MonocularIMUVSLAM {
     this._terrainHazards = [];
     this._navRangeChanged = false;
     this._lastMatchPose = { x: np.x, y: np.y };
+    // The pose jumped: live points were placed at the old one (the next scan is at most 0.1 s away)
+    this._live.lidarT = this._live.tofT = -1e9;
     this._refreshTrail();
     this._pruneRedundantKeyframes();
     if (sync) this._rebuildGlobalMapFromKeyframes();
@@ -2723,8 +2829,85 @@ export class MonocularIMUVSLAM {
     vm.updateDerived();
   }
 
+  /**
+   * Obstacle points of the scan just mapped, for live-avoid.js (world frame): obstacle-band returns
+   * near the truck, plus people's legs (not in the map). A lidar point counts only with another
+   * beside it, so a lone stray can't make the truck swerve.
+   */
+  _updateLive(d500Scan, perimeterToF) {
+    const L = this._live;
+    const now = this._clockS || 0;
+    const w = this.lastScanWorld;
+    const c = Math.cos(this.pose.theta), s = Math.sin(this.pose.theta);
+    const inReach = (x, y) => {
+      const dx = x - this.pose.x, dy = y - this.pose.y;
+      if (dx * dx + dy * dy > LIVE.rangeM * LIVE.rangeM) return false;
+      return boxDistance(c * dx + s * dy, -s * dx + c * dy) > -0.01; // not the truck itself
+    };
+    const lidar = [], tof = [];
+    for (let i = 0; i < w.length; i += 5) {
+      if (w[i + 3] !== CLS_BAND || !inReach(w[i], w[i + 1])) continue;
+      if (w[i + 4] === SRC_D500) lidar.push([w[i], w[i + 1]]);
+      else if (w[i + 4] === SRC_TOF4 || w[i + 4] === SRC_TOF8) tof.push([w[i], w[i + 1]]);
+    }
+    if (d500Scan) {
+      for (const r of d500Scan) {
+        if (!r.dynamic) continue;
+        const bx = LAYOUT.d500Centre[0] + r.distM * Math.cos(r.relAngle), by = r.distM * Math.sin(r.relAngle);
+        const x = this.pose.x + bx * c - by * s, y = this.pose.y + bx * s + by * c;
+        if (inReach(x, y)) lidar.push([x, y]);
+      }
+      // Beam spacing allows for a coarse scan (the simulator's 90 beams: 4°)
+      const step = (2 * Math.PI) / Math.max(60, d500Scan.length);
+      L.lidar = lidar.filter((p, i) => {
+        const tol = Math.max(0.05, 2.5 * step * Math.hypot(p[0] - this.pose.x, p[1] - this.pose.y));
+        return lidar.some((q, j) => j !== i && Math.abs(q[0] - p[0]) < tol && Math.abs(q[1] - p[1]) < tol);
+      });
+      L.lidarT = now;
+      L.fresh = true;
+    }
+    if (perimeterToF || tof.length) { L.tof = tof; L.tofT = now; if (tof.length) L.fresh = true; }
+  }
+
+  /** Fresh live points (world), without the person being followed. */
+  _livePoints() {
+    const L = this._live;
+    const now = this._clockS || 0;
+    let pts = now - L.lidarT <= LIVE.keepS ? L.lidar : [];
+    if (now - L.tofT <= LIVE.keepS && L.tof.length) pts = pts.concat(L.tof);
+    const fp = this.followPerson;
+    return fp ? pts.filter((p) => Math.hypot(p[0] - fp.x, p[1] - fp.y) >= 0.45) : pts;
+  }
+
+  /** Live points plus mapped obstacle cells close to the truck, body frame. */
+  _closePoints() {
+    const out = toBody(this._livePoints(), this.pose, 0.5);
+    const lo = this.logOdds, R = Math.ceil(0.4 / GRID_RES_M);
+    const g = this._worldToGrid(this.pose.x, this.pose.y);
+    const cells = [];
+    for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
+      const gx = g.gx + dx, gy = g.gy + dy;
+      if (gx < 0 || gy < 0 || gx >= GRID_DIM || gy >= GRID_DIM || !(lo[gy * GRID_DIM + gx] > 0.75)) continue;
+      const p = this._gridToWorld(gx, gy);
+      cells.push([p.x, p.y]);
+    }
+    return out.concat(toBody(cells, this.pose, 0.5));
+  }
+
   _refreshNavField() {
     const lo = this.logOdds;
+    // Lost: the map is offset from where the truck thinks it is, so plan on what it sees instead
+    if (this._navLost) {
+      const ox = this.gridOriginX - MAP_HALF_M, oy = this.gridOriginY - MAP_HALF_M;
+      const seen = new Set();
+      for (const p of this._livePoints()) {
+        const gx = Math.floor((p[0] - ox) / GRID_RES_M), gy = Math.floor((p[1] - oy) / GRID_RES_M);
+        if (gx >= 0 && gy >= 0 && gx < GRID_DIM && gy < GRID_DIM) seen.add(gy * GRID_DIM + gx);
+      }
+      this._navField.build((i) => seen.has(i), ox, oy);
+      this._navFieldT = this._navTime || 0;
+      return this._navField;
+    }
     // People seen in the last moments block a disc around them (they aren't in the map)
     let tmp = null;
     if (this._people?.length && (this._clockS || 0) - (this._peopleClock ?? -1e9) < PEOPLE_KEEP_S) {
@@ -2757,6 +2940,17 @@ export class MonocularIMUVSLAM {
       if (inBounds) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
     }
     const ox=this.gridOriginX-MAP_HALF_M,oy=this.gridOriginY-MAP_HALF_M;
+    // What the last scan sees and the map doesn't have yet (cells beside mapped ones are the map's
+    // own walls through scan noise: adding them would only narrow passages)
+    if (this.driveConfig?.liveAvoid !== false) {
+      for (const p of this._livePoints()) {
+        const gx = Math.floor((p[0] - ox) / GRID_RES_M), gy = Math.floor((p[1] - oy) / GRID_RES_M);
+        if (gx < 1 || gy < 1 || gx >= GRID_DIM - 1 || gy >= GRID_DIM - 1) continue;
+        let known = false;
+        for (let dy = -1; dy <= 1 && !known; dy++) for (let dx = -1; dx <= 1; dx++) if (lo[(gy + dy) * GRID_DIM + gx + dx] > 0.75) { known = true; break; }
+        if (!known) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
+      }
+    }
     this._navField.build(i => {
       if(tmp?.has(i)) return true;
       if(lo[i]<=.75)return false;
@@ -2833,6 +3027,9 @@ export class MonocularIMUVSLAM {
       this._navLastStopPose = null;
       this._navNoMotionTries = 0;
       this._navFails = 0;
+      this._noRouteSince = null;
+      this._partials = 0;
+      this.navMessage = '';
     }
     this.navStats.lastReason=reason;
     this.navStats.replanReasons[reason] = (this.navStats.replanReasons[reason] || 0) + 1;
@@ -2851,6 +3048,18 @@ export class MonocularIMUVSLAM {
       return [];
     }
     this.navTarget = target;
+    // On the move (live replans, a partial route's extension, lost / found, Follow): plan at once
+    // from where the truck is, so it keeps driving; only if that finds nothing does it stop to search
+    if (Math.abs(this.pose.v || 0) > 0.03) {
+      const plan = this._planOnTheMove(field, target, budgetMs);
+      this.navStats.plans++;
+      this._navLastPlanT = this._navTime || 0;
+      this._navSearch = null;
+      if (plan) { this._acceptPlan(plan); return this.plannedPath; }
+      this.navStats.failures++;
+      // Looking for a better route while a checked one is being driven: keep driving it
+      if (reason === 'extend' && this.navPlan) return this.plannedPath;
+    }
     this.navPlan = null;
     this.plannedPath = [];
     this.lookaheadPt = null;
@@ -2897,7 +3106,7 @@ export class MonocularIMUVSLAM {
       job.start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
       job.revision = this.mapRevision;
       job.target = target;
-      job.iterator = planHybridAStarSteps(job.field, job.start, target, {
+      job.baseOpts = {
         vehicle: this.vehicle,
         budgetMs: job.budgetMs,
         maxExpansions: job.budgetMs <= 90 ? 30000 : job.budgetMs <= 300 ? 100000 : 200000,
@@ -2908,6 +3117,10 @@ export class MonocularIMUVSLAM {
         traversalRisk: job.traversalRisk,
         heuristicRisk: job.riskGrid,
         trailer: this._planTrailer(),
+        partial: this.driveConfig?.partialPaths !== false,
+      };
+      job.iterator = planHybridAStarSteps(job.field, job.start, target, {
+        ...job.baseOpts,
         ...(job.precise ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
       });
     }
@@ -2934,6 +3147,7 @@ export class MonocularIMUVSLAM {
         budgetMs: job.budgetMs - job.computeMs,
         maxExpansions: job.budgetMs <= 90 ? 30000 : job.budgetMs <= 300 ? 100000 : 200000,
         out: job.out,
+        partial: job.baseOpts.partial,
       });
       return;
     }
@@ -2969,9 +3183,8 @@ export class MonocularIMUVSLAM {
         else this.planPathTo(this.goal.x, this.goal.y, { reason: 'search map changed', budgetMs: job.budgetMs });
         return;
       }
-      this.navStats.expansions = plan.expansions;
-      this._navFails = 0;
-      this._setNavPlan(plan);
+      if (job.near) { plan.partial = true; plan.left = job.near.d; }
+      this._acceptPlan(plan);
       return;
     }
     this.navStats.failures++;
@@ -2984,8 +3197,79 @@ export class MonocularIMUVSLAM {
       this._navRetryBig = job.budgetMs < 300 ? 300 : 1200;
       return;
     }
+    if (!limited && this.driveConfig?.partialPaths !== false) {
+      if (!job.near) {
+        // The goal can't be got to on this map: head for the reachable spot nearest it meanwhile
+        const rReq = this._navRequiredClearance() + 0.005;
+        const near = nearestReachable(job.field, reachableFrom(job.field, job.start, rReq), job.target, rReq);
+        if (near && Math.hypot(job.start.x - job.target.x, job.start.y - job.target.y) - near.d > 0.2) {
+          job.near = near;
+          job.computeMs = 0;
+          job.iterator = planHybridAStarSteps(job.field, job.start, near, job.baseOpts);
+          this._navSearch = job;
+          return;
+        }
+      }
+      // No drivable way closer: wait for the map to change; computeAutonomyCommand looks again
+      // every second, eases out of a tight spot, and gives up after NO_ROUTE_GIVE_UP_S
+      if (this._noRouteSince === null) this._noRouteSince = this._navTime || 0;
+      this.navStats.noRoute = (this.navStats.noRoute || 0) + 1;
+      this.navMessage = 'no route: waiting for one';
+      return;
+    }
     if (limited) { this._navStop('planning-limit'); return; }
     if (++this._navFails >= 3) this._navStop('unreachable');
+  }
+
+  /**
+   * A search done at once from the current pose while the truck moves (so it needn't brake to
+   * plan): partial if the goal can't be got to, else toward the reachable spot nearest it.
+   */
+  _planOnTheMove(field, target, budgetMs) {
+    const partialOn = this.driveConfig?.partialPaths !== false;
+    const v = this.pose.v || 0;
+    const riskCost = this.navigationClearanceCost();
+    const riskGrid = riskCost > 0 ? this.voxelMap.clearanceRisk : null;
+    const out = {};
+    const start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
+    const opts = {
+      vehicle: this.vehicle,
+      startDir: Math.abs(v) > 0.03 ? Math.sign(v) : 0,
+      budgetMs,
+      partial: partialOn,
+      riskCost,
+      traversalRisk: riskGrid ? (x, y, theta) => footprintClearanceRisk(field, riskGrid, x, y, theta) : null,
+      heuristicRisk: riskGrid,
+      out,
+    };
+    const t0 = performance.now();
+    let plan = planHybridAStar(field, start, target, opts);
+    if (!plan && partialOn && !out.timedOut) {
+      const rReq = this._navRequiredClearance() + 0.005;
+      const near = nearestReachable(field, reachableFrom(field, start, rReq), target, rReq);
+      if (near && Math.hypot(start.x - target.x, start.y - target.y) - near.d > 0.2) {
+        plan = planHybridAStar(field, start, near, opts);
+        if (plan) { plan.partial = true; plan.left = near.d; }
+      }
+    }
+    const ms = performance.now() - t0;
+    this.navStats.lastPlanMs = ms;
+    this.navStats.maxPlanMs = Math.max(this.navStats.maxPlanMs, ms);
+    return plan;
+  }
+
+  /** A found plan (whole or partial) becomes the one driven. */
+  _acceptPlan(plan) {
+    this.navStats.expansions = plan.expansions;
+    this._navFails = 0;
+    this._navRetryBig = false;
+    this._noRouteSince = null;
+    if (plan.partial) {
+      this.navStats.partials = (this.navStats.partials || 0) + 1;
+      this.navTarget = plan.goal;
+      this.navMessage = `partial route (${plan.left.toFixed(1)} m short so far)`;
+    } else if (/^(partial route|no route)/.test(this.navMessage)) this.navMessage = '';
+    this._setNavPlan(plan);
   }
 
   _setNavPlan(plan) {
@@ -3081,6 +3365,9 @@ export class MonocularIMUVSLAM {
   }
 
   clearGoal() {
+    this._escape = null;
+    this._noRouteSince = null;
+    this.navMessage = '';
     this._explorePending = false;
     this._navSearch = null;
     this._navRetryBig = false;
@@ -3101,6 +3388,7 @@ export class MonocularIMUVSLAM {
   }
 
   startAutoExplore() {
+    this._exploreSkip.clear();
     this.autoExplore = true;
     this._explorePending = false;
     this._exploreStartedAt = this._navTime || 0;
@@ -3145,6 +3433,19 @@ export class MonocularIMUVSLAM {
       }
     }
 
+    // With partial paths on: only frontiers the truck can get to, however far, measured along the way there
+    const roam = this.driveConfig?.partialPaths !== false;
+    const roamField = roam ? this._refreshNavField() : null;
+    const reach = roam ? reachableFrom(roamField, this.pose, this._navRequiredClearance()) : null;
+    const reachAt = (x, y) => {
+      let best = Infinity;
+      for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+        const k = roamField.cellOf(x + dx * GRID_RES_M, y + dy * GRID_RES_M);
+        if (k >= 0 && reach[k] < best) best = reach[k];
+      }
+      return best;
+    };
+    const now = this._navTime || 0;
     const cost = this._buildInflatedCostmap(3);
     const frontierCells = [];
 
@@ -3195,8 +3496,14 @@ export class MonocularIMUVSLAM {
     let bestUtility = -Infinity;
     for (const cl of clusters) {
       if (!this._exploreTargetAvailable(cl)) continue;
-      const dist = Math.hypot(cl.x - this.pose.x, cl.y - this.pose.y);
-      if (dist < 0.35 || dist > 2.8) continue;
+      let dist = Math.hypot(cl.x - this.pose.x, cl.y - this.pose.y);
+      if (dist < 0.35 || (!roam && dist > 2.8)) continue;
+      if (roam) {
+        if ((this._exploreSkip.get(this._skipKey(cl)) ?? -1) > now) continue;
+        const along = reachAt(cl.x, cl.y);
+        if (!(along < Infinity)) continue;
+        dist = Math.max(dist, along);
+      }
       const ang = Math.atan2(cl.y - this.pose.y, cl.x - this.pose.x);
       const headingErr = Math.abs(wrapAngle(ang - this.pose.theta));
       const utility = (cl.count * 1.2) / (0.4 + dist + 0.35 * headingErr);
@@ -3211,6 +3518,40 @@ export class MonocularIMUVSLAM {
       this.activeFrontier = { x: bestGoal.x, y: bestGoal.y, isLoopTarget: false };
       this._exploreHasTarget = true;
       this.planPathTo(bestGoal.x, bestGoal.y);
+      return;
+    }
+
+    // Nothing left to explore: patrol, going back to the mapped place driven through longest ago
+    if (roam) {
+      let best = null;
+      let bestT = Infinity;
+      for (const kf of this.keyframes) {
+        const p = kf.pose;
+        if (Math.hypot(p.x - this.pose.x, p.y - this.pose.y) < 0.6) continue;
+        const t = this._visited.get(this._visitKey(p)) ?? -1;
+        if (t >= bestT || (this._exploreSkip.get(this._skipKey(p)) ?? -1) > now || !this._exploreTargetAvailable(p)) continue;
+        const k = roamField.cellOf(p.x, p.y);
+        if (k < 0 || !(reach[k] < Infinity) || roamField.at(p.x, p.y) < this._navRequiredClearance()) continue;
+        best = p;
+        bestT = t;
+      }
+      if (best) {
+        this.activeFrontier = { x: best.x, y: best.y, isLoopTarget: true };
+        this._exploreHasTarget = true;
+        this.planPathTo(best.x, best.y, { reason: 'patrol' });
+        this.navMessage ||= 'all explored: patrolling';
+        return;
+      }
+      // Nowhere to go at all (boxed in, or a tiny room, or no map yet): look again every second,
+      // give up after NO_ROUTE_GIVE_UP_S
+      this.goal = null;
+      this.navPlan = null;
+      this.plannedPath = [];
+      this.activeFrontier = null;
+      this.autonomyActive = true;
+      this._exploreTryT = now;
+      if (this._exploreIdleSince === null) this._exploreIdleSince = now;
+      this.navMessage = 'explore: nowhere to go yet';
       return;
     }
 
@@ -3235,6 +3576,15 @@ export class MonocularIMUVSLAM {
     this.autoExplore = false;
     this.activeFrontier = null;
     this._navStop('exploration-exhausted');
+  }
+
+  _skipKey(p) { return `${Math.round(p.x / 0.4)},${Math.round(p.y / 0.4)}`; }
+
+  _visitKey(p) { return `${Math.round(p.x / 0.5)},${Math.round(p.y / 0.5)}`; }
+
+  /** Explore: leave the current target alone for a minute (couldn't be got to). */
+  _skipFrontier() {
+    if (this.activeFrontier) this._exploreSkip.set(this._skipKey(this.activeFrontier), (this._navTime || 0) + 60);
   }
 
   /**
@@ -3571,6 +3921,15 @@ export class MonocularIMUVSLAM {
     // Servo state estimate (first-order lag on the last command)
     this._steerEst += (this.lastCmdSteering - this._steerEst) * (1 - Math.exp(-dt / veh.steerTauS));
 
+    if (this.autonomyActive && this.autoExplore && !this.goal) {
+      if (this._navTime - (this._exploreIdleSince ?? this._navTime) > NO_ROUTE_GIVE_UP_S) {
+        this.clearGoal();
+        this.navMessage = 'explored all it can get to';
+      } else {
+        if (this._navTime - this._exploreTryT > 1) this._pickNextExploreWaypoint();
+        return this._navHold();
+      }
+    } else this._exploreIdleSince = null;
     if (!this.autonomyActive || !this.goal) {
       this.lastCmdThrottle = 0;
       this.lastCmdSteering = 0;
@@ -3578,10 +3937,12 @@ export class MonocularIMUVSLAM {
     }
     // Recovery and pending searches also depend on the map-frame pose. Stop the goal
     // before either can issue motion after tracking loss; reacquisition needs a new goal.
-    if (this.mapLost) return this._navStop('localization-lost');
+    // (Unless it may drive on while lost: blindDrive + liveAvoid, on the live scan, up to LOST_MAX_M)
+    if (this.mapLost && (this.driveConfig?.blindDrive === false || this.driveConfig?.liveAvoid === false)) return this._navStop('localization-lost');
     if (this._terrainUnsafe()) return this._navStop('terrain-unsafe');
     const v = this.pose.v || 0;
     const speed = Math.abs(v);
+    this._visited.set(this._visitKey(this.pose), this._navTime);
 
     if (this._explorePending) {
       if (speed > 0.015 || this._navTime < this._exploreWaitUntil) return this._navHold(0);
@@ -3599,7 +3960,10 @@ export class MonocularIMUVSLAM {
       // A scan correction or sideways shove is not proof that the truck backed off.
       if(a&&Math.hypot(this.pose.x-a.x,this.pose.y-a.y)>.12&&(backed<=.12||this._recoverTravel<=.08))
         return this._navStop('recovery-interrupted');
-      if (this.maneuverTimer <= 0 || (backed > 0.12 && this._recoverTravel > 0.08)) {
+      // Live: never back into something either
+      const back = this.driveConfig?.liveAvoid !== false ? toBody(this._livePoints(), this.pose) : [];
+      const backBlocked = back.length > 0 && freeDistance(back, 0, this.maneuverDir, 0.1, LIVE.bodyMargin) < 0.02;
+      if (this.maneuverTimer <= 0 || (backed > 0.12 && this._recoverTravel > 0.08) || backBlocked) {
         this.reverseCooldownTimer = 1.0;
         this._stallTimer = 0;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'collision' });
@@ -3616,12 +3980,87 @@ export class MonocularIMUVSLAM {
       this._advanceNavSearch();
       return this._navHold(0);
     }
+    // Too tight here to plan from (the start is inside the planner's margin): ease out first
+    if (this._escape) {
+      const e = this._escape;
+      e.t -= dt;
+      const moved = Math.hypot(this.pose.x - e.x, this.pose.y - e.y);
+      const pts = this._closePoints();
+      const free = freeDistance(pts, curvatureForSteering(e.steer, veh), e.dir, 0.12, LIVE.bodyMargin);
+      if (e.t > 0 && moved < e.dist && free > 0.015) {
+        // Wheels turned first, then at walking-out pace
+        const ready = Math.abs(this._steerEst - e.steer) < 0.15;
+        return this._navCmd(e.steer, ready ? e.dir * throttleForSpeed(0.08, crawl, veh, e.dir) : 0, 'ESCAPE');
+      }
+      this._escape = null;
+      this.planPathTo(this.goal.x, this.goal.y, { reason: 'escaped' });
+      return this._navHold();
+    }
+    if (!this.navPlan && this._noRouteSince !== null && this._navTime - this._escapeT > 0.8
+      && this._navField.at(this.pose.x, this.pose.y) < this._navRequiredClearance() + 0.02) {
+      this._escapeT = this._navTime;
+      const e = escapeArc({ pose: this.pose, body: this._closePoints(), clearance: (x, y) => this._navField.at(x, y),
+        curvature: (s) => curvatureForSteering(s, veh), pivot: SPEC.wheelbaseM / 2,
+        dirs: this.trailer ? [1] : [1, -1] }); // a trailer would fold up on a short reverse arc
+      if (e) {
+        this.navStats.escapes = (this.navStats.escapes || 0) + 1;
+        this._escape = { ...e, x: this.pose.x, y: this.pose.y, t: 4 };
+        this.navMessage = 'tight spot: easing out';
+        return this._navCmd(e.steer, 0, 'ESCAPE');
+      }
+    }
+
+    // No route at all: look again every second; Explore goes elsewhere, a goal is given up after 15 s
+    if (!this.navPlan && this._noRouteSince !== null) {
+      if (this.autoExplore) {
+        if (this._navTime - this._navLastPlanT < 0.5) return this._navCmd(this._steerEst, 0, 'BLOCKED');
+        this._skipFrontier();
+        this._pickNextExploreWaypoint();
+        return this._navHold();
+      }
+      if (this._navTime - this._noRouteSince > NO_ROUTE_GIVE_UP_S) {
+        const stopped = this._navStop('unreachable');
+        this.navMessage = 'no route to that goal: stopped as near as it gets';
+        return stopped;
+      }
+      if (this._navTime - this._navLastPlanT < 1) return this._navCmd(this._steerEst, 0, 'BLOCKED');
+    }
     if (this._navRetryBig && !this.navPlan) {
       this.planPathTo(this.goal.x, this.goal.y, { reason: 'retry (search limit)', budgetMs: this._navRetryBig });
     }
     if (!this.navPlan && !this._navSearch && this.autonomyActive && this._navTime - this._navLastPlanT >= 0.5)
       this.planPathTo(this.goal.x, this.goal.y, { reason: 'no plan' });
     if (!this.navPlan) return this._navHold(0);
+
+    // Lost / found again: plan on the live scan / on the map from now on
+    const blindOn = this.driveConfig?.blindDrive !== false;
+    const lost = blindOn && Boolean(this.mapLost) && this._scanAgeS < BLIND_AFTER_S && this.driveConfig?.liveAvoid !== false;
+    if (lost !== this._navLost) {
+      this._navLost = lost;
+      this.navMessage = lost ? 'lost its place: driving on what it sees' : '';
+      this.planPathTo(this.goal.x, this.goal.y, { reason: lost ? 'lost' : 'found' });
+      if (!this.navPlan) return this._navCmd(this._steerEst, 0, 'BLOCKED');
+    }
+    // No lidar lately: a distance budget (less in a tight spot), slowing as it runs out
+    let vBlind = lost ? LOST_SPEED : Infinity;
+    this._lostDist = lost ? (this._lostDist || 0) + speed * dt : 0;
+    if (lost && this._lostSince !== null && this._clockS - this._lostSince > LOST_GIVE_UP_S) {
+      const stopped = this._navStop('localization-lost');
+      this.navMessage = 'lost its place: stopped';
+      return stopped;
+    }
+    if (this._lostDist > LOST_MAX_M) {
+      this.navMessage = 'lost its place: waiting';
+      return this._navCmd(this._steerEst, 0, 'BLIND');
+    }
+    if (blindOn && this._scanAgeS > BLIND_AFTER_S && this._scanAgeS < Infinity) {
+      const room = Math.max(0, this._navField.at(this.pose.x, this.pose.y) - this._navRequiredClearance());
+      const budget = clamp(0.2 + 2 * room, 0.2, BLIND_MAX_M);
+      const left = 1 - this._blindDist / budget;
+      this.navMessage = 'no lidar: driving on memory';
+      if (left <= 0) { this.navMessage = 'no lidar: waiting for it'; return this._navCmd(this._steerEst, 0, 'BLIND'); }
+      vBlind = Math.max(0.05, 0.2 * left);
+    } else if (this.navMessage.startsWith('no lidar')) this.navMessage = '';
 
     // 2. Periodic validity check against the growing map
     this._navCheckT += dt;
@@ -3632,6 +4071,24 @@ export class MonocularIMUVSLAM {
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'blocked' });
         if (!this.navPlan) return this._navHold(0);
       }
+    }
+
+    // 2b. Live: a scan that shows something new on the path replans at once, on the move
+    const liveOn = this.driveConfig?.liveAvoid !== false;
+    const livePts = liveOn ? this._livePoints() : [];
+    if (livePts.length && this._live.fresh && this._navTime - this._navLastPlanT > LIVE.replanS) {
+      this._live.fresh = false;
+      const sg = this.navPlan.segments[this.navSeg];
+      if (pathBlocked(sg.pts, sg.s, this.navIdx, surprises(livePts, this._navField), this._navRequiredClearance() - 0.012)) {
+        this.planPathTo(this.goal.x, this.goal.y, { reason: 'live' });
+        if (!this.navPlan) return this._navCmd(this._steerEst, 0, 'BLOCKED');
+      }
+    }
+
+    // Driving a partial route: look for the rest of it as the map grows
+    if (this.navPlan.partial && this._navTime - this._navLastPlanT > 1.2 && this.maneuverState !== 'CUSP' && this.maneuverState !== 'SETTLE') {
+      this.planPathTo(this.goal.x, this.goal.y, { reason: 'extend' });
+      if (!this.navPlan) return this._navCmd(this._steerEst, 0, 'BLOCKED');
     }
 
     let seg = this.navPlan.segments[this.navSeg];
@@ -3701,7 +4158,24 @@ export class MonocularIMUVSLAM {
       // Final stop
       if (this.maneuverState !== 'SETTLE') this._navTimer = 0;
       this._navTimer += dt;
+      // Not here before it knows where here is
+      if (this._navLost && this._navTimer < 4) return this._navCmd(this._steerEst, 0, 'SETTLE');
       if (speed < 0.015 && this._navTimer > 0.25) {
+        // End of a partial route: the next piece, or (Explore) somewhere else
+        if (this.navPlan.partial) {
+          if (this.autoExplore && ++this._partials > 3) {
+            this._skipFrontier();
+            this._pickNextExploreWaypoint();
+          } else if (!this.autoExplore && ++this._partials > 40) {
+            this.clearGoal();
+            this.navMessage = 'no route to that goal: stopped as near as it got';
+            return { active: false, steering: 0, throttle: 0, maneuverState: 'BLOCKED' };
+          } else {
+            this.navPlan = null;
+            this.planPathTo(this.goal.x, this.goal.y, { reason: 'partial end' });
+          }
+          return this._navHold();
+        }
         const err = Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y);
         const tgt = this.navTarget || this.goal;
         const errTarget = Math.hypot(tgt.x - this.pose.x, tgt.y - this.pose.y);
@@ -3799,7 +4273,42 @@ export class MonocularIMUVSLAM {
       }
     }
     this._trailerWaitS = 0;
-    const steering = dir < 0 && this.trailer ? this._reverseSteering(kappa) : steeringForCurvature(kappa, veh);
+    let steering = dir < 0 && this.trailer ? this._reverseSteering(kappa) : steeringForCurvature(kappa, veh);
+
+    // 6b. Live: steer around what the plan doesn't know yet; speed by the room left on that arc
+    let vLive = Infinity;
+    const tauDown = (veh.motion ? veh.motion.taus().down : 0.18) + veh.latencyS;
+    const bodyPts = livePts.length ? toBody(livePts, this.pose) : [];
+    // Not while reversing with the trailer: it leads, so the body's free room says little, and a
+    // swerve would override the trailer controller (the planner keeps the trailer's footprint clear)
+    if (bodyPts.length && !(dir < 0 && this.trailer)) {
+      const a = avoid({
+        steer: steering, dir, curvature: (s) => curvatureForSteering(s, veh), body: bodyPts,
+        bodySurprise: toBody(surprises(livePts, this._navField), this.pose), tau: tauDown,
+      });
+      steering = a.steer;
+      vLive = a.vMax;
+      this.liveState = { free: a.free, swerved: a.swerved, limited: false };
+    } else this.liveState = { free: null, swerved: false, limited: false };
+    // No room at all this way: look for another route, then back off if there still is none
+    if (vLive <= 0) {
+      this._liveBlockedT += dt;
+      if (this._liveBlockedT > LIVE.blockedBackS) {
+        this._liveBlockedT = 0;
+        this._liveReplanned = false;
+        if (freeDistance(bodyPts, 0, -dir, 0.2, LIVE.bodyMargin) > 0.06) {
+          this.maneuverDir = -dir;
+          this.maneuverTimer = 1.6;
+          this._recoverAnchor = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
+          this._recoverTravel = 0;
+          return this._navCmd(0, 0, 'COLLISION_REVERSE');
+        }
+      } else if (this._liveBlockedT > LIVE.blockedReplanS && !this._liveReplanned) {
+        this._liveReplanned = true;
+        this.planPathTo(this.goal.x, this.goal.y, { reason: 'live blocked' });
+        return this._navHold();
+      }
+    } else { this._liveBlockedT = 0; this._liveReplanned = false; }
 
     // 7. Speed profile
     const vTop = maxSpeed(crawl, veh) * 0.9;
@@ -3833,6 +4342,8 @@ export class MonocularIMUVSLAM {
     let vRef = Math.min(cruise, vCurv, vYaw, vSteer, vClear, vStop, fs ? fs.v : Infinity);
     if (brakeDist > 0.004) vRef = Math.max(vRef, Math.min(vMin, cruise, vYaw));
     else vRef = 0;
+    if (vLive < vRef) { vRef = vLive; this.liveState.limited = true; }
+    vRef = Math.min(vRef, vBlind);
 
     // Feed-forward through the inverse throttle curve + PI on the speed estimate
     const sameDir = v * dir >= -0.005;
@@ -3840,6 +4351,8 @@ export class MonocularIMUVSLAM {
     this._spdI = clamp(this._spdI + err * dt, -0.08, 0.08);
     let thr = vRef > 0 ? throttleForSpeed(vRef, crawl, veh, dir) + 1.2 * err + 1.5 * this._spdI : 0;
     thr = clamp(thr, 0, 1);
+    // Much faster than it can stop from here: neutral (drag brake) at once
+    if (this.liveState.limited && sameDir && speed > vRef + 0.06) thr = 0;
     return this._navCmd(steering, dir * thr, dir > 0 ? 'FORWARD' : 'REVERSE', { kappa, vRef, remaining });
   }
 

@@ -242,6 +242,9 @@ async function run() {
   if (params.get('physics') !== '0' && !await sim.initPhysics()) throw Error('MuJoCo initialization failed');
   sim.reset();
   vslam.sensorConfig.nx1Camera = USE_CAMERA;
+  vslam.driveConfig.liveAvoid = params.get('live') !== '0';
+  vslam.driveConfig.blindDrive = params.get('blind') !== '0';
+  vslam.driveConfig.partialPaths = params.get('partial') !== '0';
   // Fitted truck sensors; explicit subsets remain useful diagnostic controls.
   const sensors = (new URLSearchParams(location.search).get('sensors') || 'd500,tof4,tof8').split(',');
   vslam.sensorConfig.d500Lidar360 = sensors.includes('d500');

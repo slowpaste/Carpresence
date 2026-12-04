@@ -17,7 +17,7 @@ import java.util.concurrent.atomic.AtomicReference
  *
  * Video is sent as binary WebSocket frames holding one JPEG each.
  */
-class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
+class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -> Unit) {
     /** Sees brain_state from the brain and drive intents from operators (status ring guidance). */
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
     /** Where the AI face should look, from the latest brain state (agent-body.js): bearings from the truck's heading. */
@@ -160,7 +160,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             if (t > 0 && !estop && System.currentTimeMillis() - t > ttl) { staleControl++; return }
             val packet = ByteArray(8) { arr.optInt(it).toByte() }
             recorder?.control(packet, from.role.name.lowercase())
-            onControl(packet, from.role.name.lowercase(), t)
+            onControl(packet, from.role.name.lowercase(), t, if (from.role == Role.BRAIN) planOf(obj) else null)
         }
         when (from.role) {
             // Operators' commands (goals, joystick, settings) also reach the brain
@@ -169,6 +169,22 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             Role.BRAIN -> if (type != "control") clients.forEach { if (it.role == Role.OPERATOR) it.text(text) }
             Role.FACE -> {}
         }
+    }
+
+    /** The brain's next commands (short-plan.js), each a valid, non-E-STOP frame; null if any isn't. */
+    private fun planOf(obj: JSONObject): ControlPacer.Plan? {
+        val arr = obj.optJSONArray("plan") ?: return null
+        val step = obj.optLong("planStepMs", 0L)
+        if (arr.length() !in 1..20 || step !in 20L..100L) return null
+        val frames = ArrayList<ByteArray>(arr.length())
+        for (k in 0 until arr.length()) {
+            val a = arr.optJSONArray(k) ?: return null
+            if (a.length() != 8) return null
+            val f = ByteArray(8) { a.optInt(it).toByte() }
+            if (!BleLink.validControl(f) || ControlPacer.isEstop(f)) return null
+            frames.add(f)
+        }
+        return ControlPacer.Plan(frames, step)
     }
 
     /**

@@ -828,6 +828,7 @@ const liveColour = new LiveColourFeed(capture);
 Object.assign(window.__SCX30_APP__, { capture, liveColour });
 
 // Optional remote simulator subscribers. Integrated VR uses the local map directly.
+const AUTO_SWITCHES = [['chk-live-avoid', 'liveAvoid'], ['chk-partial', 'partialPaths'], ['chk-blind', 'blindDrive'], ['chk-short-plan', 'shortPlan']];
 const simShare = new SimShare({
   onCommand: (msg) => {
     if (state.mode !== 'sim') return;
@@ -846,6 +847,7 @@ const simShare = new SimShare({
       else {vslam.clearGoal();follower.start(performance.now()/1000);}
     }
     else if (msg.cmd === 'config' && typeof msg.crawl === 'boolean') setCrawlMode(msg.crawl);
+    else if (msg.cmd === 'config') syncAutoSwitches(msg);
   },
   onHonk: () => honk(),
 });
@@ -1509,6 +1511,8 @@ function connectLiveRelay() {
         applyBrainState(vslam, msg.data);
         state.brainFollow = msg.data.follow || null;
         state.brainPeople = msg.data.people || null;
+        vslam.navMessage = msg.data.navMessage || '';
+        if (msg.data.auto && performance.now() - (state.autoSetMs || -1e9) > 2000) syncAutoSwitches(msg.data.auto);
         state.brainLastMs = performance.now();
         return;
       }
@@ -1687,6 +1691,8 @@ const MANEUVER_LABELS = {
   BLOCKED: ['No path yet', '#f43f5e'],
   TRAILER_JACKKNIFE: ['Trailer jackknifed · pull forward', '#f43f5e'],
   TRAILER_UNSEEN: ['Trailer pole not seen', '#f43f5e'],
+  BLIND: ['Waiting for its sensors', '#f43f5e'],
+  ESCAPE: ['Easing out of a tight spot', '#f59e0b'],
 };
 
 function flashMapMessage(message) {
@@ -1724,7 +1730,8 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.textContent = label ? label[0] : (vslam.autoExplore ? 'Exploring' : 'Driving to goal');
     valAutonomy.style.color = label ? label[1] : '';
     const adjusted = vslam.navTarget && Math.hypot(vslam.navTarget.x - vslam.goal.x, vslam.navTarget.y - vslam.goal.y);
-    subAutonomy.textContent = adjusted > 0.02 ? `target moved ${(adjusted * 100).toFixed(0)} cm to fit vehicle` : `${dist.toFixed(2)} m to goal`;
+    subAutonomy.textContent = vslam.navMessage
+      || (adjusted > 0.02 ? `target moved ${(adjusted * 100).toFixed(0)} cm to fit vehicle` : `${dist.toFixed(2)} m to goal`);
   } else if (vslam.navigationResult === 'terrain-unsafe') {
     valAutonomy.textContent = 'Vehicle tilted — stopped';
     valAutonomy.style.color = '#f59e0b';
@@ -1849,6 +1856,15 @@ function updateLagChip(nowMs) {
   hudLag.classList.toggle('warn', state.mode === 'live' && aids.clock.rttMs > 300);
 }
 
+function syncAutoSwitches(auto) {
+  for (const [id, key] of AUTO_SWITCHES) {
+    if (typeof auto[key] !== 'boolean') continue;
+    vslam.driveConfig[key] = auto[key];
+    const el = $(id);
+    if (el) el.checked = auto[key];
+  }
+}
+
 // Driving menu: assisted manual, prediction, glow, simulated lag
 {
   const bind = (id, key) => {
@@ -1866,6 +1882,17 @@ function updateLagChip(nowMs) {
   }
   bind('chk-predict', 'predict');
   bind('chk-glow', 'glow');
+  // Autonomy switches belong to whatever drives: the truck's brain when it does, else this cockpit
+  for (const [id, key] of AUTO_SWITCHES) {
+    const el = $(id);
+    if (!el) continue;
+    el.checked = vslam.driveConfig[key] !== false;
+    el.addEventListener('change', () => {
+      vslam.driveConfig[key] = el.checked;
+      state.autoSetMs = performance.now();
+      if (remoteBrain()) sendBrain({ cmd: 'config', [key]: el.checked });
+    });
+  }
   const lagSel = $('sel-sim-lag');
   if (lagSel) {
     lagSel.value = String(aids.settings.simLagMs);
