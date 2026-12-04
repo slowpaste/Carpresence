@@ -43,6 +43,33 @@ export function validTofZones(data) {
   return zones;
 }
 
+/** Zones that look across the floor at a shallow angle (and object edges) can flip between two
+ * readings frame to frame, e.g. 0.3 m and 0.6 m; each stray near reading would land as a small
+ * obstacle and, standing still, they add up in the map. A zone counts only when the previous
+ * frame's reading for the same zone agrees; the allowance covers driving (about 0.4 m/s at 5 Hz)
+ * and the sensor's own jitter. The first frame after a gap counts nothing (one frame, 0.2 s). */
+export class Tof8Confirm {
+  constructor({ slackM = 0.08, frac = 0.06, maxGapS = 0.5 } = {}) {
+    this.slackM = slackM; this.frac = frac; this.maxGapS = maxGapS;
+    this.prev = new Float64Array(64).fill(NaN); this.prevT = null;
+  }
+  reset() { this.prev.fill(NaN); this.prevT = null; }
+  /** zones: validTofZones output (row, col, distM); t: frame time in s (optional). */
+  filter(zones, t) {
+    const gap = Number.isFinite(t) && Number.isFinite(this.prevT) && (t - this.prevT > this.maxGapS || t <= this.prevT);
+    const prev = this.prev, next = new Float64Array(64).fill(NaN);
+    const out = [];
+    for (const z of zones) {
+      const i = z.row * 8 + z.col, p = prev[i];
+      next[i] = z.distM;
+      if (!gap && Number.isFinite(p) && Math.abs(z.distM - p) <= this.slackM + this.frac * p) out.push(z);
+    }
+    this.prev = next; if (Number.isFinite(t)) this.prevT = t;
+    if (zones.motion) out.motion = zones.motion;
+    return out;
+  }
+}
+
 /** Move the whole depth frame to the current IMU time, using the same planar history as lidar. */
 export function prepareTof8(data, history) {
   const zones = validTofZones(data),

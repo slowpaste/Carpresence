@@ -17,7 +17,7 @@ import { PeopleTracker } from './people.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
 import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
-import { validTofZones, prepareTof8, validTofCalibration, Tof8FrameGate } from './tof8x8.js';
+import { validTofZones, prepareTof8, validTofCalibration, Tof8FrameGate, Tof8Confirm } from './tof8x8.js';
 import { loadTofCalibration, saveTofCalibration } from './tof-calibration-store.js';
 import { AssistDriver } from './assist.js';
 import { TrailerTracker, JackknifeWatch, TRAILER, setTurnLimit, turnLimitFromMotion } from './trailer.js';
@@ -110,6 +110,7 @@ try { vslam.setNavLimits(JSON.parse(localStorage.getItem(NAV_LIMITS_KEY)) || {})
 const motionHist = new MotionHistory(2);
 const lidarFrames = new LidarFrameGate();
 const depthFrames = new Tof8FrameGate();
+const depthConfirm = new Tof8Confirm(); // a zone counts once the next frame agrees (flicker made phantoms)
 
 const st = {
   mapFrame: crypto.randomUUID(),
@@ -525,7 +526,7 @@ function tick() {
   if (st.tofFresh && !perimeterToF) st.rangeInput.rejected.perimeter++;
   st.tofFresh = false;
   vslam.sensorConfig.frontTof8x8 = now - (st.tof8Ms ?? -1e9) < 500;
-  const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? prepareTof8(st.tof8Data, motionHist) : null;
+  const tofZones = st.tof8Fresh && vslam.sensorConfig.frontTof8x8 ? depthConfirm.filter(prepareTof8(st.tof8Data, motionHist), st.tof8Data?.t) : null;
   if (tofZones?.length) st.tof8UsableMs = now - (Number.isFinite(st.tof8Data.t) ? Math.max(0, motionHist.latest - st.tof8Data.t) * 1000 : 0);
   if (st.tof8Fresh && !tofZones?.length) st.rangeInput.rejected.depth++;
   st.tof8Fresh = false;
