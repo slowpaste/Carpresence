@@ -28,6 +28,7 @@
 import { SPEC, COMPONENTS, UNSPRUNG, DERIVED, IMU_POS, BODY } from './vehicle-spec.js';
 
 import { prismVertices } from './sim-terrain.js';
+import { TRAILER, TRAILER_BODY } from './trailer.js';
 
 const VENDOR = new URL('../vendor/mujoco/', import.meta.url).href;
 let mujocoPromise = null;
@@ -69,7 +70,31 @@ export const TRUCK = (() => {
 
 const f = (x) => (+x).toFixed(6);
 
-function buildXml(world, hf) {
+/**
+ * The hitched trailer (trailer.js TRAILER_BODY): on the chassis at the hitch pin, free to swing
+ * (yaw, to where it would hit the truck), pitch and roll over bumps; a rigid axle with two
+ * free-rolling wheels, no springs. Its parts collide with the world, not with the truck.
+ */
+function trailerXml() {
+  const B = TRAILER_BODY, b = B.bed, p = B.battery, w = B.wheel;
+  const boxG = (n, q, mass) => `<geom name="${n}" class="trailer" type="box" pos="${f((q.x0 + q.x1) / 2)} 0 ${f((q.z0 + q.z1) / 2)}" size="${f((q.x1 - q.x0) / 2)} ${f(q.hw)} ${f((q.z1 - q.z0) / 2)}" mass="${f(mass)}"/>`;
+  const wheel = (n, y) => `<body name="twheel${n}" pos="${f(w.x)} ${f(y)} ${f(w.z)}">
+          <joint name="tspin${n}" type="hinge" axis="0 1 0" damping="0.000002"/>
+          <geom name="twheel${n}" class="twheel" type="cylinder" size="${f(w.r)} ${f(w.hw)}" euler="1.5708 0 0" mass="${f(w.massKg)}"/>
+        </body>`;
+  return `<body name="trailer" pos="${f(TRAILER.hitchX)} 0 ${f(B.hitchZ)}">
+        <joint name="tyaw" type="hinge" axis="0 0 1" range="-1.45 1.45" damping="0.0002"/>
+        <joint name="tpitch" type="hinge" axis="0 1 0" range="-0.45 0.45" damping="0.0002"/>
+        <joint name="troll" type="hinge" axis="1 0 0" range="-0.3 0.3" damping="0.0002"/>
+        ${boxG('tbed', b, b.massKg)}
+        ${boxG('tbattery', p, p.massKg)}
+        <geom name="tpole" class="trailer" type="cylinder" pos="${f(B.pole.x)} ${f(B.pole.y)} ${f(B.pole.z1 / 2)}" size="${f(B.pole.r)} ${f(B.pole.z1 / 2)}" mass="0.002"/>
+        ${wheel('L', w.y)}
+        ${wheel('R', -w.y)}
+      </body>`;
+}
+
+function buildXml(world, hf, { trailer = false } = {}) {
   const T = TRUCK;
   const S = world.dims.arenaHalf;
   const NY = world.dims.annexNorthY;
@@ -164,6 +189,8 @@ function buildXml(world, hf) {
     <default class="static"><geom contype="1" conaffinity="2"/></default>
     <default class="wheel"><geom contype="2" conaffinity="1" condim="3" friction="${T.tyreFriction} 0.005 0.0001"/></default>
     <default class="shell"><geom contype="2" conaffinity="1" condim="3" friction="0.5 0.005 0.0001" mass="0"/></default>
+    <default class="trailer"><geom contype="2" conaffinity="1" condim="3" friction="0.5 0.005 0.0001"/></default>
+    <default class="twheel"><geom contype="2" conaffinity="1" condim="3" friction="${T.tyreFriction} 0.005 0.0001"/></default>
   </default>
   <asset>
     ${terrainAssets}
@@ -189,6 +216,7 @@ function buildXml(world, hf) {
       <site name="imu" pos="${f(DBG.imux ?? T.imuPos[0])} 0 ${f(DBG.imuz ?? T.imuPos[2])}"/>
       ${axle('F', L, loadF, true)}
       ${axle('R', -L, loadR, false)}
+      ${trailer ? trailerXml() : ''}
     </body>
   </worldbody>
   <tendon>
@@ -221,13 +249,14 @@ function colMajor(xm, o) {
 
 export class VehiclePhysics {
   /** @param world SyntheticSCX30World (needs obstacles, getGroundElevation, dims) */
-  static async create(world) {
+  static async create(world, opts = {}) {
     const mj = await loadMujoco();
-    return new VehiclePhysics(mj, world);
+    return new VehiclePhysics(mj, world, opts);
   }
 
-  constructor(mj, world) {
+  constructor(mj, world, { trailer = false } = {}) {
     this.mj = mj;
+    this.hasTrailer = trailer;
     const S = world.dims.arenaHalf;
     const NY = world.dims.annexNorthY;
     const step = 0.025;
@@ -247,7 +276,7 @@ export class VehiclePhysics {
     }
     hf.elev = Math.max(hMax, 1e-3);
 
-    this.xml = buildXml(world, hf);
+    this.xml = buildXml(world, hf, { trailer });
     this.model = mj.MjModel.from_xml_string(this.xml);
     const hd = this.model.hfield_data;
     for (let i = 0; i < heights.length; i++) hd[i] = heights[i] / hf.elev;
@@ -273,7 +302,8 @@ export class VehiclePhysics {
       const body = m.geom_bodyid[g];
       if (body !== 0) {
         const nm = this._geomName(g);
-        this.geomKind[g] = nm && nm.startsWith('wheel') ? 3 : 4;
+        // 5: the trailer (its wheels on the floor aren't the truck's belly)
+        this.geomKind[g] = nm && nm.startsWith('wheel') ? 3 : nm && /^t(bed|battery|pole|wheel)/.test(nm) ? 5 : 4;
       }
     }
     for (const o of world.obstacles) {
@@ -287,6 +317,11 @@ export class VehiclePhysics {
     for (const b of world.roomSolids || []) {
       const g = id(OBJ_GEOM, `room-${b.id}`);
       if (g >= 0) this.geomKind[g] = 1;
+    }
+    if (trailer) {
+      this.trailerId = id(OBJ_BODY, 'trailer');
+      this.trailerYawQ = m.jnt_qposadr[id(OBJ_JOINT, 'tyaw')];
+      this.trailerWheelIds = ['L', 'R'].map((n) => id(OBJ_BODY, `twheel${n}`));
     }
     this.lastContact = { wall: false, rock: false, belly: false, wheelsDown: 4 };
   }
@@ -342,7 +377,7 @@ export class VehiclePhysics {
     ctrl[this.steerAct[0]] = left;
     ctrl[this.steerAct[1]] = right;
     const n = Math.max(1, Math.round(dt / TRUCK.timestepS));
-    let wall = false, rock = false, belly = false;
+    let wall = false, rock = false, belly = false, trailerHit = false;
     // A real IMU low-passes and decimates internally: average the 1 kHz sensor over the frame
     // (sampling one instant would alias tyre/contact vibration into the reading)
     const sum = this._imuSum || (this._imuSum = new Float64Array(6));
@@ -353,10 +388,10 @@ export class VehiclePhysics {
       for (let k = 0; k < 6; k++) sum[k] += sd[k];
       if (i % 4 === 3 || i === n - 1) {
         const c = this._classifyContacts();
-        wall ||= c.wall; rock ||= c.rock; belly ||= c.belly;
+        wall ||= c.wall; rock ||= c.rock; belly ||= c.belly; trailerHit ||= Boolean(c.trailerHit);
       }
     }
-    this.lastContact = { wall, rock, belly, wheelsDown: this._wheelsDown };
+    this.lastContact = { wall, rock, belly, trailerHit, wheelsDown: this._wheelsDown };
     this._imuAvg = Array.from(sum, (x) => x / n);
     return this.state();
   }
@@ -382,6 +417,9 @@ export class VehiclePhysics {
           if (wi >= 0 && !seen[wi]) { seen[wi] = true; down++; }
           if (kw === 1) out.wall = true;
           else if (kw === 2 && this.rockTall[g1] && nz < 0.6) out.rock = true;
+        } else if (kv === 5) {
+          // the trailer: only a wall or rock against it counts as hitting something
+          if (kw === 1 || kw === 2) out.trailerHit = true;
         } else if (kv === 4) {
           if (kw === 1) out.wall = true;
           else if (kw === 2) { out.rock = true; out.belly = true; }
@@ -438,6 +476,12 @@ export class VehiclePhysics {
       wheels,
       R: colMajor(xm, o), // chassis rotation: columns forward, left, up (world)
       contact: this.lastContact,
+      // The trailer: its frame at the hitch pin; phi = truck heading − trailer heading
+      trailer: this.hasTrailer ? {
+        x: xp[3 * this.trailerId], y: xp[3 * this.trailerId + 1], z: xp[3 * this.trailerId + 2],
+        R: colMajor(xm, 9 * this.trailerId), phi: -q[this.trailerYawQ],
+        wheels: this.trailerWheelIds.map((tb) => ({ x: xp[3 * tb], y: xp[3 * tb + 1], z: xp[3 * tb + 2], R: colMajor(xm, 9 * tb) })),
+      } : null,
     };
   }
 }

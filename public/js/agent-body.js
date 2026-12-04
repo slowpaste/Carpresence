@@ -45,6 +45,18 @@ export class AgentBody {
     this.glanceUntil = 0; this.nextGlance = 3;
     this.idleGaze = [0, 0]; this.nextIdle = 2;
     this.events = [];         // recent reflexes for the agent: {kind, t}
+    this.sway = null;         // where the screen's picture sway would put it: {x, y, rot (rad), zoom}
+    this.swayT = -1e9;
+    this.zoom = 1;            // the sway's bounce, as size
+  }
+
+  /**
+   * The picture sway (Sway.kt) the screen would have had, in canvas px from home: the dot is pushed
+   * there instead of the screen moving, so it slides around inside the still screen's edges.
+   */
+  swayTo(x, y, rotDeg, zoom, nowS) {
+    this.sway = { x, y, rot: rotDeg * Math.PI / 180, zoom };
+    this.swayT = nowS;
   }
 
   /** Truck motion from the phone (vehicle frame, m/s² and rad/s); gain from the screen sway setting. */
@@ -100,9 +112,14 @@ export class AgentBody {
     if (moving && this.eyes === 'sleepy') this.hop.v += 1;
 
     // --- body: felt acceleration, muscles, walls ---
-    const muscles = this.tumbling ? 0 : 26;
-    const damp = this.tumbling ? 1.2 : 3.4;
-    const ax = -f[1] * S, ay = -f[0] * S;                      // canvas x = left, y = forward
+    // With the picture sway coming in, it is pulled firmly to where the sway puts it (the walls
+    // still stop it); otherwise it feels the truck's acceleration on a soft spring. Tumbling, it
+    // just falls about.
+    const sw = !this.tumbling && this.sway && t - this.swayT < 0.5 ? this.sway : null;
+    const muscles = this.tumbling ? 0 : sw ? 700 : 26;
+    const damp = this.tumbling ? 1.2 : sw ? 40 : 3.4;
+    const ax = sw ? muscles * sw.x : -f[1] * S;                // canvas x = left, y = forward
+    const ay = sw ? muscles * sw.y : -f[0] * S;
     let impact = 0;
     for (let h = dt; h > 1e-6; h -= 0.004) {
       const s = Math.min(h, 0.004);
@@ -137,10 +154,11 @@ export class AgentBody {
     }
     this.hop.v += (-90 * this.hop.x - 7 * this.hop.v) * dt;
     this.hop.x = clamp(this.hop.x + this.hop.v * dt, -0.2, 0.6);
+    this.zoom += ((sw ? sw.zoom : 1) - this.zoom) * Math.min(1, dt * 20);
 
     // Spin: rolls while tumbling, otherwise leans a little into its sideways motion and rights itself
     if (this.tumbling) this.spinV += ((this.vx - this.vy) / Math.max(20, box.R) * 0.6 + 1.5 - this.spinV) * Math.min(1, dt * 3);
-    else this.spinV += (-60 * (this.spin - clamp(this.vx * 0.0012, -0.3, 0.3)) - 9 * this.spinV) * dt;
+    else this.spinV += (-60 * (this.spin - clamp(this.vx * 0.0012, -0.3, 0.3) - (sw ? sw.rot : 0)) - 9 * this.spinV) * dt;
     this.spin += this.spinV * dt;
     if (!this.tumbling) this.spin = ((this.spin + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI) - Math.PI;
 

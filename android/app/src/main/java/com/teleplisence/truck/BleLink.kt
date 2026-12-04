@@ -32,6 +32,7 @@ class BleLink(
     private val onTelemetry: (ByteArray) -> Unit,
     private val onLidar: (ByteArray) -> Unit = {},
     private val onTof8: (ByteArray) -> Unit = {},
+    private val onRearTest: (ByteArray) -> Unit = {},
     private val onConnected: () -> Unit = {},
 ) {
 
@@ -54,6 +55,9 @@ class BleLink(
     private val adapter = (ctx.getSystemService(Context.BLUETOOTH_SERVICE) as BluetoothManager).adapter
     private var gatt: BluetoothGatt? = null
     private var control: BluetoothGattCharacteristic? = null
+    private var rearTest: BluetoothGattCharacteristic? = null
+    // Rear ToF test command ("t0", "tx 20 S", ...) waiting to go out ahead of the next control frame
+    private val pendingRearCmd = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
     @Volatile private var writeBusySince = 0L
     // Newest frame that arrived while a write was in flight; sent as soon as the link frees up
     private val pending = java.util.concurrent.atomic.AtomicReference<ByteArray?>(null)
@@ -104,18 +108,30 @@ class BleLink(
         if (state != State.READY) return
         val now = SystemClock.elapsedRealtime()
         if (writeBusySince != 0L && now - writeBusySince < 100) { pending.set(frame); return }
+        val cmd = pendingRearCmd.getAndSet(null)
+        if (cmd != null && rearTest != null) { pending.set(frame); send(cmd, rearTest); return }
         send(frame)
     }
 
+    /** Rear ToF bench test (firmware rearTestCommand): sent between control frames. False without it. */
+    fun writeRearTest(cmd: String): Boolean {
+        if (state != State.READY || rearTest == null) return false
+        pendingRearCmd.set(cmd.take(15).toByteArray())
+        if (writeBusySince == 0L) sendPending()
+        return true
+    }
+
     private fun sendPending() {
+        val cmd = pendingRearCmd.getAndSet(null)
+        if (cmd != null && rearTest != null) { send(cmd, rearTest); return }
         val f = pending.getAndSet(null) ?: return
         send(f)
     }
 
     @Synchronized
-    private fun send(frame: ByteArray) {
+    private fun send(frame: ByteArray, target: BluetoothGattCharacteristic? = control) {
         val g = gatt ?: return
-        val c = control ?: return
+        val c = target ?: return
         writeBusySince = SystemClock.elapsedRealtime()
         val ok = if (Build.VERSION.SDK_INT >= 33) {
             g.writeCharacteristic(c, frame, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE) == BluetoothGatt.GATT_SUCCESS
@@ -204,6 +220,12 @@ class BleLink(
                 g.setCharacteristicNotification(tof8, true)
                 tof8.getDescriptor(CCCD)?.let { cccdQueue.add(it) }
             }
+            rearTest = svc.getCharacteristic(REAR_TEST)?.also { rt ->
+                if (mtu - 3 >= 4 + 8 * 10) {
+                    g.setCharacteristicNotification(rt, true)
+                    rt.getDescriptor(CCCD)?.let { cccdQueue.add(it) }
+                }
+            }
             writeNextCccd(g)
             state = State.READY
             if (lid == null || mtu - 3 >= LIDAR_NOTIFY_BYTES) lastError = null
@@ -224,6 +246,7 @@ class BleLink(
             when (c.uuid) {
                 TELEMETRY -> onTelemetry(value)
                 TOF8 -> onTof8(value)
+                REAR_TEST -> onRearTest(value)
                 LIDAR -> { lidarNotifies++; lidarBytes += value.size; onLidar(value) }
             }
         }
@@ -236,6 +259,7 @@ class BleLink(
             when (c.uuid) {
                 TELEMETRY -> onTelemetry(v)
                 TOF8 -> onTof8(v)
+                REAR_TEST -> onRearTest(v)
                 LIDAR -> { lidarNotifies++; lidarBytes += v.size; onLidar(v) }
             }
         }
@@ -262,6 +286,7 @@ class BleLink(
         val TELEMETRY: UUID = UUID.fromString("d8de624e-140f-4a22-8594-e2216b84a5f2")
         val LIDAR: UUID = UUID.fromString("6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4")
         val TOF8: UUID = UUID.fromString("c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4")
+        val REAR_TEST: UUID = UUID.fromString("a7e1c0de-52a5-4e7a-9b1c-7ea2a1b2c3d4")
         val CCCD: UUID = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb")
 
         private val STATE_NAMES = mapOf(0 to "ARMING", 1 to "DISARMED", 2 to "READY", 3 to "FAILSAFE")

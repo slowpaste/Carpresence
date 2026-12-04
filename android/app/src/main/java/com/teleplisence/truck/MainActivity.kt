@@ -485,11 +485,17 @@ class MainActivity : Activity() {
             val level = swayLevel()
             if (agentShown && !inCall) {
                 // The AI's face has the screen: the screen holds still and the dot itself feels the
-                // truck (agent-body.js), so it can hit the screen's edges, tumble and look around
+                // truck (agent-body.js), so it can hit the screen's edges, tumble and look around.
+                // The picture sway still runs, just not on the view: the dot is pushed around the
+                // way the whole picture would have swayed, with the screen's edges as its walls.
                 if (face.scaleX != 1f || face.translationX != 0f) { face.translationX = 0f; face.translationY = 0f; face.rotation = 0f; face.scaleX = 1f; face.scaleY = 1f; sway.reset() }
+                sway.step(dt, m?.copyOfRange(0, 3), m?.copyOfRange(3, 6))
                 if (faceLoaded && ns - swayFeedNs > 30_000_000L) {
                     swayFeedNs = ns
                     if (m != null) face.evaluateJavascript("window.motionIn&&motionIn(${m[0]},${m[1]},${m[2]},${m[3]},${m[4]},${m[5]},${level.gain})", null)
+                    val pxPerM = resources.displayMetrics.xdpi / 0.0254
+                    val p = sway.pose(level, pxPerM, Sway.LIMIT_FRACTION * minOf(face.width, face.height))
+                    face.evaluateJavascript("window.bodySwayIn&&bodySwayIn(${p.dxPx},${p.dyPx},${p.rotDeg},${p.zoom})", null)
                     if (ns - hintFeedNs > 200_000_000L) {
                         hintFeedNs = ns
                         svc?.faceHint?.let { face.evaluateJavascript("window.hintIn&&hintIn($it)", null) }

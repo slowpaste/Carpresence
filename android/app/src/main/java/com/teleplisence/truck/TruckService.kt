@@ -119,6 +119,7 @@ class TruckService : LifecycleService() {
             }
         }
         hub.onWatch = { type, obj -> if (type == "drive") guidance.onDriveIntent(obj) else guidance.onBrainState(obj) }
+        hub.onRearTestCmd = { cmd -> ble.writeRearTest(cmd) }
         hub.onRolloverAck = { rollover.ack().also { if (it) main.post { announceRollover() } } }
         hub.onRolloverOverride = { rollover.override(); main.post { announceRollover() } }
         hub.onWifi = { type, req, direct -> TruckWifi.handle(this, type, req, direct) }
@@ -147,6 +148,9 @@ class TruckService : LifecycleService() {
                 frame.put("t", xiaoClock.toLocal(frame.getLong("xiaoMs"), arrival) / 1000.0)
                 hub.broadcast(org.json.JSONObject().put("type", "tof8x8").put("data", frame).toString(), droppable = true)
             }
+        }, onRearTest = { bytes ->
+            val arr = org.json.JSONArray(); bytes.forEach { arr.put(it.toInt() and 0xFF) }
+            hub.broadcast(org.json.JSONObject().put("type", "rear_test").put("bytes", arr).toString())
         }, onConnected = { xiaoClock.reset() })
         lidarUsb = LidarUsb(this) { b, o -> lidar.onBody(b, o) }
         imu = ImuSource(this, { hub.broadcast(it, droppable = true) }, { a, g ->

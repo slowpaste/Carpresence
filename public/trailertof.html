@@ -1,0 +1,602 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Rear ToF trailer test</title>
+<!-- Bench page for the trailer: every rear VL53L1X reading in mm with status and signal, from the whole
+     sensor or alternating halves (firmware rearTestCommand), against the trailer angle measured by the
+     D500 from a thin pole on the trailer. Two links:
+     - Truck over Wi-Fi: open it from the phone, http://<phone-ip>:8080/trailertof.html. Commands go
+       through the app (rear_test_cmd) to the XIAO's rear-test BLE characteristic, readings come back as
+       rear_test messages, batched ~10 per second. lidar_sub asks the app for the raw lidar turns too.
+     - XIAO on USB: Chrome/Edge (Web Serial) from localhost (python3 server.py). No lidar, so no angle. -->
+<style>
+  :root { color-scheme: light dark; --a: #2563eb; --b: #ea580c; --w: #16a34a; --d: #9333ea; --p: #db2777; --mut: #888888; }
+  body { font: 14px/1.4 system-ui, sans-serif; margin: 16px; max-width: 1100px; }
+  h1 { font-size: 18px; margin: 0 0 12px; }
+  h3 { margin: 18px 0 4px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
+  button, select, input { font: inherit; padding: 4px 8px; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; margin: 12px 0; }
+  .tile { border: 1px solid #8884; border-radius: 8px; padding: 8px 10px; }
+  .tile .k { color: var(--mut); font-size: 12px; }
+  .tile .v { font-size: 26px; font-variant-numeric: tabular-nums; }
+  .tile .s { color: var(--mut); font-size: 12px; font-variant-numeric: tabular-nums; }
+  canvas { width: 100%; height: 220px; border: 1px solid #8884; border-radius: 8px; display: block; margin: 6px 0; }
+  .two { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 10px; }
+  .two canvas { height: 300px; }
+  table { border-collapse: collapse; font-variant-numeric: tabular-nums; margin-top: 8px; }
+  td, th { border-bottom: 1px solid #8883; padding: 3px 9px; text-align: right; }
+  td.warn { color: #dc2626; }
+  #log { height: 110px; overflow: auto; font: 12px ui-monospace, monospace; color: var(--mut); white-space: pre; border: 1px solid #8884; border-radius: 8px; padding: 6px; }
+  .hint { color: var(--mut); font-size: 13px; }
+  .key span { margin-right: 14px; } .key i { display: inline-block; width: 12px; height: 3px; vertical-align: middle; margin-right: 4px; }
+  #rec { font-weight: 600; }
+</style>
+<h1>Rear ToF trailer test</h1>
+<div class="row">
+  <label>Link <select id="link">
+    <option value="ws">Truck over Wi-Fi (phone)</option>
+    <option value="serial">XIAO on USB (Chrome/Edge)</option>
+  </select></label>
+  <button id="connect">Connect</button>
+  <label>Mode <select id="mode">
+    <option value="1">Whole sensor</option>
+    <option value="x">Split halves, x</option>
+    <option value="y">Split halves, y</option>
+  </select></label>
+  <label>Budget <select id="budget"><option>20</option><option selected>33</option><option>50</option><option>100</option></select> ms</label>
+  <label>Distance <select id="dist"><option value="S" selected>Short</option><option value="M">Medium</option><option value="L">Long</option></select></label>
+  <button id="apply" disabled>Start</button>
+  <button id="normal" disabled>Back to normal</button>
+  <label>Window <select id="win"><option value="10">10 s</option><option value="30" selected>30 s</option><option value="60">60 s</option></select></label>
+</div>
+<div class="hint">Split x or y: cover one side of the sensor with a finger. If A and B change, that axis is left/right; if not, try the other one.</div>
+<div class="tiles">
+  <div class="tile"><div class="k" style="color:var(--p)">Trailer angle (lidar)</div><div class="v" id="vP">–</div><div class="s" id="sP"></div></div>
+  <div class="tile"><div class="k">Whole</div><div class="v" id="vW">–</div><div class="s" id="sW"></div></div>
+  <div class="tile"><div class="k" style="color:var(--a)">Half A</div><div class="v" id="vA">–</div><div class="s" id="sA"></div></div>
+  <div class="tile"><div class="k" style="color:var(--b)">Half B</div><div class="v" id="vB">–</div><div class="s" id="sB"></div></div>
+  <div class="tile"><div class="k" style="color:var(--d)">A − B</div><div class="v" id="vD">–</div><div class="s" id="sD"></div></div>
+  <div class="tile"><div class="k">Rate</div><div class="v" id="vR">–</div><div class="s" id="sR"></div></div>
+</div>
+
+<h3>Snapshots</h3>
+<div class="hint">Set the trailer, take your hand out of the lidar's view, then press Record or the space bar.
+  Angles are + when the trailer swings to the truck's left. Rows in red: the pole moved or was missing during the snapshot.</div>
+<div class="row">
+  <button id="rec" disabled>Record (space)</button>
+  <label>wait <input id="delay" type="number" value="0.5" step="0.5" min="0" style="width:60px"> s, then</label>
+  <label>average <input id="dur" type="number" value="2" step="0.5" min="0.5" style="width:60px"> s</label>
+  <span id="recState" class="hint"></span>
+</div>
+<div class="two">
+  <div>
+    <div class="key"><span class="hint">Top view behind the truck: lidar points, <b style="color:var(--p)">pole</b>, hitch ✕</span></div>
+    <canvas id="cTop"></canvas>
+  </div>
+  <div>
+    <div class="key"><span><i style="background:var(--w)"></i>whole</span><span><i style="background:var(--a)"></i>A</span><span><i style="background:var(--b)"></i>B</span><span><i style="background:var(--d)"></i>A − B (right axis)</span><span class="hint">mm against trailer angle, ±sd bars</span></div>
+    <canvas id="cSnap"></canvas>
+  </div>
+</div>
+<div class="row">
+  <label>Pole search <input id="rMin" type="number" value="110" step="10" style="width:70px">–<input id="rMax" type="number" value="350" step="10" style="width:70px"> mm from the lidar</label>
+  <label>pole up to <input id="maxW" type="number" value="40" step="5" style="width:60px"> mm wide</label>
+  <label>Hitch <input id="hitch" type="number" value="60" step="1" style="width:70px"> mm behind the lidar</label>
+  <button id="fit">Fit hitch from snapshots</button>
+  <label>Straight = <input id="zero" type="number" value="0" step="0.1" style="width:70px">°</label>
+  <button id="setZero">Trailer is straight now</button>
+  <span id="fitState" class="hint"></span>
+</div>
+<div class="row">
+  <button id="csvRows">Download snapshots CSV</button>
+  <button id="csvRaw">Download raw CSV</button>
+  <button id="clear">Clear snapshots</button>
+</div>
+<table id="tbl"><thead><tr><th>#</th><th>Angle °</th><th>±sd</th><th>Pole seen</th><th>Mode</th><th>n</th><th>Whole mm</th><th>±sd</th><th>A mm</th><th>±sd</th><th>B mm</th><th>±sd</th><th>A−B mm</th><th>±sd</th><th>Valid %</th><th>Signal</th><th></th></tr></thead><tbody></tbody></table>
+
+<h3>Live</h3>
+<div class="key"><span><i style="background:var(--w)"></i>whole</span><span><i style="background:var(--a)"></i>A</span><span><i style="background:var(--b)"></i>B</span><span class="hint">hollow dots = reading not valid (status ≠ 0)</span></div>
+<canvas id="cRange"></canvas>
+<div class="key"><span><i style="background:var(--d)"></i>A − B (each paired with the other half's latest valid reading)</span><span><i style="background:var(--p)"></i>trailer angle ° (right axis)</span></div>
+<canvas id="cDiff"></canvas>
+<h3>Log</h3>
+<div id="log"></div>
+
+<script type="module">
+const $ = (id) => document.getElementById(id);
+const DEG = Math.PI / 180;
+const STATUS = { 0: 'valid', 1: 'sigma fail', 2: 'signal fail', 4: 'out of bounds', 5: 'hardware fail', 7: 'wrap', 8: 'processing', 14: 'min range' };
+// D500 on the truck (brain-link.js lidarToScan): clockwise degrees, the truck's front at 270°
+const D500_ZERO_YAW_RAD = -Math.PI / 2;
+// Truck outline relative to the lidar (vehicle-spec.js): body 162 × 72 mm, lidar 29 mm behind the
+// wheelbase middle, body tail 71 mm behind it, rear ToF at 79 mm
+const TRUCK = { front: 0.081 + 0.029, rear: -0.071 + 0.029, tof: -0.079 + 0.029, half: 0.036 };
+
+const samples = [];        // ToF: { t (s, host), ms, roi, mm, st, sig, amb, diff?, ang? }
+const poles = [];          // lidar: { t, x, y } or { t, miss: true } per turn
+const rows = [];
+let port, writer, ws, reading = false, curMode = '1';
+const lastValid = [null, null, null];   // latest valid mm per roi
+let rec = null;
+let clockOff = null;                    // host s − XIAO s, from the least-delayed batch
+let lastScan = null;                    // { pts: [{x,y}], pole } of the newest lidar turn
+
+const log = (s) => { const el = $('log'); el.textContent += s + '\n'; if (el.textContent.length > 20000) el.textContent = el.textContent.slice(-15000); el.scrollTop = el.scrollHeight; };
+const connected = () => !!(port || ws);
+const setConnected = (on) => {
+  $('connect').textContent = on ? 'Disconnect' : 'Connect';
+  $('link').disabled = on;
+  for (const id of ['apply', 'normal', 'rec']) $(id).disabled = !on;
+};
+if (location.hostname === 'localhost' && 'serial' in navigator && !new URLSearchParams(location.search).has('truck')) $('link').value = 'serial';
+
+// ---------- links ----------
+$('connect').onclick = async () => {
+  if (connected()) { await disconnect(); return; }
+  if ($('link').value === 'ws') { connectWs(); return; }
+  if (!('serial' in navigator)) { log('This browser has no Web Serial: use Chrome or Edge on http://localhost, or the Wi-Fi link.'); return; }
+  try {
+    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x303a }] });
+    await port.open({ baudRate: 115200 });
+  } catch (e) { log('Could not open: ' + e.message); port = null; return; }
+  writer = port.writable.getWriter();
+  setConnected(true);
+  log('Connected over USB (no lidar on this link, so no angle).');
+  readLoop();
+};
+
+function connectWs() {
+  // ?truck=<phone-ip>:8080 when the page is served from elsewhere (e.g. the laptop's server.py)
+  const host = new URLSearchParams(location.search).get('truck') || location.host;
+  const url = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${host}/ws?role=operator`;
+  ws = new WebSocket(url);
+  ws.onopen = () => {
+    ws.send(JSON.stringify({ type: 'lidar_sub', on: true }));
+    ws.send(JSON.stringify({ type: 'video', on: false }));
+    setConnected(true);
+    log('Connected to ' + host + '. Starting the rear sensor test…');
+    startMode();
+  };
+  ws.onclose = () => { if (ws) log('Link closed.'); ws = null; setConnected(false); };
+  ws.onerror = () => log('WebSocket error (open this page from the phone: http://<phone-ip>:8080/trailertof.html)');
+  ws.onmessage = (ev) => {
+    if (typeof ev.data !== 'string') return;
+    let m; try { m = JSON.parse(ev.data); } catch { return; }
+    if (m.type === 'rear_test') onBatch(m.bytes);
+    else if (m.type === 'lidar') onLidar(m);
+    else if (m.type === 'rear_test_ack') log(m.ok ? `XIAO took "${m.cmd}"` : `"${m.cmd}" not sent: XIAO not connected to the phone, or its firmware has no rear test`);
+  };
+}
+
+async function disconnect() {
+  try { await send('t0'); } catch {}
+  if (ws) { const w = ws; ws = null; try { w.send(JSON.stringify({ type: 'lidar_sub', on: false })); } catch {} setTimeout(() => w.close(), 300); }
+  if (port) {
+    reading = false;
+    try { writer.releaseLock(); await port.close(); } catch {}
+    port = null;
+  }
+  setConnected(false);
+  log('Disconnected.');
+}
+
+async function send(line) {
+  if (ws) ws.send(JSON.stringify({ type: 'rear_test_cmd', cmd: line }));
+  else if (writer) await writer.write(new TextEncoder().encode(line + '\n'));
+  log('> ' + line);
+}
+
+async function readLoop() {
+  reading = true;
+  const reader = port.readable.pipeThrough(new TextDecoderStream()).getReader();
+  let buf = '';
+  try {
+    while (reading) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += value;
+      let i;
+      while ((i = buf.indexOf('\n')) >= 0) { handleLine(buf.slice(0, i).trim()); buf = buf.slice(i + 1); }
+    }
+  } catch (e) { log('Read stopped: ' + e.message); }
+  try { reader.releaseLock(); } catch {}
+}
+
+function handleLine(line) {
+  const p = line.split(' ');
+  if (p[0] !== 'TT' || p.length < 7) { if (line) log(line); return; }
+  addSample({ t: performance.now() / 1000, ms: +p[1], roi: +p[2], mm: +p[3], st: +p[4], sig: +p[5], amb: +p[6] });
+}
+
+// [0x52, seq, n, mode] + n × (millis u32, roi u8, status u8, mm u16, signal×100 u16)
+const MODES = ['normal', 'whole', 'split x', 'split y'];
+let lastBatchMode = -1;
+function onBatch(b) {
+  if (!b || b[0] !== 0x52) return;
+  const n = b[2], mode = b[3];
+  if (mode !== lastBatchMode) { log('Rear sensor mode: ' + (MODES[mode] ?? mode)); lastBatchMode = mode; }
+  const now = performance.now() / 1000;
+  const u16 = (i) => b[i] | (b[i + 1] << 8);
+  for (let k = 0; k < n; k++) {
+    const o = 4 + k * 10;
+    const ms = (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+    const off = now - ms / 1000;
+    if (clockOff == null || off < clockOff || off - clockOff > 5) clockOff = off; // XIAO reset: start over
+    addSample({ t: ms / 1000 + clockOff, ms, roi: b[o + 4], st: b[o + 5], mm: u16(o + 6), sig: u16(o + 8) / 100, amb: 0 });
+  }
+}
+
+function addSample(s) {
+  const ok = s.st === 0 && s.mm > 0;
+  if (ok) lastValid[s.roi] = s.mm;
+  if (ok && s.roi > 0 && lastValid[1] != null && lastValid[2] != null) s.diff = lastValid[1] - lastValid[2];
+  const p = poles[poles.length - 1];
+  if (p && !p.miss && s.t - p.t < 0.5) s.ang = angleOf(p);
+  samples.push(s);
+  if (samples.length > 30000) samples.splice(0, 5000);
+  if (rec && rec.collecting) rec.list.push(s);
+}
+
+// ---------- rear sensor mode ----------
+let wanted = null;          // the command the page wants running, re-sent if the readings stop
+let lastResend = 0;
+function startMode() {
+  curMode = $('mode').value;
+  lastValid.fill(null);
+  wanted = `t${curMode} ${$('budget').value} ${$('dist').value}`;
+  send(wanted);
+}
+$('apply').onclick = startMode;
+for (const id of ['mode', 'budget', 'dist']) $(id).onchange = () => { if (connected() && wanted) startMode(); };
+$('normal').onclick = () => { wanted = null; send('t0'); };
+// The XIAO goes back to normal whenever its link to the phone drops (or another page sends t0):
+// start the test again when no readings have come for 2 s
+setInterval(() => {
+  if (!connected() || !wanted) return;
+  const now = performance.now() / 1000, last = samples[samples.length - 1];
+  if ((!last || now - last.t > 2) && now - lastResend > 3) {
+    lastResend = now;
+    log('No rear sensor readings: starting the test again');
+    send(wanted);
+  }
+}, 1000);
+
+// ---------- pole from the lidar ----------
+const hitchX = () => -(+$('hitch').value || 60) / 1000;   // lidar-centred, x forward
+const rawAngleOf = (p) => Math.atan2(p.y, hitchX() - p.x) / DEG; // + = pole (trailer) to the truck's left
+// Minus the pole's own angle with the trailer straight (a pole off the trailer's centreline)
+const angleOf = (p) => rawAngleOf(p) - (+$('zero').value || 0);
+
+function onLidar(m) {
+  const { a, d } = m;
+  if (!Array.isArray(a) || !Array.isArray(d)) return;
+  const rMin = (+$('rMin').value || 110) / 1000, rMax = (+$('rMax').value || 350) / 1000;
+  const pts = [], cand = [];
+  for (let k = 0; k < Math.min(a.length, d.length); k++) {
+    if (!(d[k] > 0)) continue;
+    const r = d[k] / 1000;
+    const rel = -(a[k] / 100) * DEG + D500_ZERO_YAW_RAD;
+    const x = r * Math.cos(rel), y = r * Math.sin(rel);
+    if (r < 0.6) pts.push({ x, y });
+    if (x < TRUCK.rear && r >= rMin && r <= rMax) cand.push({ x, y, r, rel: Math.atan2(-y, -x) }); // 0 = straight back: no ±180° seam through the pole
+  }
+  // Clusters: next point in angle within 2 cm (a glossy pole's glint leaves a gap with no return in
+  // its middle, so neighbours are judged by distance, not by angle), or 3 cm deeper (edge ghosts)
+  cand.sort((p, q) => p.rel - q.rel);
+  const clusters = [];
+  for (const p of cand) {
+    const c = clusters[clusters.length - 1], q = c && c[c.length - 1];
+    const near = q && (Math.hypot(p.x - q.x, p.y - q.y) < 0.02 || (p.rel - q.rel < 3 * DEG && Math.abs(p.r - q.r) < 0.03));
+    if (near) c.push(p); else clusters.push([p]);
+  }
+  // The pole: its near face only (edge points mixed with what's behind read deeper and are dropped),
+  // no wider than set. Prefer the one nearest where it last was.
+  const maxW = (+$('maxW').value || 40) / 1000;
+  const prev = [...poles].reverse().find((p) => !p.miss);
+  let best = null, bestScore = Infinity;
+  for (const all of clusters) {
+    const rNear = Math.min(...all.map((p) => p.r));
+    const c = all.filter((p) => p.r < rNear + 0.015);
+    const span = Math.hypot(c[0].x - c[c.length - 1].x, c[0].y - c[c.length - 1].y);
+    if (c.length > 40 || span > maxW) continue;
+    const x = c.reduce((s, p) => s + p.x, 0) / c.length, y = c.reduce((s, p) => s + p.y, 0) / c.length;
+    const score = prev && performance.now() / 1000 - prev.t < 3 ? Math.hypot(x - prev.x, y - prev.y) : Math.hypot(x, y);
+    if (score < bestScore) { bestScore = score; best = { x, y, n: c.length }; }
+  }
+  const t = performance.now() / 1000;
+  const pole = best ? { t, ...best } : { t, miss: true };
+  poles.push(pole);
+  if (poles.length > 3000) poles.splice(0, 500);
+  if (rec && rec.collecting) rec.poles.push(pole);
+  lastScan = { pts, pole, clusters: clusters.length };
+}
+
+// ---------- snapshots ----------
+$('rec').onclick = startRec;
+addEventListener('keydown', (e) => {
+  if (e.code !== 'Space' || /INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName)) return;
+  e.preventDefault(); startRec();
+});
+
+function startRec() {
+  if (!connected() || rec) return;
+  const delay = Math.max(0, +$('delay').value || 0), dur = Math.max(0.5, +$('dur').value || 2);
+  rec = { list: [], poles: [], collecting: false };
+  $('recState').textContent = 'hands off…';
+  setTimeout(() => {
+    rec.collecting = true;
+    $('recState').textContent = 'recording…';
+    setTimeout(() => {
+      const r = rec; rec = null;
+      rows.push(summarise(r.list, r.poles));
+      renderTable();
+      $('recState').textContent = `snapshot ${rows.length}: ${r.list.length} readings, pole in ${r.poles.filter((p) => !p.miss).length}/${r.poles.length} lidar turns` +
+        (r.list.length ? '' : ' — NO rear sensor readings: is the test started?');
+    }, dur * 1000);
+  }, delay * 1000);
+}
+
+function stats(xs) {
+  if (!xs.length) return { m: null, sd: null };
+  const m = xs.reduce((a, b) => a + b, 0) / xs.length;
+  const sd = Math.sqrt(xs.reduce((a, b) => a + (b - m) ** 2, 0) / Math.max(1, xs.length - 1));
+  return { m, sd };
+}
+
+function summarise(list, pl) {
+  const valid = list.filter((s) => s.st === 0 && s.mm > 0);
+  const by = (r) => stats(valid.filter((s) => s.roi === r).map((s) => s.mm));
+  const seen = pl.filter((p) => !p.miss);
+  return {
+    id: rows.length + 1, mode: ({ 1: 'whole', x: 'split x', y: 'split y' })[curMode], n: list.length,
+    w: by(0), a: by(1), b: by(2), d: stats(valid.filter((s) => s.diff != null).map((s) => s.diff)),
+    validPct: list.length ? (100 * valid.length) / list.length : 0,
+    sig: stats(valid.map((s) => s.sig)).m,
+    pole: seen.length ? { x: stats(seen.map((p) => p.x)).m, y: stats(seen.map((p) => p.y)).m } : null,
+    poleList: seen, poleSeen: pl.length ? seen.length / pl.length : 0,
+  };
+}
+
+function rowAngle(r) {
+  if (!r.pole) return { m: null, sd: null };
+  return { m: angleOf(r.pole), sd: stats(r.poleList.map(angleOf)).sd };
+}
+const rowWarn = (r) => !r.pole || r.poleSeen < 0.7 || (rowAngle(r).sd ?? 0) > 1;
+
+const f1 = (v) => (v == null ? '–' : v.toFixed(1));
+function renderTable() {
+  $('tbl').tBodies[0].innerHTML = rows.map((r, k) => {
+    const a = rowAngle(r), warn = rowWarn(r) ? ' class="warn"' : '';
+    return `<tr><td>${r.id}</td><td${warn}>${f1(a.m)}</td><td${warn}>${f1(a.sd)}</td><td${warn}>${Math.round(100 * r.poleSeen)}%</td>` +
+      `<td>${r.mode}</td><td>${r.n}</td><td>${f1(r.w.m)}</td><td>${f1(r.w.sd)}</td>` +
+      `<td>${f1(r.a.m)}</td><td>${f1(r.a.sd)}</td><td>${f1(r.b.m)}</td><td>${f1(r.b.sd)}</td>` +
+      `<td>${f1(r.d.m)}</td><td>${f1(r.d.sd)}</td><td>${r.validPct.toFixed(0)}</td><td>${f1(r.sig)}</td>` +
+      `<td><button data-del="${k}">✕</button></td></tr>`;
+  }).join('');
+}
+$('tbl').onclick = (e) => { const k = e.target.dataset?.del; if (k != null) { rows.splice(+k, 1); renderTable(); } };
+$('clear').onclick = () => { if (confirm('Clear all snapshots?')) { rows.length = 0; renderTable(); } };
+$('hitch').oninput = renderTable;
+$('zero').oninput = renderTable;
+$('setZero').onclick = () => {
+  const now = performance.now() / 1000;
+  const recent = poles.filter((p) => !p.miss && now - p.t < 1);
+  if (!recent.length) { $('fitState').textContent = 'no pole seen in the last second'; return; }
+  $('zero').value = stats(recent.map(rawAngleOf)).m.toFixed(1);
+  renderTable();
+};
+
+// The pole moves on a circle round the hitch, which sits on the truck's centreline (y = 0):
+// x² + y² = 2·c·x + K, least squares in (c, K); radius² = K + c²
+$('fit').onclick = () => {
+  const ps = rows.filter((r) => r.pole && !rowWarn(r)).map((r) => r.pole);
+  if (ps.length < 3) { $('fitState').textContent = 'needs 3 good snapshots'; return; }
+  const ang = ps.map((p) => Math.atan2(p.y, -p.x) / DEG);
+  if (Math.max(...ang) - Math.min(...ang) < 25) { $('fitState').textContent = 'needs snapshots at least 25° apart, both sides is best'; return; }
+  let sxx = 0, sx = 0, n = 0, sxz = 0, sz = 0;
+  for (const p of ps) { const z = p.x * p.x + p.y * p.y; sxx += p.x * p.x; sx += p.x; n++; sxz += p.x * z; sz += z; }
+  // Normal equations for z = u·x + K with u = 2c
+  const det = sxx * n - sx * sx;
+  if (Math.abs(det) < 1e-12) { $('fitState').textContent = 'fit failed'; return; }
+  const c = (n * sxz - sx * sz) / det / 2;
+  const K = (sz - 2 * c * sx) / n;
+  const L = Math.sqrt(Math.max(0, K + c * c));
+  const resid = Math.sqrt(ps.reduce((s, p) => s + (Math.hypot(p.x - c, p.y) - L) ** 2, 0) / ps.length);
+  $('hitch').value = Math.round(-c * 1000);
+  $('fitState').textContent = `hitch ${Math.round(-c * 1000)} mm behind the lidar, pole ${Math.round(L * 1000)} mm behind the hitch, fit ±${(resid * 1000).toFixed(1)} mm`;
+  renderTable();
+};
+
+function download(name, text) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text], { type: 'text/csv' }));
+  a.download = name; a.click();
+}
+const num = (v) => (v == null ? '' : typeof v === 'number' ? +v.toFixed(3) : v);
+$('csvRows').onclick = () => download('trailer-tof-snapshots.csv',
+  `# hitch ${$('hitch').value} mm behind the lidar, straight = ${$('zero').value}° (pole angle); angle + = trailer to the truck's left\n` +
+  'id,angle_deg,angle_sd,pole_seen,pole_x_mm,pole_y_mm,mode,n,whole_mm,whole_sd,a_mm,a_sd,b_mm,b_sd,diff_mm,diff_sd,valid_pct,signal_mcps\n' +
+  rows.map((r) => { const a = rowAngle(r); return [r.id, a.m, a.sd, r.poleSeen, r.pole && r.pole.x * 1000, r.pole && r.pole.y * 1000, r.mode, r.n,
+    r.w.m, r.w.sd, r.a.m, r.a.sd, r.b.m, r.b.sd, r.d.m, r.d.sd, r.validPct, r.sig].map(num).join(','); }).join('\n'));
+$('csvRaw').onclick = () => download('trailer-tof-raw.csv',
+  'host_s,xiao_ms,roi,mm,status,signal_mcps,ambient_mcps,a_minus_b,angle_deg\n' +
+  samples.map((s) => [s.t.toFixed(3), s.ms, s.roi, s.mm, s.st, s.sig, s.amb, s.diff ?? '', s.ang == null ? '' : s.ang.toFixed(2)].join(',')).join('\n'));
+
+// ---------- drawing ----------
+const COL = () => { const cs = getComputedStyle(document.documentElement); return Object.fromEntries(['w', 'a', 'b', 'd', 'p', 'mut'].map((k) => [k, cs.getPropertyValue('--' + k).trim()])); };
+function ctx(cv) {
+  const dpr = devicePixelRatio || 1, W = cv.clientWidth, H = cv.clientHeight;
+  if (cv.width !== Math.round(W * dpr) || cv.height !== Math.round(H * dpr)) { cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr); }
+  const g = cv.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  g.font = '11px system-ui';
+  return { g, W, H };
+}
+function niceStep(x) { const e = 10 ** Math.floor(Math.log10(x || 1)); return [1, 2, 5, 10].map((m) => m * e).find((s) => s >= x); }
+function range(vals, minSpan) {
+  let lo = Math.min(...vals), hi = Math.max(...vals);
+  if (hi - lo < minSpan) { const c = (lo + hi) / 2; lo = c - minSpan / 2; hi = c + minSpan / 2; }
+  const pad = (hi - lo) * 0.08; return [lo - pad, hi + pad];
+}
+function yGrid(g, lo, hi, Y, x0, x1, labelX, align, col) {
+  const step = niceStep((hi - lo) / 5);
+  g.textAlign = align;
+  for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) {
+    g.strokeStyle = col + '44'; g.beginPath(); g.moveTo(x0, Y(v)); g.lineTo(x1, Y(v)); g.stroke();
+    g.fillText(v.toFixed(step < 1 ? 1 : 0), labelX, Y(v) + 4);
+  }
+  g.textAlign = 'left';
+}
+
+// Top view: behind the truck at the bottom, truck pointing up
+function drawTop() {
+  const { g, W, H } = ctx($('cTop')); const C = COL();
+  const S = Math.min(W, H) / 0.5;                      // px per m: 0.5 m across
+  const ox = W / 2, oy = H * 0.3;                       // lidar position on screen
+  const P = (x, y) => [ox - y * S, oy - x * S];          // x forward = up, y left = left
+  g.strokeStyle = C.mut + '66';
+  const [tx, ty] = P(TRUCK.front, TRUCK.half), [bx, by] = P(TRUCK.rear, -TRUCK.half);
+  g.strokeRect(tx, ty, bx - tx, by - ty);
+  g.fillStyle = C.mut; g.beginPath(); g.arc(ox, oy, 3, 0, 7); g.fill();
+  const rMin = (+$('rMin').value || 110) / 1000, rMax = (+$('rMax').value || 350) / 1000;
+  g.setLineDash([3, 4]); g.strokeStyle = C.mut + '88';
+  for (const r of [rMin, rMax]) { g.beginPath(); g.arc(ox, oy, r * S, 0, Math.PI); g.stroke(); }
+  g.setLineDash([]);
+  const [hx, hy] = P(hitchX(), 0);
+  g.strokeStyle = C.p; g.beginPath(); g.moveTo(hx - 5, hy - 5); g.lineTo(hx + 5, hy + 5); g.moveTo(hx + 5, hy - 5); g.lineTo(hx - 5, hy + 5); g.stroke();
+  if (!lastScan) { g.fillStyle = C.mut; g.fillText(ws ? 'no lidar yet' : 'lidar needs the Wi-Fi link', 8, 16); return; }
+  g.fillStyle = C.mut;
+  for (const p of lastScan.pts) { const [x, y] = P(p.x, p.y); g.fillRect(x - 1, y - 1, 2, 2); }
+  for (const r of rows) if (r.pole) { const [x, y] = P(r.pole.x, r.pole.y); g.strokeStyle = C.p + '88'; g.beginPath(); g.arc(x, y, 3, 0, 7); g.stroke(); }
+  const pole = lastScan.pole;
+  if (!pole.miss) {
+    const [x, y] = P(pole.x, pole.y);
+    g.strokeStyle = C.p; g.lineWidth = 2; g.beginPath(); g.moveTo(hx, hy); g.lineTo(x, y); g.stroke(); g.lineWidth = 1;
+    g.fillStyle = C.p; g.beginPath(); g.arc(x, y, 5, 0, 7); g.fill();
+  } else { g.fillStyle = C.p; g.fillText('no pole found between the dashed rings', 8, H - 8); }
+}
+
+// Snapshots: mm against angle (left axis), A − B (right axis)
+function drawSnap() {
+  const { g, W, H } = ctx($('cSnap')); const C = COL();
+  const pts = rows.map((r) => ({ ang: rowAngle(r).m, r })).filter((p) => p.ang != null);
+  if (!pts.length) { g.fillStyle = C.mut; g.fillText('snapshots with a pole show here', 10, 20); return; }
+  const L = 44, R = 44, T = 10, B = 22;
+  const [alo, ahi] = range(pts.map((p) => p.ang).concat([-10, 10]), 20);
+  const mmVals = pts.flatMap((p) => [p.r.w, p.r.a, p.r.b].filter((s) => s.m != null).flatMap((s) => [s.m - s.sd, s.m + s.sd]));
+  const dVals = pts.filter((p) => p.r.d.m != null).flatMap((p) => [p.r.d.m - p.r.d.sd, p.r.d.m + p.r.d.sd]);
+  const X = (a) => L + ((a - alo) / (ahi - alo)) * (W - L - R);
+  g.fillStyle = C.mut;
+  const xs = niceStep((ahi - alo) / 8);
+  g.textAlign = 'center';
+  for (let a = Math.ceil(alo / xs) * xs; a <= ahi; a += xs) {
+    g.strokeStyle = C.mut + (a === 0 ? 'aa' : '33'); g.beginPath(); g.moveTo(X(a), T); g.lineTo(X(a), H - B); g.stroke();
+    g.fillText(a + '°', X(a), H - 6);
+  }
+  g.textAlign = 'left';
+  const mark = (x, y, sdPx, color, square) => {
+    g.strokeStyle = color; g.fillStyle = color;
+    if (sdPx > 1) { g.beginPath(); g.moveTo(x, y - sdPx); g.lineTo(x, y + sdPx); g.stroke(); }
+    if (square) g.fillRect(x - 3.5, y - 3.5, 7, 7); else { g.beginPath(); g.arc(x, y, 4, 0, 7); g.fill(); }
+  };
+  if (mmVals.length) {
+    const [lo, hi] = range(mmVals, 6);
+    const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    yGrid(g, lo, hi, Y, L, W - R, 4, 'left', C.mut);
+    for (const [k, col] of [['w', C.w], ['a', C.a], ['b', C.b]]) {
+      const ser = pts.filter((p) => p.r[k].m != null).sort((p, q) => p.ang - q.ang);
+      g.strokeStyle = col + '66'; g.beginPath(); ser.forEach((p, i) => (i ? g.lineTo : g.moveTo).call(g, X(p.ang), Y(p.r[k].m))); g.stroke();
+      for (const p of ser) mark(X(p.ang), Y(p.r[k].m), (p.r[k].sd / (hi - lo)) * (H - T - B), col);
+    }
+  }
+  if (dVals.length) {
+    const [lo, hi] = range(dVals.concat([0]), 4);
+    const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    g.fillStyle = C.d;
+    const step = niceStep((hi - lo) / 5);
+    g.textAlign = 'right';
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) g.fillText(v.toFixed(step < 1 ? 1 : 0), W - 4, Y(v) + 4);
+    g.textAlign = 'left';
+    const ser = pts.filter((p) => p.r.d.m != null).sort((p, q) => p.ang - q.ang);
+    g.strokeStyle = C.d + '66'; g.beginPath(); ser.forEach((p, i) => (i ? g.lineTo : g.moveTo).call(g, X(p.ang), Y(p.r.d.m))); g.stroke();
+    for (const p of ser) mark(X(p.ang), Y(p.r.d.m), (p.r.d.sd / (hi - lo)) * (H - T - B), C.d, true);
+  }
+}
+
+function drawTime(cv, series, now, winS, right) {
+  const { g, W, H } = ctx(cv); const C = COL();
+  const L = 44, R = right ? 44 : 8, T = 8, B = 18;
+  const X = (t) => L + ((t - (now - winS)) / winS) * (W - L - R);
+  const pts = series.flatMap((s) => s.pts);
+  g.fillStyle = C.mut;
+  if (!pts.length && !(right && right.pts.length)) { g.fillText('no data', 10, 20); return; }
+  for (let k = 0; k <= winS; k += winS <= 10 ? 1 : 5) g.fillText(`-${k}s`, X(now - k) - 10, H - 4);
+  if (pts.length) {
+    const [lo, hi] = range(pts.map((p) => p.y), 4);
+    const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    yGrid(g, lo, hi, Y, L, W - R, 4, 'left', C.mut);
+    for (const s of series) {
+      g.strokeStyle = s.color; g.lineWidth = 1.5; g.beginPath();
+      let first = true;
+      for (const p of s.pts) { if (!p.ok) continue; if (first) { g.moveTo(X(p.t), Y(p.y)); first = false; } else g.lineTo(X(p.t), Y(p.y)); }
+      g.stroke(); g.lineWidth = 1;
+      for (const p of s.pts) if (!p.ok) { g.beginPath(); g.arc(X(p.t), Y(Math.min(hi, Math.max(lo, p.y))), 2.5, 0, 7); g.stroke(); }
+    }
+  }
+  if (right && right.pts.length) {
+    const [lo, hi] = range(right.pts.map((p) => p.y), 10);
+    const Y = (v) => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+    g.fillStyle = right.color; g.textAlign = 'right';
+    const step = niceStep((hi - lo) / 5);
+    for (let v = Math.ceil(lo / step) * step; v <= hi; v += step) g.fillText(v.toFixed(0) + '°', W - 4, Y(v) + 4);
+    g.textAlign = 'left';
+    g.strokeStyle = right.color; g.lineWidth = 1.5; g.beginPath();
+    right.pts.forEach((p, i) => (i ? g.lineTo : g.moveTo).call(g, X(p.t), Y(p.y))); g.stroke(); g.lineWidth = 1;
+  }
+}
+
+function tile(id, roi, now) {
+  const recent = samples.filter((s) => s.roi === roi && now - s.t < 0.5);
+  const valid = recent.filter((s) => s.st === 0 && s.mm > 0);
+  const last = recent[recent.length - 1];
+  const st = stats(valid.map((s) => s.mm));
+  $('v' + id).textContent = st.m == null ? '–' : st.m.toFixed(1) + ' mm';
+  $('s' + id).textContent = last ? `±${f1(st.sd)} · ${STATUS[last.st] ?? 'status ' + last.st} · sig ${last.sig.toFixed(1)}` : '';
+}
+
+function frame() {
+  const now = performance.now() / 1000, winS = +$('win').value;
+  const C = COL();
+  const vis = samples.filter((s) => now - s.t < winS);
+  const ser = (roi, color) => ({ color, pts: vis.filter((s) => s.roi === roi).map((s) => ({ t: s.t, y: s.mm, ok: s.st === 0 && s.mm > 0 })) });
+  const angPts = poles.filter((p) => !p.miss && now - p.t < winS).map((p) => ({ t: p.t, y: angleOf(p) }));
+  drawTime($('cRange'), [ser(0, C.w), ser(1, C.a), ser(2, C.b)].filter((s) => s.pts.length), now, winS);
+  drawTime($('cDiff'), [{ color: C.d, pts: vis.filter((s) => s.diff != null).map((s) => ({ t: s.t, y: s.diff, ok: true })) }].filter((s) => s.pts.length), now, winS,
+    { color: C.p, pts: angPts });
+  drawTop(); drawSnap();
+  tile('W', 0, now); tile('A', 1, now); tile('B', 2, now);
+  const d = stats(samples.filter((s) => s.diff != null && now - s.t < 0.5).map((s) => s.diff));
+  $('vD').textContent = d.m == null ? '–' : (d.m > 0 ? '+' : '') + d.m.toFixed(1) + ' mm';
+  $('sD').textContent = d.m == null ? '' : `±${f1(d.sd)} (last 0.5 s)`;
+  const last1 = samples.filter((s) => now - s.t < 1);
+  $('vR').textContent = last1.length ? last1.length + ' Hz' : '–';
+  $('sR').textContent = last1.length ? `${last1.filter((s) => s.st === 0).length} valid` : '';
+  const p = poles[poles.length - 1];
+  const recentP = poles.filter((q) => now - q.t < 1);
+  if (!p || now - p.t > 1) { $('vP').textContent = '–'; $('sP').textContent = ws ? 'no lidar turns' : ''; }
+  else if (p.miss) { $('vP').textContent = 'no pole'; $('sP').textContent = `${recentP.filter((q) => !q.miss).length}/${recentP.length} turns in the last second`; }
+  else {
+    const a = angleOf(p);
+    $('vP').textContent = (a > 0 ? '+' : '') + a.toFixed(1) + '°';
+    $('sP').textContent = `${Math.round(Math.hypot(p.x, p.y) * 1000)} mm away, ${p.n} pts · ${recentP.filter((q) => !q.miss).length}/${recentP.length} turns`;
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+addEventListener('beforeunload', () => {
+  if (ws) ws.send(JSON.stringify({ type: 'rear_test_cmd', cmd: 't0' }));
+  else if (writer) writer.write(new TextEncoder().encode('t0\n'));
+});
+</script>

@@ -96,7 +96,7 @@ export class VrDriver {
       if (nowMs - this._lastDriveMs >= DRIVE_MS) {
         this._lastDriveMs = nowMs;
         const it = this.aids.intent(steering, throttle, this.crawl);
-        ws.send(JSON.stringify(this.aids.stamp({ type: 'drive', v: +it.v.toFixed(4), k: +it.k.toFixed(3), steering: +steering.toFixed(3), crawl: this.crawl })));
+        ws.send(JSON.stringify(this.aids.stamp({ type: 'drive', v: +it.v.toFixed(4), k: +it.k.toFixed(3), steering: +steering.toFixed(3), throttle: +it.throttle.toFixed(3), hold: it.hold, crawl: this.crawl })));
         this.sent.drives++;
       }
       return;

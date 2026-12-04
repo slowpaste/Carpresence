@@ -11,6 +11,7 @@
 
 import { SPEC, LAYOUT } from './vehicle-spec.js';
 import { advanceMidpoint, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
+import { propagatePhi, trailerBoxDistance } from './trailer.js';
 
 export const BODY_HALF_LENGTH = SPEC.lengthM / 2;
 export const BODY_HALF_WIDTH = SPEC.widthM / 2;
@@ -146,14 +147,16 @@ export function clearances(points) {
  * direction `dir` (+1 forward, −1 reverse) before it comes within `margin` of a point, up to
  * `maxDist`. Points already inside the margin only count once the motion pushes the body further
  * into them, so the truck is never locked in place by something it is already brushing.
+ * With `trailer` ({ phi }, trailer.js), the trailer's box is swept too, its angle evolving as it
+ * would along the arc (reversing: as the trailer controller holds it).
  */
-export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01) {
+export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01, trailer = null) {
   const nextPose = [0,0,0];
-  const reach = maxDist + BODY_HALF_LENGTH + 0.1;
+  const reach = maxDist + BODY_HALF_LENGTH + (trailer ? 0.3 : 0.1);
   const near = [];
   for (const p of points) {
     if (Math.abs(p[0]) > reach || Math.abs(p[1]) > reach) continue;
-    near.push([p[0], p[1], boxDistance(p[0], p[1])]);
+    near.push([p[0], p[1], boxDistance(p[0], p[1]), trailer ? trailerBoxDistance(p[0], p[1], trailer.phi) : Infinity]);
   }
   if (!near.length) return maxDist;
   for (let u = step; u <= maxDist + 1e-9; u += step) {
@@ -162,11 +165,17 @@ export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, s
     const [px,py] = advanceMidpoint(0,0,0,s,th,MIDPOINT_OFFSET_M,nextPose);
     const c = Math.cos(th);
     const sn = Math.sin(th);
-    for (const [x, y, d0] of near) {
+    const phi = trailer ? propagatePhi(trailer.phi, kappa, s) : 0;
+    for (const [x, y, d0, t0] of near) {
       const dx = x - px;
       const dy = y - py;
-      const d = boxDistance(c * dx + sn * dy, -sn * dx + c * dy);
+      const bx = c * dx + sn * dy, by = -sn * dx + c * dy;
+      const d = boxDistance(bx, by);
       if (d < margin && d < d0 - 0.003) return Math.max(0, u - step);
+      if (trailer) {
+        const dt = trailerBoxDistance(bx, by, phi);
+        if (dt < margin && dt < t0 - 0.003) return Math.max(0, u - step);
+      }
     }
   }
   return maxDist;

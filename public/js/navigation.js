@@ -14,6 +14,7 @@
 import { CRAWL_MAX_DELTA_US, mapThrottleToUs } from './protocol.js';
 import { SPEC, DERIVED } from './vehicle-spec.js';
 import { advanceMidpoint, midpointGoalArc, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
+import { TRAILER, propagatePhi, trailerCircles, maxReverseCurvature } from './trailer.js';
 
 export const DEFAULT_VEHICLE = {
   wheelbase: SPEC.wheelbaseM, // m (SCX30: 99 mm)
@@ -100,6 +101,63 @@ export function throttleForSpeed(speed, crawl, veh = DEFAULT_VEHICLE, dir = 1) {
     tt -= f / (0.45 + 1.65 * tt * tt);
   }
   return Math.max(0, Math.min(1, tt));
+}
+
+/** Inverse of the firmware throttle map: the normalised throttle (signed) that gives this pulse. */
+export function throttleForUs(us, crawl) {
+  const d = us - 1500, s = Math.sign(d);
+  if (!crawl) return Math.max(-1, Math.min(1, d / 500));
+  const shaped = Math.min(1, Math.abs(d) / CRAWL_MAX_DELTA_US); // 0.45 t + 0.55 t³
+  let tt = shaped;
+  for (let i = 0; i < 12; i++) tt -= (0.45 * tt + 0.55 * tt ** 3 - shaped) / (0.45 + 1.65 * tt * tt);
+  return s * Math.max(0, Math.min(1, tt));
+}
+
+/**
+ * Trigger / stick (−1..1) → the throttle to send, so the travel feels right:
+ *   'linear': the ESC pulse in proportion to the travel, like a hobby receiver (the firmware's
+ *             crawl curve undone);
+ *   'even':   speed in proportion to the travel, through the learned ESC curve (the ESC barely
+ *             moves the truck over the first ~100 µs, then climbs steeply), blended 70/30 with a
+ *             linear ramp before inverting, so flat stretches of the curve can't make it jump.
+ * Without a learned curve the two are the same.
+ */
+export function shapeThrottle(t, crawl, veh = DEFAULT_VEHICLE, mode = 'even') {
+  const a = Math.min(1, Math.abs(t));
+  if (a <= 0) return 0;
+  const dir = t > 0 ? 1 : -1;
+  const maxDelta = crawl ? CRAWL_MAX_DELTA_US : 500;
+  let delta = a * maxDelta;
+  if (mode === 'even' && veh.speedCurve) {
+    const g = evenTable(veh.speedCurve, maxDelta, dir);
+    if (g) {
+      // g rises at least as fast as the linear share, so the inverse never jumps (flat stretches
+      // of the learned curve would otherwise skip tens of µs at once)
+      const target = a * g[maxDelta];
+      let lo = 0, hi = maxDelta;
+      while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (g[mid] < target) lo = mid; else hi = mid; }
+      delta = g[hi] > g[lo] ? lo + (target - g[lo]) / (g[hi] - g[lo]) : hi;
+    }
+  }
+  return throttleForUs(1500 + dir * delta, crawl);
+}
+
+// Per learned curve: cumulative "speed + 30 % linear" per µs of pulse, rising everywhere
+const evenCache = new WeakMap();
+function evenTable(curve, maxDelta, dir) {
+  let c = evenCache.get(curve);
+  if (!c) evenCache.set(curve, (c = {}));
+  const key = `${maxDelta}:${dir}`;
+  if (key in c) return c[key];
+  const vMax = Math.abs(curve.speed(1500 + dir * maxDelta));
+  if (!(vMax > 0.01)) return (c[key] = null);
+  const g = new Float64Array(maxDelta + 1);
+  let run = 0;
+  for (let u = 1; u <= maxDelta; u++) {
+    run = Math.max(run, Math.abs(curve.speed(1500 + dir * u)));       // never falls (bin noise)
+    g[u] = 0.7 * run + 0.3 * vMax * (u / maxDelta);
+  }
+  return (c[key] = g);
 }
 
 /** Top speed (m/s) reachable at full throttle in this mode. */
@@ -304,7 +362,9 @@ const TH_BINS = 72;
  * @param {ClearanceField} field
  * @param {{x,y,theta}} start
  * @param {{x,y}} goal         position goal (any final heading)
- * @param {object} opts
+ * @param {object} opts       opts.trailer: { phi (rad, now), noReverse } with a trailer hitched: its
+ *                             angle is carried along each primitive, reverse turns are held to what
+ *                             the trailer controller can follow, and its footprint must fit too
  * @returns {{segments: Array<{dir:1|-1, pts:Array<{x,y,th,k}>, length:number}>, goal:{x,y},
  *            expansions:number, cost:number} | null}
  */
@@ -349,6 +409,18 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const hWeight = opts.heuristicWeight ?? 1.25;
   const startDir = opts.startDir ?? 0;           // current motion (+1/−1/0) to price an immediate gear change
   const { dim, res } = field;
+  const trailer = opts.trailer || null;
+  const kRevScale = trailer ? Math.min(1, maxReverseCurvature() / kMax) : 1;
+  const phiLimit = TRAILER.maxRefRad + 5 * Math.PI / 180;
+  const tCircles = [];
+  // Trailer clearance at a pose: the tightest circle's room (m) beyond its radius
+  const trailerRoom = (x, y, th, phi) => {
+    let m = Infinity;
+    for (const c of trailerCircles(x, y, th, phi, TRAILER, tCircles)) m = Math.min(m, field.at(c.x, c.y) - c.r);
+    return m;
+  };
+  const trailerStart = trailer ? trailerRoom(start.x, start.y, start.theta, trailer.phi) : Infinity;
+  const trailerEscape = trailerStart < margin ? Math.max(0, trailerStart - 0.01) : margin;
 
   const goalCell = field.cellOf(goal.x, goal.y);
   const startCell = field.cellOf(start.x, start.y);
@@ -401,16 +473,17 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   let ND = new Int8Array(cap);
   let NS = new Float32Array(cap);   // curvature of the primitive that reached this node
   let NL = new Float32Array(cap);   // path length from start
+  let NF = new Float32Array(cap);   // trailer angle (rad), with a trailer
   let n = 0;
   const grow = () => {
     cap *= 2;
     const g = (A, T) => { const B = new T(cap); B.set(A); return B; };
     NX = g(NX, Float64Array); NY = g(NY, Float64Array); NT = g(NT, Float64Array); NG = g(NG, Float64Array);
-    NP = g(NP, Int32Array); ND = g(ND, Int8Array); NS = g(NS, Float32Array); NL = g(NL, Float32Array);
+    NP = g(NP, Int32Array); ND = g(ND, Int8Array); NS = g(NS, Float32Array); NL = g(NL, Float32Array); NF = g(NF, Float32Array);
   };
-  const addNode = (x, y, th, gC, parent, dir, k, len) => {
+  const addNode = (x, y, th, gC, parent, dir, k, len, phi = 0) => {
     if (n === cap) grow();
-    NX[n] = x; NY[n] = y; NT[n] = th; NG[n] = gC; NP[n] = parent; ND[n] = dir; NS[n] = k; NL[n] = len;
+    NX[n] = x; NY[n] = y; NT[n] = th; NG[n] = gC; NP[n] = parent; ND[n] = dir; NS[n] = k; NL[n] = len; NF[n] = phi;
     return n++;
   };
   const stateRes = Math.max(0.01, Math.min(res, opts.stateResM ?? res));
@@ -426,7 +499,7 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const best = new Map();
   const closed = new Set();
   const heap = new Heap(8192);
-  const s0 = addNode(start.x, start.y, start.theta, 0, -1, startDir, 0, 0);
+  const s0 = addNode(start.x, start.y, start.theta, 0, -1, startDir, 0, 0, trailer ? trailer.phi : 0);
   heap.push(hWeight * hAt(start.x, start.y), s0);
 
   const curvs = [-kMax, -kMax * 0.5, 0, kMax * 0.5, kMax];
@@ -452,11 +525,14 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
 
     for (let di = 0; di < 2; di++) {
       const dir = di === 0 ? 1 : -1;
-      for (const k of curvs) {
+      if (dir < 0 && trailer?.noReverse) continue;
+      for (const k0 of curvs) {
+        const k = dir < 0 ? k0 * kRevScale : k0;
         // Integrate the arc, checking clearance along the way
         let x = NX[cur];
         let y = NY[cur];
         let th = NT[cur];
+        let phi = NF[cur];
         let minC = Infinity;
         let ok = true;
         const h = (dir * ds) / (nSamp*Math.hypot(1,offset*k));
@@ -468,6 +544,12 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
           const need = lenHere < escapeLen ? Math.min(rReq, escape + escapeGain * Math.max(0, lenHere - escapeGrace)) : rReq;
           if (c < need) { ok = false; break; }
           if (c < minC) minC = c;
+          if (trailer) {
+            phi = propagatePhi(phi, k, h);
+            if (Math.abs(phi) > phiLimit) { ok = false; break; }
+            const needT = lenHere < escapeLen ? Math.min(margin, trailerEscape + escapeGain * lenHere) : margin;
+            if (trailerRoom(x, y, th, phi) < needT) { ok = false; break; }
+          }
         }
         if (!ok) continue;
         const hv = hAt(x, y);
@@ -488,7 +570,7 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
         const prev = best.get(key);
         if (prev !== undefined && prev <= gNew) continue;
         best.set(key, gNew);
-        const id = addNode(x, y, th, gNew, cur, dir, k, NL[cur] + ds);
+        const id = addNode(x, y, th, gNew, cur, dir, k, NL[cur] + ds, phi);
         heap.push(gNew + hWeight * (Number.isFinite(hv) ? hv : 0), id);
       }
     }

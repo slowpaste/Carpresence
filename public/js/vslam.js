@@ -18,6 +18,7 @@ import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import { VisualFrames } from './visual-frames.js';
 import { visualVelocity } from './visual-velocity.js';
 import { advanceMidpoint } from './vehicle-kinematics.js';
+import { TRAILER, reverseSteerCurvature, propagatePhi } from './trailer.js';
 import { cameraCal, forFrame, cameraPose, pixelToNormalised, distortToPixel } from './camera-model.js';
 import {
   ClearanceField,
@@ -363,6 +364,8 @@ export class MonocularIMUVSLAM {
     this._navRetryBig = false;
     this._navSearch = null;
     if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
+    // Trailer hitched (set each tick by the brain): { phi (rad), fresh, jackknife } or null
+    if (this.trailer === undefined) this.trailer = null;
     if (!this.driveConfig) this.driveConfig = { crawl: true };
     if (!this._navField) this._navField = new ClearanceField(GRID_DIM, GRID_RES_M);
     this.reverseCooldownTimer = 0;
@@ -2775,6 +2778,20 @@ export class MonocularIMUVSLAM {
       this._crawlerSupport.permits(x,y,z,this.pose,this.attitude.pitch,this.attitude.roll,this._clockS,GRID_RES_M);
   }
 
+  /** The planner's view of the trailer: its angle now, and no reversing without one (or jackknifed). */
+  _planTrailer() {
+    const t = this.trailer;
+    if (!t) return null;
+    return { phi: t.fresh ? t.phi : 0, noReverse: !t.fresh || t.jackknife };
+  }
+
+  /** Steering for a reverse path curvature: through the trailer controller when one is hitched. */
+  _reverseSteering(kappa) {
+    const t = this.trailer;
+    if (!t || !t.fresh) return steeringForCurvature(kappa, this.vehicle);
+    return steeringForCurvature(reverseSteerCurvature(t.phi, kappa), this.vehicle);
+  }
+
   _navRequiredClearance() {
     return this.vehicle.footprintRadius + 0.02;
   }
@@ -2890,6 +2907,7 @@ export class MonocularIMUVSLAM {
         riskCost: job.riskCost,
         traversalRisk: job.traversalRisk,
         heuristicRisk: job.riskGrid,
+        trailer: this._planTrailer(),
         ...(job.precise ? { stepM: 0.04, stateResM: 0.02, goalTol: 0.02 } : {}),
       });
     }
@@ -2912,6 +2930,7 @@ export class MonocularIMUVSLAM {
         heuristicRisk: job.riskGrid,
         stateResM: 0.03,
         goalTol: 0.03,
+        trailer: this._planTrailer(),
         budgetMs: job.budgetMs - job.computeMs,
         maxExpansions: job.budgetMs <= 90 ? 30000 : job.budgetMs <= 300 ? 100000 : 200000,
         out: job.out,
@@ -3511,7 +3530,7 @@ export class MonocularIMUVSLAM {
   }
 
   _navStop(result) {
-    if (['recovery-interrupted', 'recovery-failed', 'localization-lost', 'terrain-unsafe', 'lidar-unavailable', 'depth-unavailable'].includes(result)) this.autoExplore = false;
+    if (['recovery-interrupted', 'recovery-failed', 'localization-lost', 'terrain-unsafe', 'lidar-unavailable', 'depth-unavailable', 'trailer-jackknife', 'trailer-unseen'].includes(result)) this.autoExplore = false;
     this._navSearch = null;
     this._navRetryBig = false;
     this.autonomyActive = false;
@@ -3532,7 +3551,7 @@ export class MonocularIMUVSLAM {
       return this._navHold(0);
     }
     this._explorePending = false;
-    this.maneuverState = ['lidar-unavailable', 'depth-unavailable'].includes(result) ? 'RANGE_UNAVAILABLE' : result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : result === 'planning-limit' ? 'PLANNING_LIMIT' : 'REJECTED';
+    this.maneuverState = result === 'trailer-jackknife' ? 'TRAILER_JACKKNIFE' : result === 'trailer-unseen' ? 'TRAILER_UNSEEN' : ['lidar-unavailable', 'depth-unavailable'].includes(result) ? 'RANGE_UNAVAILABLE' : result === 'terrain-unsafe' ? 'TERRAIN_UNSAFE' : result === 'localization-lost' ? 'LOCALIZATION_LOST' : result === 'recovery-failed' ? 'RECOVERY_FAILED' : result === 'recovery-interrupted' ? 'RECOVERY_INTERRUPTED' : result === 'exploration-exhausted' ? 'EXPLORE_EXHAUSTED' : result === 'stopped-short' ? 'STOPPED_SHORT' : result === 'unreachable' ? 'UNREACHABLE' : result === 'planning-limit' ? 'PLANNING_LIMIT' : 'REJECTED';
     return { active: false, steering: 0, throttle: 0, goalReached: false, maneuverState: this.maneuverState };
   }
 
@@ -3585,7 +3604,11 @@ export class MonocularIMUVSLAM {
         this._stallTimer = 0;
         this.planPathTo(this.goal.x, this.goal.y, { reason: 'collision' });
       } else {
-        return this._navCmd(0, this.maneuverDir * throttleForSpeed(0.07, crawl, veh, this.maneuverDir), 'COLLISION_REVERSE', { collisionDetected: true });
+        // With a trailer, backing off steers it straight (or stops if it can't)
+        if (this.maneuverDir < 0 && this.trailer && (this.trailer.jackknife || !this.trailer.fresh))
+          return this._navStop(this.trailer.jackknife ? 'trailer-jackknife' : 'trailer-unseen');
+        const backSteer = this.maneuverDir < 0 && this.trailer ? this._reverseSteering(0) : 0;
+        return this._navCmd(backSteer, this.maneuverDir * throttleForSpeed(0.07, crawl, veh, this.maneuverDir), 'COLLISION_REVERSE', { collisionDetected: true });
       }
     }
 
@@ -3614,7 +3637,8 @@ export class MonocularIMUVSLAM {
     let seg = this.navPlan.segments[this.navSeg];
     const dir = seg.dir;
     if (this.maneuverState === 'PRESTEER') {
-      const preSteer = steeringForCurvature(seg.pts[Math.min(2, seg.pts.length - 1)].k, veh);
+      const k0 = seg.pts[Math.min(2, seg.pts.length - 1)].k;
+      const preSteer = dir < 0 ? this._reverseSteering(k0) : steeringForCurvature(k0, veh);
       this._navTimer += dt;
       if (speed < 0.02 && this._navTimer > 3 * veh.steerTauS && Math.abs(this._steerEst - preSteer) < 0.1) {
         this.maneuverState = dir > 0 ? 'FORWARD' : 'REVERSE';
@@ -3660,7 +3684,8 @@ export class MonocularIMUVSLAM {
     if (remaining <= endTol || this.maneuverState === 'CUSP' || this.maneuverState === 'SETTLE') {
       if (!isLast) {
         const next = this.navPlan.segments[this.navSeg + 1];
-        const preSteer = steeringForCurvature(next.pts[Math.min(2, next.pts.length - 1)].k, veh);
+        const k0 = next.pts[Math.min(2, next.pts.length - 1)].k;
+        const preSteer = next.dir < 0 ? this._reverseSteering(k0) : steeringForCurvature(k0, veh);
         if (this.maneuverState !== 'CUSP') this._navTimer = 0;
         this._navTimer += dt;
         // Stopped and wheels turned (≈3 servo time constants) → engage the other gear
@@ -3763,7 +3788,18 @@ export class MonocularIMUVSLAM {
       for(let d=.025;d<=.15;d+=.025)if(field.at(px+d*Math.cos(pth),py+d*Math.sin(pth))<need){clear=false;break;}
       if(clear)kappa=0;
     }
-    const steering = steeringForCurvature(kappa, veh);
+    // Reversing with the trailer: it leads, so the trailer controller turns the path's curvature
+    // into the angle to hold it at. Never into a jackknife, and not blind.
+    if (dir < 0 && this.trailer) {
+      if (this.trailer.jackknife) return this._navStop('trailer-jackknife');
+      if (!this.trailer.fresh) {
+        this._trailerWaitS = (this._trailerWaitS || 0) + dt;
+        if (this._trailerWaitS > 1) return this._navStop('trailer-unseen');
+        return this._navHold();
+      }
+    }
+    this._trailerWaitS = 0;
+    const steering = dir < 0 && this.trailer ? this._reverseSteering(kappa) : steeringForCurvature(kappa, veh);
 
     // 7. Speed profile
     const vTop = maxSpeed(crawl, veh) * 0.9;
@@ -3775,7 +3811,7 @@ export class MonocularIMUVSLAM {
     const fs = this.followSpeed && dir > 0 ? this.followSpeed : null;
     const cruise = fs
       ? Math.min(this.driveConfig?.maxFollowSpeed ?? 0.6, vTop)
-      : Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : 0.20, vTop * (dir > 0 ? 1 : 0.75));
+      : Math.min(dir > 0 ? (this.driveConfig?.maxAutoSpeed ?? 0.23) : this.trailer ? TRAILER.reverseSpeed : 0.20, vTop * (dir > 0 ? 1 : 0.75));
     let kAhead = Math.abs(kappa);
     let plannedTurn = Math.abs(curvatureForSteering(steering, veh));
     for (let i = bestI; i < pts.length && seg.s[i] - seg.s[bestI] < 0.25; i++) {
@@ -4103,10 +4139,12 @@ export class MonocularIMUVSLAM {
       ctx.beginPath();
       gh.path.forEach(([x, y], i) => { const p = toPx(x, y); if (i) ctx.lineTo(p.px, p.py); else ctx.moveTo(p.px, p.py); });
       ctx.stroke();
-      const gp = toPx(gh.x, gh.y);
+      // The truck is drawn where the input will land; the dashed box is where it really is now
+      this._drawTrailer2D(ctx, toPx, scale, this.pose, true);
+      const gp = toPx(this.pose.x, this.pose.y);
       ctx.save();
       ctx.translate(gp.px, gp.py);
-      ctx.rotate(-gh.theta);
+      ctx.rotate(-this.pose.theta);
       const gL = Math.max(10, 0.16 * scale);
       const gW = Math.max(6, 0.10 * scale);
       ctx.setLineDash([3, 3]);
@@ -4117,11 +4155,13 @@ export class MonocularIMUVSLAM {
       ctx.restore();
     }
 
-    // Vehicle
-    const rp = toPx(this.pose.x, this.pose.y);
+    // Vehicle (with the lag prediction on: where it will be when the current input lands)
+    const shown = this._shownPose();
+    this._drawTrailer2D(ctx, toPx, scale, shown, false);
+    const rp = toPx(shown.x, shown.y);
     ctx.save();
     ctx.translate(rp.px, rp.py);
-    ctx.rotate(-this.pose.theta);
+    ctx.rotate(-shown.theta);
     const carL = Math.max(10, 0.16 * scale);
     const carW = Math.max(6, 0.10 * scale);
     const isReversing = this.lastCmdThrottle < -0.05 || this.maneuverState.includes('REVERSE');
@@ -4143,6 +4183,101 @@ export class MonocularIMUVSLAM {
     if (width >= 380) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
     this._drawMapBadge(ctx, width, height, `${spanM.toFixed(1)} m view`);
     ctx.restore();
+  }
+
+  /** Where the truck is drawn: the lag prediction's pose when it's on (driving-aids.js), else the estimate. */
+  _shownPose() {
+    const gh = this.ghost;
+    return gh && gh.path && gh.path.length > 1 ? { x: gh.x, y: gh.y, theta: gh.theta, z: this.pose.z || 0 } : { x: this.pose.x, y: this.pose.y, theta: this.pose.theta, z: this.pose.z || 0 };
+  }
+
+  /**
+   * The hitched trailer behind a truck pose, as world points: outline of its load, the drawbar to
+   * the hitch, and the pole. trailerView (set by the cockpit from brain_state): {phi, known, jackknife}.
+   */
+  _trailerOutline(pose) {
+    const tv = this.trailerView;
+    if (!tv) return null;
+    const T = TRAILER, c = Math.cos(pose.theta), s = Math.sin(pose.theta);
+    const hx = pose.x + T.hitchX * c, hy = pose.y + T.hitchX * s;
+    const tt = pose.theta - this._trailerPhiAt(pose, tv), tc = Math.cos(tt), ts = Math.sin(tt);
+    const at = (back, left) => [hx - back * tc - left * ts, hy - back * ts + left * tc];
+    const w = T.box.halfWidth;
+    return {
+      hitch: [hx, hy],
+      box: [at(T.box.from, -w), at(T.box.to, -w), at(T.box.to, w), at(T.box.from, w), at(T.box.from, -w)],
+      pole: at(T.poleAt.back, T.poleAt.side),
+      wheels: [-1, 1].map((sd) => ({ c: at(T.axleM, sd * (w + 0.006)), dir: [tc, ts] })),
+      colour: tv.jackknife ? '#f43f5e' : tv.known ? '#a78bfa' : '#64748b',
+    };
+  }
+
+  /**
+   * The trailer's angle with the truck at pose: as measured at the estimated pose, carried along
+   * the move from there (one arc) for the predicted pose, the way the trailer follows (trailer.js).
+   */
+  _trailerPhiAt(pose, tv) {
+    const phi = tv.phi || 0, P = this.pose;
+    if (!tv.known || (pose.x === P.x && pose.y === P.y && pose.theta === P.theta)) return phi;
+    const dx = pose.x - P.x, dy = pose.y - P.y;
+    const dth = Math.atan2(Math.sin(pose.theta - P.theta), Math.cos(pose.theta - P.theta));
+    const mid = P.theta + dth / 2;
+    const travel = dx * Math.cos(mid) + dy * Math.sin(mid);   // signed: reversing is negative
+    if (Math.abs(travel) < 1e-4) return phi;
+    return propagatePhi(phi, dth / travel, travel);
+  }
+
+  _drawTrailer2D(ctx, toPx, scale, pose, ghostly) {
+    const o = this._trailerOutline(pose);
+    if (!o) return;
+    ctx.save();
+    ctx.strokeStyle = ghostly ? 'rgba(250, 204, 21, 0.95)' : o.colour;
+    ctx.lineWidth = ghostly ? 1.2 : 1.8;
+    if (ghostly) ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    o.box.forEach(([x, y], i) => { const p = toPx(x, y); if (i) ctx.lineTo(p.px, p.py); else ctx.moveTo(p.px, p.py); });
+    const h = toPx(...o.hitch), m = o.box[0], m2 = o.box[3];
+    const f = toPx((m[0] + m2[0]) / 2, (m[1] + m2[1]) / 2);
+    ctx.moveTo(h.px, h.py); ctx.lineTo(f.px, f.py);
+    ctx.stroke();
+    if (!ghostly) {
+      ctx.fillStyle = o.colour + '40';
+      ctx.beginPath();
+      o.box.forEach(([x, y], i) => { const p = toPx(x, y); if (i) ctx.lineTo(p.px, p.py); else ctx.moveTo(p.px, p.py); });
+      ctx.fill();
+      ctx.lineWidth = Math.max(2, 0.012 * scale);           // wheels, from above
+      ctx.beginPath();
+      for (const wh of o.wheels) {
+        const a = toPx(wh.c[0] - TRAILER.wheelR * wh.dir[0], wh.c[1] - TRAILER.wheelR * wh.dir[1]);
+        const b = toPx(wh.c[0] + TRAILER.wheelR * wh.dir[0], wh.c[1] + TRAILER.wheelR * wh.dir[1]);
+        ctx.moveTo(a.px, a.py); ctx.lineTo(b.px, b.py);
+      }
+      ctx.stroke();
+      const pp = toPx(...o.pole);
+      ctx.fillStyle = o.colour;
+      ctx.beginPath(); ctx.arc(pp.px, pp.py, Math.max(2, 0.006 * scale), 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  _drawTrailer3D(line3, pose, ghostly) {
+    const o = this._trailerOutline(pose);
+    if (!o) return;
+    const z = pose.z || 0, col = ghostly ? 'rgba(250, 204, 21, 0.95)' : o.colour, dash = ghostly ? [3, 3] : null;
+    line3(o.box.map(([x, y]) => [x, y, z + 0.02]), col, ghostly ? 1.2 : 1.6, dash);
+    const m = o.box[0], m2 = o.box[3];
+    line3([[...o.hitch, z + 0.03], [(m[0] + m2[0]) / 2, (m[1] + m2[1]) / 2, z + 0.02]], col, ghostly ? 1.2 : 1.6, dash);
+    if (ghostly) return;
+    line3(o.box.map(([x, y]) => [x, y, z + 0.07]), col, 1.2);           // the battery pack's top
+    for (const [x, y] of o.box.slice(0, 4)) line3([[x, y, z + 0.02], [x, y, z + 0.07]], col, 1.2);
+    line3([[...o.pole, z + 0.02], [...o.pole, z + 0.14]], col, 2);      // the pole the lidar tracks
+    const R = TRAILER.wheelR;
+    for (const wh of o.wheels) {                                         // wheels: upright rings
+      line3(Array.from({ length: 13 }, (_, i) => {
+        const a = (i / 12) * Math.PI * 2;
+        return [wh.c[0] + R * Math.sin(a) * wh.dir[0], wh.c[1] + R * Math.sin(a) * wh.dir[1], z + R + R * Math.cos(a)];
+      }), '#94a3b8', 1.2);
+    }
   }
 
   _drawMapBadge(ctx, width, height, text) {
@@ -4353,9 +4488,11 @@ export class MonocularIMUVSLAM {
       const colour = colours?.get(cell ?? colourKey(x, y, z));
       // In camera mode, unpainted geometry remains visible without posing as
       // camera colour or competing with it using the unrelated height palette.
-      const r=colour?.r ?? (camColour ? 120 : lut[k]);
-      const g=colour?.g ?? (camColour ? 140 : lut[k+1]);
-      const b=colour?.b ?? (camColour ? 164 : lut[k+2]);
+      // ("Both": unpainted points take their height colour instead)
+      const grey = camColour && !layers.heightFill;
+      const r=colour?.r ?? (grey ? 120 : lut[k]);
+      const g=colour?.g ?? (grey ? 140 : lut[k+1]);
+      const b=colour?.b ?? (grey ? 164 : lut[k+2]);
       if (splat(x, y, z, r, g, b, GRID_RES_M * 0.95, 1.5)) drawn++;
     });
 
@@ -4412,16 +4549,19 @@ export class MonocularIMUVSLAM {
     const gh = this.ghost;
     if (gh && gh.path && gh.path.length > 1) {
       line3(gh.path.map(([x, y]) => [x, y, this.pose.z + 0.015]), 'rgba(250, 204, 21, 0.85)', 2);
-      const ct = Math.cos(gh.theta), st = Math.sin(gh.theta);
+      const ct = Math.cos(this.pose.theta), st = Math.sin(this.pose.theta);
       const box = [[-0.08, -0.05], [0.08, -0.05], [0.08, 0.05], [-0.08, 0.05], [-0.08, -0.05]]
-        .map(([bx, by]) => [gh.x + bx * ct - by * st, gh.y + bx * st + by * ct, this.pose.z + 0.02]);
+        .map(([bx, by]) => [this.pose.x + bx * ct - by * st, this.pose.y + bx * st + by * ct, this.pose.z + 0.02]);
       line3(box, 'rgba(250, 204, 21, 0.95)', 1.5, [3, 3]);
+      this._drawTrailer3D(line3, this.pose, true);
     }
+    this._drawTrailer3D(line3, this._shownPose(), false);
 
     // Vehicle wireframe (truck-shape.js: body, phone, D500, camera, wheels that steer and roll),
     // pitched / rolled by the estimated attitude
     {
-      const ct = Math.cos(this.pose.theta), st = Math.sin(this.pose.theta);
+      const sp0 = this._shownPose();
+      const ct = Math.cos(sp0.theta), st = Math.sin(sp0.theta);
       const cp = Math.cos(this.attitude.pitch), spp = Math.sin(this.attitude.pitch);
       const cr = Math.cos(this.attitude.roll), sr = Math.sin(this.attitude.roll);
       const P = (bx, by, bz) => {
@@ -4429,7 +4569,7 @@ export class MonocularIMUVSLAM {
         const z1 = by * sr + bz * cr;
         const x2 = bx * cp - z1 * spp;
         const z2 = bx * spp + z1 * cp;
-        return this._project3D(this.pose.x + x2 * ct - y1 * st, this.pose.y + x2 * st + y1 * ct, this.pose.z + z2, cam);
+        return this._project3D(sp0.x + x2 * ct - y1 * st, sp0.y + x2 * st + y1 * ct, sp0.z + z2, cam);
       };
       const hex = (c) => `#${c.toString(16).padStart(6, '0')}`;
       const strokePoly = (pts, closed) => {
@@ -4504,8 +4644,8 @@ export class MonocularIMUVSLAM {
       }
     }
 
-    if (width >= 380 && !camColour) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
-    if (width >= 380 && camColour) {
+    if (width >= 380 && (!camColour || layers.heightFill)) this._drawHeightLegend(ctx, 16, 30, Math.min(120, height * 0.3));
+    if (width >= 380 && camColour && !layers.heightFill) {
       ctx.font='10px ui-monospace, monospace'; ctx.fillStyle='#94a3b8';
       ctx.fillText('Unpainted points: blue-grey',16,20);
     }

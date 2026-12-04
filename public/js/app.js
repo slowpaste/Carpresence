@@ -20,9 +20,12 @@ import { SPEC } from './vehicle-spec.js';
 import { ICON, setIconButton } from './icons.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
+import { maxSpeed } from './navigation.js';
 import { TruckCall } from './call.js';
 import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, lidarToScan } from './brain-link.js';
 import { DrivingAids } from './driving-aids.js';
+import { TrailerTracker, JackknifeWatch, TRAILER, setTurnLimit, turnLimitFromMotion } from './trailer.js';
+import { MotionModel } from './motion-model.js';
 import { tofFromSim, tofFromTelemetry } from './proximity.js';
 import { Honker } from './honk.js';
 import { SplatCapture } from './splat-capture.js';
@@ -159,6 +162,25 @@ const vslam = new MonocularIMUVSLAM();
 vslam.sensorConfig.frontTof8x8 = true;
 const espEmulator = new ESP32C6Emulator({ bootArmDelayMs: 1500 });
 const gamepad = new GamepadController();
+// Dead zones (Driving menu), kept in this browser
+{
+  const KEY = 'teleplisence.deadzones.v1';
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem(KEY) || '{}') || {}; } catch { /* storage off */ }
+  if (Number.isFinite(saved.trigger)) gamepad.triggerDeadzone = saved.trigger;
+  if (Number.isFinite(saved.stick)) gamepad.deadzone = saved.stick;
+  const bind = (id, label, key) => {
+    const el = document.getElementById(id), out = document.getElementById(label);
+    const show = () => { out.textContent = `${el.value}%`; };
+    el.value = String(Math.round(gamepad[key] * 100)); show();
+    el.addEventListener('input', () => {
+      gamepad[key] = +el.value / 100; show();
+      try { localStorage.setItem(KEY, JSON.stringify({ trigger: gamepad.triggerDeadzone, stick: gamepad.deadzone })); } catch { /* storage off */ }
+    });
+  };
+  bind('slider-dz-trigger', 'val-dz-trigger', 'triggerDeadzone');
+  bind('slider-dz-stick', 'val-dz-stick', 'deadzone');
+}
 const aids = new DrivingAids(vslam);
 
 const state = {
@@ -169,7 +191,7 @@ const state = {
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, camProject: 'sphere', camProjectM: 1.5 },
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, heightFill: true, camProject: 'sphere', camProjectM: 1.5 },
   crawlMode: true,
   estop: false,
   trimUs: 0,
@@ -307,7 +329,7 @@ async function openVrView(){
       });
     }
     vrActive=true;document.body.classList.add('in-vr');
-    gamepad.keys.clear();gamepad.clearVirtualStick();
+    gamepad.keys.clear();gamepad.clearVirtualStick();gamepad.centreKeyboardSteer();
     await vrView.setActive(true);
     $('btn-close-vr').focus();
   } catch(err){
@@ -317,7 +339,7 @@ async function openVrView(){
 async function closeVrView(){
   await vrView?.setActive(false);
   vrActive=false;vrIntent={steering:0,throttle:0,source:'idle',t:-Infinity};
-  gamepad.keys.clear();gamepad.clearVirtualStick();
+  gamepad.keys.clear();gamepad.clearVirtualStick();gamepad.centreKeyboardSteer();
   $('vr-view').hidden=true;document.body.classList.remove('in-vr');
   $('btn-open-vr').focus();
 }
@@ -665,6 +687,83 @@ function sendNavLimits(limits) {
 $('btn-nav-limits-reset').addEventListener('click', () => sendNavLimits('default'));
 showNavLimits(vslam.navLimits());
 
+// Trailer (Driving menu): kept and run by the truck's brain; its angle and warnings come back in
+// brain_state (trailer.js has the details)
+const chkTrailer = $('chk-trailer'), hudTrailer = $('hud-trailer'), trailerStatus = $('trailer-status');
+let trailerSentMs = -1e9;
+// The simulator's trailer (sim-world.js / sim-physics.js: a solid body carrying the power bank),
+// tracked here the way the brain tracks the real one: pole from the simulated lidar, jackknife
+// watch on the simulated rear ToF
+const simTrailer = { on: false, tracker: new TrailerTracker(), jack: new JackknifeWatch(), state: null, limitMs: 0 };
+// The simulator learns how its truck really steers, as the brain does on the real one (motion-model.js):
+// the rigid-body truck scrubs (locked 4WD) and turns ~30 % wider than the steering geometry says
+const simMotion = new MotionModel();
+function setSimTrailer(on) {
+  simTrailer.on = on;
+  simTrailer.tracker = new TrailerTracker();   // the sim trailer goes on straight: zero set on first sight
+  simTrailer.jack = new JackknifeWatch();
+  simTrailer.state = null;
+  simWorld.setTrailer(on);
+  espEmulator.trailerMode = on;
+  vslam.trailer = null;
+  if (!on) showTrailer(null);
+}
+/** Per sim frame: drops the pole and trailer from the scan, feeds the watch, sets vslam.trailer. */
+function simTrailerStep(scan, perim, nowS, dt) {
+  if (!simTrailer.on) return scan;
+  const T = simTrailer.tracker;
+  if (nowS * 1000 - simTrailer.limitMs > 2000) {
+    simTrailer.limitMs = nowS * 1000;
+    const ms = simMotion.summary();
+    if (ms.bins >= 6) setTurnLimit(turnLimitFromMotion(ms));
+  }
+  if (scan) {
+    const drop = T.update(scan, nowS);
+    if (T.zero === null && T.pole) T.setStraight(nowS);
+    if (drop.size) { const kept = scan.filter((_, i) => !drop.has(i)); for (const k of Object.keys(scan)) if (isNaN(+k)) kept[k] = scan[k]; scan = kept; }
+  }
+  simTrailer.jack.onToF(perim?.rear?.hit ? perim.rear.distM : 4);
+  const v = vslam.pose.v || 0;
+  T.learnStraight(v * dt, Math.abs(v) > 0.02 ? (vslam.lastImuGyroZ ?? 0) / v : 0, nowS);
+  const fresh = T.fresh(nowS), j = simTrailer.jack.state(T.phi ?? 0, fresh);
+  simTrailer.state = { phi: fresh ? T.phi : 0, fresh, jackknife: j.jackknife, byAngle: j.byAngle, byToF: j.byToF, seen: !!T.pole && nowS - T.pole.t < 0.5, zeroKnown: T.zero !== null };
+  vslam.trailer = simTrailer.state;
+  const t = simTrailer.state;
+  showTrailer({ phiDeg: +(t.phi * 180 / Math.PI).toFixed(1), fresh: t.fresh, seen: t.seen, zeroKnown: t.zeroKnown, jackknife: t.jackknife, byAngle: t.byAngle, byToF: t.byToF,
+    maxDeg: +(TRAILER.maxRefRad * 180 / Math.PI).toFixed(1), jackknifeDeg: +(TRAILER.jackknifeRad * 180 / Math.PI).toFixed(1) });
+  return scan;
+}
+/** The rear ToF sees the trailer: kept out of mapping and the driving aids (the watch has it). */
+const withoutRear = (p) => (p && p.rear ? { ...p, rear: { ...p.rear, hit: false, distM: 2.55, hitType: 'max' } } : p);
+chkTrailer.addEventListener('change', () => {
+  if (state.mode === 'sim') { trailerSentMs = performance.now(); setSimTrailer(chkTrailer.checked); return; }
+  if (!remoteBrain()) { chkTrailer.checked = false; trailerStatus.textContent = 'needs the truck: its brain tracks the trailer'; return; }
+  trailerSentMs = performance.now();
+  sendBrain({ cmd: 'config', trailer: chkTrailer.checked });
+  trailerStatus.textContent = chkTrailer.checked ? 'looking for the pole…' : '';
+});
+$('btn-trailer-straight').addEventListener('click', () => {
+  if (state.mode === 'sim') { if (simTrailer.on) simTrailer.tracker.setStraight(performance.now() / 1000); return; }
+  if (remoteBrain()) sendBrain({ cmd: 'config', trailerStraight: true });
+});
+function showTrailer(t) {
+  if (performance.now() - trailerSentMs > 1500) chkTrailer.checked = !!t;
+  // Drawn on the maps behind the truck (vslam.js _trailerOutline); straight while its angle is unknown
+  vslam.trailerView = t ? { phi: t.fresh ? t.phiDeg * Math.PI / 180 : 0, known: t.fresh && t.zeroKnown, jackknife: t.jackknife } : null;
+  if (!t) { hudTrailer.hidden = true; if (performance.now() - trailerSentMs > 1500) trailerStatus.textContent = ''; return; }
+  let text, warn = true;
+  if (t.jackknife) text = `Trailer jackknifed${t.byAngle ? ` (${Math.round(t.phiDeg)}°)` : ''} · pull forward`;
+  else if (!t.seen) text = 'Trailer pole not seen · no reversing';
+  else if (!t.zeroKnown) text = 'Trailer: drive forward straight ~40 cm';
+  else { text = `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}°`; warn = false; }
+  hudTrailer.textContent = text;
+  hudTrailer.hidden = false;
+  hudTrailer.classList.toggle('warn', warn);
+  trailerStatus.textContent = text + (t.byToF ? ' · the rear sensor no longer sees it' : '') +
+    (Number.isFinite(t.jackknifeDeg) ? ` · reversing holds it within ${Math.round(t.maxDeg)}°, jackknifed past ${Math.round(t.jackknifeDeg)}°` : '') +
+    (!t.zeroKnown && t.seen ? ' (or line it up and press "Trailer is straight now")' : '');
+}
+
 function setCrawlMode(on) {
   state.crawlMode = on;
   if (on) setSeg(btnSpeedCrawl, btnSpeedFull);
@@ -761,16 +860,24 @@ setInterval(() => {
 // Layers menu
 chkKlt.addEventListener('change', () => { state.showKltOverlay = chkKlt.checked; });
 chkTofOverlay.addEventListener('change', () => { state.showTofOverlay = chkTofOverlay.checked; });
-// Point colours (Camera / Height) beside the 2D/3D buttons; the hidden checkbox is what
-// capture-ui.js reads and sets (recording turns camera colours on)
+// Point colours (Camera / Both / Height) beside the 2D/3D buttons; the hidden checkbox is what
+// capture-ui.js reads and sets (recording turns camera colours on). Both: camera colours where
+// painted, height colours elsewhere (mapLayers.heightFill)
 {
-  const chk = $('chk-cam-colour'), bCam = $('btn-colour-cam'), bH = $('btn-colour-height');
+  const chk = $('chk-cam-colour'), bCam = $('btn-colour-cam'), bBoth = $('btn-colour-both'), bH = $('btn-colour-height');
+  const L = state.mapLayers;
+  try { L.heightFill = localStorage.getItem('teleplisence.colourBoth') !== '0'; } catch { /* storage off */ }
   const sync = () => {
-    bCam.classList.toggle('active', chk.checked); bCam.setAttribute('aria-pressed', String(chk.checked));
-    bH.classList.toggle('active', !chk.checked); bH.setAttribute('aria-pressed', String(!chk.checked));
+    const mode = !chk.checked ? 'height' : L.heightFill ? 'both' : 'cam';
+    for (const [b, m] of [[bCam, 'cam'], [bBoth, 'both'], [bH, 'height']]) { b.classList.toggle('active', mode === m); b.setAttribute('aria-pressed', String(mode === m)); }
   };
-  const pick = (on) => { if (chk.checked !== on) { chk.checked = on; chk.dispatchEvent(new Event('change')); } sync(); };
-  bCam.addEventListener('click', () => pick(true));
+  const pick = (on, fill) => {
+    if (fill !== undefined) { L.heightFill = fill; try { localStorage.setItem('teleplisence.colourBoth', fill ? '1' : '0'); } catch { /* storage off */ } }
+    if (chk.checked !== on) { chk.checked = on; chk.dispatchEvent(new Event('change')); }
+    sync();
+  };
+  bCam.addEventListener('click', () => pick(true, false));
+  bBoth.addEventListener('click', () => pick(true, true));
   bH.addEventListener('click', () => pick(false));
   chk.addEventListener('change', sync);
   setInterval(sync, 500);
@@ -1395,6 +1502,7 @@ function connectLiveRelay() {
             document.activeElement !== sliderNavObstacle && document.activeElement !== sliderNavTilt) {
           showNavLimits(nl, `on the truck: obstacles from ${(nl.minObstacleM * 100).toFixed(1)} cm, stop past ${Math.round(nl.stopTiltDeg)}°`);
         }
+        showTrailer(msg.data.trailer || null);
         liveColour.onState(performance.now(), msg.data);
         vrLink?.pushState(msg.data);
         makeReplica(vslam);
@@ -1577,6 +1685,8 @@ const MANEUVER_LABELS = {
   CUSP: ['Changing direction', '#f59e0b'],
   SETTLE: ['Stopping', '#38bdf8'],
   BLOCKED: ['No path yet', '#f43f5e'],
+  TRAILER_JACKKNIFE: ['Trailer jackknifed · pull forward', '#f43f5e'],
+  TRAILER_UNSEEN: ['Trailer pole not seen', '#f43f5e'],
 };
 
 function flashMapMessage(message) {
@@ -1748,6 +1858,12 @@ function updateLagChip(nowMs) {
     el.addEventListener('change', () => { aids.settings[key] = el.checked; aids.save(); if (key === 'predict' && !el.checked) vslam.ghost = null; });
   };
   bind('chk-assist', 'assist');
+  bind('chk-hold-speed', 'holdSpeed');
+  const resp = $('sel-throttle-response');
+  if (resp) {
+    resp.value = aids.settings.throttleResponse || 'even';
+    resp.addEventListener('change', () => { aids.settings.throttleResponse = resp.value; aids.save(); });
+  }
   bind('chk-predict', 'predict');
   bind('chk-glow', 'glow');
   const lagSel = $('sel-sim-lag');
@@ -1794,7 +1910,13 @@ function frameStep(nowMs) {
 
   // 1. Input
   const xr=vrActive&&vrView?.presenting;
-  const input=gamepad.poll({gamepads:!xr});
+  // The keyboard's steering self-centres faster the faster the truck goes (gamepad.js)
+  const vTop = maxSpeed(state.crawlMode, vslam.vehicle);
+  const input=gamepad.poll({gamepads:!xr,dt,speedFrac:vTop>0?Math.abs(vslam.pose.v||0)/vTop:0});
+  // Throttle response (Driving menu): what the travel maps to. The raw travel stays in
+  // input.throttleTravel for the speed request the hold-speed mode asks for.
+  input.throttleTravel = input.throttle;
+  input.throttle = aids.shapeThrottle(input.throttle, state.crawlMode);
   if(xr){input.steering=0;input.throttle=0;input.source='VR';input.manualOverride=false;}
   if(xr && performance.now()-vrIntent.t<150){
     input.steering=vrIntent.steering;input.throttle=vrIntent.throttle;
@@ -1848,6 +1970,8 @@ function frameStep(nowMs) {
     else vslam.clearGoal();
   }
   const brainDriving = remoteBrain() && vslam.autonomyActive && !input.manualOverride && !state.estop;
+  // Autonomy steering: the keys start again from straight when a person takes over
+  if (vslam.autonomyActive && !input.manualOverride) gamepad.centreKeyboardSteer();
   aids.tickPing(state.ws, nowMs);
   if (remoteBrain() && captureUi.active()) liveColour.tick(nowMs, vslam);
 
@@ -1856,7 +1980,8 @@ function frameStep(nowMs) {
     ? aids.simDelayInput({ steering: input.steering, throttle: input.throttle }, nowMs)
     : { steering: input.steering, throttle: input.throttle };
   // What the operator is asking for right now, as speed + curvature (prediction, assisted manual)
-  const opIntent = aids.intent(input.steering, input.throttle, state.crawlMode);
+  const opIntent = aids.intent(input.steering, input.throttleTravel ?? input.throttle, state.crawlMode);
+  opIntent.throttle = input.throttle;
   // Assisted manual runs where SLAM runs: in the brain on the phone, or here
   const remoteAssist = state.mode === 'live' && aids.settings.assist && remoteBrain() && aids.brainCanDrive(nowMs);
   let assistOut = null;
@@ -1882,9 +2007,11 @@ function frameStep(nowMs) {
   } else {
     if (remoteAssist) {
       if (input.manualOverride) driveLabel += ' · assisted on truck';
-      if (aids.brain?.assist?.limited && input.manualOverride) driveLabel += ' · held back';
+      const hold = aids.brain?.assist?.trailerHold;
+      if (hold && input.manualOverride) driveLabel += hold === 'jackknife' ? ' · trailer jackknifed: pull forward' : ' · trailer angle unknown: no reversing';
+      else if (aids.brain?.assist?.limited && input.manualOverride) driveLabel += ' · held back';
     } else if (aids.settings.assist && !remoteBrain() && !state.estop) {
-      assistOut = aids.localAssist(aids.intent(stick.steering, stick.throttle, state.crawlMode), state.crawlMode, dt, nowMs);
+      assistOut = aids.localAssist(aids.intent(stick.steering, stick.throttle, state.crawlMode), state.crawlMode, dt, nowMs, state.mode === 'sim' ? simTrailer.state : null);
       cmdSteering = assistOut.steering;
       cmdThrottle = assistOut.throttle;
       if (input.manualOverride) driveLabel += assistOut.limited ? ' · assisted · held back' : ' · assisted';
@@ -1897,7 +2024,8 @@ function frameStep(nowMs) {
   // What prediction replays: the operator's intent where the brain on the truck turns it into
   // commands (assisted, autonomy), else what this frame commands, through the truck's ESC and
   // steering response (learned when the brain has)
-  const predIntent = brainDriving || remoteAssist ? opIntent : aids.commandMotion(cmdSteering, cmdThrottle, state.crawlMode);
+  // (assisted without hold speed: the stick's throttle goes through as is, so predict that)
+  const predIntent = brainDriving || (remoteAssist && opIntent.hold) ? opIntent : aids.commandMotion(cmdSteering, cmdThrottle, state.crawlMode);
 
   // 3. 8-byte BLE control frame at 50 Hz
   let packetHex = bleHexText.textContent;
@@ -1927,7 +2055,7 @@ function frameStep(nowMs) {
   if (remoteAssist && !state.estop && !brainDriving && state.ws?.readyState === WebSocket.OPEN && nowMs - (state.lastDriveSentMs || 0) >= 33) {
     state.lastDriveSentMs = nowMs;
     state.ws.send(JSON.stringify(aids.stamp({
-      type: 'drive', v: +opIntent.v.toFixed(4), k: +opIntent.k.toFixed(3), steering: +input.steering.toFixed(3), crawl: state.crawlMode,
+      type: 'drive', v: +opIntent.v.toFixed(4), k: +opIntent.k.toFixed(3), steering: +input.steering.toFixed(3), throttle: +opIntent.throttle.toFixed(3), hold: opIntent.hold, crawl: state.crawlMode,
     })));
   }
 
@@ -1938,6 +2066,8 @@ function frameStep(nowMs) {
   let pitchDeg = 0;
   let rollDeg = 0;
 
+  // The simulator's learned steering stays with the simulator (live: the brain's, from brain_model)
+  if (state.mode !== 'sim' && vslam.vehicle.motion === simMotion) delete vslam.vehicle.motion;
   if (state.mode === 'sim') {
     espSnap = espEmulator.step(dt * 1000, nowMs);
     const simStep = simWorld.step(espSnap.escPwmUs, espSnap.servoPwmUs, dt, { crawlMode: state.crawlMode });
@@ -1948,7 +2078,11 @@ function frameStep(nowMs) {
 
     simWorld.renderOnboardCamera(onboardCtx, onboardCanvas.width, onboardCanvas.height);
     const samples = simSensors.sample(nowMs / 1000, vslam.sensorConfig);
-    const { tofZones, perimeterToF, d500Scan, d500Partial } = samples;
+    const { tofZones, d500Partial } = samples;
+    const perimRaw = simSensors.perimeter || {};
+    vslam.lastImuGyroZ = imuSample.gyro.z;
+    const d500Scan = simTrailerStep(samples.d500Scan, perimRaw, nowMs / 1000, dt);
+    const perimeterToF = simTrailer.on ? withoutRear(samples.perimeterToF) : samples.perimeterToF;
     if (tofZones) feedTofFloorCal(tofZones.filter((z) => z.hitType !== 'max'));
     // Flag people's legs on each fresh 450-point revolution before mapping it.
     if (d500Scan) {
@@ -1966,6 +2100,8 @@ function frameStep(nowMs) {
       { ...simStep.vehicle, tofZones, perimeterToF, d500Scan, d500Partial }
     );
     simSensors.observe(nowMs / 1000, imuSample.gyro.z, vslam.pose.v);
+    if (vslam.vehicle.motion !== simMotion) { vslam.vehicle.motion = simMotion; vslam.vehicle.steerTauS = simMotion.taus().steer; }
+    if (simMotion.update(vslam._clockS, espSnap.servoPwmUs, espSnap.escPwmUs, imuSample.gyro.z, vslam.drainScanFixes())) vslam.vehicle.steerTauS = simMotion.taus().steer;
     if (captureUi.active()) capture.update(onboardCanvas, vslam, { t: nowMs / 1000, scanFresh: vslam.rangeFrameId !== previousRangeFrame });
     // As on the phone, follow mode receives the same fresh scan; no synthetic extra scan.
     if (follower.active) follower.step(vslam, d500Scan, nowMs / 1000);
@@ -1983,7 +2119,7 @@ function frameStep(nowMs) {
       if(nowMs-vrLink.last.frame>65)vrLink.pushSharedFrame(onboardCanvas,nowMs,null,{...data.pose,...data.attitude});
       vrLink.mapSeq++;vrLink.counts.maps++;vrLink.last.map=nowMs;
     }
-    aids.obstacles.setToF(tofFromSim(perim), vslam.pose, nowMs);
+    aids.obstacles.setToF(tofFromSim(simTrailer.on ? withoutRear(perim) : perim), vslam.pose, nowMs);
     if (d500Scan) aids.obstacles.setLidar(d500Scan, vslam.pose, nowMs);
     if (espSnap.reflex && input.manualOverride) driveLabel = `Reflex stop (${espSnap.reflex}) · ${driveLabel}`;
 
@@ -2178,6 +2314,7 @@ function frameStep(nowMs) {
   hudDriveMode.textContent = driveLabel;
   hudSpeed.textContent = `${speedMs.toFixed(2)} m/s`;
   hudTilt.textContent = `pitch ${pitchDeg.toFixed(1)}° · roll ${rollDeg.toFixed(1)}°`;
+  if (!remoteBrain() && !(state.mode === 'sim' && simTrailer.on)) { hudTrailer.hidden = true; vslam.trailerView = null; }
 
   updatePwmBar(escPwmFill, escPwmText, espSnap.escPwmUs, ESC_MIN_US, ESC_MAX_US);
   updatePwmBar(servoPwmFill, servoPwmText, espSnap.servoPwmUs, STEER_MIN_US, STEER_MAX_US);

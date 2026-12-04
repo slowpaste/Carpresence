@@ -303,7 +303,7 @@ export class ESP32C6Emulator {
     // Reflex stops (firmware: rear < 65 mm blocks reverse; side < 50 mm blocks forward while
     // steering toward it), cutting straight to neutral instead of through the slew limit
     const t = this.tofMm;
-    const rearBlock = t.rear < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;
+    const rearBlock = !this.trailerMode && t.rear < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;   // off with the trailer ("mt1")
     const sideBlock = desiredEscUs > PWM_NEUTRAL_US
       && ((t.left < SIDE_REFLEX_STOP_MM && this.targetSteeringRaw < -SIDE_REFLEX_STEER)
         || (t.right < SIDE_REFLEX_STOP_MM && this.targetSteeringRaw > SIDE_REFLEX_STEER));

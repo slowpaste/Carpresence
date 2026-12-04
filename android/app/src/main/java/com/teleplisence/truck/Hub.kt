@@ -22,6 +22,8 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     @Volatile var onWatch: ((String, JSONObject) -> Unit)? = null
     /** Where the AI face should look, from the latest brain state (agent-body.js): bearings from the truck's heading. */
     @Volatile var faceHint: String? = null
+    /** Rear ToF command (bench test or the trailer's rear-reflex switch) to the XIAO; false if it couldn't go. */
+    @Volatile var onRearTestCmd: ((String) -> Boolean)? = null
     /** An operator acknowledges a rollover (safety course taken); true if it counted. */
     @Volatile var onRolloverAck: (() -> Boolean)? = null
     @Volatile var onRolloverOverride: (() -> Unit)? = null
@@ -45,6 +47,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
         @Volatile var closed = false
         /** Camera frames wanted: an operator can turn them off ({type:'video', on:false}), e.g. an AI agent via the relay that only needs a picture now and then. */
         @Volatile var video = true
+        @Volatile var lidar = false // an operator page that asked for the raw lidar even while the brain runs
         val id = nextId.incrementAndGet()
 
         fun text(msg: String, droppable: Boolean = false) {
@@ -107,6 +110,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             }.start()
             return
         }
+        if (from.role == Role.OPERATOR && type == "lidar_sub") { from.lidar = obj.optBoolean("on", true); return }
         if (from.role == Role.OPERATOR && type == "video") { from.video = obj.optBoolean("on", true); return }
         // Wi-Fi networks: answered to the asking operator only (never broadcast or recorded: passwords)
         if (from.role == Role.OPERATOR && (type == "wifi_list" || type == "wifi_add" || type == "wifi_remove")) {
@@ -126,6 +130,13 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
             runCatching { onRolloverOverride?.invoke() }
             from.text(JSONObject().put("type", "rollover_ack_result").put("ok", true).toString())
             // falls through: the brain (role=brain) also gets it and starts a fresh map
+        }
+        // Rear ToF commands: the bench test (trailertof.html, an operator) and the trailer's rear-reflex
+        // switch (the brain). The command goes to the XIAO; test readings come back as rear_test
+        if (type == "rear_test_cmd" && (from.role == Role.OPERATOR || from.role == Role.BRAIN)) {
+            val ok = runCatching { onRearTestCmd?.invoke(obj.optString("cmd")) }.getOrNull() == true
+            from.text(JSONObject().put("type", "rear_test_ack").put("cmd", obj.optString("cmd")).put("ok", ok).toString())
+            return
         }
         if (type == "honk") { if (from.role == Role.OPERATOR) clients.forEach { if (it.role == Role.FACE) it.text(text) }; return }
         if (type == "brain_state" && from.role == Role.BRAIN) runCatching { faceHint = gazeHint(obj.optJSONObject("data")) }
@@ -191,7 +202,7 @@ class Hub(private val onControl: (ByteArray, String, Long) -> Unit) {
     fun broadcastLidar(text: String) {
         recorder?.text(text)
         val brainUp = clients.any { it.role == Role.BRAIN && !it.closed }
-        clients.forEach { if (it.role == Role.BRAIN || (!brainUp && it.role == Role.OPERATOR)) it.text(text, droppable = true) }
+        clients.forEach { if (it.role == Role.BRAIN || (it.role == Role.OPERATOR && (!brainUp || it.lidar))) it.text(text, droppable = true) }
     }
     fun broadcastVideo(jpeg: ByteArray, sensorNs: Long = 0L) {
         recorder?.frame(jpeg, sensorNs)

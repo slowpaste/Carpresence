@@ -20,6 +20,7 @@ import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
 import { validTofZones, prepareTof8, validTofCalibration, Tof8FrameGate } from './tof8x8.js';
 import { loadTofCalibration, saveTofCalibration } from './tof-calibration-store.js';
 import { AssistDriver } from './assist.js';
+import { TrailerTracker, JackknifeWatch, TRAILER, setTurnLimit, turnLimitFromMotion } from './trailer.js';
 import { LAYOUT } from './vehicle-spec.js';
 import { RangePaintStream } from './range-paint-stream.js';
 import { readFrameStamp } from './frame-stamp.js';
@@ -41,6 +42,7 @@ const DRIVE_FRESH_MS = 1500;
 const DRIVE_MAX_AGE_MS = 1500;  // an intent older than this (phone clock) when it arrives is dropped
 const CURVE_KEY = 'teleplisence.speedCurve.v1';
 const MOTION_KEY = 'teleplisence.motionModel.v1';
+const TRAILER_KEY = 'teleplisence.trailer.v1';
 const MODEL_MS = 2000;        // learned models to operators (lag prediction there)
 // Rollover: mapping stops the moment the truck tips past FALL_DEG (its own IMU, faster than the
 // phone's guard). Once it is back on its wheels (flat and steady, and the phone's guard OK again:
@@ -82,6 +84,14 @@ applyMotion(vslam.vehicle);
 const saveMotion = () => { try { localStorage.setItem(MOTION_KEY, JSON.stringify(motion.toJSON())); } catch { /* storage off */ } };
 const obstacles = new ObstacleField();
 const assist = new AssistDriver(vslam.vehicle);
+// Trailer (cockpit: Driving → Trailer): its angle from a pole the lidar sees, kept with what was
+// learned about the pole (its angle with the trailer straight, its distance from the hitch)
+const trailer = (() => {
+  let j = null;
+  try { j = JSON.parse(localStorage.getItem(TRAILER_KEY) || 'null'); } catch { /* none */ }
+  return { on: j?.on === true, tracker: TrailerTracker.fromJSON(j), jack: new JackknifeWatch(), fwSentMs: -1e9, offSends: 0, state: null };
+})();
+const saveTrailer = () => { try { localStorage.setItem(TRAILER_KEY, JSON.stringify({ on: trailer.on, ...trailer.tracker.toJSON() })); } catch { /* storage off */ } };
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
 try {
@@ -156,11 +166,14 @@ function connect() {
         receivedRange('perimeter', st.tofFresh);
         st.telemetry = msg.data; st.telemetryMs = performance.now();
         st.tofRaw = tofFromTelemetry(msg.data);
+        // With the trailer on, the rear ToF sees the trailer: only the jackknife watch uses it
+        if (trailer.on && st.tofRaw) { trailer.jack.onToF(st.tofRaw.rear); st.tofRaw = { ...st.tofRaw, rear: null }; }
         st.tofFresh = true;
         obstacles.setToF(st.tofRaw, vslam.pose, st.telemetryMs);
         break;
       case 'lidar': {
-        const scan = lidarToScan(msg);
+        let scan = lidarToScan(msg);
+        if (scan && trailer.on) scan = maskTrailer(scan);
         if (scan && lidarFrames.accept(msg, motionHist.latest)) {
           receivedRange('lidar', st.lidarFresh);
           // Typical point count per turn, to spot revolutions cut short by lost batches
@@ -250,6 +263,57 @@ function onOperatorPacket(arr) {
     vslam.clearGoal();
     log(p.estop ? 'E-STOP: autonomy cancelled' : 'manual input: autonomy cancelled');
   }
+}
+
+/** Trailer angle from this turn's pole; the pole and the trailer left out of everything else. */
+function maskTrailer(scan) {
+  const drop = trailer.tracker.update(scan, performance.now() / 1000);
+  if (!drop.size) return scan;
+  const out = scan.filter((_, i) => !drop.has(i));
+  out.maxGapRad = scan.maxGapRad; out.t = scan.t; out.count = scan.count;
+  return out;
+}
+
+/** Trailer state for assist and navigation, the firmware's rear reflex, learning the zero. */
+function trailerStep(now, dt, imu) {
+  const nowS = now / 1000;
+  // How far the trailer may swing comes from how tight the truck really turns (learned)
+  if (now - (trailer.limitMs || 0) > 2000) {
+    trailer.limitMs = now;
+    const ms = motion.summary();
+    if (ms.bins >= 6 && setTurnLimit(turnLimitFromMotion(ms))) {
+      log(`trailer limits from the learned turn (${TRAILER.turnLimit.toFixed(2)}/m): asks ≤ ${(TRAILER.maxRefRad * 180 / Math.PI).toFixed(0)}°, jackknife past ${(TRAILER.jackknifeRad * 180 / Math.PI).toFixed(0)}°`);
+    }
+  }
+  if (trailer.on) {
+    const v = vslam.pose.v || 0;
+    const k = Math.abs(v) > 0.02 ? (imu.gyro.z || 0) / v : 0;
+    if (trailer.tracker.learnStraight(v * dt, k, nowS)) log(`trailer: straight angle learned (${(trailer.tracker.zero * 180 / Math.PI).toFixed(1)}°)`);
+    const T = trailer.tracker;
+    const fresh = T.fresh(nowS);
+    const j = trailer.jack.state(T.phi ?? 0, fresh);
+    trailer.state = { phi: fresh ? T.phi : 0, fresh, jackknife: j.jackknife, byAngle: j.byAngle, byToF: j.byToF,
+      seen: !!T.pole && nowS - T.pole.t < 0.5, zeroKnown: T.zero !== null };
+  } else trailer.state = null;
+  vslam.trailer = trailer.state;
+  if (trailer.tracker.takeDirty()) saveTrailer();
+  // The firmware's rear reflex (stop reversing under 65 mm) would always see the trailer: switched
+  // off while it's hitched, re-sent every 2 s (it forgets on a reset)
+  if ((trailer.on || trailer.offSends > 0) && now - trailer.fwSentMs > 2000) {
+    trailer.fwSentMs = now;
+    send({ type: 'rear_test_cmd', cmd: trailer.on ? 'mt1' : 'mt0' });
+    if (!trailer.on) trailer.offSends--;
+  }
+}
+
+function setTrailer(on) {
+  if (trailer.on === on) return;
+  trailer.on = on;
+  trailer.jack = new JackknifeWatch();
+  trailer.fwSentMs = -1e9;
+  trailer.offSends = on ? 0 : 3;
+  saveTrailer();
+  log(on ? 'trailer hitched: reversing steers the trailer' : 'trailer off');
 }
 
 /**
@@ -401,6 +465,8 @@ function onCommand(msg) {
     }
     case 'config':
       if (typeof msg.crawl === 'boolean') st.crawl = msg.crawl;
+      if (typeof msg.trailer === 'boolean') setTrailer(msg.trailer);
+      if (msg.trailerStraight === true) log(trailer.tracker.setStraight(performance.now() / 1000) ? 'trailer: straight angle set' : 'trailer: pole not seen, straight angle not set');
       if (Number.isFinite(msg.trimUs)) { st.trimUs = msg.trimUs; vslam.vehicle.trimUs = msg.trimUs; }
       if (msg.navLimits === 'default') {
         vslam.resetNavLimits();
@@ -513,6 +579,7 @@ function tick() {
   }
   const P = st.perf;
   P.n++; P.sum += ms; P.max = Math.max(P.max, ms); P.ticks++;
+  trailerStep(now, dt, imu);
 
   // Autonomy: only while someone is watching (an operator connected) and not E-stopped
   if (vslam.autonomyActive) {
@@ -533,7 +600,7 @@ function tick() {
   const estoppedNow = st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS && st.opPacket.estop;
   if (!vslam.autonomyActive) {
     if (st.drive && now - st.driveMs < DRIVE_FRESH_MS && !estoppedNow) {
-      const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt });
+      const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt, trailer: trailer.state });
       const age = now - st.driveMs;
       const fade = age <= DRIVE_HOLD_MS ? 1 : Math.max(0, 1 - (age - DRIVE_HOLD_MS) / (DRIVE_FRESH_MS - DRIVE_HOLD_MS));
       sendControl(out.steering, out.throttle * fade);
@@ -570,7 +637,12 @@ function publish(now) {
         rangeInputStats: { received:{...st.rangeInput.received}, overwritten:{...st.rangeInput.overwritten}, rejected:{...st.rangeInput.rejected} },
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
-        assist: st.driving ? { vAllowed: +assist.last.vAllowed.toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale } : { stale: st.driveStale },
+        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null } : { stale: st.driveStale },
+        trailer: trailer.state ? {
+          phiDeg: +(trailer.state.phi * 180 / Math.PI).toFixed(1), fresh: trailer.state.fresh, seen: trailer.state.seen,
+          zeroKnown: trailer.state.zeroKnown, jackknife: trailer.state.jackknife, byAngle: trailer.state.byAngle, byToF: trailer.state.byToF,
+          maxDeg: +(TRAILER.maxRefRad * 180 / Math.PI).toFixed(1), jackknifeDeg: +(TRAILER.jackknifeRad * 180 / Math.PI).toFixed(1),
+        } : null,
         speedCurve: speedCurve.summary(),
         motion: motion.summary(),
         tof: st.tofRaw && now - (st.telemetryMs || -1e9) < 600 ? st.tofRaw : null, // perimeter ToF readings (m)

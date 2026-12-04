@@ -7,8 +7,9 @@
  * in the cockpit's self-contained simulator.
  */
 
-import { steeringForCurvature, curvatureForSteering, throttleForSpeed, maxSpeed, DEFAULT_VEHICLE } from './navigation.js';
+import { steeringForCurvature, curvatureForSteering, throttleForSpeed, speedForThrottle, maxSpeed, DEFAULT_VEHICLE } from './navigation.js';
 import { freeDistance, clearances } from './proximity.js';
+import { TRAILER, reverseSteerCurvature } from './trailer.js';
 
 export const ASSIST = {
   brakeDecel: 0.8,   // m/s² the truck can be assumed to stop at with the ESC at neutral (drag brake)
@@ -33,11 +34,18 @@ export function sidePressure(points) {
   return pressure(sides.left)-pressure(sides.right);
 }
 
-/** Stick (−1..1 each; steering + = right, throttle + = forward) → speed and curvature request. */
-export function intentFromStick(steering, throttle, crawl, veh = DEFAULT_VEHICLE) {
-  const t = Math.abs(throttle) < 0.04 ? 0 : throttle;
-  return { v: t * maxSpeed(crawl, veh), k: curvatureForSteering(steering, veh), steering };
+/**
+ * Stick (−1..1 each; steering + = right, throttle + = forward) → speed and curvature request,
+ * plus the stick itself. hold: the speed is held by feedback (else the stick throttle goes through
+ * as unassisted, and only obstacles cut it).
+ */
+export function intentFromStick(steering, throttle, crawl, veh = DEFAULT_VEHICLE, hold = false) {
+  const t = Math.abs(throttle) < 0.002 ? 0 : throttle;   // the dead zone is the input's (gamepad.js)
+  return { v: t * maxSpeed(crawl, veh), k: curvatureForSteering(steering, veh), steering, throttle: t, hold };
 }
+
+/** Speed held by feedback (the "Hold speed" option), else the stick's throttle goes through. */
+const holdMode = (intent) => !Number.isFinite(intent?.throttle) || Boolean(intent.hold);
 
 export class AssistDriver {
   constructor(veh = DEFAULT_VEHICLE) {
@@ -71,10 +79,15 @@ export class AssistDriver {
    * One control step.
    *   intent: { v (m/s, signed), k (curvature, CCW +), steering (optional raw stick) }
    *   ctx:    { vMeas (m/s, signed, SLAM speed), pose (SLAM pose, for the measured speed),
-   *             points (body frame, proximity.js), crawl, dt }
-   * Returns { steering, throttle, vAllowed, free, limited }.
+   *             points (body frame, proximity.js), crawl, dt,
+   *             trailer: null, or { phi (rad), fresh, jackknife } with a trailer hitched }
+   * Returns { steering, throttle, vAllowed, free, limited, trailerHold? }.
+   *
+   * With a trailer, reversing steers the trailer: the stick's curvature becomes the angle the
+   * trailer is held at (trailer.js), so it goes where the stick points instead of folding up. It
+   * won't reverse without a fresh angle or once jackknifed (forward straightens it).
    */
-  step(intent, { vMeas: vSlam = 0, pose = null, points = null, crawl = true, dt = 0.033 } = {}) {
+  step(intent, { vMeas: vSlam = 0, pose = null, points = null, crawl = true, dt = 0.033, trailer = null } = {}) {
     const veh = this.veh;
     const vMeas = this._trackSpeed(pose, vSlam, dt);
     const vReq = intent?.v || 0;
@@ -87,6 +100,7 @@ export class AssistDriver {
       return (this.last = { steering, steeringPush: 0, throttle: 0, vAllowed: 0, free: Infinity, limited: false });
     }
     const dir = vReq > 0 ? 1 : -1;
+    if (trailer && dir < 0) return this._trailerReverse(intent, k, vReq, vMeas, { pose, points, crawl, dt, trailer });
     const target = dir * ASSIST.sideMaxSteer * sidePressure(points);
     if (!points?.length) this._sidePush = 0;
     else this._sidePush += (target-this._sidePush)*(1-Math.exp(-Math.max(0,Math.min(.05,dt))/ASSIST.sideTauS));
@@ -94,11 +108,12 @@ export class AssistDriver {
     const steeringPush = this._sidePush * (1-Math.abs(requested))**2;
     steering = Math.max(-1,Math.min(1,requested+steeringPush));
     if (steeringPush !== 0) k = curvatureForSteering(steering, veh);
-    // Speed that can still stop short of the first obstacle on this arc
+    // Speed that can still stop short of the first obstacle on this arc. Stick mode: nothing else
+    // caps it (the stick's own speed is only compared, in _throttle, against what obstacles allow)
     let free = Infinity;
-    let vAllow = Math.abs(vReq);
+    let vAllow = holdMode(intent) ? Math.abs(vReq) : Infinity;
     if (points && points.length) {
-      free = freeDistance(points, k, dir, ASSIST.maxLook);
+      free = freeDistance(points, k, dir, ASSIST.maxLook, 0.02, 0.01, trailer);
       const room = free - ASSIST.stopMargin;
       const a = ASSIST.brakeDecel;
       const t = ASSIST.reactS;
@@ -107,19 +122,63 @@ export class AssistDriver {
       vAllow = Math.min(vAllow, Math.max(free > 0.005 ? ASSIST.creep : 0, vStop));
       if (free <= 0.005) vAllow = 0;
     }
-    const limited = vAllow < Math.abs(vReq) - 0.005;
-    const speed = dir * vMeas; // along the requested direction
+    const thr = this._throttle(intent, dir, vReq, vAllow, dir * vMeas, crawl, dt);
+    return (this.last = { steering, steeringPush, throttle: dir * thr.thr, vAllowed: vAllow, free, limited: thr.limited });
+  }
+
+  /**
+   * Throttle magnitude toward dir, never letting the speed past vAllow (what can still stop short).
+   * Stick mode (default): the stick's throttle as is, like unassisted driving, until it would go
+   * faster than vAllow; then capped at the ESC curve's throttle for vAllow, trimmed by feedback on
+   * the measured speed. Hold mode (intent.hold): always that feedback, toward min(asked, vAllow).
+   */
+  _throttle(intent, dir, vReq, vAllow, speed, crawl, dt) {
+    const veh = this.veh;
+    const stick = Number.isFinite(intent?.throttle) && !intent.hold ? Math.min(1, Math.abs(intent.throttle)) : null;
+    const vWant = stick !== null ? Math.abs(speedForThrottle(dir * stick, crawl, veh)) : Math.abs(vReq);
+    const limited = vAllow < vWant - 0.005;
+    if (stick !== null && limited && vAllow >= 0.005 && Math.abs(vWant - vAllow) < 0.02) {
+      // Just over the cap (the learned curve's bumps, sensor noise): trim the stick, don't swap it
+      return { thr: Math.min(stick, Math.max(0, Math.min(1, throttleForSpeed(vAllow, crawl, veh, dir)))), limited: true };
+    }
     if (vAllow < 0.005 || (limited && speed > vAllow + 0.06)) {
       // Blocked, or going much faster than can stop in time: neutral (drag brake), no integrator
       this._i = 0;
-      return (this.last = { steering, steeringPush, throttle: 0, vAllowed: vAllow, free, limited: true });
+      return { thr: 0, limited: true };
     }
+    if (stick !== null && !limited) { this._i = 0; return { thr: stick, limited: false }; }
     // Feed-forward through the (learned) ESC curve + PI on the SLAM speed
     const err = vAllow - speed;
     // The integrator has the authority to cross the ESC's dead band if the curve isn't learned yet
     this._i = Math.max(-0.12, Math.min(0.12, this._i + err * dt));
-    let thr = throttleForSpeed(vAllow, crawl, veh, dir) + 1.2 * err + 2.5 * this._i;
-    thr = Math.max(0, Math.min(1, thr));
-    return (this.last = { steering, steeringPush, throttle: dir * thr, vAllowed: vAllow, free, limited });
+    let thr = Math.max(0, Math.min(1, throttleForSpeed(vAllow, crawl, veh, dir) + 1.2 * err + 2.5 * this._i));
+    if (stick !== null) thr = Math.min(thr, stick);
+    return { thr, limited };
+  }
+
+  /** Reversing with the trailer: the trailer controller steers, the trailer's sweep limits speed. */
+  _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer }) {
+    const veh = this.veh;
+    this._sidePush = 0;
+    const hold = trailer.jackknife ? 'jackknife' : !trailer.fresh ? 'no-angle' : null;
+    // Wheels: steer the trailer when its angle is known; otherwise leave them where the stick is
+    const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kReq);
+    const steering = hold ? Math.max(-1, Math.min(1, Number.isFinite(intent?.steering) ? intent.steering : steeringForCurvature(kReq, veh)))
+      : steeringForCurvature(kCmd, veh);
+    if (hold) {
+      this._i = 0;
+      return (this.last = { steering, steeringPush: 0, throttle: 0, vAllowed: 0, free: 0, limited: true, trailerHold: hold });
+    }
+    let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), TRAILER.reverseSpeed) : TRAILER.reverseSpeed;
+    let free = Infinity;
+    if (points && points.length) {
+      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, trailer);
+      const room = free - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS;
+      const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
+      vAllow = Math.min(vAllow, Math.max(free > 0.005 ? ASSIST.creep : 0, vStop));
+      if (free <= 0.005) vAllow = 0;
+    }
+    const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
+    return (this.last = { steering, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited });
   }
 }

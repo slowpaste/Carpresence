@@ -92,6 +92,13 @@ export class AgentFace {
     // Truck motion (vehicle frame) and where things are, while the face has the screen
     window.motionIn = (fx, fy, fz, gx, gy, gz, gain) => { this.body.motion(fx, fy, fz, gx, gy, gz, gain, performance.now() / 1000); this.kick(); };
     window.hintIn = (h) => this.body.setHint(h, performance.now() / 1000);
+    // The picture sway the screen would have had (physical px right/down, clockwise degrees, zoom):
+    // the dot is pushed there instead. The canvas is upside down, so screen +x/+y are our −x/−y.
+    window.bodySwayIn = (dx, dy, rot, zoom) => {
+      const dpr = this.dpr || 1;
+      this.body.swayTo(-dx / dpr, -dy / dpr, rot, zoom, performance.now() / 1000);
+      this.kick();
+    };
   }
 
   resize() {
@@ -377,7 +384,7 @@ export class AgentFace {
     const tip = lay ? lay.tip : g.home;
     const B = this.body;
     const free = 1 - me * 0.8;                                   // at a bubble's tail it moves less
-    const fr = lerp(R, g.rs, me) * (1 + B.hop.x * 0.5);
+    const fr = lerp(R, g.rs, me) * (1 + B.hop.x * 0.5) * B.zoom;
     // Flattened against a wall: the centre moves toward it so the edge stays on the wall
     const flatX = B.sqx.x < 0 ? -B.sqx.x * fr * Math.sign(B.x) : 0;
     const flatY = B.sqy.x < 0 ? -B.sqy.x * fr * Math.sign(B.y) : 0;

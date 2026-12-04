@@ -19,6 +19,7 @@ import { TriangleScene } from './ray-scene.js';
 import { advanceMidpoint } from './vehicle-kinematics.js';
 import { crawlerTerrain, terrainHeight, prismVertices, PRISM_FACES, TERRAIN_VERSION, traceTerrain } from './sim-terrain.js';
 import { roomSolids, groundRoomSolids, roomBoxClearance } from './sim-room.js';
+import { TRAILER, TRAILER_BODY, phiRate } from './trailer.js';
 
 export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
 export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y = +4.6m
@@ -723,7 +724,7 @@ export class SyntheticSCX30World {
   async initPhysics() {
     try {
       const { VehiclePhysics } = await import('./sim-physics.js');
-      this.physics = await VehiclePhysics.create(this);
+      this.physics = await VehiclePhysics.create(this, { trailer: Boolean(this.trailerOn) });
       this._physicsReset();
       return true;
     } catch (e) {
@@ -756,6 +757,76 @@ export class SyntheticSCX30World {
     return [v.x + d[0], v.y + d[1], v.z + d[2]];
   }
 
+  /**
+   * Hitch or unhitch the trailer (trailer.js TRAILER_BODY). With MuJoCo the truck model is rebuilt
+   * with it, put down where the truck is, trailer straight behind; else it follows kinematically.
+   */
+  async setTrailer(on) {
+    on = Boolean(on);
+    if (on === Boolean(this.trailerOn)) return;
+    this.trailerOn = on;
+    this._trailerPhi = 0;
+    this.trailer = null;
+    if (this.physics) {
+      const { VehiclePhysics } = await import('./sim-physics.js');
+      try { this.physics = await VehiclePhysics.create(this, { trailer: on }); this._physicsReset(); }
+      catch (e) { console.warn('trailer physics', e); }
+    }
+    if (!this.physics) this._kinematicTrailer(0);
+  }
+
+  /** Kinematic trailer (no MuJoCo): its angle integrated from the truck's speed and turn. */
+  _kinematicTrailer(dt) {
+    if (!this.trailerOn) { this.trailer = null; return; }
+    const v = this.vehicle;
+    let phi = this._trailerPhi || 0;
+    if (Math.abs(v.v) > 1e-4 && dt > 0) {
+      const n = Math.max(1, Math.ceil(Math.abs(v.v * dt) / 0.005));
+      for (let i = 0; i < n; i++) phi += phiRate(phi, v.omega / v.v) * (v.v * dt / n);
+      phi = clamp(phi, -1.45, 1.45);
+    }
+    this._trailerPhi = phi;
+    const c = Math.cos(v.theta), s = Math.sin(v.theta), th = v.theta - phi, tc = Math.cos(th), ts = Math.sin(th);
+    const x = v.x + TRAILER.hitchX * c, y = v.y + TRAILER.hitchX * s, z = (v.z || 0) + TRAILER_BODY.hitchZ;
+    const W = TRAILER_BODY.wheel;
+    this.trailer = {
+      x, y, z, phi, R: [tc, ts, 0, -ts, tc, 0, 0, 0, 1],
+      wheels: [W.y, -W.y].map((wy) => ({ x: x + W.x * tc - wy * ts, y: y + W.x * ts + wy * tc, z: z + W.z, R: [tc, ts, 0, -ts, tc, 0, 0, 0, 1] })),
+    };
+  }
+
+  /** A sensor ray against the trailer (bed, power bank, pole): {distance, kind:'trailer'} or null. */
+  _traceTrailer(o, d, minT, maxT) {
+    const T = this.trailer;
+    if (!T) return null;
+    const R = T.R, px = o[0] - T.x, py = o[1] - T.y, pz = o[2] - T.z;
+    const lo = [px * R[0] + py * R[1] + pz * R[2], px * R[3] + py * R[4] + pz * R[5], px * R[6] + py * R[7] + pz * R[8]];
+    const ld = [d[0] * R[0] + d[1] * R[1] + d[2] * R[2], d[0] * R[3] + d[1] * R[4] + d[2] * R[5], d[0] * R[6] + d[1] * R[7] + d[2] * R[8]];
+    let best = maxT;
+    const box = (q) => {
+      const lo3 = [q.x0, -q.hw, q.z0], hi3 = [q.x1, q.hw, q.z1];
+      let t0 = -Infinity, t1 = Infinity;
+      for (let k = 0; k < 3; k++) {
+        if (Math.abs(ld[k]) < 1e-9) { if (lo[k] < lo3[k] || lo[k] > hi3[k]) return; continue; }
+        let a = (lo3[k] - lo[k]) / ld[k], b = (hi3[k] - lo[k]) / ld[k];
+        if (a > b) [a, b] = [b, a];
+        t0 = Math.max(t0, a); t1 = Math.min(t1, b);
+      }
+      if (t0 <= t1 && t0 >= minT && t0 < best) best = t0;
+    };
+    const B = TRAILER_BODY;
+    box(B.bed); box(B.battery);
+    const P = B.pole, ox = lo[0] - P.x, oy = lo[1] - P.y, a2 = ld[0] ** 2 + ld[1] ** 2;
+    if (a2 > 1e-9) {
+      const b = 2 * (ox * ld[0] + oy * ld[1]), c = ox * ox + oy * oy - P.r * P.r, disc = b * b - 4 * a2 * c;
+      if (disc >= 0) {
+        const t = (-b - Math.sqrt(disc)) / (2 * a2), z = lo[2] + t * ld[2];
+        if (t >= minT && t < best && z >= 0 && z <= P.z1) best = t;
+      }
+    }
+    return best < maxT ? { distance: best, kind: 'trailer' } : null;
+  }
+
   _physicsReset() {
     const v = this.vehicle;
     this.physics.reset(v.x, v.y, v.theta, this.getGroundElevation(v.x, v.y));
@@ -775,6 +846,8 @@ export class SyntheticSCX30World {
     v.collision = Boolean(st.contact?.wall || st.contact?.rock);
     v.bellyContact = Boolean(st.contact?.belly);
     v.wheelsDown = st.contact?.wheelsDown ?? 4;
+    v.trailerHit = Boolean(st.contact?.trailerHit);
+    this.trailer = st.trailer || null;
   }
 
   _initWebGL2() {
@@ -1039,6 +1112,22 @@ export class SyntheticSCX30World {
       castShadow: true,
     });
 
+    // The trailer (trailer.js TRAILER_BODY), in its own frame at the hitch pin
+    {
+      const B = TRAILER_BODY, tb = new MeshBuilder();
+      const bx = (q, col) => tb.addBox(q.x0, q.x1, -q.hw, q.hw, q.z0, q.z1, col);
+      bx(B.bed, [0.55, 0.57, 0.6]);
+      bx(B.battery, [0.12, 0.13, 0.16]);
+      tb.addBox(B.battery.x0 + 0.004, B.battery.x1 - 0.004, -0.012, 0.012, B.battery.z1, B.battery.z1 + 0.0008, [0.3, 0.75, 0.95]); // the power bank's display
+      tb.addBox(-0.03, TRAILER_BODY.bed.x1 + 0.03, -0.004, 0.004, -0.004, 0, [0.4, 0.42, 0.45]);   // drawbar to the hitch
+      const P = B.pole;
+      tb.addBox(P.x - P.r, P.x + P.r, P.y - P.r, P.y + P.r, 0, P.z1, [0.98, 0.8, 0.2]);
+      this.batchTrailer = this._uploadMeshBatch(gl, tb, { texture: null, roughness: 0.5, castShadow: true });
+      const twb = new MeshBuilder();
+      twb.addCylinderY(B.wheel.r, B.wheel.hw, 16, [0.1, 0.11, 0.13], [0.18, 0.19, 0.22]);
+      this.batchTrailerWheel = this._uploadMeshBatch(gl, twb, { texture: null, roughness: 0.85, castShadow: true });
+    }
+
     const wheelB = new MeshBuilder();
     wheelB.addCylinderY(DERIVED.wheelRadiusM, SPEC.tyreWidthM / 2, 24, [0.10, 0.12, 0.15], [0.17, 0.19, 0.22]); // tyre, lugs
     wheelB.addCylinderY(DERIVED.wheelRadiusM * 0.6, SPEC.tyreWidthM / 2 + 0.0008, 12, [0.65, 0.68, 0.72], [0.45, 0.48, 0.52]);  // rim hub
@@ -1139,7 +1228,13 @@ export class SyntheticSCX30World {
     }
   }
 
-  step(escPwmUs, servoPwmUs, dt, { crawlMode = true } = {}) {
+  step(escPwmUs, servoPwmUs, dt, opts = {}) {
+    const out = this._stepTruck(escPwmUs, servoPwmUs, dt, opts);
+    if (this.trailerOn && (!this.physics || this.simpleChassis)) this._kinematicTrailer(clamp(dt, 0.001, 0.08));
+    return out;
+  }
+
+  _stepTruck(escPwmUs, servoPwmUs, dt, { crawlMode = true } = {}) {
     const dtClamped = clamp(dt, 0.001, 0.08);
     this.time += dtClamped;
     this._updateWalkers(dtClamped);
@@ -1436,6 +1531,16 @@ export class SyntheticSCX30World {
   }
 
   _getCarBatches() {
+    const out = this._getTruckBatches();
+    const T = this.trailer;
+    if (T && this.batchTrailer) {
+      out.push({ ...this.batchTrailer, model: mat4FromRT(T.R, T.x, T.y, T.z) });
+      for (const w of T.wheels) out.push({ ...this.batchTrailerWheel, model: mat4FromRT(w.R, w.x, w.y, w.z) });
+    }
+    return out;
+  }
+
+  _getTruckBatches() {
     const v = this.vehicle;
     const rigid = Boolean(v.wheels?.[0]?.R && this.physics && !this.simpleChassis);
     this.batchCarBody.model = rigid ? mat4FromRT(v.R, v.x, v.y, v.z) : mat4FromTRS(v.x, v.y, v.z, v.theta, -v.pitch, v.roll);
@@ -1838,6 +1943,8 @@ export class SyntheticSCX30World {
       if (distance < minimum || distance >= (hit?.distance ?? maximum) || z < 0 || z > 0.7) continue;
       hit = {distance,kind:'leg',point:origin.map((v,i)=>v+distance*direction[i])};
     }
+    const th = this._traceTrailer(origin, direction, minimum, hit?.distance ?? maximum);
+    if (th) hit = { ...th, point: origin.map((v, i) => v + th.distance * direction[i]) };
     return hit;
   }
 
@@ -2061,6 +2168,8 @@ export class SyntheticSCX30World {
         }
       }
 
+      const th = this._traceTrailer([sx, sy, sz], [rdx, rdy, rdz], 0.0, bestT);
+      if (th) { bestT = th.distance; hitType = 'trailer'; }
       const hitZ = clamp(sz + bestT * rdz, 0.01, 1.35);
       result[sp.id] = {
         distM: bestT,
@@ -2194,6 +2303,9 @@ export class SyntheticSCX30World {
           if (tHit > 0.03 && tHit < bestT) { bestT = tHit; hitType = 'leg'; }
         }
       }
+      // 3c. The trailer (its pole stands up through the scan plane)
+      const thit = this._traceTrailer([sx, sy, sz], [rdx, rdy, rdz], 0.03, bestT);
+      if (thit) { bestT = thit.distance; hitType = 'trailer'; }
 
       // 4. Floor: a beam tilted down (pitch/roll on bumps, braking) reaches the floor like a
       // real 2D lidar does. March the true terrain so mounds are hit too.

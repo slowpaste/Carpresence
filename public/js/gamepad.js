@@ -4,10 +4,39 @@
 
 import { clamp } from './protocol.js';
 
+/**
+ * Keyboard steering: A/D move the wheels rather than set them. Holding a key turns them steadily
+ * toward lock, and they stay where they're left. Moving, they drift back to centre (the tyres
+ * self-centre) at a rate that grows with speed: stopped they hold, slow a tap now and then keeps
+ * the turn, and at full speed the key has to be held to stay at lock. Lock itself never shrinks.
+ */
+export const KB_STEER = {
+  rate: 2.0,          // 1/s while held: centre → full lock in 0.5 s
+  counterRate: 4.0,   // 1/s while held against the current turn (back through centre faster)
+  centreRate: 3.0,    // 1/s self-centring at full speed (lock → centre in ~0.33 s); × speed fraction
+  stillFrac: 0.05,    // speed fraction counted as stopped (the speed estimate jitters when parked)
+};
+
+/**
+ * One frame of keyboard steering. steer: current position (−1…1), dir: keys held (−1, 0, +1),
+ * speedFrac: |speed| / top speed (0…1), dt: s. Self-centring only acts while no key is held.
+ */
+export function keyboardSteerStep(steer, dir, speedFrac, dt, K = KB_STEER) {
+  if (dir !== 0) {
+    const rate = steer * dir < 0 ? K.counterRate : K.rate;
+    return clamp(steer + dir * rate * dt, -1, 1);
+  }
+  const moving = clamp((speedFrac - K.stillFrac) / (1 - K.stillFrac), 0, 1);
+  const back = K.centreRate * moving * dt;
+  return Math.abs(steer) <= back ? 0 : steer - Math.sign(steer) * back;
+}
+
 export class GamepadController {
-  constructor({ deadzone = 0.11 } = {}) {
-    this.deadzone = deadzone;
+  constructor({ deadzone = 0.11, triggerDeadzone = 0.02 } = {}) {
+    this.deadzone = deadzone;                 // sticks (Driving menu: they rest a little off centre)
+    this.triggerDeadzone = triggerDeadzone;   // triggers
     this.keys = new Set();
+    this.kbSteer = 0;   // keyboard steering position (keyboardSteerStep)
     this.virtual = { active: false, steering: 0, throttle: 0 };
     this._prevButtons = [];
     this.connectedGamepadName = null;
@@ -82,7 +111,13 @@ export class GamepadController {
     return (sign * (Math.abs(val) - this.deadzone)) / (1 - this.deadzone);
   }
 
-  poll({ gamepads = true } = {}) {
+  /** Keyboard steering back to straight (autonomy took over, VR opened, …). */
+  centreKeyboardSteer() { this.kbSteer = 0; }
+
+  /**
+   * dt: s since the last poll; speedFrac: |speed| / top speed, for the keyboard's self-centring.
+   */
+  poll({ gamepads = true, dt = 0.016, speedFrac = 0 } = {}) {
     const actions = this._queuedActions.splice(0, this._queuedActions.length);
 
     let gpSteer = 0;
@@ -148,8 +183,11 @@ export class GamepadController {
       gamepadActivity = Math.max(Math.abs(leftX), Math.abs(leftY), Math.abs(rightX), Math.abs(rightY)) > 0.3
         || r2 > 0.3 || l2 > 0.3
         || activePad.buttons.some((b) => b?.pressed);
-      const triggerThrot = Math.abs(r2 - l2) > 0.08 ? r2 - l2 : 0;
-      gpThrot = triggerThrot;
+      // Each trigger: nothing inside its dead zone, then 0 → 1 over the rest of the travel (no
+      // jump at the edge)
+      const tdz = this.triggerDeadzone;
+      const trig = (v) => (v > tdz ? Math.min(1, (v - tdz) / (1 - tdz)) : 0);
+      gpThrot = trig(r2) - trig(l2);
       gpActive = Math.abs(gpSteer) > 0 || Math.abs(gpThrot) > 0;
 
       // Edge-triggered buttons: A(0), B(1), X(2), Y(3), D-Left(14), D-Right(15)
@@ -175,14 +213,18 @@ export class GamepadController {
       }
     }
 
-    // Keyboard driving
-    let kbSteer = 0;
+    // Keyboard driving: throttle direct, steering a position the keys move (keyboardSteerStep)
+    let kbDir = 0;
     let kbThrot = 0;
-    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbSteer -= 1;
-    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbSteer += 1;
+    if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbDir -= 1;
+    if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbDir += 1;
     if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbThrot += 1;
     if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbThrot -= 1;
-    const kbActive = kbSteer !== 0 || kbThrot !== 0;
+    const kbActive = kbDir !== 0 || kbThrot !== 0;
+    // Another input steering takes the wheels: the keys start again from straight
+    if (gpActive || (!kbActive && this.virtual.active)) this.kbSteer = 0;
+    else this.kbSteer = keyboardSteerStep(this.kbSteer, kbDir, speedFrac, dt);
+    const kbSteer = this.kbSteer;
 
     let steering = 0;
     let throttle = 0;
@@ -200,6 +242,9 @@ export class GamepadController {
       steering = this.virtual.steering;
       throttle = this.virtual.throttle;
       source = 'JOYSTICK';
+    } else {
+      // No key held: the wheels stay where the keys left them (not an override: autonomy may drive)
+      steering = kbSteer;
     }
 
     return {

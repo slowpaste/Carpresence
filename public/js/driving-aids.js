@@ -15,14 +15,14 @@ import { ObstacleField, clearances, glowLevels, GlowSmoother, BODY_HALF_WIDTH } 
 import { AssistDriver, intentFromStick } from './assist.js';
 import { SpeedCurve } from './speed-curve.js';
 import { MotionModel } from './motion-model.js';
-import { DEFAULT_VEHICLE, speedForThrottle, curvatureForSteering } from './navigation.js';
+import { DEFAULT_VEHICLE, speedForThrottle, curvatureForSteering, shapeThrottle } from './navigation.js';
 
 const PREFS_KEY = 'teleplisence.drivingAids.v1';
 
 export class DrivingAids {
   constructor(vslam) {
     this.vslam = vslam;
-    this.settings = { assist: true, predict: true, glow: true, simLagMs: 0 };
+    this.settings = { assist: true, holdSpeed: false, throttleResponse: 'even', predict: true, glow: true, simLagMs: 0 };
     try { Object.assign(this.settings, JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* storage off */ }
     this.clock = new LagClock();
     this.predictor = new LagPredictor();
@@ -144,7 +144,10 @@ export class DrivingAids {
 
   /* ---------------- driving ---------------- */
 
-  intent(steering, throttle, crawl) { return intentFromStick(steering, throttle, crawl, this.vslam.vehicle); }
+  /** The trigger / stick throttle as sent, per the throttle response setting (navigation.js). */
+  shapeThrottle(t, crawl) { return shapeThrottle(t, crawl, this.vslam.vehicle, this.settings.throttleResponse || 'even'); }
+
+  intent(steering, throttle, crawl) { return intentFromStick(steering, throttle, crawl, this.vslam.vehicle, Boolean(this.settings.holdSpeed)); }
 
   /** What the truck will do with a raw command (no assist in between): ESC speed + curvature. */
   commandMotion(steering, throttle, crawl) {
@@ -153,9 +156,9 @@ export class DrivingAids {
   }
 
   /** Local assisted driving (SLAM in this cockpit). */
-  localAssist(intent, crawl, dt, nowMs) {
+  localAssist(intent, crawl, dt, nowMs, trailer = null) {
     const pose = this.vslam.pose;
-    return this.assist.step(intent, { vMeas: pose.v || 0, pose, points: this.obstacles.bodyPoints(pose, nowMs), crawl, dt });
+    return this.assist.step(intent, { vMeas: pose.v || 0, pose, points: this.obstacles.bodyPoints(pose, nowMs), crawl, dt, trailer });
   }
 
   /**

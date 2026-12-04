@@ -74,9 +74,26 @@
           <summary class="btn">Driving</summary>
           <div class="menu-panel driving-panel">
             <div class="menu-heading">Manual driving over lag</div>
-            <label class="check" title="Holds requested speed, slows for obstacles and gently steers away from nearby side walls. Counter-steer to override the gentle push; full stick retains full steering."><input id="chk-assist" type="checkbox" checked> Assisted (gentle steering + speed hold + obstacle stop)</label>
+            <label class="check" title="Slows and stops for obstacles and gently steers away from nearby side walls. Counter-steer to override the gentle push; full stick retains full steering."><input id="chk-assist" type="checkbox" checked> Assisted (gentle steering + obstacle stop)</label>
+            <label class="check" title="With Assisted on: the stick asks for a speed, held by feedback on the measured speed whatever the slope or battery. Off: the stick's throttle goes through as in unassisted driving, and assist only cuts it for obstacles."><input id="chk-hold-speed" type="checkbox"> Hold speed</label>
+            <label class="check" title="What the trigger's travel maps to. Even speed: speed grows evenly with the travel, from the ESC curve the truck has learned (the ESC barely moves the truck at small pulses, then speeds up steeply). Linear pulse: the ESC pulse grows evenly with the travel, like a hobby receiver.">Throttle response
+              <select id="sel-throttle-response"><option value="even">Even speed</option><option value="linear">Linear pulse</option></select></label>
+            <div class="calib-grid">
+              <label class="calib-row" title="How far a trigger must be pressed before the truck moves. The rest of the travel then covers the full speed range, starting from zero (no jump at the edge). Raise it if the truck creeps with the triggers released.">
+                <span class="calib-label">Trigger dead zone <strong id="val-dz-trigger">2%</strong></span>
+                <input id="slider-dz-trigger" type="range" min="0" max="20" step="1" value="2">
+              </label>
+              <label class="calib-row" title="How far the steering stick must move before the wheels turn. Sticks rest a little off centre; too small and the wheels twitch with the stick released.">
+                <span class="calib-label">Stick dead zone <strong id="val-dz-stick">11%</strong></span>
+                <input id="slider-dz-stick" type="range" min="0" max="30" step="1" value="11">
+              </label>
+            </div>
             <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
             <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
+            <div class="menu-heading">Trailer</div>
+            <label class="check" title="The lidar tracks the pole on the trailer. Reversing (assisted stick and click-to-drive) then steers the trailer: the stick says where it should go. No reversing while it's jackknifed (pull forward) or its angle is unknown. The rear sensor only watches for a jackknife, and its stop-when-close is off."><input id="chk-trailer" type="checkbox"> Trailer hitched</label>
+            <div class="capture-row"><button id="btn-trailer-straight" class="btn btn-small" type="button" title="Line the trailer up behind the truck first. It also learns this by itself after ~40 cm of driving forward straight.">Trailer is straight now</button></div>
+            <p id="trailer-status" class="menu-note" aria-live="polite"></p>
             <div class="menu-heading sim-only">Simulator</div>
             <label class="check sim-only">Link lag (round trip)
               <select id="sel-sim-lag">
@@ -181,6 +198,7 @@
             <span id="hud-speed" class="hud-chip">0.00 m/s</span>
             <span id="hud-tilt" class="hud-chip">pitch 0.0° · roll 0.0°</span>
             <span id="hud-lag" class="hud-chip" hidden></span>
+            <span id="hud-trailer" class="hud-chip" hidden></span>
           </div>
         </div>
 
@@ -197,9 +215,10 @@
               <button id="btn-map-follow" class="seg-btn" type="button" aria-pressed="false" title="Keep the truck centred">Follow</button>
               <button id="btn-map-free" class="seg-btn" type="button" aria-pressed="false" title="Free camera (drag to pan)">Free</button>
             </div>
-            <div class="seg seg-small" role="group" aria-label="Point colours" title="3D map point colours: from the driving camera, or by height">
+            <div class="seg seg-small" role="group" aria-label="Point colours" title="3D map point colours: from the driving camera, by height, or both">
               <input id="chk-cam-colour" type="checkbox" hidden>
-              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour measured lidar and ToF points from the driving camera">Camera</button>
+              <button id="btn-colour-cam" class="seg-btn" type="button" aria-pressed="false" title="Colour measured lidar and ToF points from the driving camera (unpainted points blue-grey)">Camera</button>
+              <button id="btn-colour-both" class="seg-btn" type="button" aria-pressed="false" title="Camera colours where the camera has painted, height colours everywhere else">Both</button>
               <button id="btn-colour-height" class="seg-btn active" type="button" aria-pressed="true" title="Colour the points by height">Height</button>
             </div>
             <div class="seg seg-small" role="group" aria-label="Zoom">

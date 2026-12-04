@@ -38,6 +38,10 @@
 // end angle u16, the D500's timestamp u16 (ms, wraps at 30000): the phone maps it onto its own clock)
 #define LIDAR_CHAR_UUID     "6e1d5f0a-3c7b-4a8e-9f21-d500a1b2c3d4"
 #define TOF8_CHAR_UUID      "c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4"
+// Rear ToF bench test: write a "t" command as text (as on USB serial); notifications carry the readings:
+// [0x52, seq, n, mode (0 off, 1 whole, 2 split x, 3 split y)] + n x 10 bytes:
+// millis u32, roi u8 (0 whole, 1 A, 2 B), status u8, mm u16, signal u16 (MCPS x 100), all LE
+#define REAR_TEST_CHAR_UUID "a7e1c0de-52a5-4e7a-9b1c-7ea2a1b2c3d4"
 
 // XIAO ESP32-C6 PWM & I2C / XSHUT Pins
 constexpr int PIN_ESC_THROTTLE = D1;
@@ -104,6 +108,17 @@ bool tofRearOnline  = false;
 uint16_t distLeftMm  = 4000;
 uint16_t distRightMm = 4000;
 uint16_t distRearMm  = 4000;
+// Rear ToF bench test over USB serial ("t" commands, see rearTestCommand): 0 = off (normal driving)
+struct { uint8_t mode = 0, next = 0, roi = 0; uint32_t startMs = 0; uint16_t halfMm[2] = {4000, 4000}; } rearTest;
+BLECharacteristic* pRearTestChar = nullptr;
+// Trailer hitched ("mt1" / "mt0", from the brain every 2 s): the rear ToF sees the trailer, so its
+// reflex stop is off. Off again after a reset until the brain says so.
+bool trailerMode = false;
+char rearTestBleCmd[16] = "";            // written from the BLE callback, run from loop() (I2C lives there)
+volatile bool rearTestBleCmdReady = false;
+uint8_t rearTestBatch[4 + 8 * 10];
+uint8_t rearTestBatchN = 0, rearTestSeq = 0;
+uint32_t rearTestBatchMs = 0;
 // Older front board on D10 (VL53L3CX, before the 8x8), moved to 0x34; still detected if refitted
 VL53LX frontL3cx(&Wire, PIN_L5CX_LPN);
 bool frontL3cxOnline = false;
@@ -510,10 +525,113 @@ void pollPerimeterToFSensors() {
     uint16_t mm = tofRight.read(false);
     if (!tofRight.timeoutOccurred() && mm > 0) distRightMm = mm;
   }
-  if (tofRearOnline && tofRear.dataReady()) {
+  if (tofRearOnline && rearTest.mode == 0 && tofRear.dataReady()) {
     uint16_t mm = tofRear.read(false);
     if (!tofRear.timeoutOccurred() && mm > 0) distRearMm = mm;
   }
+}
+
+// Rear ToF bench test (USB serial only, for the trailer): every reading streamed in mm with its
+// range status and signal, from the whole sensor or alternately from two halves of it.
+//   "t0"                 back to normal (whole sensor, continuous, medium mode, 33 ms)
+//   "t1 [ms] [S|M|L]"    whole sensor, single shots back to back
+//   "tx [ms] [S|M|L]"    halves split along the SPAD array's x (centres 167 / 231, 8x16 each)
+//   "ty [ms] [S|M|L]"    halves split along its y (centres 195 / 60, 16x8 each)
+// Single shots so each ROI change applies to the very next measurement. Lines out:
+//   "TT <millis> <roi 0=whole,1=A,2=B> <mm> <status> <signal MCPS> <ambient MCPS>"
+// distRearMm (reflex stop, telemetry) keeps following the readings, nearer half in split mode.
+void rearTestStart() {
+  if (!tofRearOnline) return;
+  uint8_t r = rearTest.mode == 1 ? 0 : 1 + rearTest.next;
+  if (r == 0) { tofRear.setROISize(16, 16); tofRear.setROICenter(199); }
+  else if (rearTest.mode == 2) { tofRear.setROISize(8, 16); tofRear.setROICenter(r == 1 ? 167 : 231); }
+  else { tofRear.setROISize(16, 8); tofRear.setROICenter(r == 1 ? 195 : 60); }
+  rearTest.roi = r;
+  rearTest.startMs = millis();
+  tofRear.readSingle(false);
+}
+
+void pollRearTest() {
+  if (rearTest.mode == 0 || !tofRearOnline) return;
+  uint32_t now = millis();
+  if (!tofRear.dataReady()) {
+    if (now - rearTest.startMs > 300) { Serial.println("TT timeout"); rearTestStart(); }
+    return;
+  }
+  uint16_t mm = tofRear.read(false);
+  const auto& d = tofRear.ranging_data;
+  Serial.printf("TT %lu %u %u %u %.3f %.3f\n", static_cast<unsigned long>(now), rearTest.roi, mm,
+                static_cast<unsigned>(d.range_status), d.peak_signal_count_rate_MCPS, d.ambient_count_rate_MCPS);
+  if (rearTestBatchN < 8) {
+    uint8_t* q = rearTestBatch + 4 + rearTestBatchN * 10;
+    uint16_t sig = static_cast<uint16_t>(min(65535.0f, d.peak_signal_count_rate_MCPS * 100.0f));
+    for (int k = 0; k < 4; k++) q[k] = static_cast<uint8_t>((now >> (8 * k)) & 0xFF);
+    q[4] = rearTest.roi; q[5] = static_cast<uint8_t>(d.range_status);
+    q[6] = mm & 0xFF; q[7] = mm >> 8; q[8] = sig & 0xFF; q[9] = sig >> 8;
+    if (rearTestBatchN++ == 0) rearTestBatchMs = now;
+  }
+  if (mm > 0 && d.range_status == VL53L1X::RangeValid) {
+    if (rearTest.roi == 0) distRearMm = mm;
+    else { rearTest.halfMm[rearTest.roi - 1] = mm; distRearMm = min(rearTest.halfMm[0], rearTest.halfMm[1]); }
+  }
+  rearTest.next ^= 1;
+  rearTestStart();
+}
+
+// Every 100 ms (or when full) while testing, and once on a mode change so the page sees it
+void publishRearTest(bool force) {
+  if (!pRearTestChar || !bleConnected) { rearTestBatchN = 0; return; }
+  if (!force && (rearTestBatchN == 0 || (rearTestBatchN < 8 && millis() - rearTestBatchMs < 100))) return;
+  rearTestBatch[0] = 0x52; rearTestBatch[1] = rearTestSeq++; rearTestBatch[2] = rearTestBatchN; rearTestBatch[3] = rearTest.mode;
+  pRearTestChar->setValue(rearTestBatch, 4 + rearTestBatchN * 10);
+  pRearTestChar->notify();
+  rearTestBatchN = 0;
+}
+
+class RearTestCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    String v = c->getValue();
+    if (v.length() == 0 || (v[0] != 't' && v[0] != 'm')) return;
+    strncpy(rearTestBleCmd, v.c_str(), sizeof(rearTestBleCmd) - 1);
+    rearTestBleCmd[sizeof(rearTestBleCmd) - 1] = 0;
+    rearTestBleCmdReady = true;
+  }
+};
+
+// "mt1" / "mt0": trailer hitched or not
+void modeCommand(const char* line) {
+  if (line[1] != 't') return;
+  bool on = line[2] == '1';
+  if (on != trailerMode) Serial.printf("[SCX30] trailer %s: rear reflex stop %s\n", on ? "hitched" : "off", on ? "off" : "on");
+  trailerMode = on;
+}
+
+void rearTestCommand(const char* line) {
+  if (!tofRearOnline) { Serial.println("TT rear ToF offline"); return; }
+  char m = line[1];
+  int budgetMs = 33; char dm = 'M';
+  sscanf(line + 2, "%d %c", &budgetMs, &dm);
+  budgetMs = constrain(budgetMs, 20, 200);
+  if (m != '1' && m != 'x' && m != 'y') {  // "t0" or anything else: normal
+    rearTest.mode = 0;
+    tofRear.stopContinuous();
+    tofRear.setROISize(16, 16); tofRear.setROICenter(199);
+    tofRear.setDistanceMode(VL53L1X::Medium);
+    tofRear.setMeasurementTimingBudget(33000);
+    tofRear.startContinuous(33);
+    Serial.println("TT mode normal");
+    publishRearTest(true);
+    return;
+  }
+  tofRear.stopContinuous();
+  tofRear.setDistanceMode(dm == 'S' ? VL53L1X::Short : dm == 'L' ? VL53L1X::Long : VL53L1X::Medium);
+  tofRear.setMeasurementTimingBudget(budgetMs * 1000UL);
+  rearTest.mode = m == '1' ? 1 : m == 'x' ? 2 : 3;
+  rearTest.next = 0;
+  rearTest.halfMm[0] = rearTest.halfMm[1] = 4000;
+  Serial.printf("TT mode %c budget %d dist %c\n", m, budgetMs, dm);
+  publishRearTest(true);
+  rearTestStart();
 }
 
 class ServerCallbacks : public BLEServerCallbacks {
@@ -624,7 +742,7 @@ void updatePwmOutputs(uint32_t now) {
     //  - sides: block forward while steering toward a side whose ToF (aimed 30° forward of
     //    sideways) reads < 50 mm: the inner side clipping a corner the camera can't see.
     //    +steering turns right. Steering away, straightening or reversing is always allowed.
-    bool rearBlock = tofRearOnline && distRearMm < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;
+    bool rearBlock = !trailerMode && tofRearOnline && distRearMm < REAR_REFLEX_STOP_MM && desiredEscUs < PWM_NEUTRAL_US;
     bool sideBlock = desiredEscUs > PWM_NEUTRAL_US &&
         ((tofLeftOnline && distLeftMm < SIDE_REFLEX_STOP_MM && targetSteering < -SIDE_REFLEX_STEER) ||
          (tofRightOnline && distRightMm < SIDE_REFLEX_STOP_MM && targetSteering > SIDE_REFLEX_STEER));
@@ -725,7 +843,8 @@ void setup() {
   pServer = BLEDevice::createServer();
   pServer->setCallbacks(new ServerCallbacks());
 
-  BLEService* pService = pServer->createService(SERVICE_UUID);
+  // 5 characteristics need 15 handles + the service itself: more than the library's default of 15
+  BLEService* pService = pServer->createService(BLEUUID(SERVICE_UUID), 32);
 
   pControlChar = pService->createCharacteristic(
       CONTROL_CHAR_UUID,
@@ -744,6 +863,10 @@ void setup() {
   pLidarChar->addDescriptor(pLidarCccd);
   pTof8Char = pService->createCharacteristic(TOF8_CHAR_UUID, BLECharacteristic::PROPERTY_NOTIFY);
   pTof8Cccd = new BLE2902(); pTof8Char->addDescriptor(pTof8Cccd);
+  pRearTestChar = pService->createCharacteristic(REAR_TEST_CHAR_UUID,
+      BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR | BLECharacteristic::PROPERTY_NOTIFY);
+  pRearTestChar->addDescriptor(new BLE2902());
+  pRearTestChar->setCallbacks(new RearTestCallbacks());
 
   pService->start();
 
@@ -759,13 +882,16 @@ void setup() {
   enableLoopWDT();
 }
 
-// Bench command on USB serial: "p<0-100>" = D500 PWM duty on D0 (30 kHz), "p-" = release D0
+// Bench commands on USB serial: "p<0-100>" = D500 PWM duty on D0 (30 kHz), "p-" = release D0;
+// "t..." = rear ToF test mode (rearTestCommand); "mt1"/"mt0" = trailer hitched (modeCommand)
 void handleSerialCommand() {
   static char line[16]; static uint8_t n = 0;
   while (Serial.available()) {
     char c = Serial.read();
     if (c != '\n' && c != '\r') { if (n < sizeof(line) - 1) line[n++] = c; continue; }
     line[n] = 0; n = 0;
+    if (line[0] == 't') { rearTestCommand(line); continue; }
+    if (line[0] == 'm') { modeCommand(line); continue; }
     if (line[0] != 'p') continue;
     if (line[1] == '-') {
       if (d500PwmDuty >= 0) ledcDetach(PIN_D500_PWM);
@@ -786,6 +912,13 @@ void loop() {
   uint32_t now = millis();
   handleSerialCommand();
   pollD500LidarUart();
+  if (rearTestBleCmdReady) { rearTestBleCmdReady = false; char cmd[16]; strcpy(cmd, rearTestBleCmd); if (cmd[0] == 'm') modeCommand(cmd); else rearTestCommand(cmd); }
+  // Phone gone: the rear sensor goes back to normal
+  static bool wasConnected = false;
+  if (wasConnected && !bleConnected && rearTest.mode != 0) rearTestCommand("t0");
+  wasConnected = bleConnected;
+  pollRearTest();
+  publishRearTest(false);
 
   if (now - lastTofPollMs >= TOF_POLL_INTERVAL_MS) {
     lastTofPollMs = now;
