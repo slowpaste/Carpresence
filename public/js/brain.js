@@ -451,7 +451,7 @@ function onCommand(msg) {
       if (!validTofCalibration(msg.cal)) break;
       stopForCalibration();
       const { yawDeg, pitchDeg, offsetMm, fovDeg } = msg.cal;
-      const cal = { yawDeg, pitchDeg, offsetMm, fovDeg, autoFov: msg.cal.autoFov === true };
+      const cal = { yawDeg, pitchDeg, offsetMm, fovDeg, rollDeg: msg.cal.rollDeg ?? 0, autoFov: msg.cal.autoFov === true };
       vslam.tofCalibration = cal; vslam.tofFovAuto = cal.autoFov;
       try { saveTofCalibration(cal); } catch { /* storage off */ }
       clearMap();

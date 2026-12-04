@@ -27,8 +27,11 @@ function zoneRay(row, col, fovRad) {
   return [tx * inv, ty * inv, inv];
 }
 
-/** Sensor-frame point → truck frame relative to the sensor: { fwd, left, up }. */
-export function tof8ToVehicle([lx, ly, lz], yawRad, pitchTrimRad, mountPitchDownRad = LAYOUT.tof8x8PitchDownRad) {
+/**
+ * Sensor-frame point → truck frame relative to the sensor: { fwd, left, up }. rollRad: the mount's
+ * lean about the truck's forward axis (+ = leaning left), undone last.
+ */
+export function tof8ToVehicle([lx, ly, lz], yawRad, pitchTrimRad, mountPitchDownRad = LAYOUT.tof8x8PitchDownRad, rollRad = 0) {
   const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
   const cp = Math.cos(pitchTrimRad), sp = Math.sin(pitchTrimRad);
   const c8 = Math.cos(mountPitchDownRad), s8 = Math.sin(mountPitchDownRad);
@@ -36,7 +39,10 @@ export function tof8ToVehicle([lx, ly, lz], yawRad, pitchTrimRad, mountPitchDown
   const rz1 = -lx * sy + lz * cy;
   const ry = ly * cp - rz1 * sp;
   const rz = ly * sp + rz1 * cp;
-  return { fwd: rz * c8 - ry * s8, left: -rx, up: -rz * s8 - ry * c8 };
+  const fwd = rz * c8 - ry * s8, left = -rx, up = -rz * s8 - ry * c8;
+  if (!rollRad) return { fwd, left, up };
+  const cr = Math.cos(rollRad), sr = Math.sin(rollRad);
+  return { fwd, left: left * cr + up * sr, up: up * cr - left * sr };
 }
 
 const median = (a) => {
@@ -61,7 +67,8 @@ export class Tof8FloorCalibration {
 
   /**
    * Fit against the current alignment `cal` ({ yawDeg, pitchDeg, offsetMm, fovDeg }).
-   * Returns { ok: true, pitchDeg, offsetMm, heightMm, rollDeg, rmsMm, floorZones, warnings }
+   * Returns { ok: true, pitchDeg, offsetMm, heightMm, rollDeg, rmsMm, floorZones, warnings }; rollDeg
+   * is the sensor's lean (+ = left), measured without any roll trim: it is the Roll trim to set.
    * or { ok: false, reason }.
    */
   solve(cal, { attitude = { pitch: 0, roll: 0 }, mountX = LAYOUT.tof8x8[0], mountZ = LAYOUT.tof8x8Z,
@@ -179,7 +186,8 @@ export class Tof8FloorCalibration {
 
     if (rmsMm > 10) return { ok: false, reason: `the floor doesn't fit a flat plane (±${rmsMm.toFixed(0)} mm): check the floor is flat and clear` };
     const warnings = [];
-    if (Math.abs(rollDeg) > 2) warnings.push(`the sensor leans ${Math.abs(rollDeg).toFixed(1)}° to the ${rollDeg > 0 ? 'left' : 'right'}, which the alignment can't correct: straighten the mount`);
+    // The lean is measured with no roll trim applied (absolute) and becomes the Roll trim
+    if (Math.abs(rollDeg) > 15) return { ok: false, reason: `the sensor leans ${Math.abs(rollDeg).toFixed(1)}° to the ${rollDeg > 0 ? 'left' : 'right'}, more than the Roll trim allows (15°): check the mount` };
     return {
       ok: true,
       pitchDeg: +(pitchRad / DEG).toFixed(2),

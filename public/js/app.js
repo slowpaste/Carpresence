@@ -120,10 +120,12 @@ const sensorSwitches = {
 };
 const sliderTofYaw = $('slider-tof-yaw');
 const sliderTofPitch = $('slider-tof-pitch');
+const sliderTofRoll = $('slider-tof-roll');
 const sliderTofOffset = $('slider-tof-offset');
 const sliderTofFov = $('slider-tof-fov');
 const valCalibYaw = $('val-calib-yaw');
 const valCalibPitch = $('val-calib-pitch');
+const valCalibRoll = $('val-calib-roll');
 const valCalibOffset = $('val-calib-offset');
 const valCalibFov = $('val-calib-fov');
 const btnResetCalib = $('btn-reset-calib');
@@ -964,14 +966,16 @@ function syncTofCalibrationFromSliders() {
   const pitchDeg = parseFloat(sliderTofPitch.value);
   const offsetMm = parseFloat(sliderTofOffset.value);
   const fovDeg = parseFloat(sliderTofFov.value);
-  vslam.tofCalibration = { yawDeg, pitchDeg, offsetMm, fovDeg };
+  const rollDeg = parseFloat(sliderTofRoll.value);
+  vslam.tofCalibration = { yawDeg, pitchDeg, offsetMm, fovDeg, rollDeg };
   valCalibYaw.textContent = `${yawDeg > 0 ? '+' : ''}${yawDeg.toFixed(1)}°`;
   valCalibPitch.textContent = `${pitchDeg > 0 ? '+' : ''}${pitchDeg.toFixed(1)}°`;
+  valCalibRoll.textContent = `${rollDeg > 0 ? '+' : ''}${rollDeg.toFixed(1)}°${rollDeg ? (rollDeg > 0 ? ' left' : ' right') : ''}`;
   valCalibOffset.textContent = `${offsetMm > 0 ? '+' : ''}${offsetMm} mm`;
   valCalibFov.textContent = `${fovDeg}°`;
 }
 
-[sliderTofYaw, sliderTofPitch, sliderTofOffset, sliderTofFov].forEach((el) => {
+[sliderTofYaw, sliderTofPitch, sliderTofRoll, sliderTofOffset, sliderTofFov].forEach((el) => {
   el.addEventListener('input', syncTofCalibrationFromSliders);
   el.addEventListener('change', () => {
     capture.clear(); liveColour.reset();
@@ -982,6 +986,7 @@ btnResetCalib.addEventListener('click', (e) => {
   e.preventDefault(); // don't toggle the <details>
   sliderTofYaw.value = '0';
   sliderTofPitch.value = '0';
+  sliderTofRoll.value = '0';
   sliderTofOffset.value = '0';
   sliderTofFov.value = String(SPEC.tof8FovDeg);
   syncTofCalibrationFromSliders();
@@ -1073,18 +1078,20 @@ function finishTofFloorCal() {
   const res = run.cal.solve(run.calibration, { attitude: att });
   if (!res.ok) { setTofCalStatus(`Not calibrated: ${res.reason}.`, 'bad'); return; }
   const inRange = (el, v) => v >= parseFloat(el.min) && v <= parseFloat(el.max);
-  if (!inRange(sliderTofPitch, res.pitchDeg) || !inRange(sliderTofOffset, res.offsetMm)) {
-    setTofCalStatus(`Not calibrated: measured pitch ${res.pitchDeg}° and height trim ${res.offsetMm} mm, beyond what the sliders allow. Check the mount, or the mount angle and height in vehicle-spec.js.`, 'bad');
+  if (!inRange(sliderTofPitch, res.pitchDeg) || !inRange(sliderTofOffset, res.offsetMm) || !inRange(sliderTofRoll, res.rollDeg)) {
+    setTofCalStatus(`Not calibrated: measured pitch ${res.pitchDeg}°, roll ${res.rollDeg}° and height trim ${res.offsetMm} mm, beyond what the sliders allow. Check the mount, or the mount angle and height in vehicle-spec.js.`, 'bad');
     return;
   }
   const was = { ...vslam.tofCalibration };
   sliderTofPitch.value = String(res.pitchDeg);
+  sliderTofRoll.value = String(res.rollDeg);
   sliderTofOffset.value = String(res.offsetMm);
   syncTofCalibrationFromSliders();
   capture.clear(); liveColour.reset();
   if (remoteBrain()) sendBrain({ cmd: 'tofCalibration', cal: { ...vslam.tofCalibration, autoFov: false } });
   const sign = (v) => (v > 0 ? '+' : '') + v;
   setTofCalStatus(`Calibrated from ${res.floorZones} floor zones (fit ±${res.rmsMm} mm): pitch ${sign(vslam.tofCalibration.pitchDeg)}° (was ${sign(was.pitchDeg)}°), ` +
+    `roll ${sign(res.rollDeg)}° (${res.rollDeg >= 0 ? 'leaning left' : 'leaning right'}, was ${sign(was.rollDeg || 0)}°), ` +
     `sensor ${res.heightMm} mm above the floor (height trim ${sign(res.offsetMm)} mm, was ${sign(was.offsetMm)}). Yaw is unchanged.` +
     (res.warnings.length ? ` Note: ${res.warnings.join('; ')}.` : ''), res.warnings.length ? 'bad' : 'ok');
 }
@@ -1540,6 +1547,7 @@ function connectLiveRelay() {
         if (cal && calKey !== state.phoneTofCalKey && ['yawDeg','pitchDeg','offsetMm','fovDeg'].every(k => Number.isFinite(cal[k]))) {
           state.phoneTofCalKey = calKey;
           [sliderTofYaw.value, sliderTofPitch.value, sliderTofOffset.value, sliderTofFov.value] = [cal.yawDeg, cal.pitchDeg, cal.offsetMm, cal.fovDeg];
+          sliderTofRoll.value = String(Number.isFinite(cal.rollDeg) ? cal.rollDeg : 0);
           syncTofCalibrationFromSliders();
         }
         const nl = msg.data.navLimits;

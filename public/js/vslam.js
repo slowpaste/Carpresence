@@ -340,6 +340,7 @@ export class MonocularIMUVSLAM {
         pitchDeg: 0.0,
         offsetMm: 0.0, // height trim of the 8x8 mount (mm)
         fovDeg: SPEC.tof8FovDeg,
+        rollDeg: 0.0,  // the mount's lean about forward, + = left (floor calibration measures it)
       };
     }
     this.projectedTofZones = [];
@@ -1403,6 +1404,8 @@ export class MonocularIMUVSLAM {
     const sinYaw = Math.sin(yawRad);
     const cosPitchTrim = Math.cos(pitchTrimRad);
     const sinPitchTrim = Math.sin(pitchTrimRad);
+    const rollRad = ((cal.rollDeg || 0) * Math.PI) / 180; // mount lean, + = left (tof8-floor-cal.js)
+    const cosRoll = Math.cos(rollRad), sinRoll = Math.sin(rollRad);
     // 8x8 mount (hood, angled down) and camera (front lens at one end of the sideways phone)
     const c8 = Math.cos(TOF8X8_PITCH_DOWN), s8 = Math.sin(TOF8X8_PITCH_DOWN);
     const o8 = [LAYOUT.tof8x8[0], 0, TOF8X8_MOUNT_Z + cal.offsetMm / 1000];
@@ -1430,10 +1433,11 @@ export class MonocularIMUVSLAM {
       const ry2 = ly * cosPitchTrim - rz1 * sinPitchTrim;
       const rz2 = ly * sinPitchTrim + rz1 * cosPitchTrim;
 
-      // Sensor frame → vehicle frame (fwd, left, up above the floor)
+      // Sensor frame → vehicle frame (fwd, left, up above the floor); the mount's lean undone last
       const fwd = o8[0] + rz2 * c8 - ry2 * s8;
-      const left = -rx1;
-      const up = o8[2] - rz2 * s8 - ry2 * c8;
+      const l0 = -rx1, u0 = -rz2 * s8 - ry2 * c8;
+      const left = l0 * cosRoll + u0 * sinRoll;
+      const up = o8[2] + u0 * cosRoll - l0 * sinRoll;
 
       // Vehicle frame → camera optical frame (x right, y down, z forward)
       const imagePoint = this._projectLocal3DToPixel(fwd, left, up, bodyCamera);
@@ -1619,6 +1623,8 @@ export class MonocularIMUVSLAM {
       const ptRad = (cal.pitchDeg * Math.PI) / 180;
       const cy = Math.cos(yawRad), sy = Math.sin(yawRad);
       const cpt = Math.cos(ptRad), spt = Math.sin(ptRad);
+      const rlRad = ((cal.rollDeg || 0) * Math.PI) / 180; // mount lean, + = left
+      const crl = Math.cos(rlRad), srl = Math.sin(rlRad);
       const cc = Math.cos(TOF8X8_PITCH_DOWN), sc = Math.sin(TOF8X8_PITCH_DOWN);
       const offZ = cal.offsetMm / 1000; // height trim of the 8x8 mount
       for (const zn of tofZones) {
@@ -1636,15 +1642,17 @@ export class MonocularIMUVSLAM {
         const ry = ly * cpt - rz1 * spt;
         const rz = ly * spt + rz1 * cpt;
         const fwd = rz * cc - ry * sc;
-        const up = -rz * sc - ry * cc;
+        const l0 = -rx, u0 = -rz * sc - ry * cc;
+        const up = u0 * crl - l0 * srl;
+        const rxr = -(l0 * crl + u0 * srl);    // right, after the lean is undone
         const ox = LAYOUT.tof8x8[0];
         const oz = TOF8X8_MOUNT_Z + offZ;
         const motion = tofZones.motion;
         if (motion) {
           const c = Math.cos(motion.theta), s = Math.sin(motion.theta);
           push(ox * c + motion.x, ox * s + motion.y, oz,
-            (ox + fwd) * c + rx * s + motion.x, (ox + fwd) * s - rx * c + motion.y, oz + up, isHit, SRC_TOF8);
-        } else push(ox, 0, oz, ox + fwd, -rx, oz + up, isHit, SRC_TOF8);
+            (ox + fwd) * c + rxr * s + motion.x, (ox + fwd) * s - rxr * c + motion.y, oz + up, isHit, SRC_TOF8);
+        } else push(ox, 0, oz, ox + fwd, -rxr, oz + up, isHit, SRC_TOF8);
       }
     }
 

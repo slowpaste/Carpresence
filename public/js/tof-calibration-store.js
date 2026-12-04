@@ -19,7 +19,7 @@ export function loadTofCalibration(storage = localStorage) {
   const knownOldFit = Math.abs(saved.pitchDeg + 6.9) < 1e-6 && Math.abs(saved.offsetMm - 9) < 1e-6;
   const base = saved.mountBase || (knownOldFit ? { heightM: .044, pitchDownRad: 0 } : currentBase());
   if (!Number.isFinite(base.heightM) || !Number.isFinite(base.pitchDownRad)) return null;
-  const cal = { yawDeg: saved.yawDeg, fovDeg: saved.fovDeg, autoFov: saved.autoFov,
+  const cal = { yawDeg: saved.yawDeg, fovDeg: saved.fovDeg, autoFov: saved.autoFov, rollDeg: saved.rollDeg ?? 0,
     offsetMm: saved.offsetMm + (base.heightM - LAYOUT.tof8x8Z)*1000,
     pitchDeg: saved.pitchDeg + (LAYOUT.tof8x8PitchDownRad - base.pitchDownRad)*180/Math.PI };
   if (!validTofCalibration(cal)) return null;

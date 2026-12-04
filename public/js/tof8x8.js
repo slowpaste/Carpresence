@@ -6,7 +6,8 @@
 export const BLE_TOF8_CHAR_UUID = 'c7d42a10-53a5-4b78-9a6b-0808a1b2c3d4';
 export function validTofCalibration(cal) {
   return cal && [['yawDeg', -90, 90], ['pitchDeg', -90, 90], ['offsetMm', -35, 150], ['fovDeg', 20, 100]]
-    .every(([key, lo, hi]) => Number.isFinite(cal[key]) && cal[key] >= lo && cal[key] <= hi);
+    .every(([key, lo, hi]) => Number.isFinite(cal[key]) && cal[key] >= lo && cal[key] <= hi) &&
+    (cal.rollDeg === undefined || (Number.isFinite(cal.rollDeg) && Math.abs(cal.rollDeg) <= 20)); // optional: older saves have none
 }
 export function decodeTof8Packet(buffer) {
   const b =

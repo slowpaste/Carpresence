@@ -3,7 +3,7 @@
 <title>8x8 floor calibration test</title>
 <!-- Headless: python3 tests/mapping_bench.py --page tof8caltest.html
      Synthetic 8x8 frames from a known (mis)mounted sensor over a floor with a box on it: the floor
-     calibration must recover the pitch and height trims, flag a leaning sensor, and refuse when there's
+     calibration must recover the pitch, roll (lean) and height trims, and refuse when there's
      no floor or the truck moves. -->
 <pre id="out">running…</pre>
 <script type="module">
@@ -84,10 +84,13 @@ r = run({ pitchDeg: 2, heightM: mountZ + 0.006, bodyPitchDeg: -1.5 });
 check('the same without the attitude reads the body tilt as sensor pitch (why it is needed)', r.ok && Math.abs(r.pitchDeg - 0.5) < 0.3, r);
 
 r = run({ pitchDeg: 0, heightM: mountZ, rollDeg: 4 });
-check('lean 4° left is flagged', r.ok && r.rollDeg > 3 && r.warnings.some((w) => w.includes('left')), r);
+check('lean 4° left is measured as the roll trim', r.ok && Math.abs(r.rollDeg - 4) < 0.3 && !r.warnings.length, r);
 
 r = run({ pitchDeg: 0, heightM: mountZ, rollDeg: -4 });
-check('lean 4° right is flagged', r.ok && r.rollDeg < -3 && r.warnings.some((w) => w.includes('right')), r);
+check('lean 4° right is measured as the roll trim', r.ok && Math.abs(r.rollDeg + 4) < 0.3 && !r.warnings.length, r);
+
+r = run({ pitchDeg: 0, heightM: mountZ, rollDeg: 18 });
+check('a lean past the Roll trim (15°) is refused', !r.ok && /Roll trim/.test(r.reason), r);
 
 r = run({ pitchDeg: 35, heightM: mountZ, wallM: 0.3 }); // tilted up (+ = up) at a wall
 check('no floor in view is refused', !r.ok, r);
