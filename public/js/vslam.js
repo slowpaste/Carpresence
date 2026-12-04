@@ -73,6 +73,15 @@ export const GRID_DIM = Math.round(MAP_SIZE_M / GRID_RES_M); // 320x320
 const RANGE_PERIOD_S = 0.05;      // 20 Hz scan matching + insertion (D500 spins at 10 Hz)
 const MAX_RAYS = 1024;
 const RAY_STRIDE = 8;             // ox, oy, oz, ex, ey, ez, hit, src (levelled vehicle frame)
+// Map confidence (log-odds of the cell's obstacle band) for planning: above NAV_HARD_LO a cell is a
+// wall; between NAV_SOFT_LO and it a cost scaled by how sure the map is (a single hit adds 0.875,
+// a real wall passes NAV_HARD_LO within a few scans, a stray dot stays near the bottom)
+const NAV_SOFT_LO = 0.75;
+const NAV_HARD_LO = 2.2;
+const NAV_SOFT_COMFORT_M = 0.10;   // soft cost reaches this far past the footprint, at 40%
+/** Display opacity for a map cell or voxel by confidence: just-occupied 0.2, a wall the planner
+ * won't cross (NAV_HARD_LO) and up 1, so stray readings show faint and walls solid. */
+const confidenceAlpha = (l) => 0.2 + 0.8 * Math.max(0, Math.min(1, (l - 0.44) / (NAV_HARD_LO - 0.44)));
 const PEOPLE_KEEP_S = 1.5;         // people stay obstacles for planning this long after last seen
 const PERSON_R_M = 0.12;           // ... as a disc this big around each leg
 const KF_RAY_STRIDE = 8;          // ox, oy, oz, ex, ey, ez, flags, count (keyframe frame)
@@ -2895,7 +2904,7 @@ export class MonocularIMUVSLAM {
     const cells = [];
     for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
       const gx = g.gx + dx, gy = g.gy + dy;
-      if (gx < 0 || gy < 0 || gx >= GRID_DIM || gy >= GRID_DIM || !(lo[gy * GRID_DIM + gx] > 0.75)) continue;
+      if (gx < 0 || gy < 0 || gx >= GRID_DIM || gy >= GRID_DIM || !(lo[gy * GRID_DIM + gx] >= (this.driveConfig?.softObstacles === false ? NAV_SOFT_LO : NAV_HARD_LO))) continue;
       const p = this._gridToWorld(gx, gy);
       cells.push([p.x, p.y]);
     }
@@ -2959,9 +2968,10 @@ export class MonocularIMUVSLAM {
         if (!known) (tmp ||= new Set()).add(gy * GRID_DIM + gx);
       }
     }
+    const soft = [];
     this._navField.build(i => {
       if(tmp?.has(i)) return true;
-      if(lo[i]<=.75)return false;
+      if(lo[i]<=NAV_SOFT_LO)return false;
       const x=ox+(i%GRID_DIM+.5)*GRID_RES_M,y=oy+(Math.floor(i/GRID_DIM)+.5)*GRID_RES_M;
       const ground=this.voxelMap.groundAt(i);
       const obstacleHeight=this.voxelMap.maxZ[i]-ground;
@@ -2969,10 +2979,38 @@ export class MonocularIMUVSLAM {
       // Low front-depth speckles remain in the 3D map for the operator, but do
       // not outweigh the proven lidar-height navigation. The existing side
       // proximity reflexes are separate and remain unchanged.
-      return obstacleHeight >= minHeight && !this._crawlerCanCross(x,y,this.voxelMap.maxZ[i]);
+      if (!(obstacleHeight >= minHeight) || this._crawlerCanCross(x,y,this.voxelMap.maxZ[i])) return false;
+      if (lo[i] >= NAV_HARD_LO || this.driveConfig?.softObstacles === false) return true;
+      soft.push(i, (lo[i] - NAV_SOFT_LO) / (NAV_HARD_LO - NAV_SOFT_LO));
+      return false;
     },ox,oy);
+    this._stampSoft(soft);
     this._navFieldT = this._navTime || 0;
     return this._navField;
+  }
+
+  /** Spread each soft cell's weight over the footprint around it (planner cost per cell, 0..1). */
+  _stampSoft(soft) {
+    const g = this._navSoft || (this._navSoft = new Float32Array(GRID_DIM * GRID_DIM));
+    g.fill(0);
+    this._navSoftCount = soft.length / 2;
+    if (!soft.length) return;
+    const r1 = this._navRequiredClearance(), r2 = r1 + NAV_SOFT_COMFORT_M, R = Math.ceil(r2 / GRID_RES_M);
+    for (let k = 0; k < soft.length; k += 2) {
+      const i = soft[k], w = soft[k + 1], cx = i % GRID_DIM, cy = (i / GRID_DIM) | 0;
+      for (let dy = -R; dy <= R; dy++) {
+        const gy = cy + dy;
+        if (gy < 0 || gy >= GRID_DIM) continue;
+        for (let dx = -R; dx <= R; dx++) {
+          const gx = cx + dx;
+          if (gx < 0 || gx >= GRID_DIM) continue;
+          const d = Math.max(0, Math.hypot(dx, dy) * GRID_RES_M - GRID_RES_M * 0.5);
+          const v = d <= r1 ? w : d <= r2 ? 0.4 * w : 0;
+          const j = gy * GRID_DIM + gx;
+          if (v > g[j]) g[j] = v;
+        }
+      }
+    }
   }
 
   _crawlerCanCross(x,y,z) {
@@ -3112,6 +3150,7 @@ export class MonocularIMUVSLAM {
       job.riskCost = this.navigationClearanceCost();
       job.riskGrid = job.riskCost > 0 ? this.voxelMap.clearanceRisk.slice() : null;
       job.traversalRisk = job.riskGrid ? (x,y,theta) => footprintClearanceRisk(job.field,job.riskGrid,x,y,theta) : null;
+      job.softGrid = this._navSoftCount ? this._navSoft.slice() : null;
       job.start = { x: this.pose.x, y: this.pose.y, theta: this.pose.theta };
       job.revision = this.mapRevision;
       job.target = target;
@@ -3125,6 +3164,7 @@ export class MonocularIMUVSLAM {
         riskCost: job.riskCost,
         traversalRisk: job.traversalRisk,
         heuristicRisk: job.riskGrid,
+        softGrid: job.softGrid,
         trailer: this._planTrailer(),
         partial: this.driveConfig?.partialPaths !== false,
       };
@@ -3150,6 +3190,7 @@ export class MonocularIMUVSLAM {
         riskCost: job.riskCost,
         traversalRisk: job.traversalRisk,
         heuristicRisk: job.riskGrid,
+        softGrid: job.softGrid,
         stateResM: 0.03,
         goalTol: 0.03,
         trailer: this._planTrailer(),
@@ -3249,6 +3290,7 @@ export class MonocularIMUVSLAM {
       riskCost,
       traversalRisk: riskGrid ? (x, y, theta) => footprintClearanceRisk(field, riskGrid, x, y, theta) : null,
       heuristicRisk: riskGrid,
+      softGrid: this._navSoftCount && field === this._navField ? this._navSoft : null,
       out,
     };
     const t0 = performance.now();
@@ -3327,7 +3369,7 @@ export class MonocularIMUVSLAM {
         const col=gy*GRID_DIM+gx;
         const minHeight=this.sensorConfig.frontTof8x8?this.navMinObstacleM():BAND_LO;
         if(vm.maxZ[col]-vm.groundAt(col)<minHeight)continue;
-        if(this.logOdds[col]<=.75||this._crawlerCanCross(
+        if(this.logOdds[col]<(this.driveConfig?.softObstacles === false ? .75 : NAV_HARD_LO)||this._crawlerCanCross(
           this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
           this.gridOriginY-MAP_HALF_M+(gy+.5)*GRID_RES_M,vm.maxZ[col]))continue;
         add(this.gridOriginX-MAP_HALF_M+(gx+.5)*GRID_RES_M,
@@ -4447,7 +4489,7 @@ export class MonocularIMUVSLAM {
         let px = 0;
         if (l > 0.65) {
           const k = heightIndex(this.maxHeightGrid[col] || 0.05, lo, hi) * 3;
-          px = (0xff << 24) | (lut[k + 2] << 16) | (lut[k + 1] << 8) | lut[k];
+          px = ((Math.round(255 * confidenceAlpha(l)) & 255) << 24) | (lut[k + 2] << 16) | (lut[k + 1] << 8) | lut[k];
         } else if (this.maxHeightGrid[col] > 0 && l <= 0) {
           // Overhang only (drivable underneath): translucent height colour over the floor
           const k = heightIndex(this.maxHeightGrid[col], lo, hi) * 3;
@@ -5021,9 +5063,11 @@ export class MonocularIMUVSLAM {
       // camera colour or competing with it using the unrelated height palette.
       // ("Both": unpainted points take their height colour instead)
       const grey = camColour && !layers.heightFill;
-      const r=colour?.r ?? (grey ? 120 : lut[k]);
-      const g=colour?.g ?? (grey ? 140 : lut[k+1]);
-      const b=colour?.b ?? (grey ? 164 : lut[k+2]);
+      // Faded toward the backdrop by confidence (opaque splats, so this is their opacity)
+      const a = confidenceAlpha(l);
+      const r=(colour?.r ?? (grey ? 120 : lut[k])) * a + 8 * (1 - a);
+      const g=(colour?.g ?? (grey ? 140 : lut[k+1])) * a + 12 * (1 - a);
+      const b=(colour?.b ?? (grey ? 164 : lut[k+2])) * a + 22 * (1 - a);
       if (splat(x, y, z, r, g, b, GRID_RES_M * 0.95, 1.5)) drawn++;
     });
 

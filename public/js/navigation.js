@@ -393,6 +393,11 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
   const steerChangeCost = opts.steerChangeCost ?? 0.03;
   const proxCost = opts.proxCost ?? 1.2;
   const riskCost = Number.isFinite(opts.riskCost) && opts.riskCost > 0 ? opts.riskCost : 0;
+  // Map cells seen only a few times (opts.softGrid: 0..1 per cell, already spread over the
+  // footprint) cost extra to drive over instead of being walls: a stray reading barely matters, a
+  // well-seen one is avoided unless nothing else gets there. Confident cells are walls in the field.
+  const softGrid = opts.softGrid || null;
+  const softCost = opts.softCost ?? 3;
   const goalTol = opts.goalTol ?? 0.05;
   const maxExp = opts.maxExpansions ?? 30000;
   const budgetMs = opts.budgetMs ?? 90;          // total active compute; cooperative callers also cap each slice
@@ -571,6 +576,10 @@ export function* planHybridAStarSteps(field, start, goal, opts = {}) {
         if (riskCost > 0 && opts.traversalRisk) {
           const risk = opts.traversalRisk(x, y, th);
           step *= 1 + riskCost * (Number.isFinite(risk) ? Math.max(0, Math.min(1, risk)) : 1);
+        }
+        if (softGrid) {
+          const ci = field.cellOf(x, y);
+          if (ci >= 0 && softGrid[ci] > 0) step += softCost * ds * softGrid[ci];
         }
         if (ND[cur] !== 0 && ND[cur] !== dir) step += gearCost;
         step += steerCost * (Math.abs(k) / kMax) * ds / 0.08;
