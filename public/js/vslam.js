@@ -76,6 +76,8 @@ const RAY_STRIDE = 8;             // ox, oy, oz, ex, ey, ez, hit, src (levelled 
 // Map confidence (log-odds of the cell's obstacle band) for planning: above NAV_HARD_LO a cell is a
 // wall; between NAV_SOFT_LO and it a cost scaled by how sure the map is (a single hit adds 0.875,
 // a real wall passes NAV_HARD_LO within a few scans, a stray dot stays near the bottom)
+const BLOCK_CONFIRM_S = 0.4;   // a path block must last this long before the plan is dropped
+const LIVE_CONFIRM_SCANS = 2;     // a live-scan surprise on the path re-plans after this many scans in a row
 const NAV_SOFT_LO = 0.75;
 const NAV_HARD_LO = 2.2;
 const NAV_SOFT_COMFORT_M = 0.10;   // soft cost reaches this far past the footprint, at 40%
@@ -3050,6 +3052,7 @@ export class MonocularIMUVSLAM {
    * Failed searches stop and retry; a point-robot polyline is never sent to the tracker.
    */
   planPathTo(goalX, goalY, { reason = 'new goal', budgetMs = 90 } = {}) {
+    this._navBlockPend = null; this._liveBlockN = 0; // block confirmation is per plan
     if (!this.autoExplore) this._explorePending = false;
     if (!Number.isFinite(goalX) || !Number.isFinite(goalY)) {
       this.clearGoal();
@@ -3380,6 +3383,7 @@ export class MonocularIMUVSLAM {
     for(const p of this._frontRangeHits.values())if(this.driveConfig.frontRangeGuard!==false && this._clockS-p.t<=.8 && !this._crawlerCanCross(p.x,p.y,p.z))
       add(p.x,p.y,'front-depth',{z:round(p.z),ageMs:Math.round((this._clockS-p.t)*1000)});
     for(const p of this._terrainHazards)if(this._clockS-p.t<=30)add(p.x,p.y,'terrain');
+    if(this.driveConfig?.liveAvoid!==false)for(const p of this._livePoints())add(p[0],p[1],'live-scan');
     if(this._clockS-(this._peopleClock??-1e9)<PEOPLE_KEEP_S)
       for(const p of this._people||[])if(!this.followPerson||Math.hypot(p.x-this.followPerson.x,p.y-this.followPerson.y)>=.45)
         add(p.x,p.y,'person',{radius:PERSON_R_M});
@@ -4113,14 +4117,29 @@ export class MonocularIMUVSLAM {
       vBlind = Math.max(0.05, 0.2 * left);
     } else if (this.navMessage.startsWith('no lidar')) this.navMessage = '';
 
-    // 2. Periodic validity check against the growing map
+    // 2. Periodic validity check against the growing map. One scan's stray point used to abandon
+    // the plan at once, and the new one often began by backing up, the point gone by then. Now the
+    // first block opens a short window: the truck drives on as planned, checks every tick, and
+    // re-plans at its end only if the block came back (a one-off is dropped). A fixed window, and
+    // no stopping in it: a block flickering at the clearance limit in a doorway made a stop-start
+    // every few ticks, which rocked the truck back and forth; slowing stalled precise final moves.
+    // Close calls are still the proximity reflexes' and live avoidance's job.
     this._navCheckT += dt;
-    if (this._navRangeChanged || (this._navCheckT >= 0.3 && this._navTime - this._navLastPlanT > 0.4)) {
+    const pend = this._navBlockPend;
+    if (pend || this._navRangeChanged || (this._navCheckT >= 0.3 && this._navTime - this._navLastPlanT > 0.4)) {
       this._navRangeChanged = false;
       this._navCheckT = 0;
-      if (!this._navPathStillClear()) {
-        this.planPathTo(this.goal.x, this.goal.y, { reason: 'blocked' });
-        if (!this.navPlan) return this._navHold(0);
+      const clear = this._navPathStillClear();
+      if (!pend && !clear) this._navBlockPend = { since: this._navTime, n: 1 };
+      else if (pend) {
+        if (!clear) pend.n++;
+        if (this._navTime - pend.since >= BLOCK_CONFIRM_S) {
+          this._navBlockPend = null;
+          if (pend.n >= 2) {
+            this.planPathTo(this.goal.x, this.goal.y, { reason: 'blocked' });
+            if (!this.navPlan) return this._navHold(0);
+          }
+        }
       }
     }
 
@@ -4130,10 +4149,14 @@ export class MonocularIMUVSLAM {
     if (livePts.length && this._live.fresh && this._navTime - this._navLastPlanT > LIVE.replanS) {
       this._live.fresh = false;
       const sg = this.navPlan.segments[this.navSeg];
+      // Two scans in a row showing it, not one
       if (pathBlocked(sg.pts, sg.s, this.navIdx, surprises(livePts, this._navField), this._navRequiredClearance() - 0.012)) {
-        this.planPathTo(this.goal.x, this.goal.y, { reason: 'live' });
-        if (!this.navPlan) return this._navCmd(this._steerEst, 0, 'BLOCKED');
-      }
+        if ((this._liveBlockN = (this._liveBlockN || 0) + 1) >= LIVE_CONFIRM_SCANS) {
+          this._liveBlockN = 0;
+          this.planPathTo(this.goal.x, this.goal.y, { reason: 'live' });
+          if (!this.navPlan) return this._navCmd(this._steerEst, 0, 'BLOCKED');
+        }
+      } else this._liveBlockN = 0;
     }
 
     // Driving a partial route: look for the rest of it as the map grows
