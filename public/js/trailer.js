@@ -88,13 +88,17 @@ const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
  *   jackknife: 5° inside that angle (steering lag lets it grow ~3° before it turns back);  widest angle asked for: the steady angle at 60 % of it,
  *   which leaves steering to correct with.
  */
+const LAG_MARGIN_RAD = 3.5 * DEG;
 export function setTurnLimit(kMax, T = TRAILER) {
   if (!(kMax > 0.5)) return false;
   kMax = Math.min(kMax, Math.tan(SPEC.maxSteerRad) / SPEC.wheelbaseM);
   if (Math.abs(kMax - T.turnLimit) < 0.02) return false;
   T.turnLimit = kMax;
-  T.jackknifeRad = Math.max(10 * DEG, steadyAngle(kMax, T) - 5 * DEG);
-  T.maxRefRad = Math.min(T.jackknifeRad - 4 * DEG, steadyAngle(0.6 * kMax, T));
+  // Where reversing stops being controllable: full-lock counter-steer only just holds the angle at
+  // full lock's steady angle, and with the steering's lag (servo, link, 10 Hz angle) recovery
+  // needs ~3.5° in hand (tests/trailer_test.cjs closed loop). Asks stay a little inside that.
+  T.jackknifeRad = Math.max(10 * DEG, steadyAngle(kMax, T) - LAG_MARGIN_RAD);
+  T.maxRefRad = Math.min(T.jackknifeRad - 2 * DEG, steadyAngle(0.85 * kMax, T));
   return true;
 }
 
@@ -422,8 +426,10 @@ export class JackknifeWatch {
     if (near) this.armed = true;
     this.tofFar = this.armed && !near;
   }
+  /** jackknife: past the angle reversing can recover from. byToF (the rear sensor lost the
+   * trailer) is a warning only: it can't see far round a short trailer at wide angles. */
   state(phi, phiFresh) {
     const byAngle = phiFresh && Math.abs(phi) > this.T.jackknifeRad;
-    return { jackknife: byAngle || this.tofFar, byAngle, byToF: this.tofFar };
+    return { jackknife: byAngle, byAngle, byToF: this.tofFar };
   }
 }

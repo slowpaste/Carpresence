@@ -188,7 +188,7 @@ const assert = require('node:assert/strict');
   const jw = new T.JackknifeWatch();
   jw.onToF(null); assert(!jw.state(0, true).jackknife, 'nothing fitted: no ToF alarm');
   jw.onToF(0.05); jw.onToF(0.15);
-  assert(jw.state(0, true).byToF);
+  assert(jw.state(0, true).byToF && !jw.state(0, true).jackknife, 'the rear sensor losing it is a warning, not a jackknife');
   jw.onToF(0.06);
   assert(!jw.state(10 * DEG, true).jackknife && jw.state(45 * DEG, true).byAngle);
 
@@ -196,12 +196,16 @@ const assert = require('node:assert/strict');
   const { AssistDriver, intentFromStick } = await import('../public/js/assist.js');
   const as = new AssistDriver();
   const back = intentFromStick(0, -0.8, true), fwd = intentFromStick(0, 0.8, true);
-  let o = as.step(back, { trailer: { phi: 0, fresh: true, jackknife: true } });
-  assert(o.throttle === 0 && o.trailerHold === 'jackknife', 'no reversing while jackknifed');
+  // Past the controllable angle, or no angle: a warning, and the stick has the wheels (slower)
+  const steerBack = intentFromStick(0.7, -0.8, true);
+  let o; for (let i = 0; i < 30; i++) o = as.step(steerBack, { trailer: { phi: 30 * DEG, fresh: true, jackknife: true }, dt: 0.033 });
+  assert(o.throttle < 0 && o.trailerHold === 'jackknife', 'reversing still allowed past the limit, with the warning');
+  assert(Math.abs(o.steering - 0.7) < 0.05, `the stick steers directly: ${o.steering}`);
+  assert(o.vAllowed <= TRAILER.reverseSpeed * 0.6 + 1e-9, 'and slower');
   o = as.step(fwd, { trailer: { phi: 45 * DEG, fresh: true, jackknife: true } });
   assert(o.throttle > 0, 'forward allowed to straighten it');
-  o = as.step(back, { trailer: { phi: 0, fresh: false, jackknife: false } });
-  assert(o.throttle === 0 && o.trailerHold === 'no-angle', 'no blind reversing');
+  for (let i = 0; i < 30; i++) o = as.step(back, { trailer: { phi: 0, fresh: false, jackknife: false }, dt: 0.033 });
+  assert(o.throttle < 0 && o.trailerHold === 'no-angle', 'no angle: reversing allowed with the warning');
   // Trailer swung left (+), stick straight back: steer so the trailer comes back (truck curvature +)
   o = as.step(back, { trailer: { phi: 15 * DEG, fresh: true, jackknife: false } });
   const { curvatureForSteering } = await import('../public/js/navigation.js');

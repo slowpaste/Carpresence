@@ -771,18 +771,19 @@ function showTrailer(t) {
   vslam.trailerView = t ? { phi: t.fresh ? t.phiDeg * Math.PI / 180 : 0, known: t.fresh && t.zeroKnown, jackknife: t.jackknife } : null;
   if (!t) { hudTrailer.hidden = true; if (performance.now() - trailerSentMs > 1500) trailerStatus.textContent = ''; return; }
   let text, warn = true;
-  // Past the angle reversing can follow is normal in a tight forward turn (~24° at full lock on
-  // this short trailer): only the rear sensor losing it is a real fold
-  if (t.jackknife) text = t.byToF ? 'Trailer jackknifed (rear sensor lost it) · pull forward'
-    : `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}° · too angled to back up (forward straightens it)`;
-  else if (!t.seen) text = 'Trailer pole not seen · no reversing';
+  // The limit is where reversing stops being controllable: full-lock counter-steer only just holds
+  // the angle there. Forward turns can pass it (forward straightens it). The rear sensor losing
+  // the trailer is a warning only
+  if (t.jackknife) text = `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}° · past the reversing limit (forward straightens it)`;
+  else if (!t.seen) text = 'Trailer pole not seen · reversing is unassisted';
   else if (!t.zeroKnown) text = 'Trailer: drive forward straight ~40 cm';
+  else if (t.byToF) text = `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}° · rear sensor lost it`;
   else { text = `Trailer ${t.phiDeg > 0 ? '+' : ''}${Math.round(t.phiDeg)}°`; warn = false; }
   hudTrailer.textContent = text;
   hudTrailer.hidden = false;
   hudTrailer.classList.toggle('warn', warn);
-  trailerStatus.textContent = text + (t.byToF ? ' · the rear sensor no longer sees it' : '') +
-    (Number.isFinite(t.jackknifeDeg) ? ` · reversing holds it within ${Math.round(t.maxDeg)}°, jackknifed past ${Math.round(t.jackknifeDeg)}°` : '') +
+  trailerStatus.textContent = text + (t.byToF ? ' · warning: the rear sensor no longer sees it' : '') +
+    (Number.isFinite(t.jackknifeDeg) ? ` · reversing holds it within ${Math.round(t.maxDeg)}°, uncontrollable past ${Math.round(t.jackknifeDeg)}°` : '') +
     (!t.zeroKnown && t.seen ? ' (or line it up and press "Trailer is straight now")' : '');
 }
 
@@ -2095,7 +2096,7 @@ function frameStep(nowMs) {
     if (remoteAssist) {
       if (input.manualOverride) driveLabel += ' · assisted on truck';
       const hold = aids.brain?.assist?.trailerHold;
-      if (hold && input.manualOverride) driveLabel += hold === 'jackknife' ? ' · trailer jackknifed: pull forward' : ' · trailer angle unknown: no reversing';
+      if (hold && input.manualOverride) driveLabel += hold === 'jackknife' ? ' · trailer past the reversing limit: steering is yours, forward straightens it' : ' · trailer angle unknown: steering is yours, slow';
       else if (aids.brain?.assist?.limited && input.manualOverride) driveLabel += ' · held back';
     } else if (aids.settings.assist && !remoteBrain() && !state.estop) {
       assistOut = aids.localAssist(aids.intent(stick.steering, stick.throttle, state.crawlMode), state.crawlMode, dt, nowMs, state.mode === 'sim' ? simTrailer.state : null);

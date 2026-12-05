@@ -84,8 +84,9 @@ export class AssistDriver {
    * Returns { steering, throttle, vAllowed, free, limited, trailerHold? }.
    *
    * With a trailer, reversing steers the trailer: the stick's curvature becomes the angle the
-   * trailer is held at (trailer.js), so it goes where the stick points instead of folding up. It
-   * won't reverse without a fresh angle or once jackknifed (forward straightens it).
+   * trailer is held at (trailer.js), so it goes where the stick points instead of folding up.
+   * Without a fresh angle, or past the angle reversing recovers from, it warns (trailerHold) and
+   * hands the wheels to the stick at reduced speed rather than refusing.
    */
   step(intent, { vMeas: vSlam = 0, pose = null, points = null, crawl = true, dt = 0.033, trailer = null } = {}) {
     const veh = this.veh;
@@ -160,16 +161,14 @@ export class AssistDriver {
   _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer }) {
     const veh = this.veh;
     this._sidePush = 0;
+    // Past the angle reversing can recover from, or with no angle: a warning, not a stop. The
+    // stick steers the wheels directly (the driver can still work it), slower, obstacles still count
     const hold = trailer.jackknife ? 'jackknife' : !trailer.fresh ? 'no-angle' : null;
-    // Wheels: steer the trailer when its angle is known; otherwise leave them where the stick is
     const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kReq);
     const steering = hold ? Math.max(-1, Math.min(1, Number.isFinite(intent?.steering) ? intent.steering : steeringForCurvature(kReq, veh)))
       : steeringForCurvature(kCmd, veh);
-    if (hold) {
-      this._i = 0;
-      return (this.last = { steering, steeringPush: 0, throttle: 0, vAllowed: 0, free: 0, limited: true, trailerHold: hold });
-    }
-    let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), TRAILER.reverseSpeed) : TRAILER.reverseSpeed;
+    const vTop = hold ? TRAILER.reverseSpeed * 0.6 : TRAILER.reverseSpeed;
+    let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), vTop) : vTop;
     let free = Infinity;
     if (points && points.length) {
       free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, trailer);
@@ -179,6 +178,6 @@ export class AssistDriver {
       if (free <= 0.005) vAllow = 0;
     }
     const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
-    return (this.last = { steering, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited });
+    return (this.last = { steering, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : {}) });
   }
 }
