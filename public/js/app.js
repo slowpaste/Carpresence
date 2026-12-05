@@ -1940,6 +1940,10 @@ function updateLagChip(nowMs) {
     const pacing = state.phoneStatus?.ble?.pacingMs;
     text = `link ${Math.round(aids.clock.rttMs)} ms` + (Number.isFinite(pacing) ? ` · pacing ${pacing} ms` : '') + (stale ? ` · ${stale} late dropped` : '');
   } else if (state.wsConnected) text = 'link —';
+  // How far the prediction lands from where the truck really was (and an unpredicted picture)
+  const sc = aids.settings.predict ? aids.score.summary() : null;
+  if (text && sc) text += ` · prediction ${sc.errCm} cm off (${sc.baseCm} without)`;
+  hudLag.title = sc ? `Lag prediction, last 10 s of driving (${sc.n} checks): the predicted position was on average ${sc.errCm} cm and ${sc.headDeg}° from where the truck really was when your input reached it; the delayed picture without prediction was ${sc.baseCm} cm and ${sc.headBaseDeg}° off.` : '';
   hudLag.textContent = text;
   hudLag.hidden = !text;
   hudLag.classList.toggle('warn', state.mode === 'live' && aids.clock.rttMs > 300);
@@ -2162,7 +2166,9 @@ function frameStep(nowMs) {
   // commands (assisted, autonomy), else what this frame commands, through the truck's ESC and
   // steering response (learned when the brain has)
   // (assisted without hold speed: the stick's throttle goes through as is, so predict that)
-  const predIntent = brainDriving || (remoteAssist && opIntent.hold) ? opIntent : aids.commandMotion(cmdSteering, cmdThrottle, state.crawlMode);
+  let predIntent = brainDriving || (remoteAssist && opIntent.hold) ? opIntent : aids.commandMotion(cmdSteering, cmdThrottle, state.crawlMode);
+  // Assist on the phone: what it will make of the stick (its trailer steering, side push, speed cap)
+  if (remoteAssist && !brainDriving && !state.estop) predIntent = aids.remoteAssistMotion(predIntent, stick.steering, stick.throttle, state.crawlMode, nowMs);
 
   // 3. 8-byte BLE control frame at 50 Hz
   let packetHex = bleHexText.textContent;
@@ -2294,7 +2300,9 @@ function frameStep(nowMs) {
     // reaches the truck half a round trip from now
     const oneWay = aids.lagMs('live') ?? 0;
     const age = (remoteBrain() ? aids.clock.ageOf(aids.brain?.t) : null) ?? oneWay;
-    aids.predict(vslam.pose, age, aids.uplinkMs(state.phoneStatus) ?? oneWay, predIntent, nowMs);
+    // Where the brain reports what it really sent (assisted, autonomy), that is what's in flight
+    aids.predict(vslam.pose, age, aids.uplinkMs(state.phoneStatus) ?? oneWay, predIntent, nowMs,
+      remoteBrain() ? aids.brainActual(nowMs, state.phoneStatus, state.crawlMode) : null);
     // The truck's top camera (switched on in a call) takes over the vehicle camera view; the
     // driving camera is paused meanwhile, so its overlays (path, reprojection) don't apply
     const upView = truckCall.upOn ? $('call-up-view') : null;

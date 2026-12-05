@@ -210,7 +210,7 @@ export class AssistDriver {
     }
     const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
     const hit = freeDistance.hit;
-    return (this.last = { steering: steerOut, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : {}),
+    return (this.last = { steering: steerOut, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : { trailerSteer: true }),
       hit: hit && free < 0.3 ? { x: +hit.x.toFixed(3), y: +hit.y.toFixed(3), by: hit.by, phiDeg: +(hit.phi * 180 / Math.PI).toFixed(1), ...(hit.t0 !== undefined ? { t0: +hit.t0.toFixed(3) } : {}) } : null });
   }
 }

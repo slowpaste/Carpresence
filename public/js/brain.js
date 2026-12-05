@@ -133,6 +133,7 @@ const st = {
   seq: 0,
   lastTick: performance.now(),
   lastStateMs: 0, lastMapMs: 0,
+  sent: [],                    // [[phone ms, steering, throttle]] recently sent (sendControl)
   perf: { n: 0, sum: 0, max: 0, ticks: 0, frames: 0, imu: 0, out: {} },
   decoding: false,
   // Rollover (see FALL_DEG)
@@ -647,6 +648,7 @@ function publish(now) {
       data: brainStateSnapshot(vslam, {
         perf: P.out, imuHz: P.out.imuHz,
         t: Date.now(),                 // phone clock: lets the cockpit age the pose for lag prediction
+        sent: st.sent,                 // commands really sent: the in-flight part of the prediction
         sensorTimeMs: st.lastImu?.t > 0 ? st.lastImu.t * 1000 : null,
         mapFrame: st.mapFrame,
         paintScans: rangePaint.snapshot(vslam, performance.now(), st.mapFrame),
@@ -655,7 +657,7 @@ function publish(now) {
         rangeInputStats: { received:{...st.rangeInput.received}, overwritten:{...st.rangeInput.overwritten}, rejected:{...st.rangeInput.rejected} },
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
-        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null, hit: assist.last.hit || null } : { stale: st.driveStale },
+        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null, hit: assist.last.hit || null, push: +(assist.last.steeringPush || 0).toFixed(3), trailerSteer: Boolean(assist.last.trailerSteer), out: [+assist.last.steering.toFixed(3), +assist.last.throttle.toFixed(3)] } : { stale: st.driveStale },
         trailer: trailer.state ? {
           phiDeg: +(trailer.state.phi * 180 / Math.PI).toFixed(1), fresh: trailer.state.fresh, seen: trailer.state.seen,
           zeroKnown: trailer.state.zeroKnown, jackknife: trailer.state.jackknife, byAngle: trailer.state.byAngle, byToF: trailer.state.byToF,
@@ -700,6 +702,10 @@ function publish(now) {
 
 function sendControl(steering, throttle, plan = null) {
   st.seq = (st.seq + 1) & 0xff;
+  // The last ~0.7 s of what was really sent (phone time), for the cockpit's lag prediction
+  const tNow = Date.now(), S = st.sent;
+  if (!S.length || tNow - S[S.length - 1][0] >= 30 || Math.abs(S[S.length - 1][1] - steering) > 0.05 || Math.abs(S[S.length - 1][2] - throttle) > 0.05) S.push([tNow, +steering.toFixed(3), +throttle.toFixed(3)]);
+  while (S.length && tNow - S[0][0] > 700) S.shift();
   const frame = (s, t) => Array.from(encodeControlPacket({ seq: st.seq, steering: s, throttle: t, armed: true, crawlMode: st.crawl, estop: false, trim: st.trimUs }));
   const msg = { type: 'control', packet: frame(steering, throttle) };
   // What the phone plays if the next command doesn't come (short-plan.js); older apps ignore it

@@ -10,7 +10,7 @@
  *  - a simulated link lag for the simulator, so all of the above can be tried and tuned there
  */
 
-import { LagClock, LagPredictor, projectGround, frameShift } from './predict.js';
+import { LagClock, LagPredictor, PredictionScore, projectGround, frameShift } from './predict.js';
 import { ObstacleField, clearances, glowLevels, GlowSmoother, BODY_HALF_WIDTH } from './proximity.js';
 import { AssistDriver, intentFromStick } from './assist.js';
 import { SpeedCurve } from './speed-curve.js';
@@ -26,6 +26,7 @@ export class DrivingAids {
     try { Object.assign(this.settings, JSON.parse(localStorage.getItem(PREFS_KEY) || '{}')); } catch { /* storage off */ }
     this.clock = new LagClock();
     this.predictor = new LagPredictor();
+    this.score = new PredictionScore();       // prediction vs what really happened
     this.glow = new GlowSmoother();
     this.obstacles = new ObstacleField();   // used when SLAM runs in this cockpit (sim / elsewhere)
     this.assist = new AssistDriver(vslam.vehicle);
@@ -155,6 +156,38 @@ export class DrivingAids {
     return { v: speedForThrottle(throttle, crawl, veh), k: curvatureForSteering(steering, veh) };
   }
 
+  /**
+   * The commands the brain on the phone really sent (brain_state.sent), as [{t, v, k}] with t the
+   * local (performance.now) time each takes effect on the truck: phone time → local, plus the
+   * phone → truck Bluetooth delay. Null without a fresh report or a synced clock.
+   */
+  brainActual(nowMs, phoneStatus, crawl) {
+    const sent = this.brain?.sent, off = this.clock.offsetMs;
+    if (!this.brainFresh(nowMs) || !Array.isArray(sent) || !sent.length || !this.clock.ready || !Number.isFinite(off)) return null;
+    const pacing = phoneStatus?.ble?.pacingMs;
+    const toLocal = performance.now() - Date.now() - off + (Number.isFinite(pacing) ? pacing + 10 : 30);
+    return sent.map(([t, steering, throttle]) => ({ t: t + toLocal, ...this.commandMotion(steering, throttle, crawl) }));
+  }
+
+  /**
+   * What the truck will do with the stick, assist on the phone in between: its reversing steering
+   * with the trailer (the controller's, not the stick's), the side push it adds going forward, and
+   * the speed it holds back to near obstacles. From its latest report; `raw` without one.
+   */
+  remoteAssistMotion(raw, steering, throttle, crawl, nowMs) {
+    const a = this.brain?.assist;
+    if (!this.brainFresh(nowMs) || !Array.isArray(a?.out) || Math.abs(throttle) < 0.005) return raw;
+    const veh = this.vslam.vehicle;
+    const k = a.trailerSteer && throttle < 0 ? curvatureForSteering(a.out[0], veh)
+      : curvatureForSteering(Math.max(-1, Math.min(1, steering + (a.push || 0))), veh);
+    let v = raw.v;
+    if (a.limited && a.out[1] * throttle > 0) {
+      const vCap = Math.abs(speedForThrottle(a.out[1], crawl, veh));
+      v = Math.sign(v) * Math.min(Math.abs(v), vCap);
+    }
+    return { ...raw, v, k };
+  }
+
   /** Local assisted driving (SLAM in this cockpit). */
   localAssist(intent, crawl, dt, nowMs, trailer = null) {
     const pose = this.vslam.pose;
@@ -165,10 +198,11 @@ export class DrivingAids {
    * Prediction for this frame. obs: last pose the operator has seen; ageMs: its age; upMs: delay
    * until the truck acts on input given now; cur: current intent {v, k}.
    */
-  predict(obs, ageMs, upMs, cur, nowMs) {
+  predict(obs, ageMs, upMs, cur, nowMs, actual = null) {
     this.predictor.record(cur.v, cur.k, nowMs);
     if (!this.settings.predict) { this.vslam.ghost = null; this.lastPrediction = null; return null; }
-    const p = this.predictor.predict(obs, ageMs, upMs, cur, { nowMs });
+    const p = this.predictor.predict(obs, ageMs, upMs, cur, { nowMs, actual });
+    this.score.update(nowMs, nowMs - ageMs, obs, p.ghost, upMs);
     const moving = Math.abs(p.ghost.v) > 0.01 || Math.abs(cur.v) > 0.005 || Math.hypot(p.ghost.x - obs.x, p.ghost.y - obs.y) > 0.01;
     this.vslam.ghost = moving ? { x: p.ghost.x, y: p.ghost.y, theta: p.ghost.theta, path: p.path.filter((_, i) => i % 3 === 0).map(([x, y]) => [x, y]) } : null;
     this.lastPrediction = { ...p, obs, moving };

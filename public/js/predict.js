@@ -85,19 +85,33 @@ export class LagPredictor {
   }
 
   /**
+   * What the truck executes at local time tExec: what was really sent to it, where the brain has
+   * reported that (`actual`: [{t: local ms it takes effect, v, k}]), else this cockpit's history
+   * at tExec − uplink.
+   */
+  _execAt(tExec, uplinkMs, actual) {
+    if (actual?.length && tExec >= actual[0].t && tExec <= actual[actual.length - 1].t + 40) {
+      let c = actual[0];
+      for (const a of actual) { if (a.t <= tExec) c = a; else break; }
+      return c;
+    }
+    return this._cmdAt(tExec - uplinkMs);
+  }
+
+  /**
    * obs: last reported pose {x, y, theta, v}; ageMs: its age; uplinkMs: one-way delay to the
    * truck; cur: the input being given now {v, k}. Returns { ghost, path: [[x, y, theta]...],
    * horizonS } in world coordinates. Without history it simply extrapolates.
    */
-  predict(obs, ageMs, uplinkMs, cur, { horizonS = 1.4, maxLen = 0.7, nowMs = performance.now(), dt = 0.02 } = {}) {
+  predict(obs, ageMs, uplinkMs, cur, { horizonS = 1.4, maxLen = 0.7, nowMs = performance.now(), dt = 0.02, actual = null } = {}) {
     const tObs = nowMs - ageMs;
     // The wheels at the observed moment: where the command then had steered them
-    const s = { x: obs.x, y: obs.y, th: obs.theta, v: obs.v || 0, k: this._cmdAt(tObs - uplinkMs).k };
+    const s = { x: obs.x, y: obs.y, th: obs.theta, v: obs.v || 0, k: this._execAt(tObs, uplinkMs, actual).k };
     const v0 = s.v;
     // 1. Replay what is in flight: the truck at time (now − age + s) executes what was sent at (now − age + s − uplink)
     const headings = [[tObs, s.th]]; // [local ms, heading] along the replay, for headingAt()
     for (let e = 0; e < ageMs + uplinkMs; e += dt * 1000) {
-      this._step(s, this._cmdAt(tObs + e - uplinkMs), dt);
+      this._step(s, this._execAt(tObs + e, uplinkMs, actual), dt);
       headings.push([tObs + e + dt * 1000, s.th]);
     }
     this._replay = { tObs, th0: obs.theta, v0, uplinkMs, headings };
@@ -176,4 +190,54 @@ export function frameShift(theta0, theta1, W) {
   const f = W / 2 / Math.tan(CAMERA.hfovRad / 2);
   // Turning left (CCW, +) moves the scene right in the picture
   return Math.max(-0.3 * W, Math.min(0.3 * W, f * Math.tan(d)));
+}
+
+/**
+ * How well the prediction matches what really happened. Every predicted position (the ghost:
+ * where the truck will be when the input given now reaches it) is kept with the time it is for;
+ * when a pose for that time arrives, the distance between them is the prediction's error. The
+ * same distance from the pose the operator was looking at when the ghost was made is what an
+ * unpredicted picture is off by, for comparison. Only while moving; the last 10 s.
+ */
+export class PredictionScore {
+  constructor(windowMs = 10000) { this.windowMs = windowMs; this.reset(); }
+  reset() { this.ghosts = []; this.samples = []; this._lastObsT = null; this._lastKeepT = -Infinity; }
+
+  /** Each frame: nowMs; obsT: local time of the pose obs; ghost {x,y,theta} for nowMs + upMs. */
+  update(nowMs, obsT, obs, ghost, upMs) {
+    if (this._lastObsT === null || Math.abs(obsT - this._lastObsT) > 5) {
+      this._lastObsT = obsT;
+      // The prediction for exactly obsT: between the two kept either side (at most 200 ms apart)
+      let best = null;
+      const G = this.ghosts, i = G.findIndex((g) => g.t >= obsT);
+      if (i > 0 && G[i].t - G[i - 1].t <= 200) {
+        const a = G[i - 1], b = G[i], f = (obsT - a.t) / (b.t - a.t || 1), L = (u, w) => u + f * (w - u);
+        const La = (u, w) => u + f * Math.atan2(Math.sin(w - u), Math.cos(w - u));
+        best = { x: L(a.x, b.x), y: L(a.y, b.y), theta: La(a.theta, b.theta), bx: L(a.bx, b.bx), by: L(a.by, b.by), bth: La(a.bth, b.bth) };
+      }
+      if (best) {
+        const base = Math.hypot(best.bx - obs.x, best.by - obs.y);
+        if (base > 0.005) {
+          const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
+          this.samples.push({ t: nowMs, err: Math.hypot(best.x - obs.x, best.y - obs.y), base,
+            head: Math.abs(wrap(best.theta - obs.theta)), headBase: Math.abs(wrap(best.bth - obs.theta)) });
+        }
+      }
+    }
+    if (ghost && nowMs - this._lastKeepT >= 15) {
+      this._lastKeepT = nowMs;
+      this.ghosts.push({ t: nowMs + upMs, x: ghost.x, y: ghost.y, theta: ghost.theta, bx: obs.x, by: obs.y, bth: obs.theta });
+    }
+    while (this.ghosts.length && this.ghosts[0].t < nowMs - 3000) this.ghosts.shift();
+    while (this.samples.length && this.samples[0].t < nowMs - this.windowMs) this.samples.shift();
+  }
+
+  /** {n, errCm, baseCm, headDeg, headBaseDeg} (means over the window), or null with too few. */
+  summary() {
+    const S = this.samples;
+    if (S.length < 5) return null;
+    const m = (f) => S.reduce((a, x) => a + f(x), 0) / S.length;
+    return { n: S.length, errCm: +(m((x) => x.err) * 100).toFixed(1), baseCm: +(m((x) => x.base) * 100).toFixed(1),
+      headDeg: +(m((x) => x.head) * 180 / Math.PI).toFixed(1), headBaseDeg: +(m((x) => x.headBase) * 180 / Math.PI).toFixed(1) };
+  }
 }
