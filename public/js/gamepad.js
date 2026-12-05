@@ -232,14 +232,16 @@ export class GamepadController {
       gpThrot = trig(r2, dz.r2) - trig(l2, dz.l2);
       gpActive = Math.abs(gpSteer) > 0 || Math.abs(gpThrot) > 0;
 
-      // Edge-triggered buttons: A(0), B(1), X(2), Y(3), D-Left(14), D-Right(15)
+      // Edge-triggered buttons (standard mapping): ✕/A 0, ○/B 1, □/X 2, △/Y 3, Select 8, Start 9, D-pad 12-15
       const btnMap = [
         [0, 'toggleCrawl'],
         [1, 'estop'],
-        [2, 'resetVslam'],
-        [3, 'toggleCamera'],
+        // Face buttons (standard: 2 □ / X, 3 △ / Y; the raw Linux layout has them the other way)
+        [isStandard ? 2 : 3, 'toggleAssist'], // □: assisted ↔ unassisted
+        [isStandard ? 3 : 2, 'honk'],         // △
+        [9, 'resetVslam'],                    // Start / Options / Menu: reset the map
         [8, 'swapPip'], // Select / Back / Share: main view camera ↔ map
-        [isStandard ? 12 : -1, 'honk'], // D-pad up (raw Linux layout: 12 is the right-stick click)
+        [isStandard ? 12 : -1, 'toggleCamera'], // D-pad up (raw Linux layout: 12 is the right-stick click)
         [14, 'trimLeft'],
         [15, 'trimRight'],
         // Right-stick click: toggle map/car view lock (raw Linux layout reports it as 12)

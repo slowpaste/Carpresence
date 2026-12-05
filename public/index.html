@@ -69,6 +69,10 @@
         <div class="toolbar-spacer"></div>
 
 
+        <div class="seg" role="group" aria-label="Assisted driving" title="Assisted: slows for obstacles (down to a creep) and holds the trailer when reversing. Gamepad □ toggles it.">
+          <button id="btn-assist-on" class="seg-btn active" type="button" aria-pressed="true">Assisted</button>
+          <button id="btn-assist-off" class="seg-btn" type="button" aria-pressed="false">Unassisted</button>
+        </div>
         <details id="driving-menu" class="menu">
           <summary class="btn">Driving</summary>
           <div class="menu-panel driving-panel">
@@ -180,7 +184,7 @@
           </div>
         </details>
 
-        <details id="capture-menu" class="menu">
+        <details id="capture-menu" class="menu" hidden>
           <summary class="btn">Capture</summary>
           <div class="menu-panel capture-panel">
             <div class="menu-heading">Camera colours</div>
@@ -394,7 +398,7 @@
           <span><kbd>T</kbd> 2D/3D</span>
           <span><kbd>C</kbd> camera</span>
           <span><kbd>Space</kbd> E-stop</span>
-          <span>Pad: <kbd>LS</kbd> steer · <kbd>R2</kbd> forward · <kbd>L2</kbd> reverse · <kbd>RS</kbd> orbit · <kbd>L1</kbd><kbd>R1</kbd> zoom · <kbd>R3</kbd> map/car · <kbd>Select</kbd> map/split</span>
+          <span>Pad: <kbd>LS</kbd> steer · <kbd>R2</kbd> forward · <kbd>L2</kbd> reverse · <kbd>RS</kbd> orbit · <kbd>L1</kbd><kbd>R1</kbd> zoom · <kbd>R3</kbd> map/car · <kbd>Select</kbd> map/split · <kbd>□</kbd> assisted · <kbd>△</kbd> honk · <kbd>Start</kbd> reset map · <kbd>D↑</kbd> camera</span>
         </div>
       </div>
     </aside>

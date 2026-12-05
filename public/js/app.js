@@ -1954,6 +1954,7 @@ function syncAutoSwitches(auto) {
   }
 }
 
+let setAssisted = () => {};
 // Driving menu: assisted manual, prediction, glow, simulated lag
 {
   const bind = (id, key) => {
@@ -1964,6 +1965,24 @@ function syncAutoSwitches(auto) {
   };
   bind('chk-assist', 'assist');
   bind('chk-hold-speed', 'holdSpeed');
+  // Assisted / Unassisted on the toolbar (and the gamepad's □), kept in step with the menu's box
+  const chkAssist = $('chk-assist'), btnAssistOn = $('btn-assist-on'), btnAssistOff = $('btn-assist-off');
+  const showAssist = () => {
+    const on = Boolean(aids.settings.assist);
+    btnAssistOn.classList.toggle('active', on); btnAssistOn.setAttribute('aria-pressed', String(on));
+    btnAssistOff.classList.toggle('active', !on); btnAssistOff.setAttribute('aria-pressed', String(!on));
+  };
+  setAssisted = (on) => {
+    aids.settings.assist = Boolean(on); aids.save();
+    if (chkAssist) chkAssist.checked = Boolean(on);
+    showAssist();
+  };
+  chkAssist?.addEventListener('change', showAssist);
+  btnAssistOn.addEventListener('click', () => setAssisted(true));
+  btnAssistOff.addEventListener('click', () => setAssisted(false));
+  showAssist();
+  // The Capture menu is for development (dataset capture): shown with ?capture in the URL
+  if (new URLSearchParams(location.search).has('capture')) $('capture-menu').hidden = false;
   const resp = $('sel-throttle-response');
   if (resp) {
     resp.value = aids.settings.throttleResponse || 'even';
@@ -2052,6 +2071,7 @@ function frameStep(nowMs) {
       else toggleMapOrientation();
     }
     if (act === 'honk') honk();
+    if (act === 'toggleAssist') setAssisted(!aids.settings.assist);
     if (act === 'trimLeft') adjustTrim(-5);
     if (act === 'trimRight') adjustTrim(5);
   }
