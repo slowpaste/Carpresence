@@ -184,6 +184,13 @@ const assert = require('node:assert/strict');
   const slow = { ...TRAILER, effL: 0.2 };
   assert(Math.abs(T.propagatePhi(20 * DEG, 0, 0.1, slow)) > Math.abs(T.propagatePhi(20 * DEG, 0, 0.1)), 'a scrubbing trailer straightens more slowly');
 
+  // 5c. The trailer's own back end, as the lidar saw it on the truck (body-frame x, y at the angle
+  // then): assist kept stopping for these. They must fall inside the outline the scan masks
+  for (const [x, y, phiDeg] of [[-0.18, -0.118, -42.9], [-0.212, -0.114, -39.4], [-0.239, -0.071, -24.8],
+    [-0.166, -0.133, -56.6], [-0.111, -0.163, -75.7], [-0.234, -0.042, -13.6], [-0.233, -0.123, -42.4]]) {
+    assert(T.trailerBoxDistance(x, y, phiDeg * DEG) < 0.01, `own return masked: ${x},${y} at ${phiDeg}°: ${T.trailerBoxDistance(x, y, phiDeg * DEG)}`);
+  }
+
   // 6. Jackknife watch: the ToF counts only after it has seen the trailer
   const jw = new T.JackknifeWatch();
   jw.onToF(null); assert(!jw.state(0, true).jackknife, 'nothing fitted: no ToF alarm');

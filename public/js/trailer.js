@@ -34,15 +34,17 @@ export const TRAILER = {
   axleM: 0.085,
   // How the trailer actually swings, as an ideal trailer's axle distance behind the pole: its
   // axle is solid (both tyres turn together), so in any turn one scrubs and that resists swinging.
-  // Learned from driving (TrailerResponse); until then the geometric axleM.
+  // TrailerResponse estimates it from driving, but the brain doesn't apply it: lagged angle
+  // readings bias it long (19-27 cm on the truck vs ≤ 11 cm shown by a fold). Null = axleM.
   effL: null,
   wheelR: 0.020,             // m, the trailer's wheels (axle ~20 mm off the floor)
   poleAt: { back: 0.115, side: -0.035 },   // drawing only: the angle comes from the pole's track
-  // The trailer's outline, along its axis behind the hitch and to each side [est. from photos:
-  // ~115 mm box from ~30 mm behind the hitch, ~93 mm over the wheels]
-  box: { from: 0.03, to: 0.14, halfWidth: 0.048 },
-  // Two circles covering the box, for the planner's clearance field
-  circles: [{ d: 0.058, r: 0.056 }, { d: 0.112, r: 0.056 }],
+  // The trailer's outline, along its axis behind the hitch and to each side [width est. from
+  // photos, ~93 mm over the wheels; length measured: the lidar sees its back end 15-19 cm behind
+  // the hitch (assist stopping for it, 250 sightings), where photos suggested 14]
+  box: { from: 0.03, to: 0.19, halfWidth: 0.048 },
+  // Three circles covering the box, for the planner's clearance field
+  circles: [{ d: 0.058, r: 0.056 }, { d: 0.105, r: 0.056 }, { d: 0.15, r: 0.056 }],
   // Set from how tight the truck really turns (setTurnLimit: the learned full lock, motion-model.js)
   turnLimit: 0,              // 1/m, the truck's tightest turn
   maxRefRad: 0,              // widest angle assisted reversing / the planner will ask for
@@ -72,7 +74,7 @@ export const HITCH_BEHIND_AXLE = REAR_AXLE_X - TRAILER.hitchX; // m (≈ 0.04)
  */
 export const TRAILER_BODY = {
   hitchZ: 0.028,                                         // hitch pin above the floor [est.]
-  bed: { x0: -0.14, x1: -0.03, hw: TRAILER.box.halfWidth, z0: -0.006, z1: 0, massKg: 0.033 },
+  bed: { x0: -TRAILER.box.to, x1: -TRAILER.box.from, hw: TRAILER.box.halfWidth, z0: -0.006, z1: 0, massKg: 0.033 },
   battery: { x0: -0.125, x1: -0.045, hw: 0.025, z0: 0, z1: 0.0358, massKg: 0.220 },
   pole: { x: -TRAILER.poleAt.back, y: TRAILER.poleAt.side, r: 0.004, z1: 0.135 },
   wheel: { x: -TRAILER.axleM, y: TRAILER.box.halfWidth + 0.010, z: TRAILER.wheelR - 0.028, r: TRAILER.wheelR, hw: 0.006, massKg: 0.006 },
