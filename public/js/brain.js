@@ -26,6 +26,7 @@ import { toBody } from './live-avoid.js';
 import { LAYOUT } from './vehicle-spec.js';
 import { RangePaintStream } from './range-paint-stream.js';
 import { readFrameStamp } from './frame-stamp.js';
+import { ImuShake, PassScorer, TraverseMemory, bodyQuery } from './traverse.js';
 import { cameraCal, normalizeCameraCal, saveCameraCal, setCameraCalOverride } from './camera-model.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
@@ -97,6 +98,8 @@ const trailer = (() => {
   const response = new TrailerResponse(); response.load(j);
   return { on: j?.on !== false, tracker: TrailerTracker.fromJSON(j), response, jack: new JackknifeWatch(), fwSentMs: -1e9, offSends: 0, state: null };
 })();
+// What the truck has driven over and how that went (eases assist for proven-traversable things)
+const shake = new ImuShake(), passScore = new PassScorer(), traverse = new TraverseMemory();
 const saveTrailer = () => { try { localStorage.setItem(TRAILER_KEY, JSON.stringify({ on: trailer.on, ...trailer.tracker.toJSON(), ...trailer.response.toJSON() })); } catch { /* storage off */ } };
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
@@ -178,6 +181,7 @@ function connect() {
         if (trailer.on && st.tofRaw) { trailer.jack.onToF(st.tofRaw.rear); st.tofRaw = { ...st.tofRaw, rear: null }; }
         st.tofFresh = true;
         obstacles.setToF(st.tofRaw, vslam.pose, st.telemetryMs);
+        traverse.observe(obstacles.tof.pts, st.telemetryMs / 1000);
         break;
       case 'lidar': {
         let scan = lidarToScan(msg);
@@ -241,6 +245,7 @@ function onImu(s) {
   st.perf.imu++;
   const a = st.imuAcc || (st.imuAcc = { n: 0, gx: 0, gy: 0, gz: 0, ax: 0, ay: 0, az: 0 });
   if (Number.isFinite(s.t)) motionHist.push(s.t, s.gyro.z, vslam.pose.v || 0);
+  shake.push(s);
   a.n++; a.gx += s.gyro.x; a.gy += s.gyro.y; a.gz += s.gyro.z; a.ax += s.accel.x; a.ay += s.accel.y; a.az += s.accel.z;
   st.lastImu = s;
 }
@@ -410,6 +415,7 @@ function clearMap() {
   st.frame?.close?.(); st.frame = null; st.frameStamp = null;
   st.mapFrame = crypto.randomUUID();
   vslam.reset({ x: 0, y: 0, theta: 0 });
+  traverse.reset(); passScore.reset();   // in the old map's frame
   st.lidarFresh = st.tofFresh = st.tof8Fresh = false;
   st.rangeInput = { received: {lidar:0,depth:0,perimeter:0}, overwritten: {lidar:0,depth:0,perimeter:0}, rejected: {lidar:0,depth:0,perimeter:0} };
   peopleTracker.reset();
@@ -471,6 +477,7 @@ function onCommand(msg) {
     case 'stitch': {
       const r = vslam.stitchMapNow();
       st.mapFrame = crypto.randomUUID(); // world-anchored colours need fresh observations
+      traverse.reset();                  // the stitch moves the frame
       send({ type: 'brain_event', event: 'stitched', stitched: r.stitched, elapsedMs: Math.round(r.elapsedMs) });
       break;
     }
@@ -587,6 +594,7 @@ function tick() {
   }
   const ms = performance.now() - t0;
   if (sensors) obstacles.setLidar(sensors.d500Scan, vslam.pose, now);
+  if (sensors?.d500Scan) traverse.observe(obstacles.lidar.pts, now / 1000);
   // Learn the ESC curve only from the pulse the ESP32 actually outputs
   const fixes = vslam.drainScanFixes();
   const telFresh = st.telemetry && now - st.telemetryMs < TELEMETRY_FRESH_MS;
@@ -597,6 +605,14 @@ function tick() {
   const P = st.perf;
   P.n++; P.sum += ms; P.max = Math.max(P.max, ms); P.ticks++;
   trailerStep(now, dt, imu);
+  // Score the driving as it happens and credit (or debit) what the truck and trailer drove over
+  {
+    const last = st.sent[st.sent.length - 1], v = vslam.pose.v || 0;
+    const cmd = last && Date.now() - last[0] < 300 ? { steering: last[1], throttle: last[2] } : { steering: 0, throttle: 0 };
+    const sc = passScore.step({ dt, cmd, v, crawl: st.crawl, veh: vslam.vehicle, taus: motion.taus(), shake: shake.take(), att: vslam.attitude });
+    const ts = trailer.state;
+    if (Math.abs(v) > 0.01) traverse.pass(vslam.pose, Math.sign(v), Math.abs(v) * dt, sc, now / 1000, { phi: ts?.fresh ? ts.phi : null, speed: Math.abs(v) });
+  }
 
   // Autonomy: only while someone is watching (an operator connected) and not E-stopped
   if (vslam.autonomyActive) {
@@ -619,7 +635,7 @@ function tick() {
   const estoppedNow = st.opPacket && now - st.opPacketMs < OPERATOR_PACKET_FRESH_MS && st.opPacket.estop;
   if (!vslam.autonomyActive) {
     if (st.drive && now - st.driveMs < DRIVE_FRESH_MS && !estoppedNow) {
-      const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt, trailer: trailer.state });
+      const out = assist.step(st.drive, { vMeas: vslam.pose.v || 0, pose: vslam.pose, points: obstacles.bodyPoints(vslam.pose, now), crawl: st.crawl, dt, trailer: trailer.state, traverse: (dir) => bodyQuery(traverse, vslam.pose, dir, now / 1000) });
       const age = now - st.driveMs;
       const fade = age <= DRIVE_HOLD_MS ? 1 : Math.max(0, 1 - (age - DRIVE_HOLD_MS) / (DRIVE_FRESH_MS - DRIVE_HOLD_MS));
       sendControl(out.steering, out.throttle * fade);
@@ -649,6 +665,7 @@ function publish(now) {
         perf: P.out, imuHz: P.out.imuHz,
         t: Date.now(),                 // phone clock: lets the cockpit age the pose for lag prediction
         sent: st.sent,                 // commands really sent: the in-flight part of the prediction
+        traverse: { ...traverse.summary(), score: passScore.last },   // what's been driven over; how the driving scores now
         sensorTimeMs: st.lastImu?.t > 0 ? st.lastImu.t * 1000 : null,
         mapFrame: st.mapFrame,
         paintScans: rangePaint.snapshot(vslam, performance.now(), st.mapFrame),
@@ -657,7 +674,7 @@ function publish(now) {
         rangeInputStats: { received:{...st.rangeInput.received}, overwritten:{...st.rangeInput.overwritten}, rejected:{...st.rangeInput.rejected} },
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
-        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null, hit: assist.last.hit || null, push: +(assist.last.steeringPush || 0).toFixed(3), trailerSteer: Boolean(assist.last.trailerSteer), out: [+assist.last.steering.toFixed(3), +assist.last.throttle.toFixed(3)] } : { stale: st.driveStale },
+        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null, hit: assist.last.hit || null, push: +(assist.last.steeringPush || 0).toFixed(3), trav: assist.last.trav || 0, trailerSteer: Boolean(assist.last.trailerSteer), out: [+assist.last.steering.toFixed(3), +assist.last.throttle.toFixed(3)] } : { stale: st.driveStale },
         trailer: trailer.state ? {
           phiDeg: +(trailer.state.phi * 180 / Math.PI).toFixed(1), fresh: trailer.state.fresh, seen: trailer.state.seen,
           zeroKnown: trailer.state.zeroKnown, jackknife: trailer.state.jackknife, byAngle: trailer.state.byAngle, byToF: trailer.state.byToF,

@@ -92,7 +92,7 @@ export class AssistDriver {
    * Without a fresh angle, or past the angle reversing recovers from, it warns (trailerHold) and
    * hands the wheels to the stick rather than refusing (slower without an angle).
    */
-  step(intent, { vMeas: vSlam = 0, pose = null, points = null, crawl = true, dt = 0.033, trailer = null } = {}) {
+  step(intent, { vMeas: vSlam = 0, pose = null, points = null, crawl = true, dt = 0.033, trailer = null, traverse = null } = {}) {
     const veh = this.veh;
     const vMeas = this._trackSpeed(pose, vSlam, dt);
     const vReq = intent?.v || 0;
@@ -107,8 +107,11 @@ export class AssistDriver {
       return (this.last = { steering, steeringPush: 0, throttle: 0, vAllowed: 0, free: Infinity, limited: false });
     }
     const dir = vReq > 0 ? 1 : -1;
+    const trav = traverse;   // (dir) → body-frame point → {c, vPass} (traverse.js), or null
+    this._travC = 0;
     if (!(trailer && dir < 0)) this._rev.reset();
-    if (trailer && dir < 0) return this._trailerReverse(intent, k, vReq, vMeas, { pose, points, crawl, dt, trailer });
+    if (trailer && dir < 0) return this._trailerReverse(intent, k, vReq, vMeas, { pose, points, crawl, dt, trailer, trav: trav?.(dir) });
+    const travQ = trav?.(dir);
     const target = dir * ASSIST.sideMaxSteer * sidePressure(points);
     if (!points?.length) this._sidePush = 0;
     else this._sidePush += (target-this._sidePush)*(1-Math.exp(-Math.max(0,Math.min(.05,dt))/ASSIST.sideTauS));
@@ -126,11 +129,12 @@ export class AssistDriver {
       const a = ASSIST.brakeDecel;
       const t = ASSIST.reactS + ASSIST.slowRiseS;   // + the soft limit's own lag
       // v·t + v²/2a ≤ room  →  v = a(−t + √(t² + 2·room/a))
-      const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
+      let vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
+      vStop = this._traversable(vStop, free, points, (pts) => freeDistance(pts, k, dir, ASSIST.maxLook, 0.02, 0.01, trailer), travQ);
       vAllow = this._softLimit(vAllow, vStop, intent, dt);
     }
     const thr = this._throttle(intent, dir, vReq, vAllow, dir * vMeas, crawl, dt);
-    return (this.last = { steering, steeringPush, throttle: dir * thr.thr, vAllowed: vAllow, free, limited: thr.limited });
+    return (this.last = { steering, steeringPush, throttle: dir * thr.thr, vAllowed: vAllow, free, limited: thr.limited, trav: this._travC });
   }
 
   /**
@@ -178,8 +182,30 @@ export class AssistDriver {
     return Math.min(vTop, Math.max(ASSIST.creep * push, this._lim));
   }
 
+  /**
+   * How much the obstacle that limits the speed has proven traversable (traverse.js: driven over
+   * before, scored by how that went), applied to its stop speed continuously: confident → eased
+   * towards the speed that worked there (never past what the next obstacle allows); contrary
+   * evidence → slower than for an unknown obstacle. The creep floor stays either way.
+   */
+  _traversable(vStop, free, points, freeFor, q) {
+    const hit = freeDistance.hit;
+    if (!q || !hit || !Number.isFinite(free)) return vStop;
+    const { c, vPass } = q(hit.x, hit.y);
+    if (!(Math.abs(c) >= 0.02)) return vStop;
+    this._travC = +c.toFixed(2);
+    if (c < 0) return vStop * (1 + 0.5 * c);
+    // What's beyond it: the obstacles that haven't proven traversable
+    const freeHard = freeFor(points.filter((p) => q(p[0], p[1]).c < 0.3));
+    freeDistance.hit = hit;
+    const room = freeHard - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS + ASSIST.slowRiseS;
+    const vHard = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
+    const vSoft = Math.min(vHard, Math.max(ASSIST.creep * 2, (vPass || 0.1) * 1.15));
+    return vStop + c * Math.max(0, vSoft - vStop);
+  }
+
   /** Reversing with the trailer: the trailer controller steers, the trailer's sweep limits speed. */
-  _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer }) {
+  _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer, trav }) {
     const veh = this.veh;
     this._sidePush = 0;
     // The stick steers the wheels directly (a warning, not a stop; obstacles still count) only
@@ -205,12 +231,14 @@ export class AssistDriver {
       // for the angle asked for
       free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, !trailer.fresh ? null : hold ? { ...trailer, open: true } : { ...trailer, kRef: kTrailer });
       const room = free - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS + ASSIST.slowRiseS;
-      const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
+      let vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
+      const tr = !trailer.fresh ? null : hold ? { ...trailer, open: true } : { ...trailer, kRef: kTrailer };
+      vStop = this._traversable(vStop, free, points, (pts) => freeDistance(pts, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, tr), trav);
       vAllow = this._softLimit(vAllow, vStop, intent, dt);
     }
     const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
     const hit = freeDistance.hit;
-    return (this.last = { steering: steerOut, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : { trailerSteer: true }),
+    return (this.last = { steering: steerOut, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, trav: this._travC, ...(hold ? { trailerHold: hold } : { trailerSteer: true }),
       hit: hit && free < 0.3 ? { x: +hit.x.toFixed(3), y: +hit.y.toFixed(3), by: hit.by, phiDeg: +(hit.phi * 180 / Math.PI).toFixed(1), ...(hit.t0 !== undefined ? { t0: +hit.t0.toFixed(3) } : {}) } : null });
   }
 }
