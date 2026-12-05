@@ -787,6 +787,34 @@ function showTrailer(t) {
     (!t.zeroKnown && t.seen ? ' (or line it up and press "Trailer is straight now")' : '');
 }
 
+// Reversing with the trailer: whether assist is steering the trailer or the stick has the wheels
+// (assist off, stick hard over to fold it, past the reversing limit, no angle). A HUD chip and the
+// trailer's outline colour; held ~0.6 s so it doesn't flicker at the change of direction.
+const hudReverse = $('hud-reverse'), mapReverse = $('map-reverse');
+const REVERSE_HOLD_MS = 600;
+let reverseShown = { mode: null, text: '', untilMs: 0 };
+function updateReverseIndicator(nowMs, stick, manual, remoteAssist, assistOut, brainDriving) {
+  const hitched = Boolean(vslam.trailerView) || (state.mode === 'sim' && simTrailer.on);
+  const reversing = hitched && manual && !state.estop && !brainDriving && stick.throttle < -0.05;
+  if (reversing) {
+    const assisted = remoteAssist || (aids.settings.assist && !remoteBrain() && assistOut);
+    const hold = remoteAssist ? aids.brain?.assist?.trailerHold : assistOut?.trailerHold;
+    const why = !assisted ? 'assist off' : hold === 'fold' ? 'folding: stick hard over'
+      : hold === 'jackknife' ? 'past the reversing limit' : hold === 'no-angle' ? 'no trailer angle' : null;
+    reverseShown = why
+      ? { mode: 'manual', text: `◀ Reverse: unassisted · ${why}`, untilMs: nowMs + REVERSE_HOLD_MS }
+      : { mode: 'assisted', text: '◀ Reverse: assisted (holding the trailer)', untilMs: nowMs + REVERSE_HOLD_MS };
+  } else if (nowMs > reverseShown.untilMs) reverseShown = { mode: null, text: '', untilMs: 0 };
+  // On the camera view's HUD and on the map (the fused / gamepad view shows no HUD chips)
+  for (const el of [hudReverse, mapReverse]) {
+    el.hidden = !reverseShown.mode;
+    el.textContent = reverseShown.text;
+    el.classList.toggle('rev-assisted', reverseShown.mode === 'assisted');
+    el.classList.toggle('warn', reverseShown.mode === 'manual');
+  }
+  vslam.trailerReverse = reverseShown.mode;
+}
+
 function setCrawlMode(on) {
   state.crawlMode = on;
   if (on) setSeg(btnSpeedCrawl, btnSpeedFull);
@@ -2096,7 +2124,8 @@ function frameStep(nowMs) {
     if (remoteAssist) {
       if (input.manualOverride) driveLabel += ' · assisted on truck';
       const hold = aids.brain?.assist?.trailerHold;
-      if (hold && input.manualOverride) driveLabel += hold === 'jackknife' ? ' · trailer past the reversing limit: steering is yours, forward straightens it' : ' · trailer angle unknown: steering is yours, slow';
+      if (hold && input.manualOverride) driveLabel += hold === 'fold' ? ' · folding the trailer: steering is yours, forward straightens it'
+        : hold === 'jackknife' ? ' · trailer past the reversing limit: steering is yours, forward straightens it' : ' · trailer angle unknown: steering is yours, slow';
       else if (aids.brain?.assist?.limited && input.manualOverride) driveLabel += ' · held back';
     } else if (aids.settings.assist && !remoteBrain() && !state.estop) {
       assistOut = aids.localAssist(aids.intent(stick.steering, stick.throttle, state.crawlMode), state.crawlMode, dt, nowMs, state.mode === 'sim' ? simTrailer.state : null);
@@ -2109,6 +2138,7 @@ function frameStep(nowMs) {
     if (vslam.collisionDetected) driveLabel = `Collision · ${driveLabel}`;
   }
   if (state.estop) driveLabel = 'E-STOP';
+  updateReverseIndicator(nowMs, stick, input.manualOverride, remoteAssist, assistOut, brainDriving);
   // What prediction replays: the operator's intent where the brain on the truck turns it into
   // commands (assisted, autonomy), else what this frame commands, through the truck's ESC and
   // steering response (learned when the brain has)

@@ -104,7 +104,7 @@
             <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
             <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
             <div class="menu-heading">Trailer</div>
-            <label class="check" title="The lidar tracks the pole on the trailer. Reversing (assisted stick and click-to-drive) then steers the trailer: the stick says where it should go. No reversing while it's jackknifed (pull forward) or its angle is unknown. The rear sensor only watches for a jackknife, and its stop-when-close is off."><input id="chk-trailer" type="checkbox"> Trailer hitched</label>
+            <label class="check" title="The lidar tracks the pole on the trailer. Assisted reversing then steers the trailer: the stick says where it should go. Stick hard over hands you the wheels to fold it on purpose; so does going past the reversing limit or losing its angle (a warning, forward straightens it). The HUD shows Reverse: assisted / unassisted. Click-to-drive won't reverse past the limit. The rear sensor only warns, and its stop-when-close is off."><input id="chk-trailer" type="checkbox"> Trailer hitched</label>
             <div class="capture-row"><button id="btn-trailer-straight" class="btn btn-small" type="button" title="Line the trailer up behind the truck first. It also learns this by itself after ~40 cm of driving forward straight.">Trailer is straight now</button></div>
             <p id="trailer-status" class="menu-note" aria-live="polite"></p>
             <div class="menu-heading">Autonomy</div>
@@ -217,11 +217,13 @@
             <span id="hud-tilt" class="hud-chip">pitch 0.0° · roll 0.0°</span>
             <span id="hud-lag" class="hud-chip" hidden></span>
             <span id="hud-trailer" class="hud-chip" hidden></span>
+            <span id="hud-reverse" class="hud-chip" hidden></span>
           </div>
         </div>
 
         <div id="view-map-box" class="stage-view primary-view">
           <canvas id="map-canvas" width="520" height="520"></canvas>
+          <div id="map-reverse" class="map-reverse" hidden></div>
           <div class="map-cam-controls">
             <div class="map-cam-row">
             <div class="seg seg-small" role="group" aria-label="Map projection" title="Map projection (T)">

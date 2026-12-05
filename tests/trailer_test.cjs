@@ -201,18 +201,37 @@ const assert = require('node:assert/strict');
 
   // 7. Assisted driving with the trailer
   const { AssistDriver, intentFromStick } = await import('../public/js/assist.js');
+  const curvatureForSteeringT = (await import('../public/js/navigation.js')).curvatureForSteering;
   const as = new AssistDriver();
   const back = intentFromStick(0, -0.8, true), fwd = intentFromStick(0, 0.8, true);
-  // Past the controllable angle, or no angle: a warning, and the stick has the wheels (slower)
+  // Past the controllable angle, or no angle: a warning, and the stick has the wheels (slower without an angle)
   const steerBack = intentFromStick(0.7, -0.8, true);
   let o; for (let i = 0; i < 30; i++) o = as.step(steerBack, { trailer: { phi: 30 * DEG, fresh: true, jackknife: true }, dt: 0.033 });
   assert(o.throttle < 0 && o.trailerHold === 'jackknife', 'reversing still allowed past the limit, with the warning');
   assert(Math.abs(o.steering - 0.7) < 0.05, `the stick steers directly: ${o.steering}`);
-  assert(o.vAllowed <= TRAILER.reverseSpeed * 0.6 + 1e-9, 'and slower');
   o = as.step(fwd, { trailer: { phi: 45 * DEG, fresh: true, jackknife: true } });
   assert(o.throttle > 0, 'forward allowed to straighten it');
   for (let i = 0; i < 30; i++) o = as.step(back, { trailer: { phi: 0, fresh: false, jackknife: false }, dt: 0.033 });
   assert(o.throttle < 0 && o.trailerHold === 'no-angle', 'no angle: reversing allowed with the warning');
+  assert(o.vAllowed <= TRAILER.reverseSpeed * 0.6 + 1e-9, 'and slower');
+  // Stick hard over in reverse: steers directly, to fold the trailer on purpose (full speed)
+  const hard = intentFromStick(0.95, -0.8, true);
+  for (let i = 0; i < 30; i++) o = as.step(hard, { trailer: { phi: 5 * DEG, fresh: true, jackknife: false }, dt: 0.033 });
+  assert(o.trailerHold === 'fold' && Math.abs(o.steering - 0.95) < 0.02 && o.throttle < 0, `hard over folds on purpose: ${o.trailerHold} ${o.steering}`);
+  assert(o.vAllowed > TRAILER.reverseSpeed * 0.9, 'at the normal reversing speed');
+  // Less than that: the controller holds it (steering differs from the stick)
+  o = as.step(intentFromStick(0.5, -0.8, true), { trailer: { phi: 5 * DEG, fresh: true, jackknife: false }, dt: 0.033 });
+  assert(!o.trailerHold && Math.abs(o.steering - 0.5) > 0.02, `partial stick is controlled: ${o.steering}`);
+  // Folding, a post the trailer will swing into counts (plain kinematics), one it swings away from doesn't
+  {
+    const k = curvatureForSteeringT(0.95);
+    const into = [];
+    for (let a = 0; a < 6.28; a += 0.4) into.push([-0.3 + 0.015 * Math.cos(a), -Math.sign(k) * 0.1 + 0.015 * Math.sin(a)]);
+    const { freeDistance: fd } = await import('../public/js/proximity.js');
+    const freeFold = fd(into, k, -1, 0.3, 0.02, 0.01, { phi: 0, open: true });
+    const freeHeld = fd(into, k, -1, 0.3, 0.02, 0.01, { phi: 0, kRef: k });
+    assert(freeFold < 0.1 && freeHeld > 0.25, `the folding trailer's own sweep is checked: fold ${freeFold}, held ${freeHeld}`);
+  }
   // Trailer swung left (+), stick straight back: steer so the trailer comes back (truck curvature +)
   o = as.step(back, { trailer: { phi: 15 * DEG, fresh: true, jackknife: false } });
   const { curvatureForSteering } = await import('../public/js/navigation.js');

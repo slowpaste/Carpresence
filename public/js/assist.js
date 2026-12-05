@@ -161,17 +161,23 @@ export class AssistDriver {
   _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer }) {
     const veh = this.veh;
     this._sidePush = 0;
-    // Past the angle reversing can recover from, or with no angle: a warning, not a stop. The
-    // stick steers the wheels directly (the driver can still work it), slower, obstacles still count
-    const hold = trailer.jackknife ? 'jackknife' : !trailer.fresh ? 'no-angle' : null;
+    // The stick steers the wheels directly (a warning, not a stop; obstacles still count) when:
+    //  - it is hard over: fold the trailer on purpose, for tight spaces (forward straightens it)
+    //  - the trailer is past the angle reversing can recover from
+    //  - there is no angle (slower then)
+    // Otherwise the trailer controller holds the trailer at the angle the stick asks for.
+    const stick = Number.isFinite(intent?.steering) ? intent.steering : steeringForCurvature(kReq, veh);
+    const hold = !trailer.fresh ? 'no-angle' : trailer.jackknife ? 'jackknife'
+      : Math.abs(stick) >= TRAILER.foldStick && Number.isFinite(intent?.steering) ? 'fold' : null;
     const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kReq);
-    const steering = hold ? Math.max(-1, Math.min(1, Number.isFinite(intent?.steering) ? intent.steering : steeringForCurvature(kReq, veh)))
-      : steeringForCurvature(kCmd, veh);
-    const vTop = hold ? TRAILER.reverseSpeed * 0.6 : TRAILER.reverseSpeed;
+    const steering = hold ? Math.max(-1, Math.min(1, stick)) : steeringForCurvature(kCmd, veh);
+    const vTop = hold === 'no-angle' ? TRAILER.reverseSpeed * 0.6 : TRAILER.reverseSpeed;
     let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), vTop) : vTop;
     let free = Infinity;
     if (points && points.length) {
-      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, hold ? trailer : { ...trailer, kRef: kReq });
+      // Steered directly the trailer does what the geometry makes it (folds); controlled, it heads
+      // for the angle asked for
+      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, !trailer.fresh ? null : hold ? { ...trailer, open: true } : { ...trailer, kRef: kReq });
       const room = free - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS;
       const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
       vAllow = Math.min(vAllow, Math.max(free > 0.005 ? ASSIST.creep : 0, vStop));

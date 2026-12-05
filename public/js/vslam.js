@@ -400,6 +400,8 @@ export class MonocularIMUVSLAM {
     if (!this.vehicle) this.vehicle = { ...DEFAULT_VEHICLE };
     // Trailer hitched (set each tick by the brain): { phi (rad), fresh, jackknife } or null
     if (this.trailer === undefined) this.trailer = null;
+    // Cockpit, reversing with the trailer: 'assisted' | 'manual' | null (the outline's colour)
+    if (this.trailerReverse === undefined) this.trailerReverse = null;
     // Autonomy switches (cockpit: Driving menu, Autonomy); false = the behaviour before each
     if (!this.driveConfig) this.driveConfig = { crawl: true, liveAvoid: true, partialPaths: true, blindDrive: true, shortPlan: true };
     this._scanAgeS = Infinity;      // since the last lidar turn (Infinity: none since the reset)
@@ -4815,7 +4817,9 @@ export class MonocularIMUVSLAM {
       box: [at(T.box.from, -w), at(T.box.to, -w), at(T.box.to, w), at(T.box.from, w), at(T.box.from, -w)],
       pole: at(T.poleAt.back, T.poleAt.side),
       wheels: [-1, 1].map((sd) => ({ c: at(T.axleM, sd * (w + 0.006)), dir: [tc, ts] })),
-      colour: tv.jackknife ? '#f43f5e' : tv.known ? '#a78bfa' : '#64748b',
+      // Reversing: teal while assist holds the trailer, amber while the stick has the wheels
+      colour: tv.jackknife ? '#f43f5e' : this.trailerReverse === 'assisted' ? '#2dd4bf' : this.trailerReverse === 'manual' ? '#f59e0b'
+        : tv.known ? '#a78bfa' : '#64748b',
     };
   }
 

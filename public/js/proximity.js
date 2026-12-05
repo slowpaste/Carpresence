@@ -11,7 +11,7 @@
 
 import { SPEC, LAYOUT } from './vehicle-spec.js';
 import { advanceMidpoint, MIDPOINT_OFFSET_M } from './vehicle-kinematics.js';
-import { propagatePhi, trailerBoxDistance } from './trailer.js';
+import { propagatePhi, phiRate, trailerBoxDistance } from './trailer.js';
 
 export const BODY_HALF_LENGTH = SPEC.lengthM / 2;
 export const BODY_HALF_WIDTH = SPEC.widthM / 2;
@@ -151,6 +151,14 @@ export function clearances(points) {
  * would along the arc (reversing: as the trailer controller holds it).
  * The arc is the rear axle's; the body swings about it (the nose sweeps outward).
  */
+/** The trailer angle after `travel` (signed) at a fixed truck curvature, nothing steering it. */
+function openPhi(phi, k, travel) {
+  const n = Math.max(1, Math.ceil(Math.abs(travel) / 0.005)), ds = travel / n;
+  for (let i = 0; i < n; i++) phi = Math.max(-FOLD_MAX_RAD, Math.min(FOLD_MAX_RAD, phi + phiRate(phi, k) * ds));
+  return phi;
+}
+const FOLD_MAX_RAD = 95 * Math.PI / 180;  // how far it folds before the trailer meets the truck (approx.)
+
 export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01, trailer = null) {
   freeDistance.hit = null;   // what limited the last call (diagnostics): body-frame point, truck or trailer
   const nextPose = [0,0,0];
@@ -170,7 +178,9 @@ export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, s
     // Reversing, the trailer controller steers toward the angle asked for (trailer.kRef, the
     // stick's curve), not toward the counter-steer it uses to get there (kappa): predicting with
     // that would swing the trailer across at wide angles and stop for obstacles it never nears
-    const phi = trailer ? propagatePhi(trailer.phi, dir < 0 && Number.isFinite(trailer.kRef) ? trailer.kRef : kappa, s) : 0;
+    // Steered directly (trailer.open), reversing follows the plain kinematics: it folds
+    const phi = !trailer ? 0 : trailer.open && dir < 0 ? openPhi(trailer.phi, kappa, s)
+      : propagatePhi(trailer.phi, dir < 0 && Number.isFinite(trailer.kRef) ? trailer.kRef : kappa, s);
     for (const [x, y, d0, t0] of near) {
       const dx = x - px;
       const dy = y - py;
