@@ -234,11 +234,11 @@ export class GamepadController {
 
       // Edge-triggered buttons (standard mapping): ✕/A 0, ○/B 1, □/X 2, △/Y 3, Select 8, Start 9, D-pad 12-15
       const btnMap = [
-        [0, 'toggleCrawl'],
+        [0, 'honk'],                          // ✕ / A
         [1, 'estop'],
         // Face buttons (standard: 2 □ / X, 3 △ / Y; the raw Linux layout has them the other way)
         [isStandard ? 2 : 3, 'toggleAssist'], // □: assisted ↔ unassisted
-        [isStandard ? 3 : 2, 'honk'],         // △
+        [isStandard ? 3 : 2, 'toggleCrawl'],  // △: Crawl ↔ Full speed cap
         [9, 'resetVslam'],                    // Start / Options / Menu: reset the map
         [8, 'swapPip'], // Select / Back / Share: main view camera ↔ map
         [isStandard ? 12 : -1, 'toggleCamera'], // D-pad up (raw Linux layout: 12 is the right-stick click)
