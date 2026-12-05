@@ -155,6 +155,11 @@ function wrapAngle(a) {
 
 // Map zoom limits (metres of floor across the shorter canvas side)
 const MAP_MIN_SPAN_M = 0.35;
+// Car view's starting framing (3D, landscape): the truck and trailer in the lower part of the
+// screen, the 1.5 m projected camera picture across the top (7%-35% of the height), and floor
+// between the two (truck front at ~60%). Worked out with vslam.js's own camera maths.
+const CAR_VIEW_SPAN_M = 1.6;
+const CAR_VIEW_PITCH = 28 * Math.PI / 180;
 const MAP_MAX_SPAN_M = 16.0;
 
 export class MonocularIMUVSLAM {
@@ -1207,11 +1212,13 @@ export class MonocularIMUVSLAM {
     mv.orient = next;
     if (mv.orient === 'car') {
       mv.carYawOffset = 0;
-      // Car view starts fully zoomed in; Fit would immediately undo that, so it becomes Follow
+      // Car view starts on its driving framing; Fit would immediately undo that, so it becomes Follow
       if (!keepMode || mv.mode === 'auto_fit') mv.mode = 'follow';
       if (changed) {
         mv.mapSpanM = mv.spanM;
-        mv.spanTarget = MAP_MIN_SPAN_M;
+        mv.spanTarget = CAR_VIEW_SPAN_M;
+        mv.orbitPitch = CAR_VIEW_PITCH;
+        mv.followAhead = 0; mv.followRight = 0;
       }
     } else if (changed) {
       if (mv.mapSpanM !== null && mv.mode !== 'auto_fit') mv.spanTarget = mv.mapSpanM;
@@ -4983,7 +4990,9 @@ export class MonocularIMUVSLAM {
     const Hh = height;
     const near = Math.max(0.2, cam.dist - cam.spanM * 0.9);
     const far = cam.dist + cam.spanM * 0.9;
-    const splat = (wx, wy, wz, r, g, b, sizeM, minPx) => {
+    // rim: a 1 px outline in this colour, drawn just behind the point so a cluster of such points
+    // is outlined only at its edges (neighbours at the same depth cover the inner rims)
+    const splat = (wx, wy, wz, r, g, b, sizeM, minPx, rim = null) => {
       const dx = wx - cam.cx;
       const dy = wy - cam.cy;
       const dz = wz - cam.cz;
@@ -5013,8 +5022,22 @@ export class MonocularIMUVSLAM {
           }
         }
       }
+      if (rim) {
+        const zr = zc + 0.03;
+        const rv = (0xff << 24) | ((rim[2] * fog) << 16) | ((rim[1] * fog) << 8) | (rim[0] * fog);
+        const put = (xx, yy) => {
+          if (xx < 0 || yy < 0 || xx >= W || yy >= Hh) return;
+          const idx = yy * W + xx;
+          if (zr < zbuf[idx]) { zbuf[idx] = zr; pix[idx] = rv; }
+        };
+        for (let xx = x0 - 1; xx <= x1; xx++) { put(xx, y0 - 1); put(xx, y1); }
+        for (let yy = y0; yy < y1; yy++) { put(x0 - 1, yy); put(x1, yy); }
+      }
       return true;
     };
+    // Dark camera colours vanish against the dark backdrop: outline them
+    const DARK_RIM = [148, 163, 184];
+    const isDark = (r, g, b) => 0.299 * r + 0.587 * g + 0.114 * b < 70;
 
     // Free floor layer (dim), on the locally estimated ground height
     const vm = this.voxelMap;
@@ -5065,7 +5088,7 @@ export class MonocularIMUVSLAM {
       this.colorCloud.forEachColoured(cam.cx - viewR, cam.cy - viewR, cam.cx + viewR, cam.cy + viewR, (x, y, z, r, g, b, isFloor) => {
         if (isFloor) { if (splat(x, y, z - 0.002, r, g, b, 0.025 * 1.5, 2)) colouredDrawn++; }
         else {
-          if (splat(x, y, z, r, g, b, 0.02 * 1.3, 2)) colouredDrawn++;
+          if (splat(x, y, z, r, g, b, 0.02 * 1.3, 2, isDark(r, g, b) ? DARK_RIM : null)) colouredDrawn++;
         }
       });
     } else this._paintColourCache = null;
@@ -5091,7 +5114,7 @@ export class MonocularIMUVSLAM {
       const r=(colour?.r ?? (grey ? 120 : lut[k])) * a + 8 * (1 - a);
       const g=(colour?.g ?? (grey ? 140 : lut[k+1])) * a + 12 * (1 - a);
       const b=(colour?.b ?? (grey ? 164 : lut[k+2])) * a + 22 * (1 - a);
-      if (splat(x, y, z, r, g, b, GRID_RES_M * 0.95, 1.5)) drawn++;
+      if (splat(x, y, z, r, g, b, GRID_RES_M * 0.95, 1.5, colour && isDark(colour.r, colour.g, colour.b) ? DARK_RIM : null)) drawn++;
     });
 
     // Live scan returns (white) on top of the cloud
@@ -5182,7 +5205,7 @@ export class MonocularIMUVSLAM {
       const warn = (side) => proximityWarning(prox?.clear?.[side], Boolean(prox?.clear));
       for (const b of TRUCK_BOXES) {
         const [cx, cy, cz] = b.c, [hx, hy, hz] = b.s.map((v) => v / 2);
-        const w = b.tof ? warn(b.tof) : null;
+        const w = b.tof && !(b.tof === 'rear' && prox?.hideRear) ? warn(b.tof) : null;
         ctx.strokeStyle = w ? `rgb(${w.rgb.join(',')})` : b.edge === 0x38bdf8 && this.collisionDetected ? '#f43f5e' : hex(b.edge);
         ctx.lineWidth = w ? 1.4 + 2 * w.level : 1.4;
         ctx.beginPath();

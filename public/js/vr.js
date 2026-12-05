@@ -794,7 +794,10 @@ function tick() {
   truck.setLook(!pTrueNow ? 'none' : ui.mode === 'god' ? 'full' : 'outline');
   // ToF warnings and readings, from the brain (or a shared simulator)
   const bs = link.brain;
-  truck.setProximity(bs?.prox || null, bs?.tof || null);
+  // With the trailer hitched the rear sensor only ever sees the trailer: not shown
+  const hitched = Boolean(bs?.trailer);
+  truck.setProximity(bs?.prox ? (hitched ? { ...bs.prox, rear: null } : bs.prox) : null,
+    bs?.tof ? (hitched ? { ...bs.tof, rear: null } : bs.tof) : null, hitched);
   truck.setCollision(Boolean(link.vslam.collisionDetected));
 
   // Camera frame matched to the render time; its projection at the true pose it was taken from

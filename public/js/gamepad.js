@@ -31,6 +31,30 @@ export function keyboardSteerStep(steer, dir, speedFrac, dt, K = KB_STEER) {
   return Math.abs(steer) <= back ? 0 : steer - Math.sign(steer) * back;
 }
 
+/** Keyboard throttle with momentum (per second): builds up while a key is held, coasts down
+ * when none is, brakes with the opposite key. */
+export const KB_THROTTLE = { accel: 1.0, coast: 0.35, brake: 2.2 };
+
+/**
+ * One frame of keyboard throttle, like a hobby RC car's simulated brake. s: { throttle, latch }
+ * (start from { throttle: 0, latch: 0 }), want: keys held (+1 forward, −1 reverse, 0 none / both),
+ * dt: s. Holding the opposite direction brakes to a stop and holds it there; that key must be
+ * released and pressed again to drive the other way. Returns the new state.
+ */
+export function keyboardThrottleStep(s, want, dt, K = KB_THROTTLE) {
+  let { throttle: t, latch } = s;
+  if (latch && want !== latch) latch = 0;            // the spent key was let go
+  if (want !== 0 && latch === want) return { throttle: 0, latch };
+  if (want !== 0 && t * want < 0) {                  // braking against the motion
+    const b = K.brake * dt;
+    if (Math.abs(t) <= b) return { throttle: 0, latch: want };
+    return { throttle: t - Math.sign(t) * b, latch };
+  }
+  if (want !== 0) return { throttle: clamp(t + want * K.accel * dt, -1, 1), latch };
+  const c = K.coast * dt;
+  return { throttle: Math.abs(t) <= c ? 0 : t - Math.sign(t) * c, latch };
+}
+
 /** Dead zones per axis (fraction of travel) before any are set in the Driving menu. */
 export const DEFAULT_DEADZONES = { steer: 0.11, lookX: 0.11, lookY: 0.11, r2: 0.02, l2: 0.02 };
 
@@ -42,6 +66,7 @@ export class GamepadController {
     this.raw = { steer: 0, lookX: 0, lookY: 0, r2: 0, l2: 0 };   // last raw readings, for the menu
     this.keys = new Set();
     this.kbSteer = 0;   // keyboard steering position (keyboardSteerStep)
+    this.kbThrottle = { throttle: 0, latch: 0 }; // keyboard throttle with momentum (keyboardThrottleStep)
     this.virtual = { active: false, steering: 0, throttle: 0 };
     this._prevButtons = [];
     this.connectedGamepadName = null;
@@ -55,7 +80,7 @@ export class GamepadController {
         e.preventDefault();
       }
       if (!e.repeat) {
-        if (code === 'Space') this._queuedActions.push('estop');
+        if (code === 'Space') { this._queuedActions.push('estop'); this.kbThrottle = { throttle: 0, latch: 0 }; }
         if (code === 'KeyC') this._queuedActions.push('toggleCamera');
         if (code === 'KeyV') this._queuedActions.push('swapPip');
         if (code === 'KeyM') this._queuedActions.push('toggleCrawl');
@@ -69,6 +94,9 @@ export class GamepadController {
     this._onKeyUp = (e) => {
       this.keys.delete(e.code);
     };
+    // Focus lost (another window, tab switch): the key-ups never come, so let go of everything
+    // and drop the keyboard's speed rather than let the truck roll on
+    this._onBlur = () => { this.keys.clear(); this.kbThrottle = { throttle: 0, latch: 0 }; };
 
     this._onGamepadConnected = (e) => {
       this.gamepadIndex = e.gamepad.index;
@@ -87,6 +115,7 @@ export class GamepadController {
 
     window.addEventListener('keydown', this._onKeyDown);
     window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('blur', this._onBlur);
     window.addEventListener('gamepadconnected', this._onGamepadConnected);
     window.addEventListener('gamepaddisconnected', this._onGamepadDisconnected);
   }
@@ -94,6 +123,7 @@ export class GamepadController {
   destroy() {
     window.removeEventListener('keydown', this._onKeyDown);
     window.removeEventListener('keyup', this._onKeyUp);
+    window.removeEventListener('blur', this._onBlur);
     window.removeEventListener('gamepadconnected', this._onGamepadConnected);
     window.removeEventListener('gamepaddisconnected', this._onGamepadDisconnected);
   }
@@ -225,14 +255,20 @@ export class GamepadController {
       }
     }
 
-    // Keyboard driving: throttle direct, steering a position the keys move (keyboardSteerStep)
+    // Keyboard driving: throttle with momentum (keyboardThrottleStep), steering a position the
+    // keys move (keyboardSteerStep)
     let kbDir = 0;
-    let kbThrot = 0;
+    let kbWant = 0;
     if (this.keys.has('KeyA') || this.keys.has('ArrowLeft')) kbDir -= 1;
     if (this.keys.has('KeyD') || this.keys.has('ArrowRight')) kbDir += 1;
-    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbThrot += 1;
-    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbThrot -= 1;
-    const kbActive = kbDir !== 0 || kbThrot !== 0;
+    if (this.keys.has('KeyW') || this.keys.has('ArrowUp')) kbWant += 1;
+    if (this.keys.has('KeyS') || this.keys.has('ArrowDown')) kbWant -= 1;
+    // Another input driving takes over: the keyboard's speed is dropped
+    if (gpActive || this.virtual.active) this.kbThrottle = { throttle: 0, latch: 0 };
+    else this.kbThrottle = keyboardThrottleStep(this.kbThrottle, kbWant, dt);
+    const kbThrot = this.kbThrottle.throttle;
+    // Still the driver while coasting (or held stopped), so autonomy doesn't take over mid-roll
+    const kbActive = kbDir !== 0 || kbWant !== 0 || kbThrot !== 0;
     // Another input steering takes the wheels: the keys start again from straight
     if (gpActive || (!kbActive && this.virtual.active)) this.kbSteer = 0;
     else this.kbSteer = keyboardSteerStep(this.kbSteer, kbDir, speedFrac, dt);

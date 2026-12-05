@@ -2327,12 +2327,17 @@ function frameStep(nowMs) {
     };
   }
 
-  // Proximity glow on the camera view (sides, front bumper, rear corners)
-  const clearNow = aids.clearances(nowMs);
+  // Proximity glow on the camera view (sides, front bumper, rear corners). With the trailer
+  // hitched the rear sensor (and anything right behind) is the trailer: no rear warning at all
+  const hitched = Boolean(vslam.trailerView) || (state.mode === 'sim' && simTrailer.on);
+  let clearNow = aids.clearances(nowMs);
+  if (hitched && clearNow) clearNow = { ...clearNow, rear: Infinity };
   aids.drawGlow(cameraCtx, cameraCanvas.width, cameraCanvas.height, clearNow, cmdSteering, speedMs, dt);
   // The truck model on the map shows each ToF's warning and reading
   const tofObs = aids.obstacles.tof;
-  vslam.proximity = { clear: clearNow, tof: nowMs - tofObs.ms < 600 ? tofObs.raw : null };
+  let tofNow = nowMs - tofObs.ms < 600 ? tofObs.raw : null;
+  if (hitched && tofNow) tofNow = { ...tofNow, rear: null };
+  vslam.proximity = { clear: clearNow, tof: tofNow, hideRear: hitched };
   updateLagChip(nowMs);
   document.body.classList.toggle('has-gamepad', gamepad.gamepadIndex !== null && gamepad.gamepadIndex !== undefined);
 

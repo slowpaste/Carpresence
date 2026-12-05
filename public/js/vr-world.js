@@ -117,8 +117,9 @@ export class TruckModel {
    * Proximity: clear {front, left, right, rear} (m from the body; null / Infinity = nothing near;
    * null object = no data) colours each ToF; tof {left, ...} (m) draws its beam to the reading.
    */
-  setProximity(clear, tof) {
+  setProximity(clear, tof, hideRear = false) {
     for (const [k, part] of Object.entries(this.tofParts)) {
+      part.mesh.visible = !(hideRear && k === 'rear');
       const d = clear ? clear[k] : undefined;
       const w = proximityWarning(d === null ? Infinity : d, Boolean(clear));
       part.mesh.material.color.setHex(w.hex);
