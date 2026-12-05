@@ -241,7 +241,7 @@ export class GamepadController {
         [isStandard ? 3 : 2, 'toggleCrawl'],  // △: Crawl ↔ Full speed cap
         [9, 'resetVslam'],                    // Start / Options / Menu: reset the map
         [8, 'swapPip'], // Select / Back / Share: main view camera ↔ map
-        [isStandard ? 12 : -1, 'toggleCamera'], // D-pad up (raw Linux layout: 12 is the right-stick click)
+        [isStandard ? 12 : -1, 'toggleUpCam'], // D-pad up: forward ↔ the truck's top camera (raw Linux layout: 12 is the right-stick click)
         [14, 'trimLeft'],
         [15, 'trimRight'],
         // Right-stick click: toggle map/car view lock (raw Linux layout reports it as 12)

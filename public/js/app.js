@@ -2067,6 +2067,11 @@ function frameStep(nowMs) {
     if (act === 'estop') toggleEstop();
     if (act === 'resetVslam') btnResetVslam.click();
     if (act === 'toggleCamera') setCameraView(state.cameraView === 'onboard' ? 'chase' : 'onboard');
+    // The truck's top camera only streams in a call with the truck
+    if (act === 'toggleUpCam') {
+      if (truckCall.state === 'connected' && !truckCall.upPending) truckCall.setUpCam(!truckCall.upOn);
+      else flashMapMessage(truckCall.upPending ? 'Switching the top camera…' : 'Top camera: start a call with the truck first');
+    }
     if (act === 'swapPip' && !vrActive) setCockpitView(state.viewMode === 'map' ? 'split' : 'map');
     if (act === 'toggleMap3D') setMap3D(!vslam.mapView.is3D);
     if (act === 'toggleMapOrient') {
