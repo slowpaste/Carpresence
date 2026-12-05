@@ -51,7 +51,6 @@ export const TRAILER = {
   jackknifeRad: 0,           // past this, reversing can't bring it back: pull forward
   gain: 10,                  // 1/m: angle error halves every ~7 cm backed
   reverseSpeed: 0.12,        // m/s cap while reversing with the trailer
-  foldStick: 0.85,           // assisted reversing: stick past this steers directly, to fold the trailer on purpose
   tofJackknifeM: 0.09,       // rear ToF past this: the trailer has swung out of its beam
   freshS: 0.4,               // an angle older than this doesn't steer anything
   pole: {

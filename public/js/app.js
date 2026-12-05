@@ -799,7 +799,7 @@ function updateReverseIndicator(nowMs, stick, manual, remoteAssist, assistOut, b
   if (reversing) {
     const assisted = remoteAssist || (aids.settings.assist && !remoteBrain() && assistOut);
     const hold = remoteAssist ? aids.brain?.assist?.trailerHold : assistOut?.trailerHold;
-    const why = !assisted ? 'assist off' : hold === 'fold' ? 'folding: stick hard over'
+    const why = !assisted ? 'assist off'
       : hold === 'jackknife' ? 'past the reversing limit' : hold === 'no-angle' ? 'no trailer angle' : null;
     reverseShown = why
       ? { mode: 'manual', text: `◀ Reverse: unassisted · ${why}`, untilMs: nowMs + REVERSE_HOLD_MS }
@@ -2144,8 +2144,7 @@ function frameStep(nowMs) {
     if (remoteAssist) {
       if (input.manualOverride) driveLabel += ' · assisted on truck';
       const hold = aids.brain?.assist?.trailerHold;
-      if (hold && input.manualOverride) driveLabel += hold === 'fold' ? ' · folding the trailer: steering is yours, forward straightens it'
-        : hold === 'jackknife' ? ' · trailer past the reversing limit: steering is yours, forward straightens it' : ' · trailer angle unknown: steering is yours, slow';
+      if (hold && input.manualOverride) driveLabel += hold === 'jackknife' ? ' · trailer past the reversing limit: steering is yours, forward straightens it' : ' · trailer angle unknown: steering is yours, slow';
       else if (aids.brain?.assist?.limited && input.manualOverride) driveLabel += ' · held back';
     } else if (aids.settings.assist && !remoteBrain() && !state.estop) {
       assistOut = aids.localAssist(aids.intent(stick.steering, stick.throttle, state.crawlMode), state.crawlMode, dt, nowMs, state.mode === 'sim' ? simTrailer.state : null);

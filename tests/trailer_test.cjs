@@ -223,19 +223,15 @@ const assert = require('node:assert/strict');
   for (let i = 0; i < 30; i++) o = as.step(back, { trailer: { phi: 0, fresh: false, jackknife: false }, dt: 0.033 });
   assert(o.throttle < 0 && o.trailerHold === 'no-angle', 'no angle: reversing allowed with the warning');
   assert(o.vAllowed <= TRAILER.reverseSpeed * 0.6 + 1e-9, 'and slower');
-  // Stick hard over in reverse: steers directly, to fold the trailer on purpose (full speed)
-  const hard = intentFromStick(0.95, -0.8, true);
+  // Full stick stays assisted (assist off is its own button): the controller still steers
+  const hard = intentFromStick(1, -0.8, true);
   for (let i = 0; i < 30; i++) o = as.step(hard, { trailer: { phi: 5 * DEG, fresh: true, jackknife: false }, dt: 0.033 });
-  assert(o.trailerHold === 'fold' && Math.abs(o.steering - 0.95) < 0.02 && o.throttle < 0, `hard over folds on purpose: ${o.trailerHold} ${o.steering}`);
-  assert(o.vAllowed > TRAILER.reverseSpeed * 0.9, 'at the normal reversing speed');
-  // Less than that: the controller holds it (steering differs from the stick)
-  o = as.step(intentFromStick(0.5, -0.8, true), { trailer: { phi: 5 * DEG, fresh: true, jackknife: false }, dt: 0.033 });
-  assert(!o.trailerHold && Math.abs(o.steering - 0.5) > 0.02, `partial stick is controlled: ${o.steering}`);
-  // The stick spreads across the assisted range: at the trailer angle each stick position asks for
-  // (straight → widest, evenly up to the fold point), assist just holds it there (steering = that
-  // angle's steady curve)
-  for (const st of [0.2, 0.425, 0.84]) {
-    const want = -TRAILER.maxRefRad * Math.min(1, st / TRAILER.foldStick);     // steering right: trailer to the right (−)
+  assert(!o.trailerHold && o.throttle < 0 && Math.abs(o.steering - 1) > 0.02, `full stick is still assisted: ${o.trailerHold} ${o.steering}`);
+  // The stick's whole travel, eased out: at the trailer angle each stick position asks for
+  // (half stick 75% of the widest, full stick the widest), assist just holds it there (steering =
+  // that angle's steady curve)
+  for (const st of [0.2, 0.5, 1]) {
+    const want = -TRAILER.maxRefRad * (1 - (1 - st) ** 2);     // steering right: trailer to the right (−)
     o = as.step(intentFromStick(st, -0.8, true), { trailer: { phi: want, fresh: true, jackknife: false }, dt: 0.033 });
     const kHeld = curvatureForSteeringT(o.steering), kWant = T.steadyCurvature(want);
     assert(!o.trailerHold && Math.abs(kHeld - kWant) < 0.08, `stick ${st} asks for ${(want / DEG).toFixed(1)}°: k ${kHeld.toFixed(2)} vs ${kWant.toFixed(2)}`);

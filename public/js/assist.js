@@ -89,7 +89,7 @@ export class AssistDriver {
    * With a trailer, reversing steers the trailer: the stick's curvature becomes the angle the
    * trailer is held at (trailer.js), so it goes where the stick points instead of folding up.
    * Without a fresh angle, or past the angle reversing recovers from, it warns (trailerHold) and
-   * hands the wheels to the stick at reduced speed rather than refusing.
+   * hands the wheels to the stick rather than refusing (slower without an angle).
    */
   step(intent, { vMeas: vSlam = 0, pose = null, points = null, crawl = true, dt = 0.033, trailer = null } = {}) {
     const veh = this.veh;
@@ -179,23 +179,22 @@ export class AssistDriver {
   _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer }) {
     const veh = this.veh;
     this._sidePush = 0;
-    // The stick steers the wheels directly (a warning, not a stop; obstacles still count) when:
-    //  - it is hard over: fold the trailer on purpose, for tight spaces (forward straightens it)
-    //  - the trailer is past the angle reversing can recover from
-    //  - there is no angle (slower then)
-    // Otherwise the trailer controller holds the trailer at the angle the stick asks for.
+    // The stick steers the wheels directly (a warning, not a stop; obstacles still count) only
+    // past the angle reversing can recover from, or with no angle (slower then). Otherwise the
+    // trailer controller holds the trailer at the angle the stick asks for (assist off: □).
     const stick = Number.isFinite(intent?.steering) ? intent.steering : steeringForCurvature(kReq, veh);
-    const hold = !trailer.fresh ? 'no-angle' : trailer.jackknife ? 'jackknife'
-      : Math.abs(stick) >= TRAILER.foldStick && Number.isFinite(intent?.steering) ? 'fold' : null;
-    // The stick across the assisted range (up to the fold point) asks for trailer angles from
-    // straight to the widest it can hold, evenly: near the fold point it is the tightest turn
-    const kTrailer = Number.isFinite(intent?.steering)
-      ? Math.sign(kReq) * steadyCurvature(TRAILER.maxRefRad * Math.min(1, Math.abs(stick) / TRAILER.foldStick))
-      : kReq;
-    const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kTrailer);
-    const steering = hold ? Math.max(-1, Math.min(1, stick)) : steeringForCurvature(kCmd, veh);
+    const hold = !trailer.fresh ? 'no-angle' : trailer.jackknife ? 'jackknife' : null;
+    const steering = hold ? Math.max(-1, Math.min(1, stick)) : null;
     const vTop = hold === 'no-angle' ? TRAILER.reverseSpeed * 0.6 : TRAILER.reverseSpeed;
     let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), vTop) : vTop;
+    // The stick's whole travel asks for trailer angles from straight to the widest it can hold,
+    // eased out (aggressive): half stick is already 75% of the widest, full stick the widest
+    const u = Math.min(1, Math.abs(stick));
+    const kTrailer = Number.isFinite(intent?.steering)
+      ? Math.sign(kReq) * steadyCurvature(TRAILER.maxRefRad * (1 - (1 - u) * (1 - u)))
+      : kReq;
+    const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kTrailer);
+    const steerOut = hold ? steering : steeringForCurvature(kCmd, veh);
     let free = Infinity;
     if (points && points.length) {
       // Steered directly the trailer does what the geometry makes it (folds); controlled, it heads
@@ -207,7 +206,7 @@ export class AssistDriver {
     }
     const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
     const hit = freeDistance.hit;
-    return (this.last = { steering, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : {}),
+    return (this.last = { steering: steerOut, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : {}),
       hit: hit && free < 0.3 ? { x: +hit.x.toFixed(3), y: +hit.y.toFixed(3), by: hit.by, phiDeg: +(hit.phi * 180 / Math.PI).toFixed(1), ...(hit.t0 !== undefined ? { t0: +hit.t0.toFixed(3) } : {}) } : null });
   }
 }
