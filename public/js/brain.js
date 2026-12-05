@@ -20,7 +20,7 @@ import { ObstacleField, tofFromTelemetry, clearances } from './proximity.js';
 import { validTofZones, prepareTof8, validTofCalibration, Tof8FrameGate, Tof8Confirm } from './tof8x8.js';
 import { loadTofCalibration, saveTofCalibration } from './tof-calibration-store.js';
 import { AssistDriver } from './assist.js';
-import { TrailerTracker, JackknifeWatch, TRAILER, setTurnLimit, turnLimitFromMotion } from './trailer.js';
+import { TrailerTracker, JackknifeWatch, TRAILER, setTurnLimit, turnLimitFromMotion, TrailerResponse, refreshLimits } from './trailer.js';
 import { shortPlan, PLAN_STEP_S } from './short-plan.js';
 import { toBody } from './live-avoid.js';
 import { LAYOUT } from './vehicle-spec.js';
@@ -92,9 +92,11 @@ const trailer = (() => {
   let j = null;
   try { j = JSON.parse(localStorage.getItem(TRAILER_KEY) || 'null'); } catch { /* none */ }
   // Hitched unless switched off: the truck's main battery rides on the trailer
-  return { on: j?.on !== false, tracker: TrailerTracker.fromJSON(j), jack: new JackknifeWatch(), fwSentMs: -1e9, offSends: 0, state: null };
+  const response = new TrailerResponse(); response.load(j);
+  if (response.L !== null) { TRAILER.effL = response.L; refreshLimits(); }
+  return { on: j?.on !== false, tracker: TrailerTracker.fromJSON(j), response, jack: new JackknifeWatch(), fwSentMs: -1e9, offSends: 0, state: null };
 })();
-const saveTrailer = () => { try { localStorage.setItem(TRAILER_KEY, JSON.stringify({ on: trailer.on, ...trailer.tracker.toJSON() })); } catch { /* storage off */ } };
+const saveTrailer = () => { try { localStorage.setItem(TRAILER_KEY, JSON.stringify({ on: trailer.on, ...trailer.tracker.toJSON(), ...trailer.response.toJSON() })); } catch { /* storage off */ } };
 // Live data: phone camera + IMU, plus the D500 whenever its scans arrive (switched on below).
 Object.assign(vslam.sensorConfig, { nx1Camera: true, nx1Imu: true, frontTof8x8: false, tof400c3x: false, d500Lidar360: false });
 try {
@@ -293,6 +295,11 @@ function trailerStep(now, dt, imu) {
     const v = vslam.pose.v || 0;
     const k = Math.abs(v) > 0.02 ? (imu.gyro.z || 0) / v : 0;
     trailer.tracker.addTravel(v * dt);
+    // How the trailer really swings (its solid axle scrubs): learned, then used everywhere
+    if (trailer.response.step(trailer.tracker.fresh(nowS) ? trailer.tracker.phi : null, v * dt, k)) {
+      TRAILER.effL = trailer.response.L; refreshLimits(); saveTrailer();
+      log(`trailer: swings like a ${(TRAILER.effL * 100).toFixed(0)} cm trailer (geometry ${(TRAILER.axleM * 100).toFixed(1)} cm): reversing ≤ ${(TRAILER.maxRefRad * 180 / Math.PI).toFixed(0)}°, jackknife past ${(TRAILER.jackknifeRad * 180 / Math.PI).toFixed(0)}°`);
+    }
     if (trailer.tracker.learnStraight(v * dt, k, nowS)) log(`trailer: straight angle learned (${(trailer.tracker.zero * 180 / Math.PI).toFixed(1)}°)`);
     const T = trailer.tracker;
     const fresh = T.fresh(nowS);
@@ -655,6 +662,7 @@ function publish(now) {
           phiDeg: +(trailer.state.phi * 180 / Math.PI).toFixed(1), fresh: trailer.state.fresh, seen: trailer.state.seen,
           zeroKnown: trailer.state.zeroKnown, jackknife: trailer.state.jackknife, byAngle: trailer.state.byAngle, byToF: trailer.state.byToF,
           maxDeg: +(TRAILER.maxRefRad * 180 / Math.PI).toFixed(1), jackknifeDeg: +(TRAILER.jackknifeRad * 180 / Math.PI).toFixed(1),
+          effLcm: TRAILER.effL ? +(TRAILER.effL * 100).toFixed(1) : null, effN: trailer.response.n,
           poleCands: trailer.state.debug?.cands?.slice(0, 6) || [], poleVerdict: trailer.state.debug?.verdict || null,
         } : null,
         speedCurve: speedCurve.summary(),

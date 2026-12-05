@@ -76,6 +76,7 @@ const RAY_STRIDE = 8;             // ox, oy, oz, ex, ey, ez, hit, src (levelled 
 // Map confidence (log-odds of the cell's obstacle band) for planning: above NAV_HARD_LO a cell is a
 // wall; between NAV_SOFT_LO and it a cost scaled by how sure the map is (a single hit adds 0.875,
 // a real wall passes NAV_HARD_LO within a few scans, a stray dot stays near the bottom)
+const TRAILER_ARRIVE_M = 0.10;  // arrival tolerance with the trailer hitched (5 cm without)
 const BLOCK_CONFIRM_S = 0.4;   // a path block must last this long before the plan is dropped
 const LIVE_CONFIRM_SCANS = 2;     // a live-scan surprise on the path re-plans after this many scans in a row
 const NAV_SOFT_LO = 0.75;
@@ -4258,12 +4259,15 @@ export class MonocularIMUVSLAM {
           return this._navHold();
         }
         const err = Math.hypot(this.goal.x - this.pose.x, this.goal.y - this.pose.y);
+        // With the trailer hitched a few cm is out of reach: each correction is a reverse and a
+        // forward, which leaves the trailer angled and as often worse off (10 cm, 2 tries)
+        const arriveTol = this.trailer ? TRAILER_ARRIVE_M : 0.05, maxTries = this.trailer ? 2 : 4;
         const tgt = this.navTarget || this.goal;
         const errTarget = Math.hypot(tgt.x - this.pose.x, tgt.y - this.pose.y);
         // Fresh scans can clear an initially obstructed click while we approach its
         // adjusted destination. Reconsider it while stopped, using the same footprint
         // margin and bounded correction budget. Never drive straight through the gap.
-        if (err > 0.05 && this._navArriveTries < 4 && Math.hypot(tgt.x - this.goal.x, tgt.y - this.goal.y) > 0.03) {
+        if (err > arriveTol && this._navArriveTries < maxTries && Math.hypot(tgt.x - this.goal.x, tgt.y - this.goal.y) > 0.03) {
           const field = this._refreshNavField();
           const closer = nearestFeasible(field, this.goal, this._navRequiredClearance() + 0.005, 0.6);
           if (closer && Math.hypot(closer.x - this.goal.x, closer.y - this.goal.y) + 0.03 < Math.hypot(tgt.x - this.goal.x, tgt.y - this.goal.y)) {
@@ -4272,7 +4276,7 @@ export class MonocularIMUVSLAM {
             return this._navHold();
           }
         }
-        if (Math.min(err, errTarget) <= 0.05) return this._navArrive();
+        if (Math.min(err, errTarget) <= arriveTol) return this._navArrive();
         // A parking correction may improve heading while temporarily increasing position
         // error. Detect actual lack of motion, rather than forbidding that necessary turn.
         const previousStop = this._navLastStopPose;
@@ -4280,7 +4284,7 @@ export class MonocularIMUVSLAM {
           Math.abs(wrapAngle(this.pose.theta - previousStop.theta)) < 0.035;
         this._navNoMotionTries = noMotion ? this._navNoMotionTries + 1 : 0;
         this._navLastStopPose = {x:this.pose.x,y:this.pose.y,theta:this.pose.theta};
-        if (this._navArriveTries >= 4 || this._navNoMotionTries >= 2) {
+        if (this._navArriveTries >= maxTries || this._navNoMotionTries >= 2) {
           return this._navStop('stopped-short');
         }
         // Stopped short / overshot by more than 5 cm: plan a short correction

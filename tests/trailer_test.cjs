@@ -164,6 +164,26 @@ const assert = require('node:assert/strict');
   for (let i = 0; i < 60 && !learned; i++) { tt += 0.1; t3.update(turn(0), tt); learned = t3.learnStraight(0.01, 0, tt); }
   assert(learned && Math.abs(t3.zero + 15 * DEG) < 0.5 * DEG, `learns the zero: ${t3.zero / DEG}`);
 
+  // 5b. Learning how it really swings (its solid axle scrubs): a trailer behaving like a 20 cm one,
+  // driven through turns both ways and backed a little, angle read with 1° noise every 0.1 s
+  for (const trueL of [0.2, TRAILER.axleM]) {
+    const sim = { ...TRAILER, effL: trueL }, learn = new T.TrailerResponse();
+    let phi = 0, seen = 0, seed = 7;
+    const rnd = () => ((seed = (seed * 16807) % 2147483647) / 2147483647 - 0.5);
+    for (let i = 0; i < 6000; i++) {
+      const t = i * 0.02, v = (i % 1500) < 1300 ? 0.25 : -0.12;          // mostly forward, some reversing
+      const k = v > 0 ? 2.5 * Math.sin(t * 0.6) : 0.5 * Math.sin(t);        // turns left and right
+      const ds = v * 0.02;
+      phi = v > 0 ? T.propagatePhi(phi, k, ds, sim) : phi + T.phiRate(phi, k, sim) * ds;
+      if (i % 5 === 0) seen = phi + rnd() * 2 * DEG;                        // 10 Hz sightings, ±1°
+      learn.step(seen, ds, k);
+    }
+    assert(learn.L !== null && Math.abs(learn.L - trueL) / trueL < 0.25, `learns how the trailer swings: ${learn.L} vs ${trueL}`);
+  }
+  // Using it: the angle settles more slowly, and the reversing limits follow
+  const slow = { ...TRAILER, effL: 0.2 };
+  assert(Math.abs(T.propagatePhi(20 * DEG, 0, 0.1, slow)) > Math.abs(T.propagatePhi(20 * DEG, 0, 0.1)), 'a scrubbing trailer straightens more slowly');
+
   // 6. Jackknife watch: the ToF counts only after it has seen the trailer
   const jw = new T.JackknifeWatch();
   jw.onToF(null); assert(!jw.state(0, true).jackknife, 'nothing fitted: no ToF alarm');

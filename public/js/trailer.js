@@ -32,6 +32,10 @@ export const TRAILER = {
   // hitch → trailer axle [measured: the pole is ~115 mm back along the trailer (120 mm from the
   // hitch, 35 mm to one side), the wheels ~30 mm ahead of it]
   axleM: 0.085,
+  // How the trailer actually swings, as an ideal trailer's axle distance behind the pole: its
+  // axle is solid (both tyres turn together), so in any turn one scrubs and that resists swinging.
+  // Learned from driving (TrailerResponse); until then the geometric axleM.
+  effL: null,
   wheelR: 0.020,             // m, the trailer's wheels (axle ~20 mm off the floor)
   poleAt: { back: 0.115, side: -0.035 },   // drawing only: the angle comes from the pole's track
   // The trailer's outline, along its axis behind the hitch and to each side [est. from photos:
@@ -94,6 +98,48 @@ export function setTurnLimit(kMax, T = TRAILER) {
   return true;
 }
 
+/** Re-derives the angle limits after the trailer's response (effL) changes. */
+export function refreshLimits(T = TRAILER) {
+  const k = T.turnLimit;
+  T.turnLimit = -1;
+  return setTurnLimit(k, T);
+}
+
+/**
+ * Learns the trailer's effective length (T.effL) from driving: over each few cm of travel,
+ *   Δφ/Δs − k = (h·k·cosφ − sinφ) / L
+ * (the kinematics, either direction), one-parameter least squares with slow forgetting. Only
+ * stretches that say something count (turning, or the trailer angled), and a direction change or
+ * a missing angle starts the stretch again.
+ */
+export class TrailerResponse {
+  constructor({ windowM = 0.03, minSamples = 25, keep = 0.995, lo = 0.06, hi = 0.5 } = {}) {
+    Object.assign(this, { windowM, minSamples, keep, lo, hi });
+    this.sxx = 0; this.sxy = 0; this.n = 0; this.L = null;
+    this._w = null;
+  }
+  toJSON() { return this.L === null ? {} : { effL: this.L, effN: this.n }; }
+  load(j) { if (Number.isFinite(j?.effL) && j.effL >= this.lo && j.effL <= this.hi) { this.L = j.effL; this.n = Math.min(j.effN || this.minSamples, 200); this.sxx = 0; this.sxy = 0; } }
+  /** phi: current angle (rad) or null; ds: travel since last call (signed); k: truck curvature. Returns true when L changed noticeably. */
+  step(phi, ds, k) {
+    if (phi === null || !Number.isFinite(phi) || !Number.isFinite(k) || Math.abs(k) > 8) { this._w = null; return false; }
+    if (!this._w || (ds !== 0 && this._w.s !== 0 && Math.sign(ds) !== Math.sign(this._w.s))) this._w = { phi0: phi, s: 0, ks: 0, ps: 0 };
+    const w = this._w;
+    w.s += ds; w.ks += k * Math.abs(ds); w.ps += phi * Math.abs(ds);
+    if (Math.abs(w.s) < this.windowM) return false;
+    const a = Math.abs(w.s), kAvg = w.ks / a, pAvg = w.ps / a;
+    const y = (phi - w.phi0) / w.s - kAvg, x = HITCH_BEHIND_AXLE * kAvg * Math.cos(pAvg) - Math.sin(pAvg);
+    this._w = { phi0: phi, s: 0, ks: 0, ps: 0 };
+    if (Math.abs(x) < 0.06) return false;          // straight and straight-on: nothing to learn
+    this.sxx = this.sxx * this.keep + x * x; this.sxy = this.sxy * this.keep + x * y; this.n++;
+    if (this.n < this.minSamples || !(this.sxy > 0)) return false;
+    const L = Math.max(this.lo, Math.min(this.hi, this.sxx / this.sxy));
+    const changed = this.L === null || Math.abs(L - this.L) / this.L > 0.05;
+    this.L = L;
+    return changed;
+  }
+}
+
 /** The truck's tightest turn (1/m) from a learned motion model's summary (the weaker side). */
 export function turnLimitFromMotion(summary) {
   const r = Math.max(summary?.leftRadiusM || 0, summary?.rightRadiusM || 0);
@@ -113,13 +159,13 @@ setTurnLimit(3.2);
  * Forward this pulls φ toward the steady angle; reversing it pushes away from it.
  */
 export function phiRate(phi, k, T = TRAILER) {
-  const L = T.axleM, h = HITCH_BEHIND_AXLE;
+  const L = T.effL ?? T.axleM, h = HITCH_BEHIND_AXLE;
   return k * (1 + (h * Math.cos(phi)) / L) - Math.sin(phi) / L;
 }
 
 /** The truck curvature of a steady turn with the trailer at φ (both turning together). */
 export function steadyCurvature(phi, T = TRAILER) {
-  return Math.sin(phi) / (T.axleM + HITCH_BEHIND_AXLE * Math.cos(phi));
+  return Math.sin(phi) / ((T.effL ?? T.axleM) + HITCH_BEHIND_AXLE * Math.cos(phi));
 }
 
 /** Inverse of steadyCurvature, within ±80°. */
@@ -140,7 +186,7 @@ export const maxReverseCurvature = (T = TRAILER) => steadyCurvature(T.maxRefRad,
  * shrinking as e^(−gain·distance backed). From dφ/ds above with ds < 0.
  */
 export function reverseCurvature(phi, phiRef, T = TRAILER) {
-  const L = T.axleM, h = HITCH_BEHIND_AXLE;
+  const L = T.effL ?? T.axleM, h = HITCH_BEHIND_AXLE;
   return (Math.sin(phi) / L + T.gain * (phi - phiRef)) / (1 + (h * Math.cos(phi)) / L);
 }
 
