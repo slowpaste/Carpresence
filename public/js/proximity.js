@@ -152,6 +152,7 @@ export function clearances(points) {
  * The arc is the rear axle's; the body swings about it (the nose sweeps outward).
  */
 export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, step = 0.01, trailer = null) {
+  freeDistance.hit = null;   // what limited the last call (diagnostics): body-frame point, truck or trailer
   const nextPose = [0,0,0];
   const reach = maxDist + BODY_HALF_LENGTH + (trailer ? 0.3 : 0.1);
   const near = [];
@@ -166,16 +167,19 @@ export function freeDistance(points, kappa, dir, maxDist = 0.8, margin = 0.02, s
     const [px,py] = advanceMidpoint(0,0,0,s,th,MIDPOINT_OFFSET_M,nextPose);
     const c = Math.cos(th);
     const sn = Math.sin(th);
-    const phi = trailer ? propagatePhi(trailer.phi, kappa, s) : 0;
+    // Reversing, the trailer controller steers toward the angle asked for (trailer.kRef, the
+    // stick's curve), not toward the counter-steer it uses to get there (kappa): predicting with
+    // that would swing the trailer across at wide angles and stop for obstacles it never nears
+    const phi = trailer ? propagatePhi(trailer.phi, dir < 0 && Number.isFinite(trailer.kRef) ? trailer.kRef : kappa, s) : 0;
     for (const [x, y, d0, t0] of near) {
       const dx = x - px;
       const dy = y - py;
       const bx = c * dx + sn * dy, by = -sn * dx + c * dy;
       const d = boxDistance(bx, by);
-      if (d < margin && d < d0 - 0.003) return Math.max(0, u - step);
+      if (d < margin && d < d0 - 0.003) { freeDistance.hit = { x, y, by: 'truck', phi }; return Math.max(0, u - step); }
       if (trailer) {
         const dt = trailerBoxDistance(bx, by, phi);
-        if (dt < margin && dt < t0 - 0.003) return Math.max(0, u - step);
+        if (dt < margin && dt < t0 - 0.003) { freeDistance.hit = { x, y, by: 'trailer', phi, t0 }; return Math.max(0, u - step); }
       }
     }
   }

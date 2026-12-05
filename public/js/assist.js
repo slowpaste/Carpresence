@@ -171,13 +171,15 @@ export class AssistDriver {
     let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), vTop) : vTop;
     let free = Infinity;
     if (points && points.length) {
-      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, trailer);
+      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, hold ? trailer : { ...trailer, kRef: kReq });
       const room = free - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS;
       const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
       vAllow = Math.min(vAllow, Math.max(free > 0.005 ? ASSIST.creep : 0, vStop));
       if (free <= 0.005) vAllow = 0;
     }
     const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
-    return (this.last = { steering, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : {}) });
+    const hit = freeDistance.hit;
+    return (this.last = { steering, steeringPush: 0, throttle: -thr.thr, vAllowed: vAllow, free, limited: thr.limited, ...(hold ? { trailerHold: hold } : {}),
+      hit: hit && free < 0.3 ? { x: +hit.x.toFixed(3), y: +hit.y.toFixed(3), by: hit.by, phiDeg: +(hit.phi * 180 / Math.PI).toFixed(1), ...(hit.t0 !== undefined ? { t0: +hit.t0.toFixed(3) } : {}) } : null });
   }
 }

@@ -657,7 +657,7 @@ function publish(now) {
         rangeInputStats: { received:{...st.rangeInput.received}, overwritten:{...st.rangeInput.overwritten}, rejected:{...st.rangeInput.rejected} },
         caps: ['drive'],
         prox: obstacles.hasData(now) ? { front: m(c.front), left: m(c.left), right: m(c.right), rear: m(c.rear) } : null,
-        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null } : { stale: st.driveStale },
+        assist: st.driving ? { vAllowed: +Math.min(assist.last.vAllowed, 9.999).toFixed(3), free: m(assist.last.free), limited: assist.last.limited, stale: st.driveStale, trailerHold: assist.last.trailerHold || null, hit: assist.last.hit || null } : { stale: st.driveStale },
         trailer: trailer.state ? {
           phiDeg: +(trailer.state.phi * 180 / Math.PI).toFixed(1), fresh: trailer.state.fresh, seen: trailer.state.seen,
           zeroKnown: trailer.state.zeroKnown, jackknife: trailer.state.jackknife, byAngle: trailer.state.byAngle, byToF: trailer.state.byToF,
