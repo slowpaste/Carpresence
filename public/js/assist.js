@@ -184,23 +184,22 @@ export class AssistDriver {
 
   /**
    * How much the obstacle that limits the speed has proven traversable (traverse.js: driven over
-   * before, scored by how that went), applied to its stop speed continuously: confident → eased
-   * towards the speed that worked there (never past what the next obstacle allows); contrary
-   * evidence → slower than for an unknown obstacle. The creep floor stays either way.
+   * before), applied to its stop speed continuously: the surer, the more it's eased towards the
+   * speed that worked there, less of that the harder it was (never past what the next unproven
+   * obstacle allows). The creep floor stays.
    */
   _traversable(vStop, free, points, freeFor, q) {
     const hit = freeDistance.hit;
     if (!q || !hit || !Number.isFinite(free)) return vStop;
-    const { c, vPass } = q(hit.x, hit.y);
-    if (!(Math.abs(c) >= 0.02)) return vStop;
+    const { c, vPass, diff = 0 } = q(hit.x, hit.y);
+    if (!(c >= 0.02)) return vStop;
     this._travC = +c.toFixed(2);
-    if (c < 0) return vStop * (1 + 0.5 * c);
     // What's beyond it: the obstacles that haven't proven traversable
     const freeHard = freeFor(points.filter((p) => q(p[0], p[1]).c < 0.3));
     freeDistance.hit = hit;
     const room = freeHard - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS + ASSIST.slowRiseS;
     const vHard = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
-    const vSoft = Math.min(vHard, Math.max(ASSIST.creep * 2, (vPass || 0.1) * 1.15));
+    const vSoft = Math.min(vHard, Math.max(ASSIST.creep * 2, (vPass || 0.1) * 1.15 * (1 - 0.6 * diff)));
     return vStop + c * Math.max(0, vSoft - vStop);
   }
 

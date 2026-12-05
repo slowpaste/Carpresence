@@ -20,8 +20,11 @@
  * that turns up there later, so that thing gets no discount. It fades back to unknown over
  * hours, and lives as long as the map (it is in its frame).
  *
- * Assisted driving asks about the point that limits it: confidence c in (−1, 1): positive
- * eases the slowdown towards the speed that worked, negative adds to it.
+ * Getting over something at all is the evidence that it's traversable: a fall clears the map,
+ * and this memory with it. How the passes went sets its difficulty instead.
+ *
+ * Assisted driving asks about the point that limits it: confidence c in [0, 1) eases the
+ * slowdown towards the speed that worked there, lower the harder it was.
  */
 
 import { SPEC } from './vehicle-spec.js';
@@ -36,8 +39,14 @@ export const TRAV = {
   loMax: 6,
   fadeS: 3 * 3600,     // evidence fades back to unknown over ~3 h
   seenTauS: 8,         // "seen around the pass": sightings within the last ~8 s
-  jolt: { vert: 2.5, roll: 1.2, lon: 2.5, pitch: 1.0, free: 0.6, hard: 3.0 }, // m/s², rad/s; free: no penalty below
-  tiltFreeRad: 15 * Math.PI / 180, tiltBadRad: 30 * Math.PI / 180,
+  // m/s², rad/s (per-tick peaks). On the truck (2026-12-05) the combined jolt was p50 0.18 /
+  // p97 1.04 on flat floor, p75 0.88 climbing a lump, p50 1.46 tipping over: below 1.0 is free,
+  // and jolt is a weak sign on its own (tilt separates climbing and tipping far better)
+  jolt: { vert: 2.5, roll: 1.2, lon: 2.5, pitch: 1.0, free: 1.0, slope: 0.8, hard: 3.0 },
+  shortFree: 0.2,      // speed shortfall below this is the speed curve's own scatter (flat p90 0.18)
+  // On the truck: clean climbs over a lump peaked at 13-16° of tilt; the one that rolled over went
+  // through 18-30° first
+  tiltFreeRad: 17 * Math.PI / 180, tiltBadRad: 25 * Math.PI / 180,
   inputJerkRef: 4,     // 1/s of stick change: a full stick swing in 0.25 s halves the weight
 };
 
@@ -81,14 +90,15 @@ export class PassScorer {
   reset() { this.vExp = 0; this.aExpLp = 0; this.aExpPrev = 0; this.jerkIn = 0; this.prevCmd = null; this.last = null; }
 
   /**
-   * dt; cmd {steering, throttle} as sent; v measured (signed); crawl; veh (learned speed curve);
-   * taus (learned responses); shake from ImuShake.take(); att {pitch, roll} (rad).
+   * dt; cmd {steering, throttle} (−1..1) as output; v measured (signed); vCmd: the speed that
+   * output should give (learned ESC curve), else from cmd.throttle; crawl; veh; taus (learned
+   * responses); shake from ImuShake.take(); att {pitch, roll} (rad).
    */
-  step({ dt, cmd, v, crawl, veh, taus, shake, att }) {
+  step({ dt, cmd, v, vCmd = null, crawl, veh, taus, shake, att }) {
     const T = taus || DEFAULT_TAUS;
     dt = clamp(dt, 0.005, 0.2);
     // What the commands should do: speed through the learned ESC curve and response times
-    const vCmd = cmd && Math.abs(cmd.throttle) > 0.005 ? speedForThrottle(cmd.throttle, crawl, veh) : 0;
+    if (!Number.isFinite(vCmd)) vCmd = cmd && Math.abs(cmd.throttle) > 0.005 ? speedForThrottle(cmd.throttle, crawl, veh) : 0;
     const faster = Math.abs(vCmd) > Math.abs(this.vExp) && vCmd * this.vExp >= 0;
     const vPrev = this.vExp;
     this.vExp += (vCmd - this.vExp) * (1 - Math.exp(-dt / (faster ? T.up : T.down)));
@@ -119,7 +129,8 @@ export class PassScorer {
     const tilt = Math.max(Math.abs(att?.pitch || 0), Math.abs(att?.roll || 0));
     const tiltPen = clamp((tilt - TRAV.tiltFreeRad) / (TRAV.tiltBadRad - TRAV.tiltFreeRad), 0, 1.5);
 
-    const q = clamp(1 - 1.6 * short * wIn - Math.max(0, jolt - J.free) - 1.2 * tiltPen - (hard ? 1.5 : 0), -1, 1);
+    const shortPen = 2 * Math.max(0, short - TRAV.shortFree) / (1 - TRAV.shortFree);   // a stall: −2
+    const q = clamp(1 - shortPen * wIn - J.slope * Math.max(0, jolt - J.free) - 1.2 * tiltPen - (hard ? 1.5 : 0), -1, 1);
     // Trust: a jerky input makes the effort / forward-back readings less sure; a knock is sure
     const w = hard ? 1 : 0.4 + 0.6 * wIn;
     this.last = { q: +q.toFixed(2), w: +w.toFixed(2), short: +short.toFixed(2), jolt: +jolt.toFixed(2), tiltDeg: +(tilt * 180 / Math.PI).toFixed(1), wIn: +wIn.toFixed(2), hard };
@@ -135,7 +146,7 @@ export class TraverseMemory {
   _cell(x, y, make) {
     const ix = Math.floor(x / TRAV.cell), iy = Math.floor(y / TRAV.cell), k = this._key(ix, iy);
     let c = this.cells.get(k);
-    if (!c && make) { c = { lo: new Array(TRAV.sectors).fill(0), tLo: 0, seenR: 0, tSeen: -1e9, vPass: 0 }; this.cells.set(k, c); }
+    if (!c && make) { c = { lo: new Array(TRAV.sectors).fill(0), diff: new Array(TRAV.sectors).fill(0), tLo: 0, seenR: 0, tSeen: -1e9, vPass: 0 }; this.cells.set(k, c); }
     return c;
   }
   _seen(c, nowS) { return { r: c.seenR * Math.exp(-(nowS - c.tSeen) / TRAV.seenTauS) }; }
@@ -163,7 +174,9 @@ export class TraverseMemory {
   /**
    * The truck (and trailer, at angle phi, if given) moved ds metres in direction dir (±1) at
    * pose, scoring {q, w}: every cell under the body takes evidence in proportion to ds (a full
-   * pass over a cell adds gain·q·w), scaled by how much was seen there around the pass.
+   * pass over a cell adds gain·w), scaled by how much was seen there around the pass. Getting
+   * over it at all is the evidence (a fall clears the map, and this memory with it); the score
+   * says how hard it was: difficulty (1 − q) / 2, averaged over the passes by their weight.
    */
   pass(pose, dir, ds, score, nowS, { phi = null, speed = 0 } = {}) {
     if (!(ds > 0) || !score) return;
@@ -176,14 +189,13 @@ export class TraverseMemory {
       if (!cell || seenCells.has(cell)) return; // nothing was ever seen there: nothing to vouch for
       seenCells.add(cell);
       const seen = this._seen(cell, nowS).r;
-      if (seen < 0.03 && score.q > 0) return;
+      if (seen < 0.03) return;
       this._fade(cell, nowS);
-      const ev = TRAV.gain * score.q * score.w * (ds / len) * (score.q > 0 ? Math.min(1, 2 * seen) : Math.max(0.5, Math.min(1, 2 * seen)));
-      cell.lo[sector] = clamp(cell.lo[sector] + ev, -TRAV.loMax, TRAV.loMax);
-      if (score.q > 0) {
-        const a = Math.min(1, Math.abs(ev));
-        cell.vPass = cell.vPass ? cell.vPass + (speed - cell.vPass) * a : speed;
-      }
+      const ev = TRAV.gain * score.w * (ds / len) * Math.min(1, 2 * seen);
+      const lo = cell.lo[sector] + ev, a = ev / Math.max(1e-6, lo);   // running weighted mean
+      cell.diff[sector] += ((1 - score.q) / 2 - cell.diff[sector]) * a;
+      cell.lo[sector] = Math.min(TRAV.loMax, lo);
+      cell.vPass = cell.vPass ? cell.vPass + (speed - cell.vPass) * Math.min(1, ev) : speed;
       this.dirty = true;
     };
     // Half-cell steps with both edges included, so no cell the outline touches is skipped
@@ -199,42 +211,42 @@ export class TraverseMemory {
 
   /**
    * Confidence that what is seen at world (x, y) now is traversable, travelling at `heading`:
-   * c in (−1, 1) (0 = unknown) and the speed that worked. What counts as "the same thing" is
+   * c in [0, 1) (0 = unknown), how hard it was (diff 0..1) and the speed that worked. What
+   * counts as "the same thing" is
    * where it's seen: the 2D lidar can't tell a cell's height, but something bigger or new
    * reaches cells that were empty during the passes, and those have nothing to vouch for them.
    */
   confidence(x, y, heading, nowS) {
     const cell = this._cell(x, y, false);
-    if (!cell) return { c: 0, vPass: 0 };
+    if (!cell) return { c: 0, vPass: 0, diff: 0 };
     this._fade(cell, nowS);
     const S = TRAV.sectors, k = this._sector(heading);
-    let pos = 0, neg = 0;
+    let best = 0, diff = 0;
     for (let i = 0; i < S; i++) {
       const d = Math.min((i - k + S) % S, (k - i + S) % S);
-      const wDir = d === 0 ? 1 : d === 1 ? 0.5 : 0.25;
-      pos = Math.max(pos, cell.lo[i] * wDir);
-      neg = Math.min(neg, cell.lo[i]);         // bad evidence applies whatever the direction
+      const e = cell.lo[i] * (d === 0 ? 1 : d === 1 ? 0.5 : 0.25);   // other directions vouch less
+      if (e > best) { best = e; diff = cell.diff[i]; }
     }
-    const lo = neg < -0.05 ? neg + Math.max(0, pos) * 0.3 : pos;
-    return { c: Math.tanh(lo / 2), vPass: cell.vPass };
+    return { c: Math.tanh(best / 2), vPass: cell.vPass, diff };
   }
 
   _prune(nowS) {
     this._pruneAt = nowS + 5;
     for (const [k, c] of this.cells) {
-      if (nowS - c.tSeen > 30 && c.lo.every((v) => Math.abs(v) < 0.05)) this.cells.delete(k);
+      if (nowS - c.tSeen > 30 && c.lo.every((v) => v < 0.05)) this.cells.delete(k);
     }
   }
 
   summary(nowS) {
-    let known = 0, good = 0, bad = 0;
+    let known = 0, easy = 0, hard = 0;
     for (const c of this.cells.values()) {
-      const m = Math.max(...c.lo), n = Math.min(...c.lo);
-      if (m > 0.3 || n < -0.3) known++;
-      if (m > 2) good++;
-      if (n < -1) bad++;
+      const i = c.lo.indexOf(Math.max(...c.lo));
+      if (c.lo[i] < 0.3) continue;
+      known++;
+      if (c.diff[i] < 0.25) easy++;
+      else if (c.diff[i] > 0.6) hard++;
     }
-    return { cells: this.cells.size, known, traversable: good, avoid: bad };
+    return { cells: this.cells.size, known, easy, hard };
   }
 }
 

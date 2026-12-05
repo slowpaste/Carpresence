@@ -607,9 +607,13 @@ function tick() {
   trailerStep(now, dt, imu);
   // Score the driving as it happens and credit (or debit) what the truck and trailer drove over
   {
-    const last = st.sent[st.sent.length - 1], v = vslam.pose.v || 0;
-    const cmd = last && Date.now() - last[0] < 300 ? { steering: last[1], throttle: last[2] } : { steering: 0, throttle: 0 };
-    const sc = passScore.step({ dt, cmd, v, crawl: st.crawl, veh: vslam.vehicle, taus: motion.taus(), shake: shake.take(), att: vslam.attitude });
+    // What the ESP32 really outputs (telemetry), so unassisted driving is scored too; the brain's
+    // own last command only without telemetry
+    const v = vslam.pose.v || 0, tel = telFresh ? st.telemetry : null, last = st.sent[st.sent.length - 1];
+    const cmd = tel ? { steering: (tel.servoPwmUs - 1500) / 350, throttle: (tel.escPwmUs - 1500) / 500 }
+      : last && Date.now() - last[0] < 300 ? { steering: last[1], throttle: last[2] } : { steering: 0, throttle: 0 };
+    const vCmd = tel ? (Math.abs(tel.escPwmUs - 1500) > 2 ? speedCurve.speed(tel.escPwmUs) : 0) : null;
+    const sc = passScore.step({ dt, cmd, v, vCmd, crawl: st.crawl, veh: vslam.vehicle, taus: motion.taus(), shake: shake.take(), att: vslam.attitude });
     const ts = trailer.state;
     if (Math.abs(v) > 0.01) traverse.pass(vslam.pose, Math.sign(v), Math.abs(v) * dt, sc, now / 1000, { phi: ts?.fresh ? ts.phi : null, speed: Math.abs(v) });
   }

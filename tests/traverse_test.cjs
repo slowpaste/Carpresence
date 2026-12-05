@@ -1,4 +1,5 @@
-// Traversability memory: driving over something cleanly makes it less feared next time, scaled by
+// Traversability memory: driving over something makes it less feared next time (a fall clears the
+// map, so anything remembered was got over), eased less the harder it was, scaled by
 // how the pass went; jolts the inputs explain don't count; new things get no discount.
 const assert = require('node:assert/strict');
 (async () => {
@@ -29,7 +30,7 @@ const assert = require('node:assert/strict');
     for (let i = 0; i < 60; i++) {
       const cmd = { steering: 0, throttle: stab ? (i < 20 ? 0 : 1) : 0.5 };
       twin.step({ dt, cmd, v: twin.vExp, crawl, veh, shake: calm, att: {} });
-      const felt = stab ? twin.aExpHf : (i === 20 || i === 21 ? 1.5 : 0);   // the same size of lurch
+      const felt = stab ? twin.aExpHf : (i === 20 || i === 21 ? 4 : 0);   // a knock-sized lurch with nothing to explain it
       const v = stab ? twin.vExp : speedForThrottle(0.5, crawl, veh);       // the truck responds as predicted
       const r = s.step({ dt, cmd, v, crawl, veh, shake: { vert: 0.3, roll: 0.1, pitch: Math.abs(felt) > 0.5 ? 0.4 : 0.1, lon: felt }, att: {} });
       if (i >= 20) worst = Math.min(worst, r.q);
@@ -62,9 +63,10 @@ const assert = require('node:assert/strict');
   const two = run(good, { mem: run(good).mem, t0: t }); const twice = two.mem.confidence(at, 0, 0, two.t + 1);
   assert(twice.c > fwd.c, `two passes: more confident: ${twice.c} > ${fwd.c}`);
   const bad = run({ q: -0.8, w: 1 }).mem.confidence(at, 0, 0, t + 1);
-  assert(bad.c < -0.3, `a bad pass: contrary evidence: ${bad.c}`);
+  assert(bad.c > 0.3 && bad.diff > 0.8, `a rough pass: still got over it, but hard: c ${bad.c} diff ${bad.diff}`);
+  assert(fwd.diff < 0.1, `a clean pass: easy: ${fwd.diff}`);
   const mixed = run({ q: -0.8, w: 1 }, { mem: run(good).mem, t0: t }).mem.confidence(at, 0, 0, 2 * t + 1);
-  assert(mixed.c < 0.2, `one bad pass pulls back a good one: ${mixed.c}`);
+  assert(mixed.c > fwd.c && mixed.diff > 0.3 && mixed.diff < 0.7, `a clean and a rough pass: surer, middling difficulty: c ${mixed.c} diff ${mixed.diff}`);
   // Driven through while empty, then something appears there: no discount for it
   const empty = run(good, { seen: false }).mem; empty.observe(bumpPts, t + 1);
   assert.equal(empty.confidence(at, 0, 0, t + 1.5).c, 0, 'a new thing where nothing was seen during the passes gets nothing');
@@ -89,9 +91,9 @@ const assert = require('node:assert/strict');
   const unknown = approach(null), proven = approach(mem), feared = approach(run({ q: -0.8, w: 1 }).mem), fresh = approach(empty);
   assert(proven.vAllowed > unknown.vAllowed * 1.3, `proven traversable: slows less: ${proven.vAllowed} vs ${unknown.vAllowed}`);
   assert(proven.vAllowed <= Math.max(0.1 * 1.15, 0.06) + 0.02, `but no faster than what worked: ${proven.vAllowed}`);
-  assert(feared.vAllowed < unknown.vAllowed, `contrary evidence: slows more: ${feared.vAllowed} vs ${unknown.vAllowed}`);
+  assert(feared.vAllowed > unknown.vAllowed && feared.vAllowed < proven.vAllowed, `got over it roughly: eased, but less: ${feared.vAllowed} between ${unknown.vAllowed} and ${proven.vAllowed}`);
   assert(Math.abs(fresh.vAllowed - unknown.vAllowed) < 1e-9, `a new thing: same as unknown: ${fresh.vAllowed}`);
-  assert(proven.trav > 0.5 && feared.trav < 0, 'reported');
+  assert(proven.trav > 0.5 && feared.trav > 0.3, 'reported');
 
   // 4. ImuShake: gravity and slow tilt drop out, a knock shows
   const sh = new ImuShake();
@@ -102,5 +104,5 @@ const assert = require('node:assert/strict');
   assert(quiet.vert < 0.2 && quiet.roll < 0.05, `steady: no shake ${JSON.stringify(quiet)}`);
   assert(knock.vert > 3 && knock.roll > 0.5, `a knock shows ${JSON.stringify(knock)}`);
 
-  console.log('PASS traversability: pass scoring (effort, unexplained jolts, tilt), memory per direction, new things undiscounted, assist eases / adds', { smooth: smooth.q, hard: hard.q, stall: stall.q, stabbed, unexplained, fwd: +fwd.c.toFixed(2), back: +back.c.toFixed(2), unknown: unknown.vAllowed, proven: proven.vAllowed, feared: feared.vAllowed });
+  console.log('PASS traversability: pass scoring (effort, unexplained jolts, tilt), memory per direction, new things undiscounted, assist eases (less when hard)', { smooth: smooth.q, hard: hard.q, stall: stall.q, stabbed, unexplained, fwd: +fwd.c.toFixed(2), back: +back.c.toFixed(2), unknown: unknown.vAllowed, proven: proven.vAllowed, rough: feared.vAllowed });
 })().catch((e) => { console.error(e); process.exitCode = 1; });
