@@ -39,7 +39,8 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     },200));
     await cockpit.goto(server.url+'/');await cockpit.locator('#btn-mode-live').click();
     await cockpit.waitForFunction(()=>window.__SCX30_APP__.state.liveTof8RxMs&&window.__SCX30_APP__.aids.brain?.sensorTimeMs);
-    await cockpit.locator('details:has(#btn-tof-floor-cal) > summary > span').first().click();
+    await cockpit.locator('#options-menu > summary').click();
+    await cockpit.locator('.section:has(#btn-tof-floor-cal) > summary > span').first().click();
     const button=cockpit.locator('#btn-tof-floor-cal');
     const saved=()=>brain.evaluate(()=>({frame:window.__BRAIN__.st.mapFrame,cal:{...window.__BRAIN__.vslam.tofCalibration}}));
     let initial=await saved();
@@ -91,7 +92,7 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     await cockpit.waitForFunction(()=>!!window.__SCX30_APP__.state.tofFloorCal);
     await cockpit.locator('#btn-mode-sim').click();
     assert.equal(await cockpit.evaluate(()=>window.__SCX30_APP__.state.tofFloorCal),null);
-    assert((await cockpit.locator('#tof-cal-status').innerText()).includes('view mode changed'));
+    assert((await cockpit.locator('#tof-cal-status').textContent()).includes('view mode changed'));   // the Options panel closed with the click outside it
     assert.deepEqual(await saved(),applied,'switching view cannot apply a mixed calibration to the phone');
     assert.deepEqual(errors,[]);
     console.log('PASS floor calibration refuses driving, aborts motion/attitude/stale-state/map/mode changes, rejects repeated frames, accepts late frames, rides out a short brain pause, and applies stationary pitch/height through real phone',JSON.stringify(applied.cal));

@@ -73,116 +73,200 @@
           <button id="btn-assist-on" class="seg-btn active" type="button" aria-pressed="true">Assisted</button>
           <button id="btn-assist-off" class="seg-btn" type="button" aria-pressed="false">Unassisted</button>
         </div>
-        <details id="driving-menu" class="menu">
-          <summary class="btn">Driving</summary>
-          <div class="menu-panel driving-panel">
-            <div class="menu-heading">Manual driving over lag</div>
-            <label class="check" title="Slows for obstacles (more the surer it is that one is in the way) down to a creep, never a hard stop: full stick can still nose up to something gently. Gently steers away from nearby side walls; counter-steer to override the push; full stick retains full steering."><input id="chk-assist" type="checkbox" checked> Assisted (gentle steering + obstacle slowing)</label>
-            <label class="check" title="With Assisted on: the stick asks for a speed, held by feedback on the measured speed whatever the slope or battery. Off: the stick's throttle goes through as in unassisted driving, and assist only cuts it for obstacles."><input id="chk-hold-speed" type="checkbox"> Hold speed</label>
-            <label class="check" title="What the trigger's travel maps to. Even speed: speed grows evenly with the travel, from the ESC curve the truck has learned (the ESC barely moves the truck at small pulses, then speeds up steeply). Linear pulse: the ESC pulse grows evenly with the travel, like a hobby receiver.">Throttle response
-              <select id="sel-throttle-response"><option value="even">Even speed</option><option value="linear">Linear pulse</option></select></label>
-            <div class="menu-heading">Gamepad dead zones</div>
-            <p class="menu-note">"now" is the axis reading this moment: with a hand off the gamepad, set each dead zone a little above it.</p>
-            <div class="calib-grid">
-              <label class="calib-row" title="How far the steering stick must move before the wheels turn. Sticks rest a little off centre; too small and the wheels twitch with the stick released.">
-                <span class="calib-label">Steering (left stick) <strong id="val-dz-steer"></strong> <span id="raw-dz-steer" class="menu-note"></span></span>
-                <input id="slider-dz-steer" type="range" min="0" max="30" step="1">
-              </label>
-              <label class="calib-row" title="How far R2 must be pressed before the truck moves forward. The rest of the travel then covers the full speed range from zero (no jump at the edge). Raise it if the truck creeps with the trigger released.">
-                <span class="calib-label">Forward trigger (R2) <strong id="val-dz-r2"></strong> <span id="raw-dz-r2" class="menu-note"></span></span>
-                <input id="slider-dz-r2" type="range" min="0" max="30" step="1">
-              </label>
-              <label class="calib-row" title="How far L2 must be pressed before the truck brakes or reverses. Raise it if the truck creeps backwards with the trigger released.">
-                <span class="calib-label">Reverse trigger (L2) <strong id="val-dz-l2"></strong> <span id="raw-dz-l2" class="menu-note"></span></span>
-                <input id="slider-dz-l2" type="range" min="0" max="30" step="1">
-              </label>
-              <label class="calib-row" title="How far the right stick must move sideways before the view turns.">
-                <span class="calib-label">View stick sideways (right stick X) <strong id="val-dz-lookX"></strong> <span id="raw-dz-lookX" class="menu-note"></span></span>
-                <input id="slider-dz-lookX" type="range" min="0" max="40" step="1">
-              </label>
-              <label class="calib-row" title="How far the right stick must move up or down before the view tilts.">
-                <span class="calib-label">View stick up/down (right stick Y) <strong id="val-dz-lookY"></strong> <span id="raw-dz-lookY" class="menu-note"></span></span>
-                <input id="slider-dz-lookY" type="range" min="0" max="40" step="1">
-              </label>
-            </div>
-            <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
-            <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
-            <div class="menu-heading">Trailer</div>
-            <label class="check" title="The lidar tracks the pole on the trailer. Assisted reversing then steers the trailer: the stick says where it should go. Going past the reversing limit or losing its angle hands you the wheels (a warning, forward straightens it); Unassisted (gamepad □) always does. The HUD shows Reverse: assisted / unassisted. Click-to-drive won't reverse past the limit. The rear sensor only warns, and its stop-when-close is off."><input id="chk-trailer" type="checkbox"> Trailer hitched</label>
-            <div class="capture-row"><button id="btn-trailer-straight" class="btn btn-small" type="button" title="Line the trailer up behind the truck first. It also learns this by itself after ~40 cm of driving forward straight.">Trailer is straight now</button></div>
-            <p id="trailer-status" class="menu-note" aria-live="polite"></p>
-            <div class="menu-heading">Autonomy</div>
-            <label class="check" title="Go to, Explore and Follow steer around what the lidar sees right now, and slow by the room left, instead of waiting for the map"><input id="chk-live-avoid" type="checkbox" checked> Live avoidance</label>
-            <label class="check" title="Where the whole way isn't drivable (yet): go as far as it is and look for the rest; Explore goes to anywhere reachable, then patrols"><input id="chk-partial" type="checkbox" checked> Partial routes and patrol</label>
-            <label class="check" title="A lidar gap: drive on from memory for up to about half a metre, slowing. Lost its place: keep going slowly on what it sees while it looks for itself"><input id="chk-blind" type="checkbox" checked> Keep moving through sensor gaps</label>
-            <label class="check" title="The truck's brain sends the phone the next 0.4 s with every command, so a hiccup follows the path and eases off"><input id="chk-short-plan" type="checkbox" checked> Send short plans</label>
-            <div class="menu-heading sim-only">Simulator</div>
-            <label class="check sim-only">Link lag (round trip)
-              <select id="sel-sim-lag">
-                <option value="0">none</option>
-                <option value="150">150 ms</option>
-                <option value="300">300 ms</option>
-                <option value="500">500 ms</option>
-                <option value="800">800 ms</option>
-              </select>
-            </label>
-            <p id="speed-curve-info" class="menu-note"></p>
-            <div class="menu-heading">Navigator stops <button id="btn-nav-limits-reset" class="btn btn-small" type="button" title="Back to the built-in limits (10 cm, 62°)">Defaults</button></div>
-            <div class="calib-grid nav-limits-grid">
-              <label class="calib-row" title="Click-to-navigate treats what the 8×8 sees as an obstacle only from this height above the floor. Lower = more cautious (thresholds and floor bumps may block routes); higher = it drives over more. The lidar and the bumper sensors still stop it separately.">
-                <span class="calib-label">Obstacle height <strong id="val-nav-obstacle">10.0 cm</strong></span>
-                <input id="slider-nav-obstacle" type="range" min="0" max="20" step="0.5" value="10">
-              </label>
-              <label class="calib-row" title="Autonomy stops when the truck leans more than this, sideways or front to back.">
-                <span class="calib-label">Tilt limit <strong id="val-nav-tilt">62°</strong></span>
-                <input id="slider-nav-tilt" type="range" min="15" max="65" step="1" value="62">
-              </label>
-            </div>
-            <div id="nav-limits-status" class="tof-cal-status" aria-live="polite"></div>
-            <div class="menu-heading live-only">Truck Wi-Fi</div>
-            <div class="live-only wifi-box">
-              <p id="wifi-info" class="menu-note">Networks the truck phone joins by itself when they're in range.</p>
-              <div id="wifi-list" class="run-log-list"></div>
-              <form id="wifi-form" class="wifi-form" autocomplete="off">
-                <input id="wifi-ssid" type="text" placeholder="Network name" maxlength="32" autocapitalize="off" spellcheck="false" required>
-                <input id="wifi-pass" type="password" placeholder="Password (empty = open network)" maxlength="63" autocomplete="new-password">
-                <button id="btn-wifi-add" class="btn" type="submit">Save to truck</button>
-              </form>
-              <p id="wifi-status" class="menu-note" aria-live="polite"></p>
-            </div>
-            <!-- AI mode: relay only, for people logged in with a user (not guests); shown once /api/ai answers -->
-            <div id="ai-box" hidden>
-              <div class="menu-heading">AI mode <button id="btn-ai-toggle" class="btn btn-small ai-toggle" type="button" aria-pressed="false">Off</button></div>
-              <p id="ai-info" class="menu-note">Lets AI agents (MCP, with a token) drive the truck by goals, talk on its screen and listen. Off: they can connect but every action is refused, and any running one is stopped.</p>
-              <div id="ai-list" class="run-log-list"></div>
-              <form id="ai-token-form" class="wifi-form" autocomplete="off">
-                <input id="ai-name" type="text" value="claude" maxlength="40" pattern="[A-Za-z0-9._\-]+" autocapitalize="off" spellcheck="false" required title="Letters, digits, - _ .">
-                <button id="btn-ai-token" class="btn" type="submit">New token</button>
-              </form>
-              <div id="ai-token-out" class="ai-token-out" hidden>
-                <p class="menu-note">Shown only now. Run this on the computer with Claude Code (a new token for the same name replaces the old one):</p>
-                <textarea id="ai-cmd" readonly rows="4" spellcheck="false"></textarea>
-                <div><button id="btn-ai-copy" class="btn btn-small" type="button">Copy command</button> <button id="btn-ai-copy-token" class="btn btn-small" type="button">Copy token only</button></div>
+        <details id="options-menu" class="menu">
+          <summary class="btn" title="Driving, layers, sensors, calibration, link and controls">Options</summary>
+          <div class="menu-panel options-panel">
+            <details id="driving-menu" class="section">
+              <summary><span>Driving</span></summary>
+              <div class="opt-body driving-panel">
+                <div class="menu-heading">Manual driving over lag</div>
+                <label class="check" title="Slows for obstacles (more the surer it is that one is in the way) down to a creep, never a hard stop: full stick can still nose up to something gently. Gently steers away from nearby side walls; counter-steer to override the push; full stick retains full steering."><input id="chk-assist" type="checkbox" checked> Assisted (gentle steering + obstacle slowing)</label>
+                <label class="check" title="With Assisted on: the stick asks for a speed, held by feedback on the measured speed whatever the slope or battery. Off: the stick's throttle goes through as in unassisted driving, and assist only cuts it for obstacles."><input id="chk-hold-speed" type="checkbox"> Hold speed</label>
+                <label class="check" title="What the trigger's travel maps to. Even speed: speed grows evenly with the travel, from the ESC curve the truck has learned (the ESC barely moves the truck at small pulses, then speeds up steeply). Linear pulse: the ESC pulse grows evenly with the travel, like a hobby receiver.">Throttle response
+                  <select id="sel-throttle-response"><option value="even">Even speed</option><option value="linear">Linear pulse</option></select></label>
+                <div class="menu-heading">Gamepad dead zones</div>
+                <p class="menu-note">"now" is the axis reading this moment: with a hand off the gamepad, set each dead zone a little above it.</p>
+                <div class="calib-grid">
+                  <label class="calib-row" title="How far the steering stick must move before the wheels turn. Sticks rest a little off centre; too small and the wheels twitch with the stick released.">
+                    <span class="calib-label">Steering (left stick) <strong id="val-dz-steer"></strong> <span id="raw-dz-steer" class="menu-note"></span></span>
+                    <input id="slider-dz-steer" type="range" min="0" max="30" step="1">
+                  </label>
+                  <label class="calib-row" title="How far R2 must be pressed before the truck moves forward. The rest of the travel then covers the full speed range from zero (no jump at the edge). Raise it if the truck creeps with the trigger released.">
+                    <span class="calib-label">Forward trigger (R2) <strong id="val-dz-r2"></strong> <span id="raw-dz-r2" class="menu-note"></span></span>
+                    <input id="slider-dz-r2" type="range" min="0" max="30" step="1">
+                  </label>
+                  <label class="calib-row" title="How far L2 must be pressed before the truck brakes or reverses. Raise it if the truck creeps backwards with the trigger released.">
+                    <span class="calib-label">Reverse trigger (L2) <strong id="val-dz-l2"></strong> <span id="raw-dz-l2" class="menu-note"></span></span>
+                    <input id="slider-dz-l2" type="range" min="0" max="30" step="1">
+                  </label>
+                  <label class="calib-row" title="How far the right stick must move sideways before the view turns.">
+                    <span class="calib-label">View stick sideways (right stick X) <strong id="val-dz-lookX"></strong> <span id="raw-dz-lookX" class="menu-note"></span></span>
+                    <input id="slider-dz-lookX" type="range" min="0" max="40" step="1">
+                  </label>
+                  <label class="calib-row" title="How far the right stick must move up or down before the view tilts.">
+                    <span class="calib-label">View stick up/down (right stick Y) <strong id="val-dz-lookY"></strong> <span id="raw-dz-lookY" class="menu-note"></span></span>
+                    <input id="slider-dz-lookY" type="range" min="0" max="40" step="1">
+                  </label>
+                </div>
+                <label class="check" title="Ghost truck and upcoming path on the map and the camera view, and the picture turned by the predicted turn"><input id="chk-predict" type="checkbox" checked> Predict through lag</label>
+                <label class="check" title="Red glow on the camera view's edges where something is close to the body"><input id="chk-glow" type="checkbox" checked> Proximity glow</label>
+                <div class="menu-heading">Trailer</div>
+                <label class="check" title="The lidar tracks the pole on the trailer. Assisted reversing then steers the trailer: the stick says where it should go. Going past the reversing limit or losing its angle hands you the wheels (a warning, forward straightens it); Unassisted (gamepad □) always does. The HUD shows Reverse: assisted / unassisted. Click-to-drive won't reverse past the limit. The rear sensor only warns, and its stop-when-close is off."><input id="chk-trailer" type="checkbox"> Trailer hitched</label>
+                <div class="capture-row"><button id="btn-trailer-straight" class="btn btn-small" type="button" title="Line the trailer up behind the truck first. It also learns this by itself after ~40 cm of driving forward straight.">Trailer is straight now</button></div>
+                <p id="trailer-status" class="menu-note" aria-live="polite"></p>
+                <div class="menu-heading">Autonomy</div>
+                <label class="check" title="Go to, Explore and Follow steer around what the lidar sees right now, and slow by the room left, instead of waiting for the map"><input id="chk-live-avoid" type="checkbox" checked> Live avoidance</label>
+                <label class="check" title="Where the whole way isn't drivable (yet): go as far as it is and look for the rest; Explore goes to anywhere reachable, then patrols"><input id="chk-partial" type="checkbox" checked> Partial routes and patrol</label>
+                <label class="check" title="A lidar gap: drive on from memory for up to about half a metre, slowing. Lost its place: keep going slowly on what it sees while it looks for itself"><input id="chk-blind" type="checkbox" checked> Keep moving through sensor gaps</label>
+                <label class="check" title="The truck's brain sends the phone the next 0.4 s with every command, so a hiccup follows the path and eases off"><input id="chk-short-plan" type="checkbox" checked> Send short plans</label>
+                <div class="menu-heading sim-only">Simulator</div>
+                <label class="check sim-only">Link lag (round trip)
+                  <select id="sel-sim-lag">
+                    <option value="0">none</option>
+                    <option value="150">150 ms</option>
+                    <option value="300">300 ms</option>
+                    <option value="500">500 ms</option>
+                    <option value="800">800 ms</option>
+                  </select>
+                </label>
+                <p id="speed-curve-info" class="menu-note"></p>
+                <div class="menu-heading">Navigator stops <button id="btn-nav-limits-reset" class="btn btn-small" type="button" title="Back to the built-in limits (10 cm, 62°)">Defaults</button></div>
+                <div class="calib-grid nav-limits-grid">
+                  <label class="calib-row" title="Click-to-navigate treats what the 8×8 sees as an obstacle only from this height above the floor. Lower = more cautious (thresholds and floor bumps may block routes); higher = it drives over more. The lidar and the bumper sensors still stop it separately.">
+                    <span class="calib-label">Obstacle height <strong id="val-nav-obstacle">10.0 cm</strong></span>
+                    <input id="slider-nav-obstacle" type="range" min="0" max="20" step="0.5" value="10">
+                  </label>
+                  <label class="calib-row" title="Autonomy stops when the truck leans more than this, sideways or front to back.">
+                    <span class="calib-label">Tilt limit <strong id="val-nav-tilt">62°</strong></span>
+                    <input id="slider-nav-tilt" type="range" min="15" max="65" step="1" value="62">
+                  </label>
+                </div>
+                <div id="nav-limits-status" class="tof-cal-status" aria-live="polite"></div>
+                <div class="menu-heading live-only">Truck Wi-Fi</div>
+                <div class="live-only wifi-box">
+                  <p id="wifi-info" class="menu-note">Networks the truck phone joins by itself when they're in range.</p>
+                  <div id="wifi-list" class="run-log-list"></div>
+                  <form id="wifi-form" class="wifi-form" autocomplete="off">
+                    <input id="wifi-ssid" type="text" placeholder="Network name" maxlength="32" autocapitalize="off" spellcheck="false" required>
+                    <input id="wifi-pass" type="password" placeholder="Password (empty = open network)" maxlength="63" autocomplete="new-password">
+                    <button id="btn-wifi-add" class="btn" type="submit">Save to truck</button>
+                  </form>
+                  <p id="wifi-status" class="menu-note" aria-live="polite"></p>
+                </div>
+                <!-- AI mode: relay only, for people logged in with a user (not guests); shown once /api/ai answers -->
+                <div id="ai-box" hidden>
+                  <div class="menu-heading">AI mode <button id="btn-ai-toggle" class="btn btn-small ai-toggle" type="button" aria-pressed="false">Off</button></div>
+                  <p id="ai-info" class="menu-note">Lets AI agents (MCP, with a token) drive the truck by goals, talk on its screen and listen. Off: they can connect but every action is refused, and any running one is stopped.</p>
+                  <div id="ai-list" class="run-log-list"></div>
+                  <form id="ai-token-form" class="wifi-form" autocomplete="off">
+                    <input id="ai-name" type="text" value="claude" maxlength="40" pattern="[A-Za-z0-9._\-]+" autocapitalize="off" spellcheck="false" required title="Letters, digits, - _ .">
+                    <button id="btn-ai-token" class="btn" type="submit">New token</button>
+                  </form>
+                  <div id="ai-token-out" class="ai-token-out" hidden>
+                    <p class="menu-note">Shown only now. Run this on the computer with Claude Code (a new token for the same name replaces the old one):</p>
+                    <textarea id="ai-cmd" readonly rows="4" spellcheck="false"></textarea>
+                    <div><button id="btn-ai-copy" class="btn btn-small" type="button">Copy command</button> <button id="btn-ai-copy-token" class="btn btn-small" type="button">Copy token only</button></div>
+                  </div>
+                  <p id="ai-status" class="menu-note" aria-live="polite"></p>
+                </div>
               </div>
-              <p id="ai-status" class="menu-note" aria-live="polite"></p>
+            </details>
+            <details id="layers-menu" class="section">
+              <summary><span>Layers</span></summary>
+              <div class="opt-body">
+                <div class="menu-heading">Camera</div>
+                <label class="check"><input id="chk-klt" type="checkbox" checked> Optical-flow features</label>
+                <label class="check"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
+                <div class="menu-heading">Map</div>
+                <label class="check"><input id="chk-scan" type="checkbox" checked> Live scan</label>
+                <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
+                <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
+                <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
+                <label class="check cam-project-dist" title="How far from the camera the picture floats in the 3D map">Projection distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
+              </div>
+            </details>
+            <details class="section sim-only">
+              <summary>
+                <span>Sensors</span>
+                <span id="loadout-mode-tag" class="summary-meta"></span>
+              </summary>
+              <div class="switch-list">
+                <label class="switch-row"><input id="sw-d500" type="checkbox" checked><span class="switch"></span>
+                  <span class="switch-name">D500 360° LiDAR</span><span class="switch-meta">45 g · 290 mA</span></label>
+                <label class="switch-row"><input id="sw-tof400c" type="checkbox" checked><span class="switch"></span>
+                  <span class="switch-name">3× TOF400C perimeter</span><span class="switch-meta">4 g · 54 mA</span></label>
+                <label class="switch-row"><input id="sw-tof8x8" type="checkbox"><span class="switch"></span>
+                  <span class="switch-name">8×8 ToF (front)</span><span class="switch-meta">2 g · 35 mA</span></label>
+                <label class="switch-row"><input id="sw-camera" type="checkbox" checked><span class="switch"></span>
+                  <span class="switch-name">Phone camera</span><span class="switch-meta">visual odometry</span></label>
+                <label class="switch-row"><input id="sw-imu" type="checkbox" checked><span class="switch"></span>
+                  <span class="switch-name">Phone IMU</span><span class="switch-meta">gyro · accel</span></label>
+                <label class="switch-row"><input id="sw-compass" type="checkbox" checked><span class="switch"></span>
+                  <span class="switch-name">Phone compass</span><span class="switch-meta">yaw anchor</span></label>
+              </div>
+              <div id="loadout-budget-text" class="mini-stats"></div>
+            </details>
+            <details class="section">
+              <summary><span>8×8 ToF alignment</span><span class="inline-buttons"><button id="btn-tof-floor-cal" class="btn btn-small" type="button" title="Set the truck on flat, open floor, hold it still, then press: measures the pitch and height of the 8×8 from the floor">Calibrate</button><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></span></summary>
+              <div class="calib-grid">
+                <label class="calib-row">
+                  <span class="calib-label">Yaw <strong id="val-calib-yaw">0.0°</strong></span>
+                  <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.1" value="0">
+                </label>
+                <label class="calib-row">
+                  <span class="calib-label">Pitch <strong id="val-calib-pitch">0.0°</strong></span>
+                  <input id="slider-tof-pitch" type="range" min="-30" max="30" step="0.1" value="0">
+                </label>
+                <label class="calib-row" title="How far the sensor leans sideways on its mount (+ = to the left). Calibrate sets it from the floor.">
+                  <span class="calib-label">Roll <strong id="val-calib-roll">0.0°</strong></span>
+                  <input id="slider-tof-roll" type="range" min="-15" max="15" step="0.1" value="0">
+                </label>
+                <label class="calib-row">
+                  <span class="calib-label">Height trim <strong id="val-calib-offset">0 mm</strong></span>
+                  <input id="slider-tof-offset" type="range" min="-35" max="60" step="1" value="0">
+                </label>
+                <label class="calib-row">
+                  <span class="calib-label">FOV <strong id="val-calib-fov">45°</strong></span>
+                  <input id="slider-tof-fov" type="range" min="20" max="100" step="1" value="60">
+                </label>
+              </div>
+              <div id="tof-cal-status" class="tof-cal-status" aria-live="polite"></div>
+            </details>
+            <details class="section">
+              <summary><span>Link &amp; PWM</span><span id="ble-rate-text" class="summary-meta">50 Hz</span></summary>
+              <div class="pwm-row">
+                <div class="pwm-labels"><span>D1 · ESC throttle</span><span id="esc-pwm-text">1500 µs</span></div>
+                <div class="pwm-track"><div class="pwm-center-mark"></div><div id="esc-pwm-fill" class="pwm-fill throttle"></div></div>
+              </div>
+              <div class="pwm-row">
+                <div class="pwm-labels"><span>D2 · steering servo</span><span id="servo-pwm-text">1500 µs</span></div>
+                <div class="pwm-track"><div class="pwm-center-mark"></div><div id="servo-pwm-fill" class="pwm-fill"></div></div>
+              </div>
+              <div class="mini-stats">
+                <span>Steering trim <strong id="trim-text">0 µs</strong></span>
+                <span class="inline-buttons">
+                  <button id="btn-trim-left" class="btn btn-small" type="button" aria-label="Trim left 5 µs">◀ 5</button>
+                  <button id="btn-trim-right" class="btn btn-small" type="button" aria-label="Trim right 5 µs">5 ▶</button>
+                </span>
+              </div>
+              <div id="ble-hex-text" class="ble-hex">A5 00 00 00 00 00 83 26</div>
+              <div class="mini-stats"><span id="ble-dropped-text">Dropped 0 · CRC errors 0</span></div>
+            </details>
+          <details class="section">
+            <summary><span>Controls</span></summary>
+            <div class="kbd-hint">
+              <span><kbd>W</kbd><kbd>S</kbd> throttle</span>
+              <span><kbd>A</kbd><kbd>D</kbd> steer</span>
+              <span><kbd>V</kbd> swap view</span>
+              <span><kbd>T</kbd> 2D/3D</span>
+              <span><kbd>C</kbd> camera</span>
+              <span><kbd>Space</kbd> E-stop</span>
+              <span>Pad: <kbd>LS</kbd> steer · <kbd>R2</kbd> forward · <kbd>L2</kbd> reverse · <kbd>RS</kbd> orbit · <kbd>L1</kbd><kbd>R1</kbd> zoom · <kbd>R3</kbd> map/car · <kbd>Select</kbd> map/split · <kbd>✕</kbd> honk · <kbd>△</kbd> crawl/full · <kbd>□</kbd> assisted · <kbd>Start</kbd> reset map · <kbd>D↑</kbd> forward/top camera</span>
             </div>
+          </details>
           </div>
         </details>
 
-        <details id="layers-menu" class="menu">
-          <summary class="btn">Layers</summary>
-          <div class="menu-panel">
-            <div class="menu-heading">Camera</div>
-            <label class="check"><input id="chk-klt" type="checkbox" checked> Optical-flow features</label>
-            <label class="check"><input id="chk-tof-overlay" type="checkbox" checked> 8×8 ToF zones</label>
-            <div class="menu-heading">Map</div>
-            <label class="check"><input id="chk-scan" type="checkbox" checked> Live scan</label>
-            <label class="check"><input id="chk-trajectory" type="checkbox" checked> Trajectory</label>
-            <label class="check"><input id="chk-loops" type="checkbox" checked> Loop closures</label>
-            <label class="check"><input id="chk-keyframes" type="checkbox"> Keyframes</label>
-            <label class="check cam-project-dist" title="How far from the camera the picture floats in the 3D map">Projection distance <input id="slider-cam-project" type="range" min="0.3" max="4" step="0.1" value="1.5"> <span id="cam-project-dist-val">1.5 m</span></label>
-          </div>
-        </details>
 
         <details id="capture-menu" class="menu" hidden>
           <summary class="btn">Capture</summary>
@@ -228,6 +312,8 @@
         <div id="view-map-box" class="stage-view primary-view">
           <canvas id="map-canvas" width="520" height="520"></canvas>
           <div id="map-reverse" class="map-reverse" hidden></div>
+          <!-- Autonomy status: only when it has something to say (driving, arrived, stopped and why) -->
+          <div id="autonomy-chip" class="autonomy-chip" hidden><span id="val-autonomy">Idle</span><span id="sub-autonomy"></span></div>
           <div class="map-cam-controls">
             <div class="map-cam-row">
             <div class="seg seg-small" role="group" aria-label="Map projection" title="Map projection (T)">
@@ -293,112 +379,9 @@
       </div>
       <!-- The truck's top camera (in a call): drawn into the vehicle camera view, not shown here -->
       <video id="call-up-view" autoplay playsinline muted hidden></video>
-      <div class="stats-grid">
-        <div class="stat">
-          <div class="stat-label">Pose</div>
-          <div id="val-pose" class="stat-val">0.00, 0.00 m</div>
-          <div id="sub-pose" class="stat-sub">heading 0.0°</div>
-        </div>
-        <div class="stat">
-          <div id="lbl-loc" class="stat-label">Localization</div>
-          <div id="val-loc" class="stat-val">—</div>
-          <div id="sub-loc" class="stat-sub">—</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Map</div>
-          <div id="val-map" class="stat-val">0 keyframes</div>
-          <div id="sub-map" class="stat-sub">0 loops · 0 points</div>
-        </div>
-        <div class="stat">
-          <div class="stat-label">Autonomy</div>
-          <div id="val-autonomy" class="stat-val">Idle</div>
-          <div id="sub-autonomy" class="stat-sub">click map to drive</div>
-        </div>
-      </div>
-
-      <details class="section sim-only" open>
-        <summary>
-          <span>Sensors</span>
-          <span id="loadout-mode-tag" class="summary-meta"></span>
-        </summary>
-        <div class="switch-list">
-          <label class="switch-row"><input id="sw-d500" type="checkbox" checked><span class="switch"></span>
-            <span class="switch-name">D500 360° LiDAR</span><span class="switch-meta">45 g · 290 mA</span></label>
-          <label class="switch-row"><input id="sw-tof400c" type="checkbox" checked><span class="switch"></span>
-            <span class="switch-name">3× TOF400C perimeter</span><span class="switch-meta">4 g · 54 mA</span></label>
-          <label class="switch-row"><input id="sw-tof8x8" type="checkbox"><span class="switch"></span>
-            <span class="switch-name">8×8 ToF (front)</span><span class="switch-meta">2 g · 35 mA</span></label>
-          <label class="switch-row"><input id="sw-camera" type="checkbox" checked><span class="switch"></span>
-            <span class="switch-name">Phone camera</span><span class="switch-meta">visual odometry</span></label>
-          <label class="switch-row"><input id="sw-imu" type="checkbox" checked><span class="switch"></span>
-            <span class="switch-name">Phone IMU</span><span class="switch-meta">gyro · accel</span></label>
-          <label class="switch-row"><input id="sw-compass" type="checkbox" checked><span class="switch"></span>
-            <span class="switch-name">Phone compass</span><span class="switch-meta">yaw anchor</span></label>
-        </div>
-        <div id="loadout-budget-text" class="mini-stats"></div>
-      </details>
-
-      <details class="section">
-        <summary><span>8×8 ToF alignment</span><span class="inline-buttons"><button id="btn-tof-floor-cal" class="btn btn-small" type="button" title="Set the truck on flat, open floor, hold it still, then press: measures the pitch and height of the 8×8 from the floor">Calibrate</button><button id="btn-reset-calib" class="btn btn-small" type="button">Reset</button></span></summary>
-        <div class="calib-grid">
-          <label class="calib-row">
-            <span class="calib-label">Yaw <strong id="val-calib-yaw">0.0°</strong></span>
-            <input id="slider-tof-yaw" type="range" min="-12" max="12" step="0.1" value="0">
-          </label>
-          <label class="calib-row">
-            <span class="calib-label">Pitch <strong id="val-calib-pitch">0.0°</strong></span>
-            <input id="slider-tof-pitch" type="range" min="-30" max="30" step="0.1" value="0">
-          </label>
-          <label class="calib-row" title="How far the sensor leans sideways on its mount (+ = to the left). Calibrate sets it from the floor.">
-            <span class="calib-label">Roll <strong id="val-calib-roll">0.0°</strong></span>
-            <input id="slider-tof-roll" type="range" min="-15" max="15" step="0.1" value="0">
-          </label>
-          <label class="calib-row">
-            <span class="calib-label">Height trim <strong id="val-calib-offset">0 mm</strong></span>
-            <input id="slider-tof-offset" type="range" min="-35" max="60" step="1" value="0">
-          </label>
-          <label class="calib-row">
-            <span class="calib-label">FOV <strong id="val-calib-fov">45°</strong></span>
-            <input id="slider-tof-fov" type="range" min="20" max="100" step="1" value="60">
-          </label>
-        </div>
-        <div id="tof-cal-status" class="tof-cal-status" aria-live="polite"></div>
-      </details>
-
-
-      <details class="section">
-        <summary><span>Link &amp; PWM</span><span id="ble-rate-text" class="summary-meta">50 Hz</span></summary>
-        <div class="pwm-row">
-          <div class="pwm-labels"><span>D1 · ESC throttle</span><span id="esc-pwm-text">1500 µs</span></div>
-          <div class="pwm-track"><div class="pwm-center-mark"></div><div id="esc-pwm-fill" class="pwm-fill throttle"></div></div>
-        </div>
-        <div class="pwm-row">
-          <div class="pwm-labels"><span>D2 · steering servo</span><span id="servo-pwm-text">1500 µs</span></div>
-          <div class="pwm-track"><div class="pwm-center-mark"></div><div id="servo-pwm-fill" class="pwm-fill"></div></div>
-        </div>
-        <div class="mini-stats">
-          <span>Steering trim <strong id="trim-text">0 µs</strong></span>
-          <span class="inline-buttons">
-            <button id="btn-trim-left" class="btn btn-small" type="button" aria-label="Trim left 5 µs">◀ 5</button>
-            <button id="btn-trim-right" class="btn btn-small" type="button" aria-label="Trim right 5 µs">5 ▶</button>
-          </span>
-        </div>
-        <div id="ble-hex-text" class="ble-hex">A5 00 00 00 00 00 83 26</div>
-        <div class="mini-stats"><span id="ble-dropped-text">Dropped 0 · CRC errors 0</span></div>
-      </details>
-
       <div class="section stick-section">
         <div id="joystick-pad" class="joystick-pad" title="Drag to steer and drive">
           <div id="joystick-knob" class="joystick-knob"></div>
-        </div>
-        <div class="kbd-hint">
-          <span><kbd>W</kbd><kbd>S</kbd> throttle</span>
-          <span><kbd>A</kbd><kbd>D</kbd> steer</span>
-          <span><kbd>V</kbd> swap view</span>
-          <span><kbd>T</kbd> 2D/3D</span>
-          <span><kbd>C</kbd> camera</span>
-          <span><kbd>Space</kbd> E-stop</span>
-          <span>Pad: <kbd>LS</kbd> steer · <kbd>R2</kbd> forward · <kbd>L2</kbd> reverse · <kbd>RS</kbd> orbit · <kbd>L1</kbd><kbd>R1</kbd> zoom · <kbd>R3</kbd> map/car · <kbd>Select</kbd> map/split · <kbd>✕</kbd> honk · <kbd>△</kbd> crawl/full · <kbd>□</kbd> assisted · <kbd>Start</kbd> reset map · <kbd>D↑</kbd> forward/top camera</span>
         </div>
       </div>
     </aside>

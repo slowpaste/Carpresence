@@ -187,7 +187,7 @@ body.mode-live .sim-only { display: none !important; }
 .cockpit {
   flex: 1;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 320px;
+  grid-template-columns: minmax(0, 1fr);
   gap: 14px;
   padding: 12px 16px 16px;
   max-width: 1760px;
@@ -872,3 +872,25 @@ body.in-vr #rollover-overlay { visibility:hidden; }
 .ai-toggle[aria-pressed='true'] { background: #1d4ed8; border-color: #3b82f6; color: #fff; }
 .ai-token-out { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; }
 .ai-token-out textarea { font: 0.7rem ui-monospace, monospace; padding: 6px; border-radius: 6px; border: 1px solid #334155; background: #0f172a; color: #e2e8f0; resize: vertical; word-break: break-all; }
+
+/* ---------- Options menu: everything set once and left alone ---------- */
+/* The side column only appears for the call self view (desktop); on phones it holds the stick */
+.cockpit:has(#call-self-wrap:not([hidden])) { grid-template-columns: minmax(0, 1fr) 320px; }
+body:not(.mobile) .cockpit:not(:has(#call-self-wrap:not([hidden]))) .side-col { display: none; }
+body:not(.mobile) .side-col .stick-section { display: none; }
+.options-panel { width: min(440px, calc(100vw - 32px)); overflow-y: auto; gap: 8px; padding: 10px; }
+.options-panel > .section { margin: 0; }
+.options-panel .opt-body { display: flex; flex-direction: column; gap: 4px; padding-top: 6px; }
+.options-panel .driving-panel { min-width: 0; max-width: none; }
+.options-panel .kbd-hint { margin-top: 6px; }
+body.mobile .options-panel { width: auto; }   /* height: fitted above the bottom bar on opening (app.js) */
+body.mobile:has(#options-menu[open]) .side-col { display: none !important; }
+
+.autonomy-chip {
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 3; pointer-events: none;
+  display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 5px 10px; border-radius: 8px;
+  background: rgba(7, 11, 20, 0.82); border: 1px solid var(--border-strong);
+  font: 600 0.8rem var(--font-mono); color: var(--text-main);
+}
+.autonomy-chip[hidden] { display: none; }
+.autonomy-chip #sub-autonomy { font-weight: 500; font-size: 0.7rem; color: var(--text-muted); }

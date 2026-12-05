@@ -36,7 +36,8 @@ const delay=ms=>new Promise(r=>setTimeout(r,ms));
     a:Array.from({length:450},(_,i)=>i*80),d:Array(450).fill(1000),i:Array(450).fill(220)}),100);
   await cockpit.goto(server.url+'/');await cockpit.locator('#btn-mode-live').click();
   await cockpit.waitForFunction(()=>window.__SCX30_APP__?.state.phoneTofCalKey);
-  await cockpit.locator('details:has(#slider-tof-yaw) > summary').click();
+  await cockpit.locator('#options-menu > summary').click();
+  await cockpit.locator('.section:has(#slider-tof-yaw) > summary').click();
   assert(await cockpit.locator('#slider-tof-yaw').isVisible(),'alignment must be available live');
   assert(await cockpit.locator('#chk-tof-overlay').evaluate(el=>!el.closest('.sim-only')));
   const depth=valid=>({type:'tof8x8',data:{seq:valid?1:2,xiaoMs:1000,t:1000+performance.now()/1000,fovDeg:60,

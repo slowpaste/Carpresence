@@ -59,7 +59,6 @@ const btnEstop = $('btn-estop');
 // Stage toolbar
 const btnCamOnboard = $('btn-cam-onboard');
 const btnCamChase = $('btn-cam-chase');
-const layersMenu = $('layers-menu');
 const chkKlt = $('chk-klt');
 const chkTofOverlay = $('chk-tof-overlay');
 const chkScan = $('chk-scan');
@@ -99,15 +98,18 @@ const btnResetWorld = $('btn-reset-world');
 const mapStats = $('map-stats');
 
 // Sidebar
-const valPose = $('val-pose');
-const subPose = $('sub-pose');
-const lblLoc = $('lbl-loc');
-const valLoc = $('val-loc');
-const subLoc = $('sub-loc');
-const valMap = $('val-map');
-const subMap = $('sub-map');
+// Pose / localization / map readouts are no longer on screen (detached: still updated, unseen)
+const offscreen = () => document.createElement('div');
+const valPose = offscreen();
+const subPose = offscreen();
+const lblLoc = offscreen();
+const valLoc = offscreen();
+const subLoc = offscreen();
+const valMap = offscreen();
+const subMap = offscreen();
 const valAutonomy = $('val-autonomy');
 const subAutonomy = $('sub-autonomy');
+const autonomyChip = $('autonomy-chip');
 const loadoutModeTag = $('loadout-mode-tag');
 const loadoutBudgetText = $('loadout-budget-text');
 const sensorSwitches = {
@@ -948,10 +950,18 @@ $('slider-cam-project').addEventListener('input', (e) => { state.mapLayers.camPr
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
 }
+// Options: as tall as fits between where it opens and the bottom of the screen (or the action
+// bar, on phones), scrolling inside
+$('options-menu')?.addEventListener('toggle', (e) => {
+  if (!e.target.open) return;
+  const panel = e.target.querySelector('.options-panel');
+  const bar = document.body.classList.contains('mobile') ? document.querySelector('.action-bar') : null;
+  const floor = bar && getComputedStyle(bar).opacity !== '0' ? bar.getBoundingClientRect().top : window.innerHeight;
+  panel.style.maxHeight = `${Math.max(100, Math.floor(floor - panel.getBoundingClientRect().top - 10))}px`;
+});
 document.addEventListener('pointerdown', (e) => {
-  if (layersMenu.open && !layersMenu.contains(e.target)) layersMenu.open = false;
-  const drivingMenu = $('driving-menu');
-  if (drivingMenu?.open && !drivingMenu.contains(e.target)) drivingMenu.open = false;
+  const optionsMenu = $('options-menu');
+  if (optionsMenu?.open && !optionsMenu.contains(e.target)) optionsMenu.open = false;
   const captureMenu = $('capture-menu');
   if (captureMenu?.open && !captureMenu.contains(e.target)) captureMenu.open = false;
 });
@@ -1852,6 +1862,8 @@ function updateSidebar(vslamMetrics, imuSample) {
     valAutonomy.style.color = '';
     subAutonomy.textContent = 'click map to drive';
   }
+  autonomyChip.hidden = valAutonomy.textContent === 'Idle';
+  autonomyChip.style.borderColor = valAutonomy.style.color || '';
 
   const exploring = vslam.autoExplore && vslam.autonomyActive;
   btnAutoExplore.textContent = exploring ? 'Stop exploring' : 'Explore';

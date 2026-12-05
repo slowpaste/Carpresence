@@ -21,7 +21,7 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict');
   });
   const on=await check();assert(!on.sameSource&&on.different>500,JSON.stringify(on));
   await p.screenshot({path:'runs/view-projected-tof.png'});
-  await p.locator('#layers-menu > summary').click();await p.locator('#chk-tof-overlay').uncheck();
+  await p.locator('#options-menu > summary').click();await p.locator('#layers-menu > summary').click();await p.locator('#chk-tof-overlay').uncheck();
   await p.waitForFunction(()=>window.__PROJECTED_FRAME__.src===window.__SCX30_APP__.camNav().frame.src);
   const off=await check();assert(off.sameSource&&off.different===0,JSON.stringify(off));
   await p.locator('#chk-tof-overlay').check();await p.waitForFunction(()=>window.__PROJECTED_FRAME__.src!==window.__SCX30_APP__.camNav().frame.src);
