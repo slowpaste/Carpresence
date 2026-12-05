@@ -77,6 +77,33 @@ const assert = require('node:assert/strict');
     assert(Math.abs(res.phi) < 3 * DEG, `straightens from it: ${res.phi / DEG}`);
     assert(res.worst < TRAILER.jackknifeRad, `never past the point of no return: ${res.worst / DEG}`);
   }
+  // A stubborn trailer (its solid axle scrubs: on the truck it held 11° with the wheels near
+  // straight while asked for 21°): the model-only controller settles short; ReverseHold's integral,
+  // which builds only while the trailer is stuck, gets there. On a trailer that follows the model
+  // it never builds, so the widest ask still doesn't fold it.
+  {
+    const run = (plantL, useI, kReq, seed) => {
+      const plant = { ...TRAILER, effL: plantL }, ctl = new T.ReverseHold();
+      let phi = 0, kServo = 0, meas = 0, lastMeas = -1, s = 0, lastS = 0, worst = 0, rnd = seed;
+      const rand = () => ((rnd = (rnd * 16807) % 2147483647) / 2147483647 - 0.5) * 2;
+      const dt = 0.01, v = 0.1, q = Array(4).fill(0);
+      while (s < 1.5) {
+        if (s / v - lastMeas >= 0.1) { meas = phi + 1 * DEG * rand(); lastMeas = s / v; }
+        const k = useI ? ctl.step(meas, kReq, s - lastS) : T.reverseSteerCurvature(meas, kReq); lastS = s;
+        q.push(Math.max(-KMAX, Math.min(KMAX, k)));
+        kServo += (q.shift() - kServo) * (1 - Math.exp(-dt / 0.08));
+        phi += T.phiRate(phi, kServo, plant) * (-v * dt); s += v * dt; worst = Math.max(worst, Math.abs(phi));
+      }
+      return { phi, worst };
+    };
+    const want = TRAILER.maxRefRad;
+    for (const seed of [1, 2, 3]) {
+      const p = run(0.4, false, kWide, seed), pi = run(0.4, true, kWide, seed), ideal = run(TRAILER.axleM, true, kWide, seed);
+      assert(p.phi < want - 6 * DEG, `model-only settles short on a stubborn trailer: ${p.phi / DEG}`);
+      assert(Math.abs(pi.phi - want) < 2 * DEG, `the integral gets it there: ${pi.phi / DEG} vs ${want / DEG}`);
+      assert(Math.abs(ideal.phi - want) < 2 * DEG && ideal.worst < TRAILER.jackknifeRad, `an ideal trailer still holds, never folds: ${ideal.phi / DEG}, worst ${ideal.worst / DEG}`);
+    }
+  }
   // Straight back from a wide angle with the wheels straight (the worst start): straightens
   res = reverse(TRAILER.jackknifeRad - 4 * DEG, 0, { dist: 1.2 });
   assert(Math.abs(res.phi) < 2 * DEG, `straightens: ${res.phi / DEG}`);

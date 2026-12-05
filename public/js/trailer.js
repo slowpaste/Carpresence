@@ -50,6 +50,7 @@ export const TRAILER = {
   maxRefRad: 0,              // widest angle assisted reversing / the planner will ask for
   jackknifeRad: 0,           // past this, reversing can't bring it back: pull forward
   gain: 10,                  // 1/m: angle error halves every ~7 cm backed
+  gainI: 60,                 // 1/m²: integral action (ReverseHold): 10° short for 10 cm adds ~1/m of steering
   reverseSpeed: 0.12,        // m/s cap while reversing with the trailer
   tofJackknifeM: 0.09,       // rear ToF past this: the trailer has swung out of its beam
   freshS: 0.4,               // an angle older than this doesn't steer anything
@@ -202,6 +203,39 @@ export function reverseCurvature(phi, phiRef, T = TRAILER) {
 export function reverseSteerCurvature(phi, kRequest, T = TRAILER) {
   const kMax = maxReverseCurvature(T);
   return reverseCurvature(phi, steadyAngle(clamp(kRequest, -kMax, kMax), T), T);
+}
+
+/**
+ * reverseSteerCurvature plus integral action on the angle error, per metre reversed. The model
+ * alone isn't enough on the real trailer: its solid axle scrubs, so it holds an angle where the
+ * kinematics say it swings out (on the truck: 11° held for 50 cm with the wheels near straight,
+ * while asked for 21°). Whatever the error the model leaves, the correction builds until the
+ * trailer gets there. reset() whenever reversing stops or the angle is lost.
+ */
+export class ReverseHold {
+  constructor(T = TRAILER) { this.T = T; this.reset(); }
+  reset() { this.i = 0; this._w = null; this._stalled = false; }
+  /** phi: trailer angle; kRequest: the curve asked for; ds: metres reversed since the last call. */
+  step(phi, kRequest, ds) {
+    const T = this.T, kMax = maxReverseCurvature(T);
+    const ref = steadyAngle(clamp(kRequest, -kMax, kMax), T);
+    const err = phi - ref, step = Math.min(0.05, Math.abs(ds));
+    // Stuck? Over each 2 cm reversed: the steering asks the angle to close at ~gain·error per metre;
+    // under a third of that (a scrubbing trailer that won't swing) and the integral builds. On a
+    // trailer that follows the model it never does, so it can't carry it over the edge.
+    if (!this._w) this._w = { s: 0, phi0: phi, err0: err };
+    this._w.s += step;
+    if (this._w.s >= 0.02) {
+      const want = -T.gain * this._w.err0 * this._w.s, got = phi - this._w.phi0;
+      this._stalled = Math.abs(this._w.err0) > 1.5 * DEG && got * Math.sign(want) < Math.abs(want) / 3;
+      this._w = { s: 0, phi0: phi, err0: err };
+    }
+    const iMax = (T.turnLimit || 3.2) / T.gainI;     // never more than full lock's worth
+    if (err * this.i < 0) this.i += err * step * 4;  // there or past it: unwind quickly
+    else if (this._stalled) this.i += err * step;
+    this.i = clamp(this.i, -iMax, iMax);
+    return reverseCurvature(phi, ref, T) + T.gainI * this.i;
+  }
 }
 
 /**

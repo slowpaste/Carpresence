@@ -18,7 +18,7 @@ import { SPEC, IMU_POS, LAYOUT } from './vehicle-spec.js';
 import { VisualFrames } from './visual-frames.js';
 import { visualVelocity } from './visual-velocity.js';
 import { advanceMidpoint } from './vehicle-kinematics.js';
-import { TRAILER, reverseSteerCurvature, propagatePhi } from './trailer.js';
+import { TRAILER, ReverseHold, propagatePhi } from './trailer.js';
 import { cameraCal, forFrame, cameraPose, pixelToNormalised, distortToPixel } from './camera-model.js';
 import {
   ClearanceField,
@@ -3040,8 +3040,14 @@ export class MonocularIMUVSLAM {
   /** Steering for a reverse path curvature: through the trailer controller when one is hitched. */
   _reverseSteering(kappa) {
     const t = this.trailer;
-    if (!t || !t.fresh) return steeringForCurvature(kappa, this.vehicle);
-    return steeringForCurvature(reverseSteerCurvature(t.phi, kappa), this.vehicle);
+    const now = this._clockS ?? 0, last = this._revLast;
+    if (!t || !t.fresh) { this._revLast = null; return steeringForCurvature(kappa, this.vehicle); }
+    // Integral state carries over while reversing continuously (calls under 0.3 s apart)
+    if (!this._revHold) this._revHold = new ReverseHold();
+    if (!last || now - last.t > 0.3) this._revHold.reset();
+    const ds = last ? Math.min(0.05, Math.hypot(this.pose.x - last.x, this.pose.y - last.y)) : 0;
+    this._revLast = { t: now, x: this.pose.x, y: this.pose.y };
+    return steeringForCurvature(this._revHold.step(t.phi, kappa, ds), this.vehicle);
   }
 
   _navRequiredClearance() {

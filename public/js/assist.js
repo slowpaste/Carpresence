@@ -9,7 +9,7 @@
 
 import { steeringForCurvature, curvatureForSteering, throttleForSpeed, speedForThrottle, maxSpeed, DEFAULT_VEHICLE } from './navigation.js';
 import { freeDistance, clearances } from './proximity.js';
-import { TRAILER, reverseSteerCurvature, steadyCurvature } from './trailer.js';
+import { TRAILER, ReverseHold, steadyCurvature } from './trailer.js';
 
 export const ASSIST = {
   brakeDecel: 0.8,   // m/s² the truck can be assumed to stop at with the ESC at neutral (drag brake)
@@ -53,6 +53,7 @@ const holdMode = (intent) => !Number.isFinite(intent?.throttle) || Boolean(inten
 export class AssistDriver {
   constructor(veh = DEFAULT_VEHICLE) {
     this.veh = veh;
+    this._rev = new ReverseHold();   // the trailer controller reversing (integral state)
     this._i = 0;
     this._t = 0;
     this._track = [];
@@ -101,10 +102,12 @@ export class AssistDriver {
     if (Math.abs(vReq) < 0.005) {
       this._i = 0;
       this._lim = null;
+      this._rev.reset();
       this._sidePush = 0;
       return (this.last = { steering, steeringPush: 0, throttle: 0, vAllowed: 0, free: Infinity, limited: false });
     }
     const dir = vReq > 0 ? 1 : -1;
+    if (!(trailer && dir < 0)) this._rev.reset();
     if (trailer && dir < 0) return this._trailerReverse(intent, k, vReq, vMeas, { pose, points, crawl, dt, trailer });
     const target = dir * ASSIST.sideMaxSteer * sidePressure(points);
     if (!points?.length) this._sidePush = 0;
@@ -193,7 +196,8 @@ export class AssistDriver {
     const kTrailer = Number.isFinite(intent?.steering)
       ? Math.sign(kReq) * steadyCurvature(TRAILER.maxRefRad * (1 - (1 - u) * (1 - u)))
       : kReq;
-    const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kTrailer);
+    if (hold) this._rev.reset();
+    const kCmd = hold ? kReq : this._rev.step(trailer.phi, kTrailer, Math.abs(vMeas) * dt);
     const steerOut = hold ? steering : steeringForCurvature(kCmd, veh);
     let free = Infinity;
     if (points && points.length) {
