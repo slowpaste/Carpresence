@@ -9,14 +9,17 @@
 
 import { steeringForCurvature, curvatureForSteering, throttleForSpeed, speedForThrottle, maxSpeed, DEFAULT_VEHICLE } from './navigation.js';
 import { freeDistance, clearances } from './proximity.js';
-import { TRAILER, reverseSteerCurvature } from './trailer.js';
+import { TRAILER, reverseSteerCurvature, steadyCurvature } from './trailer.js';
 
 export const ASSIST = {
   brakeDecel: 0.8,   // m/s² the truck can be assumed to stop at with the ESC at neutral (drag brake)
   reactS: 0.12,      // control latency on the truck side (tick + BLE + firmware + ESC)
   stopMargin: 0.03,  // m kept between the body and an obstacle
   maxLook: 0.8,      // m of arc checked ahead
-  creep: 0.03,       // m/s allowed toward something closer than the margin (to nose up deliberately)
+  creep: 0.03,       // m/s always allowed at full stick, even against something (no hard stops)
+  creepStick: 0.6,   // stick travel that earns the full creep (less push, proportionally less)
+  slowRiseS: 0.15,   // the limit comes down as the evidence persists (a one-off stray barely dents it)
+  slowFallS: 0.25,   // and recovers once clear
   sideRangeM: 0.20, // begin the gentle side-wall steering influence here
   sideTouchM: 0.025,
   sideMaxSteer: 0.18, // fraction of stick authority, before the driver's override fade
@@ -97,6 +100,7 @@ export class AssistDriver {
     let steering = requested;
     if (Math.abs(vReq) < 0.005) {
       this._i = 0;
+      this._lim = null;
       this._sidePush = 0;
       return (this.last = { steering, steeringPush: 0, throttle: 0, vAllowed: 0, free: Infinity, limited: false });
     }
@@ -117,11 +121,10 @@ export class AssistDriver {
       free = freeDistance(points, k, dir, ASSIST.maxLook, 0.02, 0.01, trailer);
       const room = free - ASSIST.stopMargin;
       const a = ASSIST.brakeDecel;
-      const t = ASSIST.reactS;
+      const t = ASSIST.reactS + ASSIST.slowRiseS;   // + the soft limit's own lag
       // v·t + v²/2a ≤ room  →  v = a(−t + √(t² + 2·room/a))
       const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
-      vAllow = Math.min(vAllow, Math.max(free > 0.005 ? ASSIST.creep : 0, vStop));
-      if (free <= 0.005) vAllow = 0;
+      vAllow = this._softLimit(vAllow, vStop, intent, dt);
     }
     const thr = this._throttle(intent, dir, vReq, vAllow, dir * vMeas, crawl, dt);
     return (this.last = { steering, steeringPush, throttle: dir * thr.thr, vAllowed: vAllow, free, limited: thr.limited });
@@ -157,6 +160,21 @@ export class AssistDriver {
     return { thr, limited };
   }
 
+  /**
+   * No hard stops: the speed obstacles allow (vStop) is followed smoothly (down over slowRiseS as
+   * the evidence persists, up over slowFallS), and never below a creep that scales with how hard
+   * the stick is pushed, so the driver can still nose up to something on purpose.
+   */
+  _softLimit(vTop, vStop, intent, dt) {
+    const target = Math.min(vTop, Math.max(0, vStop));
+    const h = Math.max(0, Math.min(0.1, dt));
+    if (this._lim === null || this._lim === undefined || !Number.isFinite(this._lim)) this._lim = Number.isFinite(vTop) ? vTop : Math.max(target, 1);
+    const tau = target < this._lim ? ASSIST.slowRiseS : ASSIST.slowFallS;
+    this._lim += (target - this._lim) * (1 - Math.exp(-h / tau));
+    const push = Math.min(1, Math.abs(Number.isFinite(intent?.throttle) ? intent.throttle : (intent?.v || 0) / 0.3) / ASSIST.creepStick);
+    return Math.min(vTop, Math.max(ASSIST.creep * push, this._lim));
+  }
+
   /** Reversing with the trailer: the trailer controller steers, the trailer's sweep limits speed. */
   _trailerReverse(intent, kReq, vReq, vMeas, { points, crawl, dt, trailer }) {
     const veh = this.veh;
@@ -169,7 +187,12 @@ export class AssistDriver {
     const stick = Number.isFinite(intent?.steering) ? intent.steering : steeringForCurvature(kReq, veh);
     const hold = !trailer.fresh ? 'no-angle' : trailer.jackknife ? 'jackknife'
       : Math.abs(stick) >= TRAILER.foldStick && Number.isFinite(intent?.steering) ? 'fold' : null;
-    const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kReq);
+    // The stick across the assisted range (up to the fold point) asks for trailer angles from
+    // straight to the widest it can hold, evenly: near the fold point it is the tightest turn
+    const kTrailer = Number.isFinite(intent?.steering)
+      ? Math.sign(kReq) * steadyCurvature(TRAILER.maxRefRad * Math.min(1, Math.abs(stick) / TRAILER.foldStick))
+      : kReq;
+    const kCmd = hold ? kReq : reverseSteerCurvature(trailer.phi, kTrailer);
     const steering = hold ? Math.max(-1, Math.min(1, stick)) : steeringForCurvature(kCmd, veh);
     const vTop = hold === 'no-angle' ? TRAILER.reverseSpeed * 0.6 : TRAILER.reverseSpeed;
     let vAllow = holdMode(intent) ? Math.min(Math.abs(vReq), vTop) : vTop;
@@ -177,11 +200,10 @@ export class AssistDriver {
     if (points && points.length) {
       // Steered directly the trailer does what the geometry makes it (folds); controlled, it heads
       // for the angle asked for
-      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, !trailer.fresh ? null : hold ? { ...trailer, open: true } : { ...trailer, kRef: kReq });
-      const room = free - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS;
+      free = freeDistance(points, kCmd, -1, ASSIST.maxLook, 0.02, 0.01, !trailer.fresh ? null : hold ? { ...trailer, open: true } : { ...trailer, kRef: kTrailer });
+      const room = free - ASSIST.stopMargin, a = ASSIST.brakeDecel, t = ASSIST.reactS + ASSIST.slowRiseS;
       const vStop = room > 0 ? a * (-t + Math.sqrt(t * t + (2 * room) / a)) : 0;
-      vAllow = Math.min(vAllow, Math.max(free > 0.005 ? ASSIST.creep : 0, vStop));
-      if (free <= 0.005) vAllow = 0;
+      vAllow = this._softLimit(vAllow, vStop, intent, dt);
     }
     const thr = this._throttle(intent, -1, vReq, vAllow, -vMeas, crawl, dt);
     const hit = freeDistance.hit;

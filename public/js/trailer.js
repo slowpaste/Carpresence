@@ -87,21 +87,19 @@ const wrap = (a) => Math.atan2(Math.sin(a), Math.cos(a));
 /**
  * The trailer's limits from the tightest turn the truck really makes (1/m; it scrubs: on the real
  * truck ~3.2–3.8/m against 6.3/m from the steering geometry). Reversing at full lock only holds
- * the trailer at the steady angle for that turn: past it, it can only fold. So
- *   jackknife: 5° inside that angle (steering lag lets it grow ~3° before it turns back);  widest angle asked for: the steady angle at 60 % of it,
- *   which leaves steering to correct with.
+ * the trailer at the steady angle for that turn: past it, it can only fold (jackknifeRad, the
+ * warning). Assist asks for up to 2° inside it (maxRefRad): with the steering's lag (servo, link,
+ * 10 Hz angle) that still holds, and centring the stick still straightens it in reverse; 1.5°
+ * inside folded 2 runs in 8 (tests/trailer_test.cjs closed loop).
  */
-const LAG_MARGIN_RAD = 3.5 * DEG;
+const ASK_MARGIN_RAD = 2 * DEG;
 export function setTurnLimit(kMax, T = TRAILER) {
   if (!(kMax > 0.5)) return false;
   kMax = Math.min(kMax, Math.tan(SPEC.maxSteerRad) / SPEC.wheelbaseM);
   if (Math.abs(kMax - T.turnLimit) < 0.02) return false;
   T.turnLimit = kMax;
-  // Where reversing stops being controllable: full-lock counter-steer only just holds the angle at
-  // full lock's steady angle, and with the steering's lag (servo, link, 10 Hz angle) recovery
-  // needs ~3.5° in hand (tests/trailer_test.cjs closed loop). Asks stay a little inside that.
-  T.jackknifeRad = Math.max(10 * DEG, steadyAngle(kMax, T) - LAG_MARGIN_RAD);
-  T.maxRefRad = Math.min(T.jackknifeRad - 2 * DEG, steadyAngle(0.85 * kMax, T));
+  T.jackknifeRad = Math.max(10 * DEG, steadyAngle(kMax, T));
+  T.maxRefRad = T.jackknifeRad - ASK_MARGIN_RAD;
   return true;
 }
 

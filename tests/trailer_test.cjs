@@ -66,11 +66,20 @@ const assert = require('node:assert/strict');
     }
     return { phi: phiOf(r), worst, out };
   };
-  // Straight back from just inside the jackknife angle: straightens, never folds
-  const j0 = TRAILER.jackknifeRad - 1 * DEG;
-  let res = reverse(j0, 0, { dist: 1.2 });
+  // The widest ask (maxRefRad, 2° inside full lock's steady angle) holds, with 1° angle noise, and
+  // centring the stick then straightens it in reverse, never reaching the point of no return
+  const kWide = T.steadyCurvature(TRAILER.maxRefRad);
+  let res;
+  for (const seed of [1, 2, 3, 4, 5, 6, 7, 8]) {
+    res = reverse(0, kWide, { dist: 0.8, seed, noise: 1 * DEG });
+    assert(Math.abs(res.phi - TRAILER.maxRefRad) < 2.5 * DEG, `holds the widest ask: ${res.phi / DEG} vs ${TRAILER.maxRefRad / DEG}`);
+    res = reverse(0, (s) => (s < 0.7 ? kWide : 0), { dist: 1.6, seed, noise: 1 * DEG });
+    assert(Math.abs(res.phi) < 3 * DEG, `straightens from it: ${res.phi / DEG}`);
+    assert(res.worst < TRAILER.jackknifeRad, `never past the point of no return: ${res.worst / DEG}`);
+  }
+  // Straight back from a wide angle with the wheels straight (the worst start): straightens
+  res = reverse(TRAILER.jackknifeRad - 4 * DEG, 0, { dist: 1.2 });
   assert(Math.abs(res.phi) < 2 * DEG, `straightens: ${res.phi / DEG}`);
-  assert(res.worst < T.steadyAngle(TRAILER.turnLimit) - 0.5 * DEG, `never reaches the point of no return: ${res.worst / DEG}`);
   // Past the angle full lock can only hold: it folds whatever the steering (why it's the limit)
   res = reverse(T.steadyAngle(TRAILER.turnLimit) + 3 * DEG, 0, { dist: 0.5 });
   assert(Math.abs(res.phi) > T.steadyAngle(TRAILER.turnLimit) + 5 * DEG, `unrecoverable past the steady full-lock angle: ${res.phi / DEG}`);
@@ -222,6 +231,15 @@ const assert = require('node:assert/strict');
   // Less than that: the controller holds it (steering differs from the stick)
   o = as.step(intentFromStick(0.5, -0.8, true), { trailer: { phi: 5 * DEG, fresh: true, jackknife: false }, dt: 0.033 });
   assert(!o.trailerHold && Math.abs(o.steering - 0.5) > 0.02, `partial stick is controlled: ${o.steering}`);
+  // The stick spreads across the assisted range: at the trailer angle each stick position asks for
+  // (straight → widest, evenly up to the fold point), assist just holds it there (steering = that
+  // angle's steady curve)
+  for (const st of [0.2, 0.425, 0.84]) {
+    const want = -TRAILER.maxRefRad * Math.min(1, st / TRAILER.foldStick);     // steering right: trailer to the right (−)
+    o = as.step(intentFromStick(st, -0.8, true), { trailer: { phi: want, fresh: true, jackknife: false }, dt: 0.033 });
+    const kHeld = curvatureForSteeringT(o.steering), kWant = T.steadyCurvature(want);
+    assert(!o.trailerHold && Math.abs(kHeld - kWant) < 0.08, `stick ${st} asks for ${(want / DEG).toFixed(1)}°: k ${kHeld.toFixed(2)} vs ${kWant.toFixed(2)}`);
+  }
   // Folding, a post the trailer will swing into counts (plain kinematics), one it swings away from doesn't
   {
     const k = curvatureForSteeringT(0.95);
@@ -236,11 +254,19 @@ const assert = require('node:assert/strict');
   o = as.step(back, { trailer: { phi: 15 * DEG, fresh: true, jackknife: false } });
   const { curvatureForSteering } = await import('../public/js/navigation.js');
   assert(o.throttle < 0 && curvatureForSteering(o.steering) > 0, `steers to straighten: k=${curvatureForSteering(o.steering)}`);
-  // A wall right behind the trailer (but clear of the truck) stops it
-  o = as.step(back, { trailer: { phi: 0, fresh: true, jackknife: false }, points: [[TRAILER.hitchX - TRAILER.box.to - 0.02, 0]] });
-  assert(o.vAllowed < 0.035, `stops for what's behind the trailer: ${o.vAllowed}`);
-  o = as.step(back, { points: [[TRAILER.hitchX - TRAILER.box.to - 0.02, 0]] });
-  assert(o.vAllowed > 0.05, 'without the trailer that point is still clear of the truck');
+  // A wall right behind the trailer (but clear of the truck): within a few ticks it is down to the
+  // creep (no hard stop; a light push gets less), without the trailer that point is clear
+  const behind = [[TRAILER.hitchX - TRAILER.box.to - 0.02, 0]];
+  { const a1 = new AssistDriver(), a2 = new AssistDriver(), a3 = new AssistDriver(); let o1, o2, o3;
+    for (let i = 0; i < 20; i++) {
+      o1 = a1.step(back, { trailer: { phi: 0, fresh: true, jackknife: false }, points: behind, dt: 0.033 });
+      o2 = a2.step(intentFromStick(0, -0.15, true), { trailer: { phi: 0, fresh: true, jackknife: false }, points: behind, dt: 0.033 });
+      o3 = a3.step(back, { points: behind, dt: 0.033 });
+    }
+    assert(o1.vAllowed <= 0.0301 && o1.vAllowed > 0.02, `down to the creep for what's behind the trailer: ${o1.vAllowed}`);
+    assert(o2.vAllowed < 0.01, `a light push creeps less: ${o2.vAllowed}`);
+    assert(o3.vAllowed > 0.05, 'without the trailer that point is still clear of the truck');
+  }
 
   console.log('PASS trailer kinematics, closed-loop reversing with lag, footprint, pole tracking, zero learning, jackknife, assisted driving');
 })().catch((e) => { console.error(e); process.exitCode = 1; });

@@ -1,8 +1,9 @@
 // Assisted driving without "Hold speed": the stick's throttle goes through untouched in the open
-// (same feel as unassisted), and is only cut for obstacles; it still stops short of a wall.
+// (same feel as unassisted), and is only cut for obstacles: near a wall it is down to a creep
+// (no hard stop: full stick can still nose up to it, gently).
 const assert = require('node:assert/strict');
 (async () => {
-  const { AssistDriver, intentFromStick } = await import('../public/js/assist.js');
+  const { AssistDriver, intentFromStick, ASSIST } = await import('../public/js/assist.js');
   const { speedForThrottle } = await import('../public/js/navigation.js');
   const crawl = true;
 
@@ -19,15 +20,16 @@ const assert = require('node:assert/strict');
   assert.equal(r.throttle, -0.5, 'reverse too');
 
   // 2. Wall ahead: drive at it at full stick with a lagging truck (ESC curve, 0.15 s response,
-  //    0.12 s command delay, pose 10 Hz) and check it stops short, without flicker while far
-  const runWall = (hold) => {
+  //    0.12 s command delay, pose 10 Hz) and check it is down to a creep by the time it gets
+  //    close (no hard stop), without flicker while far
+  const runWall = (hold, push = 1) => {
     a = new AssistDriver();
     const dt = 0.033, wall = 0.9, delay = Math.round(0.12 / dt);
-    let x = 0, v = 0, q = [], flick = 0, lastThr = null, poseX = 0, poseT = 0, minGap = Infinity;
+    let x = 0, v = 0, q = [], flick = 0, lastThr = null, poseX = 0, poseT = 0, minGap = Infinity, vClose = null, vTop = 0;
     for (let t = 0; t < 8; t += dt) {
       if (t - poseT >= 0.1) { poseX = x; poseT = t; }
       const pts = []; for (let y = -0.2; y <= 0.2; y += 0.02) pts.push([wall - poseX, y]);
-      const o = a.step(intentFromStick(0, 1, crawl, undefined, hold), { pose: { x: poseX, y: 0, theta: 0 }, vMeas: v, points: pts, crawl, dt });
+      const o = a.step(intentFromStick(0, push, crawl, undefined, hold), { pose: { x: poseX, y: 0, theta: 0 }, vMeas: v, points: pts, crawl, dt });
       if (wall - x > 0.5 && lastThr !== null && Math.abs(o.throttle - lastThr) > 0.25) flick++;
       lastThr = o.throttle;
       q.push(o.throttle);
@@ -36,13 +38,18 @@ const assert = require('node:assert/strict');
       v += (vT - v) * (1 - Math.exp(-dt / 0.15)) - (thr === 0 ? Math.sign(v) * Math.min(Math.abs(v), 0.8 * dt) : 0);
       x += v * dt;
       minGap = Math.min(minGap, wall - x - 0.085);   // body front ≈ 8.5 cm ahead of the origin
+      vTop = Math.max(vTop, v);
+      if (vClose === null && wall - x - 0.085 < 0.02) vClose = v;
     }
-    return { flick, minGap };
+    return { flick, minGap: +minGap.toFixed(3), vClose: vClose === null ? 0 : +vClose.toFixed(3), vTop: +vTop.toFixed(3) };
   };
-  const stick = runWall(false), hold = runWall(true);
-  assert(stick.minGap > 0, `stick mode stops short of the wall: ${stick.minGap}`);
+  const stick = runWall(false), hold = runWall(true), light = runWall(false, 0.2);
+  assert(stick.vTop > 0.15, `full speed while far: ${stick.vTop}`);
+  assert(stick.vClose <= ASSIST.creep * 1.6, `stick mode is down to a creep near the wall: ${stick.vClose}`);
   assert.equal(stick.flick, 0, 'no throttle flicker while the wall is far');
-  assert(hold.minGap > 0, `hold mode stops short too: ${hold.minGap}`);
+  assert(hold.vClose <= ASSIST.creep * 1.6, `hold mode too: ${hold.vClose}`);
+  // A light touch gets proportionally less of the creep (and a released stick, none)
+  assert(light.vClose <= ASSIST.creep * 0.6, `a light push creeps slower: ${light.vClose}`);
 
   // 3. A learned ESC curve that isn't straight (dips, unlearned gaps): a slow squeeze still comes
   //    out exactly as squeezed, in Crawl and Full (the linear speed estimate never caps it)
@@ -76,5 +83,5 @@ const assert = require('node:assert/strict');
   const mid = bumpy.speed(mapThrottleToUs(Math.round(shapeThrottle(0.5, true, veh, 'even') * 1000), true)) / bumpy.speed(1725);
   assert(mid > 0.2 && mid < 0.45, `crawl, even: half the travel gives ${Math.round(mid * 100)}% of the top speed`);
 
-  console.log('PASS assisted stick mode: throttle passes through in the open, capped only for obstacles, stops short', { stick, hold });
+  console.log('PASS assisted stick mode: throttle passes through in the open, capped only for obstacles, down to a creep near them', { stick, hold });
 })().catch((e) => { console.error(e); process.exitCode = 1; });
