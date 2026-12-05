@@ -6,7 +6,7 @@
 # One-time setup (per user, no root):
 #   arduino-cli config add board_manager.additional_urls https://raw.githubusercontent.com/espressif/arduino-esp32/gh-pages/package_esp32_index.json
 #   arduino-cli core update-index && arduino-cli core install esp32:esp32@3.3.13
-#   arduino-cli lib install ESP32Servo VL53L1X
+#   arduino-cli lib install VL53L1X
 #   arduino-cli lib install "STM32duino VL53L3CX" "STM32duino VL53L7CX"
 # Serial access on Fedora: a udev rule tagging Espressif boards (USB vendor 303a) with uaccess.
 set -euo pipefail

@@ -27,7 +27,6 @@
 #include <BLEServer.h>
 #include <BLEUtils.h>
 #include <BLE2902.h>
-#include <ESP32Servo.h>
 #include "tof8_config.h"
 
 #define SERVICE_UUID        "4fafc201-1fb5-459e-8fcc-c5c9c331914b"
@@ -86,16 +85,24 @@ constexpr int SLEW_RATE_US_TICK  = 167;  // Max ESC us step away from neutral pe
 constexpr bool REVERSE_ESC   = true;
 constexpr bool REVERSE_STEER = true;
 
-Servo escServo;
-Servo steerServo;
 enum class FrontChip { NONE, L3CX, L5CX, OTHER };
 FrontChip probeFrontBoard();
 void initFrontL3cx();
 void initFrontTof8();
 void pollFrontTof8();
 
-void writeEsc(int us)   { escServo.writeMicroseconds(REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us); }
-void writeSteer(int us) { steerServo.writeMicroseconds(REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us); }
+// ESC and steering pulses straight from the LEDC at 16 bits (0.3 µs steps). ESP32Servo can't do
+// this: its attach() resets the timer width to 10 bits (19.5 µs steps), whatever setTimerWidth()
+// said before, which left the crawl throttle with ~7 usable steps past the ESC's dead band.
+constexpr uint32_t SERVO_PWM_HZ   = 50;
+constexpr uint8_t  SERVO_PWM_BITS = 16;
+constexpr uint32_t SERVO_PERIOD_US = 1000000 / SERVO_PWM_HZ;
+void writePulse(uint8_t pin, int us, int lo, int hi) {
+  us = constrain(us, lo, hi);
+  ledcWrite(pin, static_cast<uint32_t>((static_cast<uint64_t>(us) << SERVO_PWM_BITS) / SERVO_PERIOD_US));
+}
+void writeEsc(int us)   { writePulse(PIN_ESC_THROTTLE, REVERSE_ESC ? 2 * PWM_NEUTRAL_US - us : us, ESC_MIN_US, ESC_MAX_US); }
+void writeSteer(int us) { writePulse(PIN_SERVO_STEER, REVERSE_STEER ? 2 * PWM_NEUTRAL_US - us : us, STEER_MIN_US, STEER_MAX_US); }
 
 VL53L1X tofLeft;
 VL53L1X tofRight;
@@ -812,18 +819,8 @@ void setup() {
   pinMode(PIN_STATUS_LED, OUTPUT);
   digitalWrite(PIN_STATUS_LED, LOW);
 
-  ESP32PWM::allocateTimer(0);
-  ESP32PWM::allocateTimer(1);
-
-  escServo.setPeriodHertz(50);
-  steerServo.setPeriodHertz(50);
-  // ESP32Servo defaults to a 10-bit timer: 19.5 us steps at 50 Hz, i.e. ~36 steering positions
-  // and ~11 crawl-throttle steps, and a stick resting near a step edge flickers between two.
-  // 16 bits = 0.3 us steps. Must be set before attach().
-  escServo.setTimerWidth(16);
-  steerServo.setTimerWidth(16);
-  escServo.attach(PIN_ESC_THROTTLE, ESC_MIN_US, ESC_MAX_US);
-  steerServo.attach(PIN_SERVO_STEER, STEER_MIN_US, STEER_MAX_US);
+  if (!ledcAttach(PIN_ESC_THROTTLE, SERVO_PWM_HZ, SERVO_PWM_BITS)) Serial.println("ESC PWM attach failed");
+  if (!ledcAttach(PIN_SERVO_STEER, SERVO_PWM_HZ, SERVO_PWM_BITS)) Serial.println("steering PWM attach failed");
 
   writeEsc(PWM_NEUTRAL_US);
   writeSteer(PWM_NEUTRAL_US);
