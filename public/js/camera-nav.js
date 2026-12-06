@@ -200,7 +200,9 @@ function projectionGL() {
       'void main(){ vt = t; gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0); }'));
     gl.attachShader(prog, shader(gl.FRAGMENT_SHADER,
       'precision mediump float; uniform sampler2D img; varying vec2 vt;' +
-      'void main(){ gl_FragColor = vec4(texture2D(img, vt).rgb, 1.0); }'));
+      // Keep the picture's alpha (premultiplied, as the layer composites): forcing it opaque turned
+      // faint overlays on a transparent picture (the 8×8 zones' 7% teal) into solid colour
+      'void main(){ gl_FragColor = texture2D(img, vt); }'));
     gl.linkProgram(prog);
     if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
     const tex = gl.createTexture();
@@ -234,7 +236,12 @@ function drawTrianglesGL(L, W, H, img, iw, ih, tris, count) {
   if (!count) return;
   gl.useProgram(L.prog);
   gl.bindTexture(gl.TEXTURE_2D, L.tex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  // Uploaded as ImageData (RGBA by definition), never as the canvas itself: on the truck's live
+  // feed (hardware-decoded WebRTC video drawn into the canvas) some browsers handed WebGL the
+  // canvas in BGR order, and the whole projection came out teal. 320 px wide: the read is cheap.
+  const pixels = img.getContext('2d', { willReadFrequently: true }).getImageData(0, 0, iw, ih);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
   for (let k = 0; k < count * 12; k += 4) { tris[k + 2] /= iw; tris[k + 3] /= ih; }
   gl.bindBuffer(gl.ARRAY_BUFFER, L.buf);
   gl.bufferData(gl.ARRAY_BUFFER, tris.subarray(0, count * 12), gl.STREAM_DRAW);
@@ -284,7 +291,7 @@ export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline
   const pw = 320, ph = Math.round((320 * sh) / sw);
   if (!projCanvas) projCanvas = document.createElement('canvas');
   if (projCanvas.width !== pw || projCanvas.height !== ph) { projCanvas.width = pw; projCanvas.height = ph; }
-  const pctx = projCanvas.getContext('2d');
+  const pctx = projCanvas.getContext('2d', { willReadFrequently: true }); // read back for the GL upload
   pctx.drawImage(frame.src, 0, 0, pw, ph);
   const pose = frame.pose;
   const cam = cameraNow(pw, ph, pose, frame.attitude);
