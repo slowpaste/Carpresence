@@ -176,6 +176,76 @@ const PROJ_TEAR = 1.6;                // depth ratio across a cell above which i
 let projCanvas = null;
 let layerCanvas = null; // drawn solid here, then laid on the map at once (no seams where cells overlap)
 
+/*
+ * The mesh on the GPU: one textured draw instead of 720 clipped canvas drawImage calls (those made
+ * the whole cockpit drop frames whenever the picture was on screen). null = WebGL unavailable or
+ * lost: the canvas path below is used instead.
+ */
+let glLayer;
+function projectionGL() {
+  if (glLayer !== undefined) return glLayer;
+  glLayer = null;
+  try {
+    const canvas = document.createElement('canvas');
+    const gl = canvas.getContext('webgl', { premultipliedAlpha: true, alpha: true, antialias: false, preserveDrawingBuffer: true });
+    if (!gl) return null;
+    const shader = (type, src) => {
+      const sh = gl.createShader(type); gl.shaderSource(sh, src); gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+      return sh;
+    };
+    const prog = gl.createProgram();
+    gl.attachShader(prog, shader(gl.VERTEX_SHADER,
+      'attribute vec2 p; attribute vec2 t; uniform vec2 size; varying vec2 vt;' +
+      'void main(){ vt = t; gl_Position = vec4(p.x / size.x * 2.0 - 1.0, 1.0 - p.y / size.y * 2.0, 0.0, 1.0); }'));
+    gl.attachShader(prog, shader(gl.FRAGMENT_SHADER,
+      'precision mediump float; uniform sampler2D img; varying vec2 vt;' +
+      'void main(){ gl_FragColor = vec4(texture2D(img, vt).rgb, 1.0); }'));
+    gl.linkProgram(prog);
+    if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+    const tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    const buf = gl.createBuffer();
+    canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); glLayer = null; });
+    glLayer = {
+      canvas, gl, buf, tex,
+      locP: gl.getAttribLocation(prog, 'p'), locT: gl.getAttribLocation(prog, 't'),
+      locSize: gl.getUniformLocation(prog, 'size'), prog,
+      data: new Float32Array(PROJ_NX * PROJ_NY * 6 * 4),
+    };
+  } catch (err) {
+    console.warn('camera projection: no WebGL, drawing on the canvas', err);
+    glLayer = null;
+  }
+  return glLayer;
+}
+
+/** Draws the visible triangles (tris: flat [x, y, u, v] × 3 each, image pixels for u, v) into the GL layer. */
+function drawTrianglesGL(L, W, H, img, iw, ih, tris, count) {
+  const { gl, canvas } = L;
+  if (canvas.width !== W || canvas.height !== H) { canvas.width = W; canvas.height = H; }
+  gl.viewport(0, 0, W, H);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  if (!count) return;
+  gl.useProgram(L.prog);
+  gl.bindTexture(gl.TEXTURE_2D, L.tex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+  for (let k = 0; k < count * 12; k += 4) { tris[k + 2] /= iw; tris[k + 3] /= ih; }
+  gl.bindBuffer(gl.ARRAY_BUFFER, L.buf);
+  gl.bufferData(gl.ARRAY_BUFFER, tris.subarray(0, count * 12), gl.STREAM_DRAW);
+  gl.enableVertexAttribArray(L.locP);
+  gl.vertexAttribPointer(L.locP, 2, gl.FLOAT, false, 16, 0);
+  gl.enableVertexAttribArray(L.locT);
+  gl.vertexAttribPointer(L.locT, 2, gl.FLOAT, false, 16, 8);
+  gl.uniform2f(L.locSize, W, H);
+  gl.drawArrays(gl.TRIANGLES, 0, count * 3);
+}
+
 /** Draws image triangle (u, v) onto screen triangle (x, y) with an affine map (clipped, slightly grown). */
 function texTri(ctx, img, x0, y0, x1, y1, x2, y2, u0, v0, u1, v1, u2, v2) {
   const det = (u1 - u0) * (v2 - v0) - (u2 - u0) * (v1 - v0);
@@ -206,7 +276,7 @@ function texTri(ctx, img, x0, y0, x1, y1, x2, y2, u0, v0, u1, v1, u2, v2) {
  * project(x, y, z) → {px, py} | null is the map's own projection.
  * frame: {src (drawable), sw, sh, pose {x, y, z, theta}, attitude}.
  */
-export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline = true, blocked = null, floor = true, maxM = PROJ_MAX_M } = {}) {
+export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline = true, blocked = null, floor = true, maxM = PROJ_MAX_M, gl = true } = {}) {
   if (!frame?.src || !frame.pose) return 0;
   const sw = frame.sw, sh = frame.sh;
   if (!(sw > 0 && sh > 0)) return 0;
@@ -245,14 +315,42 @@ export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline
   }
   const at = (i, j) => V[j * (PROJ_NX + 1) + i];
   const out = ctx;
+  const torn = (...p) => { let lo = Infinity, hi = 0; for (const q of p) { lo = Math.min(lo, q.r); hi = Math.max(hi, q.r); } return hi / Math.max(1e-3, lo) > PROJ_TEAR; };
+  const L = gl ? projectionGL() : null;
+  let drawn = 0;
+  if (L) {
+    // Vertices go to device pixels through the map context's transform (the canvas path's layer
+    // inherits it), then the layer is laid on unscaled, as there.
+    const m = out.getTransform();
+    const tris = L.data;
+    let k = 0;
+    const put = (p) => {
+      tris[k++] = m.a * p.x + m.c * p.y + m.e; tris[k++] = m.b * p.x + m.d * p.y + m.f;
+      tris[k++] = p.u; tris[k++] = p.v;
+    };
+    for (let j = 0; j < PROJ_NY; j++) {
+      for (let i = 0; i < PROJ_NX; i++) {
+        const p00 = at(i, j), p10 = at(i + 1, j), p01 = at(i, j + 1), p11 = at(i + 1, j + 1);
+        if (!p00 || !p10 || !p01 || !p11 || torn(p00, p10, p01, p11)) continue;
+        put(p00); put(p10); put(p11); put(p00); put(p11); put(p01);
+        drawn += 2;
+      }
+    }
+    drawTrianglesGL(L, out.canvas.width, out.canvas.height, projCanvas, pw, ph, tris, drawn);
+    out.save();
+    out.setTransform(1, 0, 0, 1, 0, 0);
+    out.globalAlpha = opacity;
+    out.drawImage(L.canvas, 0, 0);
+    out.restore();
+    drawOutline(out, at, outline);
+    return drawn;
+  }
   if (!layerCanvas) layerCanvas = document.createElement('canvas');
   if (layerCanvas.width !== out.canvas.width || layerCanvas.height !== out.canvas.height) { layerCanvas.width = out.canvas.width; layerCanvas.height = out.canvas.height; }
   ctx = layerCanvas.getContext('2d');
   ctx.setTransform(out.getTransform());
   ctx.clearRect(0, 0, layerCanvas.width, layerCanvas.height);
   ctx.save();
-  let drawn = 0;
-  const torn = (...p) => { let lo = Infinity, hi = 0; for (const q of p) { lo = Math.min(lo, q.r); hi = Math.max(hi, q.r); } return hi / Math.max(1e-3, lo) > PROJ_TEAR; };
   for (let j = 0; j < PROJ_NY; j++) {
     for (let i = 0; i < PROJ_NX; i++) {
       const p00 = at(i, j), p10 = at(i + 1, j), p01 = at(i, j + 1), p11 = at(i + 1, j + 1);
@@ -267,7 +365,12 @@ export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline
   out.globalAlpha = opacity;
   out.drawImage(layerCanvas, 0, 0);
   out.restore();
-  ctx = out;
+  drawOutline(out, at, outline);
+  return drawn;
+}
+
+/** The picture's edge, as VR's yellow frame. */
+function drawOutline(ctx, at, outline) {
   ctx.save();
   if (outline) {
     // The picture's edge, as VR's yellow frame
@@ -284,5 +387,4 @@ export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline
     ctx.stroke();
   }
   ctx.restore();
-  return drawn;
 }
