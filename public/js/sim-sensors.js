@@ -62,6 +62,8 @@ export class SimSensorStream {
         off: this.noise ? [] : ['weak', 'ghost', 'stray', 'drop', 'gap'],
       });
       perturbScans(rays, null, null, this.noise, this.gaussian);
+      // The raw turn as the phone would forward it (map-feed.js): before preparation, misses included
+      this.rawD500 = { t: rays.t, turn: rays.map((r) => [r.relAngle, r.hit ? r.distM : 0, r.i || 0]) };
       const prep = prepareD500(rays, this.motion, { tScan: rays.t, tRef: t, typicalCount: rays.count });
       d500Scan = prep.rays;
       d500Partial = prep.partial;

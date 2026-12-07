@@ -119,6 +119,7 @@
                 <label class="check" title="Where the whole way isn't drivable (yet): go as far as it is and look for the rest; Explore goes to anywhere reachable, then patrols"><input id="chk-partial" type="checkbox" checked> Partial routes and patrol</label>
                 <label class="check" title="A lidar gap: drive on from memory for up to about half a metre, slowing. Lost its place: keep going slowly on what it sees while it looks for itself"><input id="chk-blind" type="checkbox" checked> Keep moving through sensor gaps</label>
                 <label class="check" title="The truck's brain sends the phone the next 0.4 s with every command, so a hiccup follows the path and eases off"><input id="chk-short-plan" type="checkbox" checked> Send short plans</label>
+                <label class="check live-only" title="The truck's brain also estimates its motion from the camera's floor features. Replays showed it costs about half of SLAM's time without improving the lidar map, so it's off by default to keep the phone cooler. Off, the phone only encodes camera frames while someone is watching or a run is being recorded. Kept on the phone."><input id="chk-visual-odometry" type="checkbox"> Camera visual odometry</label>
                 <div class="menu-heading sim-only">Simulator</div>
                 <label class="check sim-only">Link lag (round trip)
                   <select id="sel-sim-lag">
@@ -129,6 +130,7 @@
                     <option value="800">800 ms</option>
                   </select>
                 </label>
+                <label class="check sim-only" title="Sends the simulated truck's raw lidar and IMU to the server mapper (RTAB-Map on the NAS), the way the real truck will, so the simulator builds its own lasting map there. It goes to a map of its own per user, never the truck's. About 70 KB/s while the simulator runs."><input id="chk-map-feed" type="checkbox" checked> Send to server mapper</label>
                 <p id="speed-curve-info" class="menu-note"></p>
                 <div class="menu-heading">Navigator stops <button id="btn-nav-limits-reset" class="btn btn-small" type="button" title="Back to the built-in limits (10 cm, 62°)">Defaults</button></div>
                 <div class="calib-grid nav-limits-grid">

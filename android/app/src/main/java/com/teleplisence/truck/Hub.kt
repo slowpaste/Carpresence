@@ -88,6 +88,9 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
     fun count(role: Role) = clients.count { it.role == role && !it.closed }
     fun hasSubscribers() = clients.any { !it.closed }
 
+    /** Someone takes camera frames (the face screen never does): otherwise the camera needn't encode any. */
+    fun wantsVideo() = clients.any { !it.closed && it.role != Role.FACE && it.video }
+
     /** Text from a WebSocket client. */
     fun onClientText(from: Client, text: String) {
         val obj = runCatching { JSONObject(text) }.getOrNull() ?: return
@@ -111,7 +114,8 @@ class Hub(private val onControl: (ByteArray, String, Long, ControlPacer.Plan?) -
             return
         }
         if (from.role == Role.OPERATOR && type == "lidar_sub") { from.lidar = obj.optBoolean("on", true); return }
-        if (from.role == Role.OPERATOR && type == "video") { from.video = obj.optBoolean("on", true); return }
+        // The brain asks for frames only while camera visual odometry is on
+        if ((from.role == Role.OPERATOR || from.role == Role.BRAIN) && type == "video") { from.video = obj.optBoolean("on", true); return }
         // Wi-Fi networks: answered to the asking operator only (never broadcast or recorded: passwords)
         if (from.role == Role.OPERATOR && (type == "wifi_list" || type == "wifi_add" || type == "wifi_remove")) {
             val h = onWifi ?: return

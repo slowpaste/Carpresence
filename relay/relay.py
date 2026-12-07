@@ -66,6 +66,99 @@ SIM_SHARE_TYPES = (b'"brain_state"', b'"brain_model"', b'"brain_event"', b'"brai
 MAX_SIM_BINARY = 2 * 1024 * 1024
 PBKDF2_ITERS = 240_000
 
+
+class StreamStore:
+    """Sensor stream for the server mapper (mapper/ on the NAS): everything a truck - or a cockpit
+    running the simulator - sends as {"type":"map_feed","m":[hub messages...]} is appended, one JSON
+    line per message in RunRecorder's run-log format ({"t": wall ms, "m": message}), to
+
+        <root>/<source>/<session>/events-<n>.jsonl
+
+    A source is "truck" or "sim-<user>", so simulator data never ends up in the truck's map. A new
+    session starts when the sender says so (its `session` changes: a reconnect, a restarted cockpit)
+    or after GAP_S without data; files roll over every CHUNK_S. The mapper only reads. Old simulator
+    sessions are deleted after SIM_KEEP_S."""
+
+    TYPES = {"lidar", "imu", "ble_telemetry", "brain_state", "phone_status", "feed_meta"}
+    GAP_S = 30
+    CHUNK_S = 300
+    SIM_KEEP_S = 7 * 24 * 3600
+    MAX_BATCH = 400
+    MAX_LINE = 64 * 1024
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.open: dict[str, dict] = {}
+        self.last_prune = 0.0
+
+    def write(self, source: str, session: str, msgs, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        if not isinstance(msgs, list) or not source.replace("-", "").replace("_", "").isalnum():
+            return 0
+        st = self.open.get(source)
+        if st is None or st["hint"] != session or now - st["last"] > self.GAP_S:
+            self.close(source)
+            name = time.strftime("%Y%m%d-%H%M%S", time.localtime(now))
+            d = self.root / source / name
+            k = 1
+            while d.exists():
+                k += 1
+                d = self.root / source / f"{name}-{k}"
+            d.mkdir(parents=True)
+            st = self.open[source] = {"hint": session, "dir": d, "n": 0, "fh": None, "chunk": 0.0, "last": now}
+        if st["fh"] is None or now - st["chunk"] > self.CHUNK_S:
+            if st["fh"]:
+                st["fh"].close()
+            st["n"] += 1
+            st["fh"] = open(st["dir"] / f"events-{st['n']:04d}.jsonl", "a", encoding="utf-8")
+            st["chunk"] = now
+        st["last"] = now
+        wrote = 0
+        t_ms = int(now * 1000)
+        for m in msgs[: self.MAX_BATCH]:
+            if not isinstance(m, dict) or m.get("type") not in self.TYPES:
+                continue
+            line = json.dumps({"t": t_ms, "m": m}, separators=(",", ":"))
+            if len(line) <= self.MAX_LINE:
+                st["fh"].write(line + "\n")
+                wrote += 1
+        st["fh"].flush()
+        if now - self.last_prune > 3600:
+            self.prune(now)
+        return wrote
+
+    def close(self, source: str):
+        st = self.open.pop(source, None)
+        if st and st["fh"]:
+            st["fh"].close()
+
+    def close_idle(self, now: float | None = None):
+        now = time.time() if now is None else now
+        for source in [s for s, st in self.open.items() if now - st["last"] > self.GAP_S]:
+            self.close(source)
+
+    def prune(self, now: float):
+        self.last_prune = now
+        for src in self.root.glob("sim-*"):
+            for sess in src.iterdir():
+                if sess.is_dir() and all(now - f.stat().st_mtime > self.SIM_KEEP_S for f in sess.iterdir()):
+                    for f in sess.iterdir():
+                        f.unlink()
+                    sess.rmdir()
+
+    def handle(self, source: str, payload: bytes) -> int:
+        """A map_feed message from a sender allowed to feed `source`."""
+        try:
+            obj = json.loads(payload)
+        except ValueError:
+            return 0
+        return self.write(source, str(obj.get("session", ""))[:80], obj.get("m"))
+
+
+def is_map_feed(payload: bytes) -> bool:
+    head = payload[:48]
+    return head.startswith(b'{') and b'"map_feed"' in head and b'"type"' in head
+
 def build_id() -> str:
     """Fingerprint of the cockpit files: changes whenever any of them does."""
     h = hashlib.sha256()
@@ -1212,6 +1305,7 @@ class Server:
         self.ice = ice
         self.limiter = LoginLimiter()
         self.agents = Agents(relay)
+        self.streams = StreamStore(DATA_DIR / "stream")   # sensor stream for the server mapper
 
     def auth(self, headers: dict):
         authz = headers.get("authorization", "")
@@ -1491,6 +1585,20 @@ class Server:
 
         if (query.get("role") or ["operator"])[0] != "operator":
             return
+        if (query.get("feed") or [""])[0] == "1":
+            # A cockpit's simulator feed for the server mapper (map-feed.js): stored, nothing else.
+            # Not an operator: the phone doesn't see it join and simulator sharing doesn't reach it.
+            if who["kind"] != "browser":
+                return
+            source = "sim-" + "".join(c if c.isalnum() else "_" for c in who["user"])
+            peer = Peer(writer, MAX_OPERATOR_BUFFER)
+            print(f"[relay] simulator feed from {who['user']} connected", flush=True)
+            try:
+                await self.pump(reader, peer, on_text=lambda p: self.streams.handle(source, p) if is_map_feed(p) else None)
+            finally:
+                # The session stays open: a reconnect within StreamStore.GAP_S carries on with it
+                print(f"[relay] simulator feed from {who['user']} disconnected", flush=True)
+            return
         peer = Peer(writer, MAX_OPERATOR_BUFFER)
         oid = relay.add_operator(peer, who["user"], who["kind"])
         # The cockpit decides "live" from phone_status: send the last one straight away
@@ -1498,6 +1606,12 @@ class Server:
         print(f"[relay] operator {oid} ({who['user']}) joined", flush=True)
         try:
             def on_text(p):
+                if is_map_feed(p):
+                    # The simulator's sensor stream for the server mapper: stored, never forwarded.
+                    # Logged-in people only (not guests or agents), each user their own source.
+                    if who["kind"] == "browser":
+                        self.streams.handle("sim-" + "".join(c if c.isalnum() else "_" for c in who["user"]), p)
+                    return
                 self.agents.note_human(p)
                 if relay.phone:
                     relay.to_phone({"t": "msg", "id": oid, "m": p.decode("utf-8", "replace")})

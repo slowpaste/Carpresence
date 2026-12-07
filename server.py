@@ -102,6 +102,12 @@ class RelayHub:
 # simulator publishes it like a truck (brain_state, brain_model, map, camera JPEGs) and VR viewers
 # (vr.html) send it goals and driving; operators pass these to each other. Text messages are
 # limited to these types; binary (map, JPEG) passes as is.
+# Same sensor-stream store as the internet relay (one implementation, imported from there)
+import sys as _sys
+_sys.path.insert(0, str(PROJECT_DIR / "relay"))
+from relay import StreamStore, is_map_feed  # noqa: E402
+STREAMS = StreamStore(Path(os.environ.get("STREAM_DIR", PROJECT_DIR / "stream")))
+
 SIM_SHARE_TYPES = (b'"brain_state"', b'"brain_model"', b'"brain_event"', b'"brain_cmd"', b'"control"', b'"honk"', b'"sim_watch"')
 
 
@@ -210,6 +216,11 @@ async def handle_websocket(reader: asyncio.StreamReader, writer: asyncio.StreamW
                         continue
                     except (ValueError, AttributeError):
                         pass
+                # The simulator's sensor stream for the server mapper: stored like the relay does
+                # (relay/relay.py StreamStore), in ./stream, never relayed
+                if opcode == 0x1 and role == "operator" and is_map_feed(payload):
+                    STREAMS.handle("sim-local", payload)
+                    continue
                 await hub.relay(role, opcode, payload, writer)
     except (asyncio.IncompleteReadError, ConnectionResetError, BrokenPipeError):
         pass

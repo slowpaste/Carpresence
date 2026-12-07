@@ -162,7 +162,7 @@ class TruckService : LifecycleService() {
         }
         recorder = RunRecorder(getExternalFilesDir(null) ?: filesDir) { statusJson().toString() }
         hub.recorder = recorder
-        camera = CameraSource(this, this, { hub.hasSubscribers() || recorder.active }) { jpeg, _, _ -> hub.broadcastVideo(jpeg, camera.frameNs) }.apply {
+        camera = CameraSource(this, this, { hub.wantsVideo() || recorder.active }) { jpeg, _, _ -> hub.broadcastVideo(jpeg, camera.frameNs) }.apply {
             flip = runCatching { CameraSource.Flip.valueOf(prefs.getString(KEY_CAM_FLIP, null) ?: DEFAULT_FLIP.name) }.getOrDefault(DEFAULT_FLIP)
         }
 

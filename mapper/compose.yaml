@@ -1,0 +1,29 @@
+# Sandboxed mapper: runs as hillprice (uid 1026), no network, sees only ./work.
+#   mapper: runs the job scripts dropped into work/jobs (one-off mapping, tests)
+#   live:   follows the relay's sensor stream (mounted read-only at /stream by compose.override.yaml,
+#           which setup-nas.sh writes) and keeps the lasting maps in work/maps/live-<source>.db
+services:
+  mapper:
+    build: .
+    image: truck-mapper:latest
+    container_name: truck-mapper
+    user: "1026:100"
+    network_mode: none
+    shm_size: 1gb
+    volumes:
+      - ./work:/work
+    restart: unless-stopped
+    mem_limit: 12g
+
+  live:
+    image: truck-mapper:latest
+    container_name: truck-mapper-live
+    depends_on: [mapper]
+    user: "1026:100"
+    network_mode: none
+    shm_size: 1gb
+    volumes:
+      - ./work:/work
+    command: ["/bin/bash", "/work/mapper/live/run.sh"]
+    restart: unless-stopped
+    mem_limit: 8g

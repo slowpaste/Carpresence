@@ -33,6 +33,7 @@ import { readFrameStamp } from './frame-stamp.js';
 import { setCameraCalOverride, simCameraCal, normalizeCameraCal } from './camera-model.js';
 import { wireCaptureUi } from './capture-ui.js';
 import { SimShare } from './sim-share.js';
+import { MapFeed } from './map-feed.js';
 import { LiveColourFeed } from './live-colour.js';
 import { drawMapProjection } from './camera-nav.js';
 import { LegFollower } from './leg-follow.js';
@@ -40,6 +41,8 @@ import { PeopleTracker } from './people.js';
 import { validTofZones, Tof8FrameGate } from './tof8x8.js';
 import { Tof8FloorCalibration } from './tof8-floor-cal.js';
 import { drawTofZoneOverlay } from './tof-overlay.js';
+// Simulator's raw sensors for the server mapper (created first: resetSimulation uses it at startup)
+const mapFeed = new MapFeed();
 
 const $ = (id) => document.getElementById(id);
 const liveDepthFrames = new Tof8FrameGate();
@@ -639,6 +642,7 @@ function setMode(mode) {
   document.body.classList.toggle('mode-live', mode === 'live');
   if (mode === 'live') {
     setSeg(btnModeLive, btnModeSim);
+    mapFeed.setActive(false); // live: the truck feeds the mapper itself
     connectLiveRelay();
     vslam.reset({ x: 0, y: 0, theta: 0 });
   } else {
@@ -649,6 +653,7 @@ function setMode(mode) {
     aids.applyModel(null, vslam.vehicle); // the simulated truck is the spec one
     rolloverUi.fromPhone('OK');
     resetSimulation();
+    mapFeed.setActive(true);
   }
 }
 
@@ -707,6 +712,15 @@ function sendNavLimits(limits) {
 });
 $('btn-nav-limits-reset').addEventListener('click', () => sendNavLimits('default'));
 showNavLimits(vslam.navLimits());
+
+// Camera visual odometry (Driving > Autonomy, live only): run and kept by the truck's brain, off
+// by default there; the simulator has its own camera switch under Sensors
+const chkVisualOdometry = $('chk-visual-odometry');
+let visualOdometrySentMs = -1e9;
+chkVisualOdometry.addEventListener('change', () => {
+  visualOdometrySentMs = performance.now();
+  sendBrain({ cmd: 'config', visualOdometry: chkVisualOdometry.checked });
+});
 
 // Trailer (Driving menu): kept and run by the truck's brain; its angle and warnings come back in
 // brain_state (trailer.js has the details)
@@ -842,6 +856,7 @@ function adjustTrim(deltaUs) {
 
 function resetSimulation() {
   clearVrHistory();
+  mapFeed.newSession(); // a new simulated drive is a new session for the server mapper
   simWorld.reset();
   simSensors.reset();
   vslam.reset({ x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta });
@@ -878,7 +893,7 @@ const captureUi = wireCaptureUi({
 });
 // SLAM on the truck: colour here from its camera frames + published poses (live-colour.js)
 const liveColour = new LiveColourFeed(capture);
-Object.assign(window.__SCX30_APP__, { capture, liveColour });
+Object.assign(window.__SCX30_APP__, { capture, liveColour, mapFeed });
 
 // Optional remote simulator subscribers. Integrated VR uses the local map directly.
 const AUTO_SWITCHES = [['chk-live-avoid', 'liveAvoid'], ['chk-partial', 'partialPaths'], ['chk-blind', 'blindDrive'], ['chk-short-plan', 'shortPlan']];
@@ -1598,6 +1613,8 @@ function connectLiveRelay() {
             document.activeElement !== sliderNavObstacle && document.activeElement !== sliderNavTilt) {
           showNavLimits(nl, `on the truck: obstacles from ${(nl.minObstacleM * 100).toFixed(1)} cm, stop past ${Math.round(nl.stopTiltDeg)}°`);
         }
+        // Follow the truck's setting, except right after a change from here (until it echoes back)
+        if (typeof msg.data.visualOdometry === 'boolean' && performance.now() - visualOdometrySentMs > 1500) chkVisualOdometry.checked = msg.data.visualOdometry;
         showTrailer(msg.data.trailer || null);
         liveColour.onState(performance.now(), msg.data);
         vrLink?.pushState(msg.data);
@@ -2017,6 +2034,17 @@ let setAssisted = () => {};
       if (remoteBrain()) sendBrain({ cmd: 'config', [key]: el.checked });
     });
   }
+  // Simulator → server mapper (map-feed.js): on unless switched off here, remembered per browser
+  const feedChk = $('chk-map-feed');
+  if (feedChk) {
+    try { mapFeed.enabled = localStorage.getItem('carpresence.mapFeed.v1') !== '0'; } catch { /* default on */ }
+    feedChk.checked = mapFeed.enabled;
+    feedChk.addEventListener('change', () => {
+      mapFeed.enabled = feedChk.checked;
+      mapFeed.setActive(state.mode === 'sim');
+      try { localStorage.setItem('carpresence.mapFeed.v1', feedChk.checked ? '1' : '0'); } catch { /* storage off */ }
+    });
+  }
   const lagSel = $('sel-sim-lag');
   if (lagSel) {
     lagSel.value = String(aids.settings.simLagMs);
@@ -2271,6 +2299,15 @@ function frameStep(nowMs) {
     const mm = (r) => (r && r.hit ? Math.round(r.distM * 1000) : 4000);
     espEmulator.tofMm = { left: mm(perim.left), right: mm(perim.right), rear: mm(perim.rear) };
     simShare.tick(nowMs, { vslam, camera: onboardCanvas,follow:follower.showing?follower.summary():null });
+    // The simulated truck's raw sensors for the server mapper (map-feed.js), like a phone sends them
+    mapFeed.setActive(true); // simulator running (setMode switches it off for live)
+    // Stamped on the simulation's own clock: physics steps at most 0.05 s a frame, so on a slow
+    // frame rate (a busy or headless browser) wall time runs ahead of the truck and the IMU and
+    // the lidar would disagree about how fast it moves. At normal frame rates the two are equal.
+    mapFeed.simT = (mapFeed.simT ?? nowMs / 1000) + dt;
+    if (simSensors.rawD500) { mapFeed.lidar(simSensors.rawD500.turn, mapFeed.simT); simSensors.rawD500 = null; }
+    mapFeed.imu(mapFeed.simT, imuSample);
+    mapFeed.flush(nowMs);
     if(vrActive&&vrLink){
       const data={sim:true,pose:{...vslam.pose},attitude:{...vslam.attitude},
         cameraCalibration:simCameraCal(simWorld.cameraModel),autoExplore:vslam.autoExplore,autonomyActive:vslam.autonomyActive,

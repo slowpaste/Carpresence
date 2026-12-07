@@ -110,6 +110,13 @@ try {
 // Navigator stop limits set live from the cockpit ("Navigator stops"), kept on the phone
 const NAV_LIMITS_KEY = 'carpresence.navLimits.v1';
 try { vslam.setNavLimits(JSON.parse(localStorage.getItem(NAV_LIMITS_KEY)) || {}); } catch { /* defaults */ }
+// Camera visual odometry (cockpit Options > Driving > "Camera visual odometry"), kept on the phone.
+// Off by default: replays showed it costs about half of SLAM's time without improving the lidar
+// map. Off, the brain neither decodes camera frames nor asks the phone for them, so the phone
+// only encodes JPEGs while someone is watching or a run is being recorded.
+const VISUAL_ODOMETRY_KEY = 'carpresence.visualOdometry.v1';
+let visualOdometry = false;
+try { visualOdometry = localStorage.getItem(VISUAL_ODOMETRY_KEY) === '1'; } catch { /* default off */ }
 
 // Gyro + speed over the last 2 s (phone sensor clock), to move each lidar point to where the
 // truck is now (lidar-prep.js): undoes the sweep smear and the delay before a scan arrives
@@ -161,7 +168,10 @@ function connect() {
   const ws = new WebSocket(`${proto}//${location.host}/ws?role=brain`);
   ws.binaryType = 'blob';
   st.ws = ws;
-  ws.onopen = () => { log('connected to the truck link'); $('link').textContent = 'link: connected'; };
+  ws.onopen = () => {
+    log('connected to the truck link'); $('link').textContent = 'link: connected';
+    send({ type: 'video', on: visualOdometry }); // camera frames only when visual odometry uses them
+  };
   ws.onclose = () => {
     $('link').textContent = 'link: reconnecting…';
     st.ws = null;
@@ -226,7 +236,16 @@ function connect() {
   };
 }
 
+function setVisualOdometry(on) {
+  visualOdometry = on;
+  try { localStorage.setItem(VISUAL_ODOMETRY_KEY, on ? '1' : '0'); } catch { /* storage off */ }
+  send({ type: 'video', on });
+  if (!on) { st.frame?.close?.(); st.frame = null; st.frameStamp = null; }
+  log(`camera visual odometry ${on ? 'on' : 'off'}`);
+}
+
 function onJpeg(blob) {
+  if (!visualOdometry) return; // frames already in flight when it was switched off
   if (st.decoding) return; // still decoding the previous one: skip (latest wins)
   st.decoding = true;
   const arrived = performance.now();
@@ -488,6 +507,7 @@ function onCommand(msg) {
       for (const k of ['liveAvoid', 'partialPaths', 'blindDrive', 'shortPlan']) {
         if (typeof msg[k] === 'boolean') { vslam.driveConfig[k] = msg[k]; log(`${k} ${msg[k] ? 'on' : 'off'}`); }
       }
+      if (typeof msg.visualOdometry === 'boolean' && msg.visualOdometry !== visualOdometry) setVisualOdometry(msg.visualOdometry);
       if (Number.isFinite(msg.trimUs)) { st.trimUs = msg.trimUs; vslam.vehicle.trimUs = msg.trimUs; }
       if (msg.navLimits === 'default') {
         vslam.resetNavLimits();
@@ -523,7 +543,7 @@ function tick() {
   }
   // Camera counts only while frames keep coming (it pauses while a call borrows it for the top
   // camera); a frozen last frame would read as "not moving" to visual odometry
-  vslam.sensorConfig.nx1Camera = Boolean(st.frame) && now - (st.frameMs || 0) < 700;
+  vslam.sensorConfig.nx1Camera = visualOdometry && Boolean(st.frame) && now - (st.frameMs || 0) < 700;
   // Each revolution is mapped once, on the tick after it arrives; the lidar counts as fitted while scans keep coming
   vslam.sensorConfig.d500Lidar360 = now - st.lidarMs < 1000;
   // Perimeter ToFs map their returns too (each reading once, as the lidar's revolutions). Only
@@ -696,6 +716,7 @@ function publish(now) {
         tiltDeg: +(st.lastTilt || 0).toFixed(1), // IMU tilt from level (live colouring skips tipped frames)
         tofCalibration: vslam.tofCalibration,
         navLimits: vslam.navLimits(),
+        visualOdometry,
         cameraCalibration: normalizeCameraCal(cameraCal()),
         follow: follower.showing ? follower.summary() : null,
         people: peopleTracker.people.slice(0, 12).map((p) => [+p.x.toFixed(2), +p.y.toFixed(2)]),

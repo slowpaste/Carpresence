@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Explore feed (simulator data for the server mapper)</title>
+<style>body{margin:0;background:#111;color:#ccc;font:13px system-ui}#bar{padding:6px 10px}iframe{width:1280px;height:800px;border:0;display:block}</style>
+</head><body>
+<div id="bar">Explore feed: starting…</div>
+<iframe id="f" src="/"></iframe>
+<script>
+/*
+ * Generates simulator drives for the server mapper (mapper/): runs the cockpit in its simulator with
+ * Explore on, so the simulated truck's raw lidar + IMU go out on the map feed (map-feed.js) like a
+ * real truck's. Used headless by tests/sim_explore_feed.py; also fine in a normal browser tab.
+ *
+ *   ?min=10        minutes per drive (default 10)
+ *   &drives=3      drives in a row; each after the first starts with a simulator reset, which is a
+ *                  new session for the mapper (default 1)
+ *   &report=1      at the end, send a feed_meta report on the feed (for the harness to read)
+ */
+const q = new URLSearchParams(location.search);
+const MIN = +(q.get('min') || 10), DRIVES = +(q.get('drives') || 1), REPORT = q.get('report') === '1';
+const f = document.getElementById('f'), bar = document.getElementById('bar');
+const errs = [], drives = [];
+let rollovers = 0;
+f.addEventListener('load', () => {
+  const w = f.contentWindow;
+  w.addEventListener('error', (e) => errs.push(String(e.message)));
+  w.addEventListener('unhandledrejection', (e) => errs.push('rejection: ' + e.reason));
+});
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function app() {
+  for (let i = 0; i < 200; i++) { const a = f.contentWindow?.__SCX30_APP__; if (a?.vslam && a?.mapFeed) return a; await sleep(100); }
+  throw new Error('cockpit did not start');
+}
+function resetSim(a) {
+  // The cockpit's own reset button keeps every part of a reset in one place (map feed session too)
+  const b = f.contentDocument.getElementById('btn-reset-world') || [...f.contentDocument.querySelectorAll('button')].find((x) => /reset/i.test(x.textContent));
+  if (b) b.click(); else a.mapFeed.newSession();
+}
+(async () => {
+  try {
+    const a = await app();
+    await sleep(8000);                                   // let the world load
+    for (let d = 0; d < DRIVES; d++) {
+      if (d > 0) { resetSim(a); await sleep(4000); }
+      a.vslam.startAutoExplore();
+      const t0 = performance.now(), s0 = { ...a.mapFeed.sent };
+      let frames = 0, last = performance.now();
+      const fps = [];
+      while (performance.now() - t0 < MIN * 60000) {
+        await sleep(5000);
+        // Rolled over (the simulator has no hand to set it back on its wheels): start over, which
+        // is a new session for the mapper; the mapper itself holds back the scans from while it was down
+        const v = a.simWorld.vehicle;
+        if (Math.abs(v.roll) > 1.0 || Math.abs(v.pitch) > 1.0) {
+          rollovers++; resetSim(a); await sleep(4000); a.vslam.startAutoExplore(); continue;
+        }
+        if (!a.vslam.autoExplore) a.vslam.startAutoExplore();   // finished exploring: go again
+        const now = performance.now();
+        fps.push(Math.round(((a.mapFeed.sent.imu - (s0.imu + frames)) / ((now - last) / 1000))));
+        frames = a.mapFeed.sent.imu - s0.imu; last = now;
+        bar.textContent = `Explore feed: drive ${d + 1}/${DRIVES}, ${Math.round((now - t0) / 1000)} s, feed ${a.mapFeed.status()}, lidar ${a.mapFeed.sent.lidar}, imu ${a.mapFeed.sent.imu}, ~${fps[fps.length - 1]} fps`;
+      }
+      drives.push({ session: a.mapFeed.session, lidar: a.mapFeed.sent.lidar - s0.lidar, imu: a.mapFeed.sent.imu - s0.imu,
+        rollovers, fpsMedian: fps.slice().sort((x, y) => x - y)[fps.length >> 1], keyframes: a.vslam.keyframes.length });
+    }
+    bar.textContent = `Explore feed: done (${DRIVES} drive(s)).`;
+  } catch (e) { errs.push(String(e)); bar.textContent = 'Explore feed: ' + e; }
+  if (REPORT) {
+    const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+    const ws = new WebSocket(`${proto}//${location.host}/ws?role=operator&feed=1`);
+    ws.onopen = () => { ws.send(JSON.stringify({ type: 'map_feed', session: 'explorefeed-report', m: [{ type: 'feed_meta', report: { errs, drives } }] })); setTimeout(() => ws.close(), 500); };
+  }
+  document.title = 'explorefeed done';
+})();
+</script>
+</body></html>

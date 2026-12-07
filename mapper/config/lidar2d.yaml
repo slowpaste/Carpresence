@@ -1,0 +1,65 @@
+# RTAB-Map for a 2D lidar (D500, ~500 points per turn, 12 m) on a small truck. RTAB-Map's own
+# parameters are strings. Based on RTAB-Map's 2D-lidar examples, scaled down for a 16 cm vehicle.
+icp_odometry:
+  ros__parameters:
+    frame_id: base_link
+    odom_frame_id: odom
+    publish_tf: true
+    wait_for_transform: 0.3
+    use_sim_time: true
+    Reg/Force3DoF: "true"
+    Odom/ScanKeyFrameThr: "0.6"
+    Odom/ResetCountdown: "5"          # lost for 5 turns in a row (picked up, slid, a bad turn): start odometry afresh
+                                      # rather than let a constant-velocity guess run away; RTAB-Map files what
+                                      # follows as a new piece of the same map
+    OdomF2M/ScanSubtractRadius: "0.03"
+    OdomF2M/ScanMaxSize: "15000"
+    Icp/VoxelSize: "0.03"
+    Icp/PointToPlane: "true"
+    Icp/PointToPlaneK: "10"
+    Icp/PointToPlaneRadius: "0"
+    Icp/Iterations: "15"
+    Icp/Epsilon: "0.001"
+    Icp/MaxTranslation: "0.5"
+    Icp/MaxCorrespondenceDistance: "0.1"
+    Icp/Strategy: "1"
+    Icp/OutlierRatio: "0.7"
+    Icp/CorrespondenceRatio: "0.2"
+
+rtabmap:
+  ros__parameters:
+    frame_id: base_link
+    odom_frame_id: odom
+    subscribe_depth: false
+    subscribe_rgb: false
+    subscribe_scan: true
+    approx_sync: true
+    wait_for_transform: 0.3
+    use_sim_time: true
+    Reg/Strategy: "1"
+    Reg/Force3DoF: "true"
+    Mem/IncrementalMemory: "true"
+    Mem/NotLinkedNodesKept: "false"
+    RGBD/NeighborLinkRefining: "true"
+    RGBD/ProximityBySpace: "true"
+    RGBD/ProximityMaxGraphDepth: "0"
+    RGBD/ProximityPathMaxNeighbors: "10"
+    RGBD/AngularUpdate: "0.05"
+    RGBD/LinearUpdate: "0.05"
+    RGBD/OptimizeFromGraphEnd: "false"
+    Optimizer/Robust: "true"
+    RGBD/OptimizeMaxError: "0"
+    Grid/Sensor: "0"
+    Grid/CellSize: "0.05"
+    Grid/RangeMax: "12"
+    Icp/VoxelSize: "0.03"
+    Icp/PointToPlane: "true"
+    Icp/PointToPlaneK: "10"
+    Icp/PointToPlaneRadius: "0"
+    Icp/Iterations: "20"
+    Icp/Epsilon: "0.001"
+    Icp/MaxTranslation: "2"
+    Icp/MaxCorrespondenceDistance: "0.1"
+    Icp/Strategy: "1"
+    Icp/OutlierRatio: "0.7"
+    Icp/CorrespondenceRatio: "0.3"

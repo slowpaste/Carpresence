@@ -12,3 +12,5 @@ public/replays/
 android/.kotlin/
 # Brush's device-specific autotuning cache
 target/
+# Sensor stream written by server.py for the server mapper (mapper/)
+stream/
