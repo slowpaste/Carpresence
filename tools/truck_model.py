@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """
-The truck's and trailer's scanned look for the cockpit's 3D map (public/js/truck-model.js), from a
+The truck's and trailer's scanned points, cut out and set in their frames (the reference tools/truck_mesh.py
+builds the cockpit's model on), from a
 Scaniverse scan exported as a coloured point cloud (.ply: x y z float, red green blue uchar).
 
-    python3 -I tools/truck_model.py "Scaniverse 2026-12-08 042343.ply" public/models/truck-model.bin
+    python3 -I tools/truck_model.py "Scaniverse 2026-12-08 042343.ply" tools/truck-points.bin
 
 What it does, all from the scan itself:
   1. The floor: the plane most points lie on (RANSAC); "up" is away from where the points are.

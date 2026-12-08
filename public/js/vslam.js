@@ -5196,7 +5196,7 @@ export class MonocularIMUVSLAM {
     // switched off (Layers: Scanned truck)
     if (layers.truckModel !== false && !this._truckModel) {
       this._truckModel = new TruckModelView();
-      this._truckModel.load(new URL('../models/truck-model.bin', import.meta.url).href, { r: TYRE_R, w: TYRE_W });
+      this._truckModel.load(new URL('../models/truck-mesh.tms', import.meta.url).href, { r: TYRE_R, w: TYRE_W });
     }
     const drawModel = layers.truckModel !== false && Boolean(this._truckModel?.ready);
     if (!drawModel) this._drawTrailer3D(line3, this._shownPose(), false);
