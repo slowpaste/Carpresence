@@ -216,7 +216,7 @@ const state = {
   cameraView: 'onboard', // 'onboard' | 'chase'
   showKltOverlay: true,
   showTofOverlay: true,
-  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, heightFill: true, camProject: 'sphere', camProjectM: 1.5 },
+  mapLayers: { scan: true, trajectory: true, loops: true, keyframes: false, camColour: true, heightFill: true, camProject: 'sphere', camProjectM: 1.5, truckModel: true },
   crawlMode: true,
   estop: false,
   trimUs: 0,
@@ -967,6 +967,18 @@ $('btn-mview-split').addEventListener('click', () => setCockpitView('split'));
 $('slider-cam-project').addEventListener('input', (e) => { state.mapLayers.camProjectM = +e.target.value; $('cam-project-dist-val').textContent = `${(+e.target.value).toFixed(1)} m`; });
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
+}
+// Scanned truck in the 3D map (truck-model.js) or the wireframe; remembered on this device
+{
+  const chk = $('chk-truck-model');
+  try { state.mapLayers.truckModel = localStorage.getItem('teleplisence.truckModel') !== '0'; } catch { /* storage off */ }
+  if (chk) {
+    chk.checked = state.mapLayers.truckModel !== false;
+    chk.addEventListener('change', () => {
+      state.mapLayers.truckModel = chk.checked;
+      try { localStorage.setItem('teleplisence.truckModel', chk.checked ? '1' : '0'); } catch { /* storage off */ }
+    });
+  }
 }
 // Options: as tall as fits between where it opens and the bottom of the screen (or the action
 // bar, on phones), scrolling inside

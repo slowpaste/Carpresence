@@ -61,6 +61,7 @@ import {
   Z_DIM,
 } from './mapping.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, TOF_SENSORS, proximityWarning, yawOffset } from './truck-shape.js';
+import { TruckModelView, mat3 } from './truck-model.js';
 
 export const VSLAM_IMG_W = 160;
 export const VSLAM_IMG_H = 120;
@@ -4820,6 +4821,7 @@ export class MonocularIMUVSLAM {
     const w = T.box.halfWidth;
     return {
       hitch: [hx, hy],
+      heading: tt,     // the trailer's +x (toward the truck), map frame
       box: [at(T.box.from, -w), at(T.box.to, -w), at(T.box.to, w), at(T.box.from, w), at(T.box.from, -w)],
       pole: at(T.poleAt.back, T.poleAt.side),
       wheels: [-1, 1].map((sd) => ({ c: at(T.axleM, sd * (w + 0.006)), dir: [tc, ts] })),
@@ -5190,7 +5192,19 @@ export class MonocularIMUVSLAM {
       line3(box, 'rgba(250, 204, 21, 0.95)', 1.5, [3, 3]);
       this._drawTrailer3D(line3, this.pose, true);
     }
-    this._drawTrailer3D(line3, this._shownPose(), false);
+    // The scanned truck and trailer (truck-model.js) in place of the wireframe once loaded, unless
+    // switched off (Layers: Scanned truck)
+    if (layers.truckModel !== false && !this._truckModel) {
+      this._truckModel = new TruckModelView();
+      this._truckModel.load(new URL('../models/truck-model.bin', import.meta.url).href, { r: TYRE_R, w: TYRE_W });
+    }
+    const drawModel = layers.truckModel !== false && Boolean(this._truckModel?.ready);
+    if (!drawModel) this._drawTrailer3D(line3, this._shownPose(), false);
+    else {
+      // reversing / jackknife: the trailer's outline on the floor in that colour, under the model
+      const o = this._trailerOutline(this._shownPose());
+      if (o && (this.trailerView?.jackknife || this.trailerReverse)) line3(o.box.map(([x, y]) => [x, y, (this._shownPose().z || 0) + 0.002]), o.colour, 2);
+    }
 
     // Vehicle wireframe (truck-shape.js: body, phone, D500, camera, wheels that steer and roll),
     // pitched / rolled by the estimated attitude
@@ -5199,13 +5213,41 @@ export class MonocularIMUVSLAM {
       const ct = Math.cos(sp0.theta), st = Math.sin(sp0.theta);
       const cp = Math.cos(this.attitude.pitch), spp = Math.sin(this.attitude.pitch);
       const cr = Math.cos(this.attitude.roll), sr = Math.sin(this.attitude.roll);
-      const P = (bx, by, bz) => {
+      const BW = (bx, by, bz) => {   // body -> map
         const y1 = by * cr - bz * sr;
         const z1 = by * sr + bz * cr;
         const x2 = bx * cp - z1 * spp;
         const z2 = bx * spp + z1 * cp;
-        return this._project3D(sp0.x + x2 * ct - y1 * st, sp0.y + x2 * st + y1 * ct, sp0.z + z2, cam);
+        return [sp0.x + x2 * ct - y1 * st, sp0.y + x2 * st + y1 * ct, sp0.z + z2];
       };
+      const P = (bx, by, bz) => this._project3D(...BW(bx, by, bz), cam);
+      // Wheels: steering (Ackermann) and rolling from the pose stream
+      this._wheelMotion = this._wheelMotion || new WheelMotion();
+      const wm = this._wheelMotion.update(this.pose, performance.now() / 1000, Number.isFinite(this.lastCmdSteering) ? this.lastCmdSteering : null);
+      const [fl, fr] = frontWheelAngles(wm.steer);
+      if (drawModel) {
+        const o0 = BW(0, 0, 0);
+        const axis = (v) => { const p = BW(...v); return [p[0] - o0[0], p[1] - o0[1], p[2] - o0[2]]; };
+        const Mb = [...axis([1, 0, 0]), ...axis([0, 1, 0]), ...axis([0, 0, 1])];
+        const draws = [{ set: 'truck', rot: Mb, trans: o0 }];
+        for (const w of WHEELS) {
+          const s = w.front ? (w.y > 0 ? fl : fr) : 0;
+          draws.push({ set: 'wheel', rot: mat3.mul(Mb, mat3.mul(mat3.rotZ(s), mat3.rotY(wm.spin))), trans: BW(w.x, w.y, TYRE_R) });
+        }
+        const tro = this._trailerOutline(sp0), tw = this._truckModel.meta.trailerWheel;
+        if (tro) {
+          const Mt = mat3.rotZ(tro.heading), z0 = sp0.z || 0;
+          draws.push({ set: 'trailer', rot: Mt, trans: [tro.hitch[0], tro.hitch[1], z0] });
+          if (tw) {
+            const spinT = (wm.spin * TYRE_R) / tw.r;   // same distance rolled
+            for (const sd of [-1, 1]) {
+              const c = mat3.apply(Mt, [tw.x, sd * tw.y, tw.r]);
+              draws.push({ set: 'trailerWheel', rot: mat3.mul(Mt, mat3.rotY(spinT)), trans: [tro.hitch[0] + c[0], tro.hitch[1] + c[1], z0 + c[2]] });
+            }
+          }
+        }
+        ctx.drawImage(this._truckModel.render(cam, width, height, draws), 0, 0);
+      }
       const hex = (c) => `#${c.toString(16).padStart(6, '0')}`;
       const strokePoly = (pts, closed) => {
         if (!pts.every(Boolean)) return;
@@ -5220,6 +5262,8 @@ export class MonocularIMUVSLAM {
       for (const b of TRUCK_BOXES) {
         const [cx, cy, cz] = b.c, [hx, hy, hz] = b.s.map((v) => v / 2);
         const w = b.tof && !(b.tof === 'rear' && prox?.hideRear) ? warn(b.tof) : null;
+        // over the scanned model: only a side that warns, and the body when it has hit something
+        if (drawModel && !(w && w.level > 0) && !(b.edge === 0x38bdf8 && this.collisionDetected)) continue;
         ctx.strokeStyle = w ? `rgb(${w.rgb.join(',')})` : b.edge === 0x38bdf8 && this.collisionDetected ? '#f43f5e' : hex(b.edge);
         ctx.lineWidth = w ? 1.4 + 2 * w.level : 1.4;
         ctx.beginPath();
@@ -5255,11 +5299,8 @@ export class MonocularIMUVSLAM {
           ctx.beginPath(); ctx.arc(e.px, e.py, 3 + 2 * w.level, 0, Math.PI * 2); ctx.fill();
         }
       }
-      // Wheels: rim circle, tyre width, and spokes that turn with the distance rolled
-      this._wheelMotion = this._wheelMotion || new WheelMotion();
-      const wm = this._wheelMotion.update(this.pose, performance.now() / 1000, Number.isFinite(this.lastCmdSteering) ? this.lastCmdSteering : null);
-      const [fl, fr] = frontWheelAngles(wm.steer);
-      for (const w of WHEELS) {
+      // Wheels (wireframe): rim circle, tyre width, and spokes that turn with the distance rolled
+      for (const w of (drawModel ? [] : WHEELS)) {
         const s = w.front ? (w.y > 0 ? fl : fr) : 0, cs = Math.cos(s), ss = Math.sin(s);
         const at = (lx, ly, lz) => P(w.x + lx * cs - ly * ss, w.y + lx * ss + ly * cs, TYRE_R + lz);
         const rim = (ly) => Array.from({ length: 16 }, (_, i) => { const a = (i / 16) * Math.PI * 2; return at(TYRE_R * Math.sin(a), ly, TYRE_R * Math.cos(a)); });

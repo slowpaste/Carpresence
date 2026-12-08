@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Scanned truck in the 3D map (cockpit simulator)</title>
+<style>body{margin:0;background:#111;color:#ccc;font:12px monospace}iframe{width:1280px;height:800px;border:0;display:block}</style></head>
+<body><div id="bar">starting</div><iframe id="f" src="/"></iframe>
+<script type="module">
+// Opens the cockpit (simulator), hitches the simulator's trailer and explores a while, zooms the 3D
+// map onto the truck, and captures it from several sides with the scanned model and with the
+// wireframe (Layers: Scanned truck off). Results go to the stream store as feed_meta (pictures in chunks).
+const f = document.getElementById('f'), bar = document.getElementById('bar');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const report = { steps: [] }, pics = {}, errs = [];
+const step = (s) => { report.steps.push(s); bar.textContent = s; };
+f.addEventListener('load', () => { f.contentWindow.addEventListener('error', (e) => errs.push(String(e.message))); f.contentWindow.addEventListener('unhandledrejection', (e) => errs.push('rej ' + e.reason)); });
+async function app() {
+  for (let i = 0; i < 300; i++) { const a = f.contentWindow?.__SCX30_APP__; if (a?.vslam) return a; await sleep(100); }
+  throw new Error('cockpit did not start');
+}
+try {
+  const a = await app();
+  step('cockpit up');
+  await sleep(5000);
+  const v = a.vslam;
+  v.mapView.is3D = true;
+  f.contentDocument.getElementById('chk-trailer').click();   // the simulator's trailer
+  v.startAutoExplore();                // drive a while so it swings
+  await sleep(20000);
+  report.trailerView = v.trailerView;
+  const shoot = async (name, yaw, pitch, span = 0.45) => {
+    const p = v._shownPose();
+    Object.assign(v.mapView, { cx: p.x - 0.05 * Math.cos(p.theta), cy: p.y - 0.05 * Math.sin(p.theta), orbitYaw: p.theta + yaw, orbitPitch: pitch, spanM: span });
+    await sleep(900);
+    pics[name] = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+  };
+  for (let i = 0; i < 100 && !v._truckModel?.ready; i++) await sleep(100);
+  report.model = { ready: !!v._truckModel?.ready, failed: !!v._truckModel?.failed, meta: v._truckModel?.meta || null };
+  step('model ' + report.model.ready);
+  await shoot('front_left', -2.3, 0.45);
+  await shoot('rear_right', 0.9, 0.5);
+  await shoot('side', -Math.PI / 2, 0.15);
+  await shoot('top', 0, 1.35, 0.6);
+  await shoot('far', -2.0, 0.6, 3);
+  f.contentDocument.getElementById('chk-truck-model').click();
+  report.layerOff = a.state?.mapLayers?.truckModel ?? v.mapView.layers?.truckModel ?? null;
+  await shoot('wire_front_left', -2.3, 0.45);
+  f.contentDocument.getElementById('chk-truck-model').click();
+  report.stored = f.contentWindow.localStorage.getItem('teleplisence.truckModel');
+} catch (e) { errs.push(String(e && e.stack || e)); }
+report.errs = errs;
+step('done');
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
+ws.onopen = () => {
+  for (const [k, d] of Object.entries(pics)) {
+    for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'truckmodel', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
+  }
+  ws.send(JSON.stringify({ type: 'map_feed', session: 'truckmodel', m: [{ type: 'feed_meta', report }] }));
+  setTimeout(() => ws.close(), 1500);
+};
+</script></body></html>
