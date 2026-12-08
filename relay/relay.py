@@ -166,7 +166,8 @@ class SplatStore:
         GET  /api/splats                 list
         POST /api/splats?name=...        upload (body: the compact copy) -> its entry
         GET  /api/splats/<id>            the compact copy
-        POST /api/splats/<id>/align      {"T": [12 numbers], ...} the alignment last found
+        POST /api/splats/<id>/align      {"T": [12 numbers], "quality", "accepted"} the alignment last
+                                         found (accepted: a person confirmed a best guess)
         POST /api/splats/<id>/delete
     """
 
@@ -246,7 +247,8 @@ class SplatStore:
                 assert len(T) == 12 and all(math.isfinite(x) for x in T)
             except Exception:
                 return js("400 Bad Request", {"error": "need {\"T\": 12 numbers}"})
-            meta["align"] = {"T": T, "quality": a.get("quality"), "by": who.get("user"), "t": int(time.time() * 1000)}
+            meta["align"] = {"T": T, "quality": a.get("quality"), "accepted": bool(a.get("accepted")),
+                             "by": who.get("user"), "t": int(time.time() * 1000)}
             (self.root / f"{sid}.json").write_text(json.dumps(meta))
             return js("200 OK", meta)
         if action == "delete":

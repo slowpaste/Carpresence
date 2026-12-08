@@ -8,6 +8,10 @@
  * re-fit every few seconds as the map grows or bends) and searches again when the fit is lost; a
  * good placement is saved with the splat so the next device starts from it.
  *
+ * When no placement is confident, the best guess shows faint with an Accept button: a person who
+ * sees it is right confirms it, it's saved as accepted, and it's kept (on a looser test) while
+ * the map still roughly agrees with it.
+ *
  * Drawn on the map: top-down (2D) as an image of what is near the floor, coloured; in the 3D map
  * as coloured points with their own depth test. The ceiling is left out so the room can be seen.
  */
@@ -28,7 +32,8 @@ export class SplatLayer {
     this.$ = (id) => document.getElementById(id);
     this.list = [];
     this.active = null;          // { id, name, n, pos, rgba }
-    this.result = null;          // last placement { ok, T, pose, quality, ... }
+    this.result = null;          // last placement { ok, T, pose, quality, accepted?, ... }
+    this.maybe = null;           // best guess when nothing is confident (shown faint, can be accepted)
     this.world = null;           // the placed points: { n, xyz: Float32Array, rgba, order (by z) }
     this.topdown = null;         // { canvas, x0, y1, res }
     this.view3d = null;          // cached 3D projection
@@ -75,6 +80,7 @@ export class SplatLayer {
     file?.addEventListener('change', () => { if (file.files[0]) this.loadFile(file.files[0]); file.value = ''; });
     this.$('btn-splat-match')?.addEventListener('click', () => { if (this.active) this.match(true); });
     this.$('btn-splat-delete')?.addEventListener('click', () => this.deleteSelected());
+    this.$('btn-splat-accept')?.addEventListener('click', () => this.accept());
     this.$('splat-select')?.addEventListener('change', (e) => this.select(e.target.value));
     const show = this.$('chk-splat-show');
     if (show) { show.checked = this.show; show.addEventListener('change', () => { this.show = show.checked; localStorage.setItem(SHOW_KEY, this.show ? '1' : '0'); }); }
@@ -156,7 +162,7 @@ export class SplatLayer {
       // Start from where it was last placed (another device, an earlier visit), if it still fits
       if (entry.align?.T) {
         const { pose } = await this.call('pose', { T: entry.align.T });
-        if (pose && await this._refineFrom(pose)) return;
+        if (pose && await this._refineFrom(pose, this.mapSnapshot(), !!entry.align.accepted)) return;
       }
       await this.match(true);
     } catch (err) {
@@ -178,14 +184,14 @@ export class SplatLayer {
   }
 
   _clear() {
-    this.active = null; this.result = null; this.world = null; this.topdown = null; this.view3d = null;
+    this.active = null; this.result = null; this._setMaybe(null); this.world = null; this.topdown = null; this.view3d = null;
     const s = this.$('splat-summary'); if (s) s.textContent = '';
     this.status('Load a splat to place it on the map.');
   }
 
   _setCloud(c) {
     this.active = c;
-    this.result = null; this.world = null; this.topdown = null; this.view3d = null;
+    this.result = null; this._setMaybe(null); this.world = null; this.topdown = null; this.view3d = null;
     this.misses = 0; this.lastFullOcc = 0; this.savedT = null;
   }
 
@@ -222,10 +228,10 @@ export class SplatLayer {
     } finally { this.busy = false; }
   }
 
-  async _refineFrom(pose, map = this.mapSnapshot()) {
+  async _refineFrom(pose, map = this.mapSnapshot(), accepted = !!this.result?.accepted) {
     if (!map) return false;
-    const { result } = await this.call('refine', { map, pose });
-    if (result.ok) { this.misses = 0; this._apply(result, false); return true; }
+    const { result } = await this.call('refine', { map, pose, opts: { accepted } });
+    if (result.ok) { this.misses = 0; this._apply({ ...result, accepted }, false); return true; }
     this.misses++;
     return false;
   }
@@ -236,29 +242,53 @@ export class SplatLayer {
     if (!r.ok) {
       if (fromSearch) {
         this.result = this.result?.ok ? this.result : null;
-        this.status(`${this.active?.name || 'Splat'}: ${r.reason}. It tries again as the map grows.`);
-        if (summary) summary.textContent = this.result?.ok ? 'placed' : 'not placed';
+        if (!this.result && r.T && (q.score || 0) > 0.02) {
+          // Nothing confident: show the best guess faint, for a person to accept if it's right
+          this._setMaybe(r);
+          this._placePoints(r);
+          this.status(`${this.active?.name || 'Splat'}: best guess, not confident: ${Math.round((q.precision || 0) * 100)}% of its walls on the map's, ${Math.round((q.freeHits || 0) * 100)}% on floor the lidar saw empty; 1 splat unit = ${r.scaleMPerUnit.toPrecision(3)} m. Shown faint: if it's right, press Accept. It keeps searching as the map grows.`);
+          if (summary) summary.textContent = 'best guess';
+        } else {
+          if (!this.result) this._setMaybe(null);
+          this.status(`${this.active?.name || 'Splat'}: ${r.reason}. It tries again as the map grows.`);
+          if (summary) summary.textContent = this.result?.ok ? 'placed' : 'not placed';
+        }
       }
       return;
     }
-    const moved = !this.result?.T || r.T.some((v, i) => Math.abs(v - this.result.T[i]) > 1e-4);
-    this.result = { ...r, at: Date.now() };
+    this._setMaybe(null);
+    const moved = !this.result?.T || !this.world || r.T.some((v, i) => Math.abs(v - this.result.T[i]) > 1e-4);
+    this.result = { ...r, accepted: !!r.accepted, at: Date.now() };
     if (moved) { this._placePoints(); }
     const pct = Math.round(q.precision * 100);
-    this.status(`${this.active.name}: placed. ${pct}% of its walls on the map's, ${Math.round((q.recall || 0) * 100)}% of the map's obstacles there explained; 1 splat unit = ${(r.scaleMPerUnit).toPrecision(3)} m${r.plan?.hasCeil ? `, room ${r.plan.heightM.toFixed(2)} m high` : ''}.`);
+    this.status(`${this.active.name}: placed${r.accepted ? ' (accepted by a person)' : ''}. ${pct}% of its walls on the map's, ${Math.round((q.recall || 0) * 100)}% of the map's obstacles there explained; 1 splat unit = ${(r.scaleMPerUnit).toPrecision(3)} m${r.plan?.hasCeil ? `, room ${r.plan.heightM.toFixed(2)} m high` : ''}.`);
     if (summary) summary.textContent = 'placed';
     // Save a good placement with the splat, so the next device starts from it
     if (this.active.id && (fromSearch || !this.savedT || r.T.some((v, i) => Math.abs(v - this.savedT[i]) > 0.02))) {
       this.savedT = r.T;
       fetch(`/api/splats/${this.active.id}/align`, { method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ T: r.T, quality: q }) }).catch(() => {});
+        body: JSON.stringify({ T: r.T, quality: q, accepted: !!r.accepted }) }).catch(() => {});
     }
   }
 
+  _setMaybe(r) {
+    this.maybe = r;
+    const b = this.$('btn-splat-accept');
+    if (b) b.hidden = !r;
+  }
+
+  /** A person says the faint best guess is right. */
+  accept() {
+    if (!this.maybe || !this.active) return;
+    const r = { ...this.maybe, ok: true, accepted: true };
+    this.savedT = null;
+    this._apply(r, true);
+  }
+
   /** The splat's points in map coordinates, without the ceiling, sorted by height. */
-  _placePoints() {
-    const { pos, rgba, n } = this.active, T = this.result.T;
-    const zMax = this.result.plan?.hasCeil ? 0.8 * this.result.plan.heightM : 1.8;
+  _placePoints(r = this.result) {
+    const { pos, rgba, n } = this.active, T = r.T;
+    const zMax = r.plan?.hasCeil ? 0.8 * r.plan.heightM : 1.8;
     const xyz = new Float32Array(n * 3), keep = [];
     let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
     for (let i = 0; i < n; i++) {
@@ -299,10 +329,11 @@ export class SplatLayer {
   }
 
   draw(ctx, W, H) {
-    if (!this.show || !this.result?.ok || !this.world) return;
+    const placed = this.result?.ok;
+    if (!this.show || !this.world || !(placed || this.maybe)) return;
     const v = this.vslam;
     ctx.save();
-    ctx.globalAlpha = this.opacity;
+    ctx.globalAlpha = placed ? this.opacity : 0.4 * this.opacity;   // a best guess shows faint
     if (v.mapView.is3D) this._draw3D(ctx, W, H);
     else if (this.topdown) {
       const t = this.topdown;

@@ -26,6 +26,11 @@ const FREE_LO = -0.3;
 const COARSE_M = 0.25;
 const BAND_LO = 0.02, BAND_HI = 0.25;          // floor plan: surfaces 2-25 % of the room height up
 const FREE_WEIGHT = 0.7;
+// Once the scale is known, placements are judged on what the lidar sees: surfaces this high (m).
+// Table and chair tops, sofa arms and the like stand over floor the lidar sees as empty.
+const LIDAR_BAND_M = [0.03, 0.45];
+// Wall directions too weak to set the rotation (a peak this many times the mean, or less): search all round
+const WEAK_WALLS = 2.2, ALL_ROUND_STEPS = 72;
 
 // ---------- small linear algebra ----------
 const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -187,6 +192,37 @@ function floorPlan(vox, frame, a, sign) {
     const peak = Math.max(...hist);
     if (!(peak > 0)) return 'no horizontal surfaces';
     fb = hist.findIndex((v) => v >= 0.3 * peak);
+    // A kitchen counter or a table can be the strongest flat surface in a splat while the floor
+    // (dark, plain, half hidden) is much weaker. The floor is the lowest layer that is a layer at
+    // all (a local peak with a tenth of the strongest, spread wide) with little of the splat below it.
+    const s3 = (b) => (hist[b - 1] || 0) + hist[b] + (hist[b + 1] || 0);
+    let peak3 = 0;
+    for (let b = 0; b < BINS; b++) peak3 = Math.max(peak3, s3(b));
+    const below = new Float64Array(BINS + 1);       // all voxels' weight under each bin
+    for (let k = 0; k < m; k++) {
+      const b = Math.floor((h[k] - hLo) / range * BINS);
+      below[Math.min(BINS, Math.max(0, b + 1))] += wt[k];
+    }
+    for (let b = 1; b <= BINS; b++) below[b] += below[b - 1];
+    const total = below[BINS];
+    const P0 = Math.abs(A[0]) < 0.9 ? [1, 0, 0] : [0, 1, 0];
+    const Pu = norm(cross(A, P0)), Pv = cross(A, Pu);
+    const footprint = (b) => {
+      const a0 = hLo + (b - 1.5) / BINS * range, a1 = hLo + (b + 1.5) / BINS * range, cells = new Set();
+      for (let k = 0; k < m; k++) {
+        if (!planar[k] || h[k] < a0 || h[k] > a1 || Math.abs(nx[k] * A[0] + ny[k] * A[1] + nz[k] * A[2]) < 0.9) continue;
+        cells.add(Math.floor((cx[k] * Pu[0] + cy[k] * Pu[1] + cz[k] * Pu[2]) / vox.vs) * 4096 +
+                  Math.floor((cx[k] * Pv[0] + cy[k] * Pv[1] + cz[k] * Pv[2]) / vox.vs));
+      }
+      return cells.size;
+    };
+    const fpTop = footprint(fb);
+    for (let b = 1; b < fb - 1; b++) {
+      const v = s3(b);
+      if (v < 0.1 * peak3 || v < s3(b - 1) || v < s3(b + 1)) continue;
+      if (below[b] > 0.1 * total) break;            // a layer with a tenth of the splat under it is no floor
+      if (footprint(b) >= 0.3 * fpTop) { fb = b; break; }
+    }
     cb = BINS - 1; while (cb > 0 && hist[cb] < 0.3 * peak) cb--;
     return '';
   };
@@ -239,7 +275,7 @@ function floorPlan(vox, frame, a, sign) {
   const hasCeil = cb > BINS * 0.6 && (cb - fb) > BINS * 0.35;
   const H = hasCeil ? layer(cb) - floor : (hHi - floor);
   const bandLo = floor + Math.max(BAND_LO * H, 1.5 * vox.vs), bandHi = floor + BAND_HI * H;
-  const pts = [], fl = [];
+  const pts = [], fl = [], ptsZ = [];
   let floorW = 0;
   for (let k = 0; k < m; k++) {
     const vert = planar[k] ? Math.abs(nx[k] * A[0] + ny[k] * A[1] + nz[k] * A[2]) : 0;
@@ -251,6 +287,7 @@ function floorPlan(vox, frame, a, sign) {
     if (planar[k] && vert > 0.8) continue;      // tabletops, steps: not what the lidar sees
     if (!planar[k] && vox.cnt[k] < 4) continue; // lone floaters
     pts.push(cx[k] * U[0] + cy[k] * U[1] + cz[k] * U[2], cx[k] * V[0] + cy[k] * V[1] + cz[k] * V[2], wt[k]);
+    ptsZ.push(h[k] - floor);
   }
   if (pts.length < 3 * 40 || fl.length < 3 * 30) return { reject: `too few points (plan ${pts.length / 3}, floor ${fl.length / 3})` };
   // Keep the plan to where the room is: the floor's extent (robust), a little wider
@@ -261,9 +298,26 @@ function floorPlan(vox, frame, a, sign) {
   const inside = (u, v) => u >= u0 - padU && u <= u1 + padU && v >= v0 - padV && v <= v1 + padV;
   const keep = (arr) => { const out = []; for (let i = 0; i < arr.length; i += 3) if (inside(arr[i], arr[i + 1])) out.push(arr[i], arr[i + 1], arr[i + 2]); return Float32Array.from(out); };
   const P = keep(pts), FL = keep(fl);
+  const PZ = [];
+  for (let i = 0, j = 0; i < pts.length; i += 3, j++) if (inside(pts[i], pts[i + 1])) PZ.push(ptsZ[j]);
+  // How clearly the walls give the rotation: wall-facing patches' directions in the plan, folded to 90°
+  const ang = new Float64Array(90);
+  for (let k = 0; k < m; k++) {
+    if (!planar[k] || h[k] < bandLo || h[k] > floor + 0.8 * H) continue;
+    if (Math.abs(nx[k] * A[0] + ny[k] * A[1] + nz[k] * A[2]) > 0.3) continue;
+    const nu = nx[k] * U[0] + ny[k] * U[1] + nz[k] * U[2], nv = nx[k] * V[0] + ny[k] * V[1] + nz[k] * V[2];
+    let d = Math.atan2(nv, nu) * 180 / Math.PI % 90; if (d < 0) d += 90;
+    ang[Math.floor(d) % 90] += wt[k];
+  }
+  let angMax = 0, angSum = 0;
+  for (let i = 0; i < 90; i++) {
+    let v = 0; for (let j = -2; j <= 2; j++) v += ang[(i + j + 90) % 90];
+    angMax = Math.max(angMax, v / 5); angSum += ang[i];
+  }
+  const wallClarity = angSum > 0 ? angMax / (angSum / 90) : 0;
   if (P.length < 3 * 40) return { reject: 'too few points inside the floor' };
   const extent = Math.max(u1 - u0, v1 - v0);
-  return { axis: a, sign, A, U, V, floor, H, hasCeil, floorWeight: floorW, pts: P, floorPts: FL, extent };
+  return { axis: a, sign, A, U, V, floor, H, hasCeil, floorWeight: floorW, pts: P, ptsZ: Float32Array.from(PZ), floorPts: FL, extent, wallClarity };
 }
 
 // ---------- 2. the map ----------
@@ -390,11 +444,17 @@ function distanceField(M) {
 }
 
 /** Up to `max` plan points, the heavier first (deterministic). */
-function samplePlan(plan, max) {
-  const n = plan.pts.length / 3;
+function samplePlan(plan, max, scale = 0) {
+  let idx = null;
+  if (scale > 0 && plan.ptsZ) {                 // only what the lidar sees, when enough of it is there
+    idx = [];
+    for (let i = 0; i < plan.ptsZ.length; i++) { const z = plan.ptsZ[i] * scale; if (z >= LIDAR_BAND_M[0] && z <= LIDAR_BAND_M[1]) idx.push(i); }
+    if (idx.length < 150) idx = null;
+  }
+  const n = idx ? idx.length : plan.pts.length / 3;
   const step = Math.max(1, Math.floor(n / max));
   const out = [];
-  for (let i = 0; i < n; i += step) out.push(plan.pts[i * 3], plan.pts[i * 3 + 1], Math.min(1, plan.pts[i * 3 + 2]));
+  for (let j = 0; j < n; j += step) { const i = idx ? idx[j] : j; out.push(plan.pts[i * 3], plan.pts[i * 3 + 1], Math.min(1, plan.pts[i * 3 + 2])); }
   return Float32Array.from(out);
 }
 
@@ -418,8 +478,8 @@ function fineScore(pts, M, D, th, s, tx, ty, sigma) {
     if (free[k] && d > 0.1) wF += w;
   }
   const known = wAll ? wK / wAll : 0;
-  if (wK <= 0 || known < 0.25) return { score: -1, known, precision: 0, freeHits: 1 };
-  return { score: (wA - FREE_WEIGHT * wF) / wK * Math.min(1, known / 0.5), known, precision: wNear / wK, freeHits: wF / wK };
+  if (wK <= 0 || known < 0.1) return { score: -1, known, precision: 0, freeHits: 1 };
+  return { score: (wA - FREE_WEIGHT * wF) / wK * Math.min(1, known / 0.25), known, precision: wNear / wK, freeHits: wF / wK };
 }
 
 /**
@@ -543,8 +603,9 @@ export function alignToMap(an, map, opts = {}) {
     if (plan.hasCeil) { const base = 2.5 / plan.H; sMin = base / 1.45; sMax = base * 1.45; sStep = 0.04; }
     else { const base = mapExtent / plan.extent; sMin = base / 5; sMax = base * 3; sStep = 0.05; }
     if (opts.scale) { sMin = opts.scale / 1.1; sMax = opts.scale * 1.1; }
-    for (let q = 0; q < 4; q++) {
-      const th = theta0 + q * Math.PI / 2, c = Math.cos(th), sn = Math.sin(th);
+    const nRot = opts.rotSteps || (plan.wallClarity < WEAK_WALLS ? ALL_ROUND_STEPS : 4);   // quarter turns from the walls, or all round
+    for (let q = 0; q < nRot; q++) {
+      const th = theta0 + q * 2 * Math.PI / nRot, c = Math.cos(th), sn = Math.sin(th);
       for (let ls = Math.log(sMin); ls <= Math.log(sMax) + 1e-9; ls += sStep) {
         const s = Math.exp(ls);
         // Rasterise the plan at 25 cm
@@ -583,7 +644,7 @@ export function alignToMap(an, map, opts = {}) {
         corr(C.A, cA); corr(C.K, cK); corr(C.F, cF);
         tried++;
         let best = -1e9, bk = -1;
-        const minKnown = Math.max(0.35 * Ns, 4);
+        const minKnown = Math.max(0.12 * Ns, 4);
         for (let k = 0; k < NN; k++) {
           if (cK[k] < minKnown) continue;
           // walls on obstacles (cosine-like), times how well the splat's floor covers the space seen empty
@@ -611,9 +672,9 @@ export function alignToMap(an, map, opts = {}) {
   const ctx = scoringContext(M, D);
   const refined = picks.map((p) => {
     const plan = an.plans[p.pi];
-    const pts = samplePlan(plan, 5000);
-    const r = refine(pts, M, D, p);
-    return { pi: p.pi, coarse: p.score, ...r, ...fullScore(ctx, samplePlan(plan, 3000), samplePlan({ pts: plan.floorPts }, 3000), r) };
+    const r0 = refine(samplePlan(plan, 5000), M, D, p);
+    const r = refine(samplePlan(plan, 5000, r0.s), M, D, r0, { sigmas: [0.06], thStep: 0.5, sStep: 0.01, tStep: 0.04 });
+    return { pi: p.pi, coarse: p.score, ...r, ...fullScore(ctx, samplePlan(plan, 3000, r.s), samplePlan({ pts: plan.floorPts }, 3000), r) };
   }).sort((a, b) => b.score - a.score);
   const b = refined[0], second = refined[1];
   const plan = an.plans[b.pi];
@@ -634,19 +695,23 @@ export function alignToMap(an, map, opts = {}) {
     margin: second ? +(b.score - second.score).toFixed(3) : null, candidates: tried, ms: Math.round(performance.now() - t0) };
   const ok = b.precision >= 0.5 && b.freeHits <= 0.2 && b.known >= 0.3 && b.recall >= 0.6 && (b.floorCover >= 0.3 || (b.floorCover >= 0.12 && b.floorOnFree >= 0.75));
   return { ok, reason: ok ? '' : 'no confident match yet', T: makeT(plan, b.th, b.s, b.tx, b.ty, map.groundZ || 0),
-    pose: { plan: b.pi, th: b.th, s: b.s, tx: b.tx, ty: b.ty }, quality, truth, winnerCoarseRank: found.findIndex((f) => f.score === b.coarse), scaleMPerUnit: b.s, plan: { hasCeil: plan.hasCeil, heightM: plan.H * b.s, floor: plan.floor } };
+    pose: { plan: b.pi, th: b.th, s: b.s, tx: b.tx, ty: b.ty }, quality, truth,
+    alternatives: refined.slice(0, 4).map((r) => ({ T: makeT(an.plans[r.pi], r.th, r.s, r.tx, r.ty, map.groundZ || 0), s: r.s, th: r.th,
+      score: +r.score.toFixed(3), precision: +r.precision.toFixed(3), freeHits: +r.freeHits.toFixed(3), recall: +r.recall.toFixed(3), floorCover: +r.floorCover.toFixed(3) })), winnerCoarseRank: found.findIndex((f) => f.score === b.coarse), scaleMPerUnit: b.s, plan: { hasCeil: plan.hasCeil, heightM: plan.H * b.s, floor: plan.floor } };
 }
 
 /** Follow the map from the last placement (cheap). */
-export function refineAlignment(an, map, pose) {
+export function refineAlignment(an, map, pose, opts = {}) {
   const M = prepareMap(map);
   if (M.nOcc < MIN_OCC_CELLS || !an.plans[pose.plan]) return { ok: false, reason: 'map too small' };
   const D = distanceField(M);
-  const pts = samplePlan(an.plans[pose.plan], 5000);
-  const r0 = refine(pts, M, D, pose, { sigmas: [0.12, 0.06], thStep: 1, sStep: 0.015, tStep: 0.08 });
   const plan = an.plans[pose.plan];
-  const r = { ...r0, ...fullScore(scoringContext(M, D), samplePlan(plan, 3000), samplePlan({ pts: plan.floorPts }, 3000), r0) };
-  const ok = r.precision >= 0.5 && r.freeHits <= 0.2 && r.known >= 0.3 && r.recall >= 0.6 && (r.floorCover >= 0.3 || (r.floorCover >= 0.12 && r.floorOnFree >= 0.75));
+  const r0 = refine(samplePlan(plan, 5000, pose.s), M, D, pose, { sigmas: [0.12, 0.06], thStep: 1, sStep: 0.015, tStep: 0.08 });
+  const r = { ...r0, ...fullScore(scoringContext(M, D), samplePlan(plan, 3000, r0.s), samplePlan({ pts: plan.floorPts }, 3000), r0) };
+  // A placement a person accepted is kept while the map still roughly agrees with it
+  const ok = opts.accepted
+    ? r.precision >= 0.45 && r.freeHits <= 0.45 && r.recall >= 0.5
+    : r.precision >= 0.5 && r.freeHits <= 0.2 && r.known >= 0.3 && r.recall >= 0.6 && (r.floorCover >= 0.3 || (r.floorCover >= 0.12 && r.floorOnFree >= 0.75));
   return { ok, reason: ok ? '' : 'the match no longer fits', T: makeT(plan, r.th, r.s, r.tx, r.ty, map.groundZ || 0),
     pose: { plan: pose.plan, th: r.th, s: r.s, tx: r.tx, ty: r.ty },
     quality: { score: +r.score.toFixed(3), precision: +r.precision.toFixed(3), freeHits: +r.freeHits.toFixed(3), known: +r.known.toFixed(3), recall: +r.recall.toFixed(3), floorCover: +r.floorCover.toFixed(3), floorOnFree: +r.floorOnFree.toFixed(3) },

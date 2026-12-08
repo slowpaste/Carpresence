@@ -6,7 +6,7 @@
  *   read   { buf, name }        a file -> compact copy (transferred) + the cloud for drawing
  *   load   { buf, id }          a compact copy from the server -> the cloud for drawing
  *   align  { map, opts }        search the map
- *   refine { map, pose }        follow from the last placement
+ *   refine { map, pose, opts }  follow from the last placement (opts.accepted: a person confirmed it)
  *   pose   { T }                pose for refine from a stored T
  */
 import { readSplatFile, encodeCompact, decodeCompact } from './splat-file.js';
@@ -35,7 +35,7 @@ self.onmessage = async (e) => {
     } else if (op === 'align') {
       reply({ result: alignToMap(current.an, e.data.map, e.data.opts || {}) });
     } else if (op === 'refine') {
-      reply({ result: refineAlignment(current.an, e.data.map, e.data.pose) });
+      reply({ result: refineAlignment(current.an, e.data.map, e.data.pose, e.data.opts || {}) });
     } else if (op === 'pose') {
       reply({ pose: poseFromT(current.an, e.data.T) });
     } else throw new Error(`unknown op ${op}`);
