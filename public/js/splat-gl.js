@@ -1,6 +1,7 @@
 /**
  * Photographic view of a splat in the 3D map: every Gaussian drawn as the soft, stretched ellipse
- * it projects to, blended back to front, as a 3DGS viewer does (the view-dependent colour aside).
+ * it projects to, blended back to front, as a 3DGS viewer does, with its view-dependent colour
+ * (spherical harmonics up to degree 3) when the splat has it: shiny surfaces change as the view orbits.
  *
  * WebGL2 on its own canvas, composited into the map's 2D canvas by splat-ui.js. The camera is the
  * 3D map's own (vslam.js _project3D: orbit target cx,cy,cz, yaw, pitch, distance, focal length), so
@@ -16,6 +17,11 @@ uniform mat3 u_view;          // world offset -> camera (x right, y up, z forwar
 uniform vec3 u_cam;           // orbit target
 uniform float u_dist, u_focal;
 uniform vec2 u_size;
+uniform highp usampler2D u_sh;  // view-dependent colour: three texels a Gaussian (splat-gauss.js)
+uniform int u_shK;            // coefficients a channel (0: none, 3, 8, 15)
+uniform vec3 u_shScale;       // per band
+uniform vec3 u_eye;           // camera position (map)
+uniform mat3 u_toSplat;       // map direction -> the splat's own frame (where its colours were trained)
 in vec2 a_quad;
 in uint a_index;
 out vec4 v_col;
@@ -43,6 +49,32 @@ void main() {
   gl_Position = vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, 0.0, 1.0);
   uint rgba = t0.w;
   v_col = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
+  if (u_shK > 0) {
+    int j = int(a_index);
+    ivec2 sc = ivec2((j % 682) * 3, j / 682);
+    uvec4 s0 = texelFetch(u_sh, sc, 0), s1 = texelFetch(u_sh, sc + ivec2(1, 0), 0), s2 = texelFetch(u_sh, sc + ivec2(2, 0), 0);
+    uint w[12] = uint[12](s0.x, s0.y, s0.z, s0.w, s1.x, s1.y, s1.z, s1.w, s2.x, s2.y, s2.z, s2.w);
+    vec3 d = normalize(u_toSplat * (uintBitsToFloat(t0.xyz) - u_eye));
+    float x = d.x, y = d.y, z = d.z, xx = x * x, yy = y * y, zz = z * z;
+    float B[15] = float[15](
+      -0.4886025 * y, 0.4886025 * z, -0.4886025 * x,
+      1.0925484 * x * y, -1.0925484 * y * z, 0.3153916 * (2.0 * zz - xx - yy), -1.0925484 * x * z, 0.5462742 * (xx - yy),
+      -0.5900436 * y * (3.0 * xx - yy), 2.8906114 * x * y * z, -0.4570458 * y * (4.0 * zz - xx - yy),
+      0.3731763 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy), -0.4570458 * x * (4.0 * zz - xx - yy),
+      1.4453057 * z * (xx - yy), -0.5900436 * x * (xx - 3.0 * yy));
+    vec3 sum = vec3(0.0);
+    for (int k = 0; k < 15; k++) {
+      if (k >= u_shK) break;
+      float scl = (k < 3 ? u_shScale.x : k < 8 ? u_shScale.y : u_shScale.z) / 127.5;
+      vec3 c;
+      for (int ch = 0; ch < 3; ch++) {
+        int b = k * 3 + ch;
+        c[ch] = (float((w[b >> 2] >> uint((b & 3) * 8)) & 255u) - 127.5) * scl;
+      }
+      sum += B[k] * c;
+    }
+    v_col.rgb = clamp(v_col.rgb + sum, 0.0, 1.0);
+  }
   v_pos = a_quad;
 }`;
 
@@ -85,7 +117,7 @@ export class GaussianView {
       return false;
     }
     gl.useProgram(this.prog);
-    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
+    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     const quad = gl.createBuffer();
@@ -106,6 +138,12 @@ export class GaussianView {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    this.shTex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.shTex);
+    for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, 1, 1, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(4));
+    this.shK = 0;
+    this.toSplat = [1, 0, 0, 0, 1, 0, 0, 0, 1];
     gl.disable(gl.DEPTH_TEST);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // premultiplied, back to front
@@ -113,13 +151,27 @@ export class GaussianView {
     return true;
   }
 
-  /** Gaussians placed on the map (splat-gauss.js placeGaussians). */
-  setData({ tex, texW, texH, count }) {
+  /**
+   * Gaussians placed on the map (splat-gauss.js placeGaussians), and T (splat -> map) for the
+   * view-dependent colour's directions.
+   */
+  setData({ tex, texW, texH, count, shTex, shW, shH, shK, shScale }, T) {
     if (!this.ok) return;
     const gl = this.gl;
     if (texH > this.maxTex) throw new Error(`too many Gaussians for this GPU (${count})`);
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, texW, texH, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, tex);
+    this.shK = 0;
+    if (shTex && T && shH <= this.maxTex) {
+      gl.bindTexture(gl.TEXTURE_2D, this.shTex);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, shW, shH, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, shTex);
+      this.shK = shK;
+      this.shScale = [shScale[0] || 0, shScale[1] || 0, shScale[2] || 0];
+      // map -> splat directions: the transpose of T's rotation (T = scale x rotation); its column-major
+      // upload is T's rotation rows in order
+      const s = Math.hypot(T[8], T[9], T[10]) || 1;
+      this.toSplat = [T[0], T[1], T[2], T[4], T[5], T[6], T[8], T[9], T[10]].map((v) => v / s);
+    }
     this.count = count;
     this.ordered = 0;
   }
@@ -168,6 +220,15 @@ export class GaussianView {
     gl.uniform1f(this.u.u_dist, cam.dist);
     gl.uniform1f(this.u.u_focal, cam.focalPx);
     gl.uniform2f(this.u.u_size, W, H);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, this.shTex);
+    gl.uniform1i(this.u.u_sh, 1);
+    gl.uniform1i(this.u.u_shK, this.shK);
+    if (this.shK) {
+      gl.uniform3fv(this.u.u_shScale, this.shScale);
+      gl.uniformMatrix3fv(this.u.u_toSplat, false, this.toSplat);
+      gl.uniform3f(this.u.u_eye, cam.cx - r.z[0] * cam.dist, cam.cy - r.z[1] * cam.dist, cam.cz - r.z[2] * cam.dist);
+    }
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
     return this.canvas;
   }

@@ -26,7 +26,9 @@ const SHOW_KEY = 'carpresence.splat.show.v1';
 const OPACITY_KEY = 'carpresence.splat.opacity.v1';
 const PHOTO_KEY = 'carpresence.splat.photo.v1';
 // Phones draw fewer Gaussians (softer, but smooth)
-const GAUSS_BUDGET = (navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 900) ? 500_000 : 2_000_000;
+const PHONE = navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 900;
+const GAUSS_BUDGET = PHONE ? 500_000 : 2_000_000;
+const WITH_SH = !PHONE;          // view-dependent colour: tens of MB more to download and three more texture reads a Gaussian
 const CHECK_EVERY_MS = 8000;
 const TOPDOWN_RES_M = 0.02;
 const MAX_3D_POINTS = 90000;
@@ -101,10 +103,26 @@ export class SplatLayer {
     if (!GaussianView.supported()) { this.photoNote('Photographic view needs WebGL2: shown as points.'); return; }
     const { n } = await this.gcall('set', { buf }, [buf]);
     if (gen !== this.gauss.gen) return;
-    this.gauss.n = n;
-    this.photoNote(`Photographic view: ${n.toLocaleString()} Gaussians${n > GAUSS_BUDGET ? ` (${GAUSS_BUDGET.toLocaleString()} on this device)` : ''}.`);
+    this.gauss.n = n; this.gauss.shK = 0;
+    this._photoSummary();
     const r = this.result?.ok ? this.result : this.maybe;
     if (r?.T) this._placeGaussians(r);
+  }
+
+  /** View-dependent colour (GSH1) for the Gaussians just set: placed again with it. */
+  async _setSH(buf, gen = this.gauss.gen) {
+    const { shK } = await this.gcall('setSH', { buf }, [buf]);
+    if (gen !== this.gauss.gen) return;
+    this.gauss.shK = shK;
+    this._photoSummary();
+    this.gauss.placedT = null;
+    const r = this.result?.ok ? this.result : this.maybe;
+    if (r?.T) this._placeGaussians(r);
+  }
+
+  _photoSummary(extra = '') {
+    const { n, shK } = this.gauss;
+    this.photoNote(`Photographic view: ${n.toLocaleString()} Gaussians${n > GAUSS_BUDGET ? ` (${GAUSS_BUDGET.toLocaleString()} on this device)` : ''}${shK ? `, with view-dependent colour (degree ${shK === 3 ? 1 : shK === 8 ? 2 : 3})` : ''}.${extra}`);
   }
 
   async _loadGaussians(entry) {
@@ -118,6 +136,17 @@ export class SplatLayer {
       if (gen === this.gauss.gen) await this._setGaussians(buf, gen);
     } catch (err) {
       if (gen === this.gauss.gen) this.photoNote(`Photographic copy not loaded (${err.message}): shown as points.`);
+      return;
+    }
+    if (!WITH_SH || !entry.sh || gen !== this.gauss.gen) return;
+    try {
+      this._photoSummary(` Downloading the view-dependent colour (${(entry.sh.bytes / 1e6).toFixed(0)} MB)…`);
+      const r = await fetch(`/api/splats/${entry.id}/sh`);
+      if (!r.ok) throw new Error(`${r.status}`);
+      const buf = await r.arrayBuffer();
+      if (gen === this.gauss.gen) await this._setSH(buf, gen);
+    } catch (err) {
+      if (gen === this.gauss.gen) this._photoSummary(` View-dependent colour not loaded (${err.message}).`);
     }
   }
 
@@ -131,10 +160,10 @@ export class SplatLayer {
     const gen = this.gauss.gen;
     try {
       const zMax = r.plan?.hasCeil ? 0.8 * r.plan.heightM : 1.8;
-      const res = await this.gcall('place', { T: r.T, zMin: -0.15, zMax, budget: GAUSS_BUDGET });
+      const res = await this.gcall('place', { T: r.T, zMin: -0.15, zMax, budget: GAUSS_BUDGET, withSH: WITH_SH && !!this.gauss.shK });
       if (gen !== this.gauss.gen) return;
       this.gview = this.gview || new GaussianView();
-      this.gview.setData(res);
+      this.gview.setData(res, r.T);
       this.gauss.placedT = r.T;
       this.gauss.sortKey = ''; this.gauss.drawnKey = '';
     } catch (err) {
@@ -149,7 +178,7 @@ export class SplatLayer {
 
   _resetGaussians() {
     this.gauss.gen++;
-    this.gauss.n = 0; this.gauss.sortKey = ''; this.gauss.drawnKey = ''; this.gauss.placedT = null;
+    this.gauss.n = 0; this.gauss.shK = 0; this.gauss.sortKey = ''; this.gauss.drawnKey = ''; this.gauss.placedT = null;
     if (this.gview) this.gview.count = 0;
     this.photoNote('');
   }
@@ -237,6 +266,21 @@ export class SplatLayer {
           }
         }
         if (gen === this.gauss.gen) await this._setGaussians(gauss, gen);
+        if (r.sh && gen === this.gauss.gen) {
+          const sh = r.sh;
+          if (entry) {
+            this._photoSummary(` Saving the view-dependent colour (${(sh.byteLength / 1e6).toFixed(0)} MB) on the server…`);
+            try {
+              const up = await fetch(`/api/splats/${entry.id}/sh`, { method: 'POST', body: sh, headers: { 'Content-Type': 'application/octet-stream' } });
+              if (!up.ok) throw new Error((await up.json().catch(() => ({}))).error || up.status);
+              await this.refreshList();
+            } catch (err) {
+              this._photoSummary(` View-dependent colour not saved on the server (${err.message}).`);
+            }
+          }
+          if (WITH_SH && gen === this.gauss.gen) await this._setSH(sh, gen);
+          else if (gen === this.gauss.gen) this._photoSummary();
+        }
       } else this.photoNote('This file has no Gaussian shapes (a point cloud): shown as points.');
       await placing;
     } catch (err) {

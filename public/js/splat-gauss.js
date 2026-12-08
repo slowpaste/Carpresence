@@ -10,6 +10,11 @@
  *   u8 w,x,y,z * n   rotation (unit quaternion, w >= 0), (q + 1) * 127.5
  *   u8 r,g,b,a * n   colour and opacity
  *
+ * View-dependent colour (spherical harmonics past the base colour), in its own file because it is
+ * the larger part ("GSH1": u32 magic, version, n, shK; f32 scale per band x3; then n * shK * 3 bytes,
+ * coefficient-major, byte b = (b - 127.5) / 127.5 * scale[band]), Gaussian for Gaussian in the same
+ * order as the GSP1 set.
+ *
  * Placing (placeGaussians): with the splat-to-map transform each Gaussian becomes a position and a 3x3
  * covariance in map metres, packed two RGBA32UI texels a Gaussian for the shader; the ceiling and
  * what lies under the floor are left out so the room can be seen from above. Sorting
@@ -18,6 +23,7 @@
 
 export const MAX_GAUSSIANS = 2_000_000;
 export const TEX_SPLATS_PER_ROW = 1024;           // two texels each: 2048 wide
+export const SH_SPLATS_PER_ROW = 682;             // three texels each (48 bytes hold 45): 2046 wide
 const MIN_ALPHA = 3;                               // of 255: invisible ones go
 
 /** The Gaussians worth keeping from a file's full set (see splat-file.js readSplatFile .full). */
@@ -32,7 +38,9 @@ export function keepGaussians(full) {
   const idx = [];
   for (let i = 0; i < full.n && idx.length < MAX_GAUSSIANS; i++) if (ok(i) && (k === Infinity || rand() <= k * full.rgba[i * 4 + 3])) idx.push(i);
   const n = idx.length;
-  const out = { n, pos: new Float32Array(n * 3), scale: new Float32Array(n * 3), rot: new Float32Array(n * 4), rgba: new Uint8Array(n * 4), format: full.format, original: full.original };
+  const out = { n, pos: new Float32Array(n * 3), scale: new Float32Array(n * 3), rot: new Float32Array(n * 4), rgba: new Uint8Array(n * 4), format: full.format, original: full.original,
+    shK: full.sh ? full.shK : 0, shScale: full.sh ? full.shScale : null, sh: full.sh ? new Uint8Array(n * full.shK * 3) : null };
+  const shLen = out.shK * 3;
   idx.forEach((i, j) => {
     for (let c = 0; c < 3; c++) { out.pos[j * 3 + c] = full.pos[i * 3 + c]; out.scale[j * 3 + c] = full.scale[i * 3 + c]; }
     let w = full.rot[i * 4], x = full.rot[i * 4 + 1], y = full.rot[i * 4 + 2], z = full.rot[i * 4 + 3];
@@ -40,8 +48,27 @@ export function keepGaussians(full) {
     if (w < 0) { w = -w; x = -x; y = -y; z = -z; }
     out.rot[j * 4] = w / l; out.rot[j * 4 + 1] = x / l; out.rot[j * 4 + 2] = y / l; out.rot[j * 4 + 3] = z / l;
     out.rgba.set(full.rgba.subarray(i * 4, i * 4 + 4), j * 4);
+    if (shLen) out.sh.set(full.sh.subarray(i * shLen, (i + 1) * shLen), j * shLen);
   });
   return out;
+}
+
+export function encodeSH(g) {
+  if (!g.sh) return null;
+  const out = new ArrayBuffer(28 + g.sh.length);
+  const dv = new DataView(out);
+  dv.setUint8(0, 0x47); dv.setUint8(1, 0x53); dv.setUint8(2, 0x48); dv.setUint8(3, 0x31);   // GSH1
+  dv.setUint32(4, 1, true); dv.setUint32(8, g.n, true); dv.setUint32(12, g.shK, true);
+  for (let b = 0; b < 3; b++) dv.setFloat32(16 + b * 4, g.shScale[b] || 0, true);
+  new Uint8Array(out, 28).set(g.sh);
+  return out;
+}
+
+export function decodeSH(buffer) {
+  const dv = new DataView(buffer);
+  if (dv.getUint32(0, false) !== 0x47534831) throw new Error('Not a view-dependent colour set');
+  const n = dv.getUint32(8, true), shK = dv.getUint32(12, true);
+  return { n, shK, shScale: [0, 1, 2].map((b) => dv.getFloat32(16 + b * 4, true)), sh: new Uint8Array(buffer, 28, n * shK * 3) };
 }
 
 export function encodeGaussians(g, meta = {}) {
@@ -115,9 +142,10 @@ function half(v) {
 /**
  * Gaussians in map metres for the shader. T: splat -> map (3x4, row-major, scale included).
  * Keeps those between zMin and zMax (m above the floor) and, past `budget`, the most visible ones
- * (opacity x size). Returns { tex: Uint32Array, texW, texH, count, world: Float32Array(3 count) }.
+ * (opacity x size). Returns { tex: Uint32Array, texW, texH, count, world: Float32Array(3 count) },
+ * and with view-dependent colour (sh: decodeSH's result, same order as g) { shTex, shW, shH, shK, shScale }.
  */
-export function placeGaussians(g, T, { zMin = -0.2, zMax = 1.8, budget = MAX_GAUSSIANS } = {}) {
+export function placeGaussians(g, T, { zMin = -0.2, zMax = 1.8, budget = MAX_GAUSSIANS } = {}, sh = null) {
   const keep = [];
   const imp = [];
   for (let i = 0; i < g.n; i++) {
@@ -166,7 +194,19 @@ export function placeGaussians(g, T, { zMin = -0.2, zMax = 1.8, budget = MAX_GAU
     tex[t + 6] = (half(cyz * K) | (half(czz * K) << 16)) >>> 0;
     tex[t + 7] = 0;
   }
-  return { tex, texW, texH, count, world };
+  const out = { tex, texW, texH, count, world };
+  if (sh && sh.n === g.n && sh.shK) {
+    const len = sh.shK * 3;
+    const shW = SH_SPLATS_PER_ROW * 3, shH = Math.max(1, Math.ceil(count / SH_SPLATS_PER_ROW));
+    const shTex = new Uint32Array(shW * shH * 4), bytes = new Uint8Array(shTex.buffer);
+    for (let j = 0; j < count; j++) {
+      const i = idx[j];
+      const at = ((j % SH_SPLATS_PER_ROW) * 3 + Math.floor(j / SH_SPLATS_PER_ROW) * shW) * 16;
+      bytes.set(sh.sh.subarray(i * len, (i + 1) * len), at);
+    }
+    Object.assign(out, { shTex, shW, shH, shK: sh.shK, shScale: sh.shScale });
+  }
+  return out;
 }
 
 /** Indices back to front for the 3D map's camera (depth = zRow . (p - cam) + dist). */

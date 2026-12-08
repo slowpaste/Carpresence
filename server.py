@@ -280,7 +280,7 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
                 n = int(headers.get("content-length", "0") or 0)
             except ValueError:
                 n = 0
-            if n > SplatStore.MAX_BYTES:
+            if n > (SplatStore.upload_cap(path) or SplatStore.MAX_BYTES):
                 writer.write(http_response(413, "Payload Too Large", "application/json", b'{"error":"limited to 48 MB"}'))
                 await writer.drain()
                 writer.close()

@@ -4,7 +4,8 @@
  *
  * Messages in: { rid, op, ... }; out: { rid, ok, error?, ... }.
  *   read   { buf, name }        a file -> compact copy + full Gaussian set (GSP1, if the file has
- *                                shapes; both transferred) + the cloud for drawing
+ *                                shapes) + its view-dependent colour (GSH1, if any), all
+ *                                transferred, + the cloud for drawing
  *   load   { buf, id }          a compact copy from the server -> the cloud for drawing
  *   align  { map, opts }        search the map
  *   refine { map, pose, opts }  follow from the last placement (opts.accepted: a person confirmed it)
@@ -12,7 +13,7 @@
  */
 import { readSplatFile, encodeCompact, decodeCompact } from './splat-file.js';
 import { analyseCloud, alignToMap, refineAlignment, poseFromT } from './splat-align.js';
-import { keepGaussians, encodeGaussians } from './splat-gauss.js';
+import { keepGaussians, encodeGaussians, encodeSH } from './splat-gauss.js';
 
 let current = null;            // { cloud, an }
 
@@ -26,14 +27,16 @@ self.onmessage = async (e) => {
   try {
     if (op === 'read' || op === 'load') {
       const cloud = op === 'read' ? await readSplatFile(e.data.buf, e.data.name) : decodeCompact(e.data.buf);
-      const gauss = cloud.full ? encodeGaussians(keepGaussians(cloud.full), { name: e.data.name }) : null;
+      const kept = cloud.full ? keepGaussians(cloud.full) : null;
+      const gauss = kept ? encodeGaussians(kept, { name: e.data.name }) : null;
+      const sh = kept ? encodeSH(kept) : null;
       delete cloud.full;
       const an = analyseCloud(cloud.pos, cloud.rgba, cloud.n);
       current = { cloud, an };
       const compact = op === 'read' ? encodeCompact(cloud, { name: e.data.name }) : null;
       const pos = cloud.pos.slice(), rgba = cloud.rgba.slice();
-      reply({ n: cloud.n, original: cloud.original, format: cloud.format, pos, rgba, compact, gauss, analysis: summary(an) },
-        [pos.buffer, rgba.buffer, ...(compact ? [compact] : []), ...(gauss ? [gauss] : [])]);
+      reply({ n: cloud.n, original: cloud.original, format: cloud.format, pos, rgba, compact, gauss, sh, analysis: summary(an) },
+        [pos.buffer, rgba.buffer, ...(compact ? [compact] : []), ...(gauss ? [gauss] : []), ...(sh ? [sh] : [])]);
     } else if (!current) {
       throw new Error('no splat loaded');
     } else if (op === 'align') {

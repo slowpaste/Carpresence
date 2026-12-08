@@ -25,7 +25,9 @@ const clamp255 = (v) => (v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255));
 /**
  * Read a splat file. Returns { n, pos: Float32Array(3n), rgba: Uint8Array(4n), format, original,
  * full } where full is every Gaussian with its shape ({ n, pos, rgba, scale (linear, 3n),
- * rot (w x y z, 4n) }), or null for a plain point cloud.
+ * rot (w x y z, 4n), and when the file has view-dependent colour: shK coefficients a channel (3, 8
+ * or 15), sh: Uint8Array(n * shK * 3) coefficient-major (k0 r g b, k1 r g b, ...), each band's
+ * byte b meaning (b - 127.5) / 127.5 * shScale[band] }), or null for a plain point cloud.
  */
 export async function readSplatFile(buffer, name = '') {
   const u8 = new Uint8Array(buffer);
@@ -96,6 +98,35 @@ function readPly(buffer) {
   const ro = [reader(P.rot_0), reader(P.rot_1), reader(P.rot_2), reader(P.rot_3)];
   const shaped = sc.every(Boolean) && ro.every(Boolean);
   const n = Math.min(v.count, Math.floor((buffer.byteLength - offset) / v.stride));
+  // View-dependent colour: f_rest_0.. channel-major (all of red's coefficients, then green's, blue's)
+  let nRest = 0;
+  while (P[`f_rest_${nRest}`]) nRest++;
+  const shK = shaped && [9, 24, 45].includes(nRest) ? nRest / 3 : 0;
+  let sh = null, shScale = null;
+  if (shK) {
+    const rest = Array.from({ length: nRest }, (_, j) => reader(P[`f_rest_${j}`]));
+    // Each band's range from a sample (99.9th percentile of |value|), then straight to bytes
+    const bands = [[0, 3], [3, 8], [8, 15]].filter(([a]) => a < shK);
+    shScale = bands.map(([a, b]) => {
+      const vals = [];
+      const step = Math.max(1, Math.floor(n / 20000));
+      for (let i = 0; i < n; i += step) for (let k = a; k < b; k++) for (let c = 0; c < 3; c++) vals.push(Math.abs(rest[c * shK + k](offset + i * v.stride)));
+      vals.sort((x, y) => x - y);
+      return vals[Math.floor(vals.length * 0.999)] || 1e-3;
+    });
+    sh = new Uint8Array(n * shK * 3);
+    const bandOf = (k) => (k < 3 ? 0 : k < 8 ? 1 : 2);
+    for (let i = 0; i < n; i++) {
+      const b = offset + i * v.stride;
+      for (let k = 0; k < shK; k++) {
+        const inv = 127.5 / shScale[bandOf(k)];
+        for (let c = 0; c < 3; c++) {
+          const q = Math.round(rest[c * shK + k](b) * inv + 127.5);
+          sh[(i * shK + k) * 3 + c] = q < 0 ? 0 : q > 255 ? 255 : q;
+        }
+      }
+    }
+  }
   const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4);
   const scale = shaped ? new Float32Array(n * 3) : null, rot = shaped ? new Float32Array(n * 4) : null;
   for (let i = 0; i < n; i++) {
@@ -110,7 +141,7 @@ function readPly(buffer) {
     }
     rgba[i * 4 + 3] = op ? clamp255(sigmoid(op(b))) : al ? clamp255(al(b)) : 255;
   }
-  return { n, pos, rgba, scale, rot, format: dc[0] ? '3dgs-ply' : 'ply', original: v.count };
+  return { n, pos, rgba, scale, rot, sh, shK, shScale, format: dc[0] ? '3dgs-ply' : 'ply', original: v.count };
 }
 
 function readDotSplat(buffer) {
@@ -131,7 +162,7 @@ async function readSpz(buffer) {
   const raw = new Uint8Array(await new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   if (dv.getUint32(0, true) !== 0x5053474e) throw new Error('Not an .spz file');
-  const version = dv.getUint32(4, true), n = dv.getUint32(8, true), frac = raw[13];
+  const version = dv.getUint32(4, true), n = dv.getUint32(8, true), shDeg = raw[12], frac = raw[13];
   const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4), scale = new Float32Array(n * 3), rot = new Float32Array(n * 4);
   let o = 16;
   const posScale = 1 / (1 << frac);
@@ -148,7 +179,7 @@ async function readSpz(buffer) {
       rgba[i * 4 + c] = clamp255(0.5 + SH_C0 * dc);
     }
   }
-  const sOff = cOff + n * 3, rOff = sOff + n * 3;
+  const sOff = cOff + n * 3, rOff = sOff + n * 3, shOff = rOff + n * (version >= 3 ? 4 : 3);
   for (let i = 0; i < n * 3; i++) scale[i] = Math.exp(raw[sOff + i] / 16 - 10);
   for (let i = 0; i < n; i++) {
     let qx, qy, qz, qw;
@@ -173,7 +204,11 @@ async function readSpz(buffer) {
     }
     rot[i * 4] = qw; rot[i * 4 + 1] = qx; rot[i * 4 + 2] = qy; rot[i * 4 + 3] = qz;
   }
-  return { n, pos, rgba, scale, rot, format: 'spz', original: n };
+  // View-dependent colour: already bytes, coefficient-major, (b - 128) / 128
+  const shK = [0, 3, 8, 15][shDeg] || 0;
+  const sh = shK && raw.length >= shOff + n * shK * 3 ? raw.slice(shOff, shOff + n * shK * 3) : null;
+  const shScale = sh ? [1, 1, 1].slice(0, shK === 3 ? 1 : shK === 8 ? 2 : 3).map(() => 128 / 127.5) : null;
+  return { n, pos, rgba, scale, rot, sh, shK: sh ? shK : 0, shScale, format: 'spz', original: n };
 }
 
 /** Drop faint Gaussians and non-finite positions, then thin to MAX_POINTS (weighted by opacity). */

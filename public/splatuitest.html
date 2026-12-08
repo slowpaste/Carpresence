@@ -51,7 +51,9 @@ function randomRotation() {
 const LOG_SIZE = Math.log(0.012);   // round Gaussians about the sample spacing, so surfaces read as solid
 // A 3DGS .ply like a trainer writes (x y z nx ny nz f_dc_0..2 opacity scale_0..2 rot_0..3)
 function writePly(P, C, R, s, t) {
-  const props = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
+  // with view-dependent colour of degree 1 (f_rest_0..8, red's 3 coefficients then green's, blue's):
+  // red along the splat's x axis, so the room turns redder seen from one side than the other
+  const props = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', ...Array.from({ length: 9 }, (_, k) => `f_rest_${k}`), 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
   const head = `ply\nformat binary_little_endian 1.0\nelement vertex ${P.length}\n${props.map((p) => `property float ${p}`).join('\n')}\nend_header\n`;
   const hb = new TextEncoder().encode(head);
   const buf = new ArrayBuffer(hb.length + P.length * props.length * 4);
@@ -59,7 +61,7 @@ function writePly(P, C, R, s, t) {
   const fv = new DataView(buf, hb.length);
   P.forEach((p, i) => {
     const q = [0, 1, 2].map((r) => s * (R[r][0] * p[0] + R[r][1] * p[1] + R[r][2] * p[2]) + t[r]);
-    const vals = [...q, 0, 0, 0, ...C[i].map((c) => (c - 0.5) / 0.28209479), 3, LOG_SIZE, LOG_SIZE, LOG_SIZE, 1, 0, 0, 0];
+    const vals = [...q, 0, 0, 0, ...C[i].map((c) => (c - 0.5) / 0.28209479), 0, 0, 0.8, 0, 0, 0, 0, 0, 0, 3, LOG_SIZE, LOG_SIZE, LOG_SIZE, 1, 0, 0, 0];
     vals.forEach((v, k) => fv.setFloat32((i * props.length + k) * 4, v, true));
   });
   return buf;
@@ -126,6 +128,14 @@ try {
   report.photo = { readyMs: Math.round(performance.now() - t3), ready: !!a.splatLayer.gview?.ready, count: a.splatLayer.gview?.count || 0,
     note: f.contentDocument.getElementById('splat-photo').textContent, stored: a.splatLayer.list.find((x) => x.id === id)?.gaussians || null };
   report.pngPhoto = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+  // The same room seen from the other side: the view-dependent colour should shift
+  const mean = () => { const c = f.contentDocument.getElementById('map-canvas'), x = c.getContext('2d').getImageData(0, 0, c.width, c.height).data; let r = 0, g = 0, b = 0, n = 0; for (let i = 0; i < x.length; i += 16) { if (x[i] + x[i + 1] + x[i + 2] < 60) continue; r += x[i]; g += x[i + 1]; b += x[i + 2]; n++; } return [r / n, g / n, b / n].map((v) => +v.toFixed(1)); };
+  report.photo.meanA = mean();
+  a.vslam.mapView.orbitYaw += Math.PI;
+  await sleep(2500);
+  report.photo.meanB = mean();
+  report.pngPhotoB = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+  a.vslam.mapView.orbitYaw -= Math.PI;
   a.splatLayer.photo = false; a.splatLayer.view3d = null;
   await sleep(1500);
   report.png3d = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
@@ -136,7 +146,7 @@ step('done');
 const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
 ws.onopen = () => {
   // Pictures in chunks (the stream store keeps lines under 64 KB)
-  for (const k of ['png2d', 'png3d', 'pngPhoto']) {
+  for (const k of ['png2d', 'png3d', 'pngPhoto', 'pngPhotoB']) {
     const d = report[k] || ''; delete report[k];
     for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'splatui', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
   }

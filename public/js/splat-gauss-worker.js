@@ -4,12 +4,14 @@
  *
  * Messages in: { rid, op, ... }; out: { rid, ok, error?, ... }.
  *   set   { buf }                         a Gaussian set (GSP1) from the relay or just read
- *   place { T, zMin, zMax, budget }       -> { tex (transferred), texW, texH, count }
+ *   setSH { buf }                         its view-dependent colour (GSH1)
+ *   place { T, zMin, zMax, budget }       -> { tex (transferred), texW, texH, count, and shTex... }
  *   sort  { zRow, cam, dist }             -> { order (transferred) } back to front
  */
-import { decodeGaussians, placeGaussians, sortByDepth } from './splat-gauss.js';
+import { decodeGaussians, decodeSH, placeGaussians, sortByDepth } from './splat-gauss.js';
 
 let g = null;
+let sh = null;
 let placed = null;           // { world, count }
 
 self.onmessage = (e) => {
@@ -17,14 +19,21 @@ self.onmessage = (e) => {
   try {
     if (op === 'set') {
       g = decodeGaussians(e.data.buf);
+      sh = null;
       placed = null;
       self.postMessage({ rid, ok: true, n: g.n });
+    } else if (op === 'setSH') {
+      const s = decodeSH(e.data.buf);
+      if (!g || s.n !== g.n) throw new Error('view-dependent colour does not match the Gaussians');
+      sh = s;
+      self.postMessage({ rid, ok: true, shK: s.shK });
     } else if (!g) {
       throw new Error('no Gaussians loaded');
     } else if (op === 'place') {
-      const r = placeGaussians(g, e.data.T, e.data);
+      const r = placeGaussians(g, e.data.T, e.data, e.data.withSH ? sh : null);
       placed = { world: r.world, count: r.count };
-      self.postMessage({ rid, ok: true, tex: r.tex, texW: r.texW, texH: r.texH, count: r.count }, [r.tex.buffer]);
+      const { world, ...msg } = r;
+      self.postMessage({ rid, ok: true, ...msg }, [r.tex.buffer, ...(r.shTex ? [r.shTex.buffer] : [])]);
     } else if (op === 'sort') {
       if (!placed) throw new Error('not placed');
       const order = sortByDepth(placed.world, placed.count, e.data.zRow, e.data.cam, e.data.dist);
