@@ -1,25 +1,25 @@
 #!/usr/bin/env python3
 """
 A clean, solid model of the truck and trailer for the cockpit's 3D map (public/js/truck-model.js),
-built on the scan (tools/truck-points.bin, from tools/truck_model.py) as the reference for size,
-shape and colour.
+made of simple shapes sized and placed from the scan (tools/truck-points.bin, from
+tools/truck_model.py) and the parts' published sizes.
 
     python3 -I tools/truck_mesh.py tools/truck-points.bin public/models/truck-mesh.tms
 
-Parts whose real shape is known are drawn as that shape at their published size, placed where
-the scan shows them:
-  - the Bronco body (Axial SCX24 Bronco: 162 x 72 x 71 mm, wheelbase 99 mm): a lower body
-    with wheel arches and a narrower cabin with a raked windshield, flat panels with rounded edges,
-    their outline measured off the scan (bonnet ~58 mm, belt line ~62 mm, roof ~76 mm);
-  - the Bluefox NX1 on the roof (100 x 49 x 12.5 mm): a rounded slab;
-  - the LDROBOT D500 on the phone (46.3 mm wide, 35 mm tall): a base with the round scanning head;
-  - the Sharge Flow 3 on the trailer (80 x 50 x 35.8 mm): a rounded box;
-  - a dark chassis and axles under the body.
-Everything else (the roof frame, the rear ToF holder, the trailer's bed, drawbar, mast and orange
-tube) is carved from the scan's points: they are joined into a solid (holes closed, specks
-dropped). All parts are one field per vehicle; its surface (surface nets) gets normals from the
-field and colours from the scan points around it (fixed colours where the scan can't be trusted:
-the phone). Wheels are not here: the cockpit draws its own, which steer and roll.
+Truck (Axial SCX24 Bronco: 162 x 72 x 71 mm, wheelbase 99 mm):
+  - the body: a lower body and a narrower cabin with a raked windshield, flat panels with rounded
+    edges, outline measured off the scan (bonnet ~58 mm, belt line ~62 mm, roof ~76 mm), painted
+    the scan's blue with dark glass, bumpers, grille, headlights and tail lights;
+  - the wheel arches: cut as hexagons round the axles, with thick flares on the three upper sides;
+  - the Bluefox NX1 on the roof (100 x 49 x 12.5 mm), the LDROBOT D500 on it (46 mm square base,
+    round scanning head, 35 mm tall), a dark chassis and axles, the rear ToF holder.
+Trailer:
+  - a rectangular tray with the Sharge Flow 3 (80 x 50 x 35.8 mm) in it, the orange tube swept
+    along the curve the scan shows, the mast and the drawbar fitted to the scan, an axle.
+Colours: one a shape, the scan's own (median of its blue, white and orange points) or a fixed
+dark / grey. Each vehicle is one field of all its shapes; its surface (surface nets) is
+simplified by quadric vertex clustering, with normals from the field. The wheels are not here:
+the cockpit draws its own, which steer and roll.
 
 Output (gzip): "TMS1", u32 json length, json {parts: [{name, vertices, indices}], trailerWheel,
 ...}, then per part: vertices x (i16 x, y, z in 0.1 mm, i16 pad), x (i8 nx, ny, nz, pad),
@@ -30,32 +30,36 @@ import gzip
 import json
 import struct
 import sys
-from collections import deque
 
 import numpy as np
 
 VOX = 0.0009                      # m, the field's grid
 SIMPLIFY_CELL = 0.0018            # m, vertices merged per cell of this size
 
-# --- measured off the scan (truck frame: x forward, y left, z up, origin on the floor under the
-# wheelbase midpoint) -------------------------------------------------------------------------
+# --- truck frame: x forward, y left, z up, origin on the floor under the wheelbase midpoint ---
 WHEELBASE, TYRE_R = 0.099, 0.0175
 LOWER = [(-0.086, 0.036), (0.077, 0.036), (0.083, 0.043), (0.083, 0.054), (0.078, 0.059),
          (0.041, 0.060), (0.041, 0.0625), (-0.086, 0.0625)]                   # side profile (x, z)
 LOWER_HW = 0.033
 CABIN = [(-0.0855, 0.0615), (0.041, 0.0615), (0.023, 0.0765), (-0.0845, 0.0765)]
 CABIN_HW = 0.0295
-ARCH_R = 0.0225                   # wheel arches, round the axles
+ARCH = dict(apothem=0.023, band=0.0045, out=0.0035, depth=0.006)   # hexagonal cut and flares
 PHONE = dict(c=(-0.007, 0.0, 0.0828), s=(0.100, 0.049, 0.0125), r=0.003)       # Bluefox NX1
 D500_BASE = dict(c=(-0.031, 0.0, 0.1020), s=(0.046, 0.0463, 0.021), r=0.004)    # LDROBOT D500
 D500_HEAD = dict(c=(-0.031, 0.0), r=0.0195, z0=0.1120, z1=0.1265)
 CHASSIS = dict(c=(0.0, 0.0, 0.0245), s=(0.130, 0.032, 0.024), r=0.003)
 AXLE_R, AXLE_HW = 0.004, 0.024
-# trailer frame: origin at the hitch pin, x toward the truck
+REAR_HOLDER = dict(c=(-0.0895, 0.0, 0.040), s=(0.007, 0.026, 0.036), r=0.0015)
+# --- trailer frame: origin at the hitch pin, x toward the truck ---
 FLOW3 = dict(c=(-0.091, -0.003, 0.0449), s=(0.080, 0.050, 0.0358), r=0.0055)    # Sharge Flow 3
-BED = dict(c=(-0.091, -0.003, 0.0225), s=(0.088, 0.060, 0.006), r=0.002)       # under the Flow 3
+TRAY = dict(x0=-0.141, x1=-0.044, y0=-0.038, y1=0.032, z0=0.016, z1=0.031, wall=0.003, floor=0.027)
+TUBE_R = 0.003
+TUBE = [(-0.138, 0.000, 0.062), (-0.1455, 0.012, 0.065), (-0.141, 0.027, 0.068), (-0.126, 0.037, 0.070),
+        (-0.105, 0.043, 0.070), (-0.085, 0.044, 0.068), (-0.068, 0.038, 0.063), (-0.058, 0.028, 0.056),
+        (-0.062, 0.020, 0.052), (-0.078, 0.018, 0.050)]                     # off the scan's orange points
+TRAILER_AXLE_R = 0.0025
 
-DARK = (34, 35, 39)
+DARK, TRIM, GREY = (34, 35, 39), (30, 31, 34), (118, 120, 126)
 
 
 # --- fields -----------------------------------------------------------------------------------
@@ -123,6 +127,60 @@ def sd_capsule(g, a, b, r):
     return np.sqrt((px - t * ab[0]) ** 2 + (py - t * ab[1]) ** 2 + (pz - t * ab[2]) ** 2) - r
 
 
+def sd_hex2(px, pz, apothem):
+    """2D signed distance to a hexagon with flat top and bottom (apothem: centre to a flat side)."""
+    k = (-0.866025404, 0.5, 0.577350269)
+    x, z = np.abs(px), np.abs(pz)          # flat sides at z = +-apothem
+    d = 2 * np.minimum(k[0] * x + k[1] * z, 0)
+    x, z = x - d * k[0], z - d * k[1]
+    x = x - np.clip(x, -k[2] * apothem, k[2] * apothem)
+    z = z - apothem
+    return np.sqrt(x * x + z * z) * np.sign(z)
+
+
+def sd_arches(g):
+    """(cut, flares): hexagons round both axles through the body, and thick flares on their three
+    upper sides standing out from the body's sides."""
+    a, band, out, depth = ARCH["apothem"], ARCH["band"], ARCH["out"], ARCH["depth"]
+    cut = np.full(g.X.shape, np.inf, np.float32)
+    flare = np.full(g.X.shape, np.inf, np.float32)
+    for ax in (WHEELBASE / 2, -WHEELBASE / 2):
+        h_in = sd_hex2(g.X - ax, g.Z - TYRE_R, a)
+        h_out = sd_hex2(g.X - ax, g.Z - TYRE_R, a + band)
+        ring = np.maximum(h_out, -h_in)
+        upper = (TYRE_R - 0.0015) - g.Z
+        side = np.abs(np.abs(g.Y) - (LOWER_HW + out - depth / 2)) - depth / 2
+        cut = np.minimum(cut, np.maximum(h_in, np.abs(g.Y) - 0.06))
+        flare = np.minimum(flare, np.maximum.reduce([ring, upper, side]))
+    return cut, flare
+
+
+def sd_tube(g, pts, r):
+    """A tube swept along a polyline (Catmull-Rom smoothed)."""
+    p = np.array(pts)
+    ext = np.vstack([2 * p[0] - p[1], p, 2 * p[-1] - p[-2]])
+    fine = []
+    for i in range(1, len(ext) - 2):
+        p0, p1, p2, p3 = ext[i - 1:i + 3]
+        for t in np.linspace(0, 1, 6, endpoint=False):
+            fine.append(0.5 * (2 * p1 + (-p0 + p2) * t + (2 * p0 - 5 * p1 + 4 * p2 - p3) * t * t + (-p0 + 3 * p1 - 3 * p2 + p3) * t ** 3))
+    fine.append(p[-1])
+    d = np.full(g.X.shape, np.inf, np.float32)
+    for a, b in zip(fine[:-1], fine[1:]):
+        d = np.minimum(d, sd_capsule(g, a, b, r))
+    return d
+
+
+def sd_tray(g):
+    t = TRAY
+    outer = sd_box(g, ((t["x0"] + t["x1"]) / 2, (t["y0"] + t["y1"]) / 2, (t["z0"] + t["z1"]) / 2),
+                   (t["x1"] - t["x0"], t["y1"] - t["y0"], t["z1"] - t["z0"]), 0.0015)
+    w = t["wall"]
+    inner = sd_box(g, ((t["x0"] + t["x1"]) / 2, (t["y0"] + t["y1"]) / 2, t["z1"]),
+                   (t["x1"] - t["x0"] - 2 * w, t["y1"] - t["y0"] - 2 * w, 2 * (t["z1"] - t["floor"])), 0.001)
+    return np.maximum(outer, -inner)
+
+
 def fit_mast(L):
     """The trailer's mast (the pole the lidar tracks): a straight rod through the points above the
     battery around the tallest ones, from the bed to its top."""
@@ -149,69 +207,6 @@ def fit_drawbar(L):
     x0, x1 = -0.002, FLOW3["c"][0] + FLOW3["s"][0] / 2
     at = lambda x: np.array([x, np.polyval(ky, x), np.polyval(kz, x)])
     return at(x0), at(x1)
-
-
-def ball_offsets(rv):
-    k = int(np.ceil(rv))
-    return [(i, j, l) for i in range(-k, k + 1) for j in range(-k, k + 1) for l in range(-k, k + 1) if i * i + j * j + l * l <= rv * rv]
-
-
-def shift_or(a, offs):
-    out = np.zeros_like(a)
-    n = a.shape
-    for i, j, l in offs:
-        src = a[max(0, -i):n[0] - max(0, i), max(0, -j):n[1] - max(0, j), max(0, -l):n[2] - max(0, l)]
-        out[max(0, i):n[0] - max(0, -i), max(0, j):n[1] - max(0, -j), max(0, l):n[2] - max(0, -l)] |= src
-    return out
-
-
-def blur(a, passes=2):
-    a = a.astype(np.float32)
-    for _ in range(passes):
-        for ax in range(3):
-            p = np.pad(a, [(1, 1) if i == ax else (0, 0) for i in range(3)], mode="edge")
-            sl = lambda s: tuple(slice(s, s + a.shape[ax]) if i == ax else slice(None) for i in range(3))
-            a = 0.25 * p[sl(0)] + 0.5 * p[sl(1)] + 0.25 * p[sl(2)]
-    return a
-
-
-def carve(g, pts, close_r=0.0028, open_r=0.0018, min_vox=150):
-    """Scan points -> a closed solid: voxels with points, grown by close_r, shrunk back by open_r,
-    small specks dropped, smoothed."""
-    o = np.zeros(g.n, bool)
-    idx = np.round((pts - g.lo) / VOX).astype(int)
-    ok = np.all((idx >= 0) & (idx < g.n), 1)
-    o[tuple(idx[ok].T)] = True
-    o = shift_or(o, ball_offsets(close_r / VOX))
-    o = ~shift_or(~o, ball_offsets(open_r / VOX))
-    # drop small groups (face-connected)
-    vox = np.argwhere(o)
-    lab = label_voxels(vox)
-    sizes = np.bincount(lab)
-    keep = sizes[lab] >= min_vox
-    o[:] = False
-    o[tuple(vox[keep].T)] = True
-    return np.clip(blur(o, 3), 0, 1)
-
-
-def label_voxels(vox):
-    ids = {tuple(v): i for i, v in enumerate(vox)}
-    lab = np.full(len(vox), -1)
-    n = 0
-    for i, v in enumerate(map(tuple, vox)):
-        if lab[i] >= 0:
-            continue
-        lab[i] = n
-        dq = deque([v])
-        while dq:
-            x, y, z = dq.popleft()
-            for nb in ((x + 1, y, z), (x - 1, y, z), (x, y + 1, z), (x, y - 1, z), (x, y, z + 1), (x, y, z - 1)):
-                j = ids.get(nb)
-                if j is not None and lab[j] < 0:
-                    lab[j] = n
-                    dq.append(nb)
-        n += 1
-    return lab
 
 
 # --- surface ----------------------------------------------------------------------------------
@@ -280,41 +275,6 @@ def normals_at(F, pos):
     return np.where(ln > 1e-6, -g / np.maximum(ln, 1e-9), [0, 0, 1])
 
 
-def colours_at(vpos, pts, cols, fallback, cell=0.0025, sigma=0.002):
-    """Average scan colour around each vertex (Gaussian weights through cells of points);
-    wider if nothing is near; fallback where there's nothing at all."""
-    out = np.zeros((len(vpos), 3))
-    have = np.zeros(len(vpos), bool)
-    for cs, sg in ((cell, sigma), (2.5 * cell, 2.5 * sigma)):
-        key = lambda g: (g[:, 0] * 4096 + g[:, 1]) * 4096 + g[:, 2]
-        gp = np.floor(pts / cs).astype(np.int64) + 1000
-        k = key(gp)
-        o = np.argsort(k)
-        k, P, Cc = k[o], pts[o], cols[o].astype(float)
-        u, start, count = np.unique(k, return_index=True, return_counts=True)
-        csum = np.add.reduceat(Cc, start)
-        psum = np.add.reduceat(P, start)
-        cm, pm = csum / count[:, None], psum / count[:, None]
-        gv = np.floor(vpos / cs).astype(np.int64) + 1000
-        acc = np.zeros((len(vpos), 3))
-        wsum = np.zeros(len(vpos))
-        for dx in (-1, 0, 1):
-            for dy in (-1, 0, 1):
-                for dz in (-1, 0, 1):
-                    kk = key(gv + [dx, dy, dz])
-                    i = np.clip(np.searchsorted(u, kk), 0, len(u) - 1)
-                    hit = u[i] == kk
-                    d2 = ((vpos - pm[i]) ** 2).sum(1)
-                    w = np.where(hit, count[i] * np.exp(-d2 / (2 * sg * sg)), 0)
-                    acc += w[:, None] * cm[i]
-                    wsum += w
-        new = (wsum > 0.05) & ~have
-        out[new] = acc[new] / wsum[new, None]
-        have |= new
-    out[~have] = fallback
-    return out
-
-
 def simplify(pos, tris, cell):
     """Fewer triangles: vertices merged per grid cell (cell in voxels), each placed where it best keeps
     the planes of the triangles around it (quadric error, regularised toward their mean), so flat
@@ -351,90 +311,48 @@ def simplify(pos, tris, cell):
     return x[used], remap[t]
 
 
-def kmeans(x, k, w=None, iters=25):
-    rng = np.random.default_rng(3)
-    c = x[rng.choice(len(x), k, replace=False)].astype(float)
-    w = np.ones(len(x)) if w is None else w
-    for _ in range(iters):
-        lab = np.argmin(((x[:, None, :] - c[None]) ** 2).sum(2), 1)
-        for j in range(k):
-            m = lab == j
-            if m.any():
-                c[j] = np.average(x[m], 0, w[m])
-    return c, lab
-
-
-def palette_colours(col, tris, owner, ks, sel_parts):
-    """Each part's vertices take the nearest of its own few main colours (k-means of what the scan
-    shows there), then a few rounds of majority vote over neighbours drop single specks: clean
-    flat panels with the windows, trim and markings kept."""
-    col = col.copy()
-    nbr_a = np.concatenate([tris[:, 0], tris[:, 1], tris[:, 2], tris[:, 1], tris[:, 2], tris[:, 0]])
-    nbr_b = np.concatenate([tris[:, 1], tris[:, 2], tris[:, 0], tris[:, 0], tris[:, 1], tris[:, 2]])
-    for i in sel_parts:
-        m = owner == i
-        if m.sum() < 50:
-            continue
-        cen, lab = kmeans(col[m], ks[i])
-        full = np.full(len(col), -1)
-        full[m] = lab
-        for _ in range(3):
-            votes = np.zeros((len(col), ks[i]))
-            ok = (full[nbr_a] >= 0) & (full[nbr_b] >= 0)
-            np.add.at(votes, (nbr_a[ok], full[nbr_b[ok]]), 1)
-            votes[m, :] += np.eye(ks[i])[full[m]] * 0.5
-            new = np.argmax(votes, 1)
-            full[m] = new[m]
-        col[m] = cen[full[m]]
-    return col
-
-
-def bronco_colours(v, n, scan, paint):
-    """The body painted as the Bronco is finished: one paint colour (the scan's), dark glass in
-    the cabin's side, rear and windshield openings, dark trim round the wheel arches and on the
-    bumpers, a dark grille with round headlights, small tail lights."""
+def bronco_colours(v, n, paint):
+    """The body as the Bronco is finished: the paint, dark glass in the cabin's side, rear and
+    windshield openings, dark sills and bumpers, a dark grille with round headlights, tail lights."""
     x, y, z = v[:, 0], v[:, 1], v[:, 2]
     nx, ny, nz = n[:, 0], n[:, 1], n[:, 2]
     col = np.tile(np.array(paint, float), (len(v), 1))
-    glass, trim, light, tail = (30, 36, 47), (30, 31, 34), (226, 228, 222), (178, 34, 30)
+    glass, light, tail = (30, 36, 47), (226, 228, 222), (178, 34, 30)
     win_z = (z > 0.0652) & (z < 0.0742)
     side = (np.abs(ny) > 0.75) & win_z & (x > -0.081) & (x < 0.019) & (np.abs(x + 0.031) > 0.003) & (np.abs(x - 0.002) > 0.0025)
     rear = (nx < -0.75) & win_z & (np.abs(y) < CABIN_HW - 0.005) & (x < -0.07)
     shield = (nx > 0.4) & (nz > 0.3) & (z > 0.064) & (z < 0.0745) & (np.abs(y) < CABIN_HW - 0.004)
     col[side | rear | shield] = glass
-    arch = np.minimum(np.hypot(x - WHEELBASE / 2, z - TYRE_R), np.hypot(x + WHEELBASE / 2, z - TYRE_R))
-    col[(arch < ARCH_R + 0.0035) & (z < 0.05)] = trim
-    col[(z < 0.0405) & (np.abs(nz) < 0.7)] = trim                                    # sills, bumpers
+    col[(z < 0.0405) & (np.abs(nz) < 0.7)] = TRIM                                    # sills, bumpers
     front = (nx > 0.7) & (x > 0.075)
-    col[front & (z > 0.0405) & (z < 0.0565)] = trim                                  # grille
+    col[front & (z > 0.0405) & (z < 0.0565)] = TRIM                                  # grille
     for sy in (-1, 1):
         col[front & (np.hypot(y - sy * 0.0215, z - 0.0495) < 0.0048)] = light        # headlights
         col[(nx < -0.7) & (x < -0.08) & (np.abs(y - sy * 0.0275) < 0.003) & (z > 0.050) & (z < 0.058)] = tail
     return col
 
 
-def build(name, g, parts, pts, cols):
-    """parts: [(name, field, colour mode)] mode: the number of main colours to take from the scan,
-    or a fixed (r, g, b)."""
-    F = np.maximum.reduce([f for _, f, _ in parts])
+def build(name, g, parts):
+    """parts: [(name, signed distance, colour)]; colour: (r, g, b) or f(vertices, normals)."""
+    fields = [occ(d) for _, d, _ in parts]
+    F = np.maximum.reduce(fields)
     pos, tris = surface_nets(F)
     n0 = len(pos)
     pos, tris = simplify(pos, tris, SIMPLIFY_CELL / VOX)
-    print(f"{name}: {n0} vertices simplified to {len(pos)}")
     nrm = normals_at(F, pos)
     vpos = g.lo + pos * VOX
-    owner = np.argmax(np.stack([trilinear(f, pos) for _, f, _ in parts], 1), 1)
-    col = colours_at(vpos, pts, cols, np.median(cols, 0))
-    ks = [mode if isinstance(mode, int) and not isinstance(mode, bool) else 0 for _, _, mode in parts]
-    col = palette_colours(col, tris, owner, ks, [i for i, k in enumerate(ks) if k])
-    for i, (_, _, mode) in enumerate(parts):
+    owner = np.argmax(np.stack([trilinear(f, pos) for f in fields], 1), 1)
+    col = np.zeros((len(vpos), 3))
+    for i, (_, _, c) in enumerate(parts):
         m = owner == i
-        if isinstance(mode, tuple):
-            col[m] = mode
-        elif callable(mode):
-            col[m] = mode(vpos[m], nrm[m], col[m])
-    print(f"{name}: {len(vpos)} vertices, {len(tris)} triangles")
+        col[m] = c(vpos[m], nrm[m]) if callable(c) else c
+    print(f"{name}: {n0} vertices simplified to {len(vpos)}, {len(tris)} triangles")
     return vpos, nrm, col, tris
+
+
+def median_colour(C, keep, fallback):
+    sel = C[keep]
+    return tuple(float(v) for v in np.median(sel, 0)) if len(sel) > 100 else fallback
 
 
 def read_points(path):
@@ -456,48 +374,44 @@ def read_points(path):
 
 def main(src, dst):
     meta, pp = read_points(src)
-
-    # --- truck ---
     T, TC = pp["truck"]
-    g = Grid((-0.100, -0.050, 0.0), (0.092, 0.050, 0.135))
-    arches = np.minimum(sd_cyl_y(g, WHEELBASE / 2, TYRE_R, ARCH_R, 0.06), sd_cyl_y(g, -WHEELBASE / 2, TYRE_R, ARCH_R, 0.06))
-    body = np.maximum(np.minimum(sd_extrusion(g, LOWER, LOWER_HW, 0.0025), sd_extrusion(g, CABIN, CABIN_HW, 0.002)), -arches)
-    phone = sd_box(g, **PHONE)
-    d500 = np.minimum(sd_box(g, **D500_BASE), sd_cyl_z(g, *D500_HEAD["c"], D500_HEAD["r"], D500_HEAD["z0"], D500_HEAD["z1"]))
-    chassis = np.minimum(sd_box(g, **CHASSIS), np.minimum(sd_cyl_y(g, WHEELBASE / 2, TYRE_R, AXLE_R, AXLE_HW), sd_cyl_y(g, -WHEELBASE / 2, TYRE_R, AXLE_R, AXLE_HW)))
-    solid = np.minimum.reduce([body, phone, d500, chassis])
-    # what the shapes don't cover is carved from the scan (points more than 3 mm outside them)
-    away = trilinear(solid, (T - g.lo) / VOX) > 0.003
-    rest = carve(g, T[away])
-    blue = TC[(TC[:, 2].astype(int) - TC[:, 0] > 40) & (TC[:, 2] > 90)]
-    paint = tuple(np.median(blue, 0)) if len(blue) > 100 else (38, 84, 168)
-    print(f"paint {np.round(paint)} from {len(blue)} blue points")
-    d500_col = lambda v, n, c: np.where((v[:, 2] > D500_HEAD["z0"] + 0.0005)[:, None], [[72, 74, 80]], [[40, 41, 45]])
-    truck = build("truck", g, [("body", occ(body), lambda v, n, c: bronco_colours(v, n, c, paint)), ("phone", occ(phone), (27, 28, 31)), ("d500", occ(d500), d500_col),
-                               ("chassis", occ(chassis), DARK), ("carved", rest, 3)], T, TC)
-
-    # --- trailer ---
     L, LC = pp["trailer"]
-    g2 = Grid((-0.235, -0.075, 0.0), (0.012, 0.075, 0.17))
-    flow3 = sd_box(g2, **FLOW3)
+    Ti, Li = TC.astype(int), LC.astype(int)
+    paint = median_colour(TC, (Ti[:, 2] - Ti[:, 0] > 40) & (Ti[:, 2] > 90), (30, 66, 126))
+    white = median_colour(LC, (Li.min(1) > 150) & (Li.max(1) - Li.min(1) < 40), (210, 212, 216))
+    orange = median_colour(LC, (Li[:, 0] > 140) & (Li[:, 0] - Li[:, 1] > 50) & (Li[:, 2] < 120), (214, 96, 52))
+    print("colours: paint", np.round(paint), "white", np.round(white), "orange", np.round(orange))
+
+    g = Grid((-0.100, -0.050, 0.0), (0.092, 0.050, 0.135))
+    cut, flares = sd_arches(g)
+    body = np.maximum(np.minimum(sd_extrusion(g, LOWER, LOWER_HW, 0.0025), sd_extrusion(g, CABIN, CABIN_HW, 0.002)), -cut)
+    d500 = np.minimum(sd_box(g, **D500_BASE), sd_cyl_z(g, *D500_HEAD["c"], D500_HEAD["r"], D500_HEAD["z0"], D500_HEAD["z1"]))
+    chassis = np.minimum.reduce([sd_box(g, **CHASSIS), sd_cyl_y(g, WHEELBASE / 2, TYRE_R, AXLE_R, AXLE_HW),
+                                 sd_cyl_y(g, -WHEELBASE / 2, TYRE_R, AXLE_R, AXLE_HW), sd_box(g, **REAR_HOLDER)])
+    head = lambda v, n: np.where((v[:, 2] > D500_HEAD["z0"] + 0.0005)[:, None], [[72, 74, 80]], [[40, 41, 45]])
+    truck = build("truck", g, [("body", body, lambda v, n: bronco_colours(v, n, paint)), ("flares", flares, TRIM),
+                               ("phone", sd_box(g, **PHONE), (27, 28, 31)), ("d500", d500, head), ("chassis", chassis, DARK)])
+
+    g2 = Grid((-0.160, -0.060, 0.0), (0.006, 0.060, 0.165))
     a, b, r = fit_mast(L)
-    mast = sd_capsule(g2, a, b, r)
-    print(f"mast: {np.round(a, 4)} -> {np.round(b, 4)}, radius {r * 1000:.1f} mm")
     da, db = fit_drawbar(L)
-    print(f"drawbar: {np.round(da, 4)} -> {np.round(db, 4)}")
-    bar = np.minimum(sd_capsule(g2, da, db, 0.0035), sd_box(g2, **BED))
-    near = lambda f, tol: trilinear(f, (L - g2.lo) / VOX) <= tol
-    away = ~(near(flow3, 0.003) | near(mast, 0.004) | near(bar, 0.004))
-    rest2 = carve(g2, L[away])
-    trailer = build("trailer", g2, [("flow3", occ(flow3), 3), ("mast", occ(mast), (52, 53, 58)), ("frame", occ(bar), (70, 70, 74)),
-                                    ("carved", rest2, 5)], L, LC)
+    tw = meta["trailerWheel"]
+    print(f"mast {np.round(a, 4)} -> {np.round(b, 4)} r {r * 1000:.1f} mm; drawbar {np.round(da, 4)} -> {np.round(db, 4)}")
+    trailer = build("trailer", g2, [
+        ("flow3", sd_box(g2, **FLOW3), white),
+        ("tray", sd_tray(g2), GREY),
+        ("tube", sd_tube(g2, TUBE, TUBE_R), orange),
+        ("mast", sd_capsule(g2, a, b, r), (52, 53, 58)),
+        ("drawbar", sd_capsule(g2, da, db, 0.0035), GREY),
+        ("axle", sd_capsule(g2, (tw["x"], -tw["y"], tw["r"]), (tw["x"], tw["y"], tw["r"]), TRAILER_AXLE_R), DARK),
+    ])
 
     out_meta = {
         "source": meta.get("source"),
         "units": "0.1 mm",
         "parts": [{"name": "truck", "vertices": len(truck[0]), "indices": truck[3].size},
                   {"name": "trailer", "vertices": len(trailer[0]), "indices": trailer[3].size}],
-        "trailerWheel": meta.get("trailerWheel"),
+        "trailerWheel": tw,
     }
     js = json.dumps(out_meta).encode()
     js += b" " * (-len(js) % 4)
@@ -512,9 +426,9 @@ def main(src, dst):
         cc[:, :3] = np.clip(np.round(col), 0, 255)
         chunks += [q.tobytes(), nn.tobytes(), cc.tobytes(), tris.astype("<u4").tobytes()]
     raw = b"".join(chunks)
-    open(dst, "wb").write(gzip.compress(raw, 9))
-    print(json.dumps(out_meta))
-    print(f"wrote {dst}: {len(raw)} bytes, {len(gzip.compress(raw, 9))} gzipped")
+    gz = gzip.compress(raw, 9)
+    open(dst, "wb").write(gz)
+    print(f"wrote {dst}: {len(raw)} bytes, {len(gz)} gzipped")
 
 
 if __name__ == "__main__":

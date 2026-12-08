@@ -25,9 +25,9 @@ try {
   v.startAutoExplore();                // drive a while so it swings
   await sleep(20000);
   report.trailerView = v.trailerView;
-  const shoot = async (name, yaw, pitch, span = 0.45) => {
+  const shoot = async (name, yaw, pitch, span = 0.45, back = 0.05) => {
     const p = v._shownPose();
-    Object.assign(v.mapView, { cx: p.x - 0.05 * Math.cos(p.theta), cy: p.y - 0.05 * Math.sin(p.theta), orbitYaw: p.theta + yaw, orbitPitch: pitch, spanM: span });
+    Object.assign(v.mapView, { cx: p.x - back * Math.cos(p.theta), cy: p.y - back * Math.sin(p.theta), orbitYaw: p.theta + yaw, orbitPitch: pitch, spanM: span });
     await sleep(900);
     pics[name] = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
   };
@@ -39,6 +39,9 @@ try {
   await shoot('side', -Math.PI / 2, 0.15);
   await shoot('top', 0, 1.35, 0.6);
   await shoot('far', -2.0, 0.6, 3);
+  await shoot('truck_close', -2.6, 0.25, 0.22, 0);
+  await shoot('truck_close2', 2.6, 0.25, 0.22, 0);
+  await shoot('truck_close3', Math.PI, 0.3, 0.22, 0);
   f.contentDocument.getElementById('chk-truck-model').click();
   report.layerOff = a.state?.mapLayers?.truckModel ?? v.mapView.layers?.truckModel ?? null;
   await shoot('wire_front_left', -2.3, 0.45);
