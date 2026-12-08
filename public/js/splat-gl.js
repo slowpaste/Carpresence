@@ -9,6 +9,8 @@
  * splat-gauss.js placeGaussians (map metres, covariance in dm^2), the order from sortByDepth.
  */
 
+import { GHOST_ALPHA_GAUSS } from './map-cutaway.js';
+
 const VS = `#version 300 es
 precision highp float;
 precision highp int;
@@ -22,6 +24,10 @@ uniform int u_shK;            // coefficients a channel (0: none, 3, 8, 15)
 uniform vec3 u_shScale;       // per band
 uniform vec3 u_eye;           // camera position (map)
 uniform mat3 u_toSplat;       // map direction -> the splat's own frame (where its colours were trained)
+uniform vec4 u_cut;           // cutaway (map-cutaway.js): strength, height, depth where it starts, where it's full
+uniform vec4 u_cone;          // the low cut: truck's screen position (view x, y over depth), radius full and faded out
+uniform float u_cutLow;       // the low cut's height
+uniform float u_ghost;        // how much of a cut-away Gaussian shows
 in vec2 a_quad;
 in uint a_index;
 out vec4 v_col;
@@ -49,6 +55,13 @@ void main() {
   gl_Position = vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, 0.0, 1.0);
   uint rgba = t0.w;
   v_col = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
+  if (u_cut.x > 0.0) {   // between the camera and the truck, above the cut: faint
+    float wz = uintBitsToFloat(t0.z);
+    float hi = smoothstep(u_cut.y, u_cut.y + 0.05, wz);
+    float cone = (1.0 - smoothstep(u_cone.z, u_cone.w, length(vec2(v.x, v.y) * iz - u_cone.xy))) * smoothstep(u_cutLow, u_cutLow + 0.05, wz);
+    float cutA = u_cut.x * (1.0 - smoothstep(u_cut.w, u_cut.z, v.z)) * max(hi, cone);
+    v_col.a *= 1.0 - cutA * (1.0 - u_ghost);
+  }
   if (u_shK > 0) {
     int j = int(a_index);
     ivec2 sc = ivec2((j % 682) * 3, j / 682);
@@ -117,7 +130,7 @@ export class GaussianView {
       return false;
     }
     gl.useProgram(this.prog);
-    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
+    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat', 'u_cut', 'u_cone', 'u_cutLow', 'u_ghost'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     const quad = gl.createBuffer();
@@ -220,6 +233,11 @@ export class GaussianView {
     gl.uniform1f(this.u.u_dist, cam.dist);
     gl.uniform1f(this.u.u_focal, cam.focalPx);
     gl.uniform2f(this.u.u_size, W, H);
+    const cut = cam.cut;
+    gl.uniform4f(this.u.u_cut, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.d1 : -1);
+    gl.uniform4f(this.u.u_cone, cut ? cut.tx : 0, cut ? cut.ty : 0, cut ? cut.r0 : 0, cut ? cut.r1 : 1);
+    gl.uniform1f(this.u.u_cutLow, cut ? cut.zLow : 1e9);
+    gl.uniform1f(this.u.u_ghost, GHOST_ALPHA_GAUSS);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.shTex);
     gl.uniform1i(this.u.u_sh, 1);

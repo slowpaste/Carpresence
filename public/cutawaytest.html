@@ -1,0 +1,123 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>3D map cutaway (cockpit simulator)</title>
+<style>body{margin:0;background:#111;color:#ccc;font:12px monospace}iframe{width:1280px;height:800px;border:0;display:block}</style></head>
+<body><div id="bar">starting</div><iframe id="f" src="/"></iframe>
+<script type="module">
+// Opens the cockpit (simulator), explores a while so the map has walls, then views the truck in the 3D
+// map from low and far out (the camera outside the room) with the cutaway on and off, and from
+// straight above (where it turns itself off). Counts how much of the picture is ghosted. Results go
+// to the stream store as feed_meta (pictures in chunks).
+const f = document.getElementById('f'), bar = document.getElementById('bar');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const report = { steps: [] }, pics = {}, errs = [];
+const step = (s) => { report.steps.push(s); bar.textContent = s; };
+f.addEventListener('load', () => { f.contentWindow.addEventListener('error', (e) => errs.push(String(e.message))); f.contentWindow.addEventListener('unhandledrejection', (e) => errs.push('rej ' + e.reason)); });
+async function app() {
+  for (let i = 0; i < 300; i++) { const a = f.contentWindow?.__SCX30_APP__; if (a?.vslam) return a; await sleep(100); }
+  throw new Error('cockpit did not start');
+}
+try {
+  const a = await app();
+  step('cockpit up');
+  await sleep(4000);
+  const v = a.vslam;
+  v.mapView.is3D = true;
+  // Car view as driven: the camera springs round behind the truck while it explores on its own.
+  // Every 0.6 s, alternately with the cutaway on and off, counts how much of the truck and of the
+  // floor within 0.7 m of it is hidden behind solid (not ghosted) map points: the splat z-buffer
+  // nearer than the sample point. The worst views with it on are kept as pictures.
+  v.setMapOrientation('car');
+  v.startAutoExplore();
+  await sleep(8000);
+  const canvas0 = () => f.contentDocument.getElementById('map-canvas');
+  const hidden = () => {
+    const c = canvas0(), cam = v._get3DCameraParams(c.width, c.height), sp = v._splat;
+    if (!sp || sp.w !== c.width) return null;
+    const p = v._shownPose(), ct = Math.cos(p.theta), st = Math.sin(p.theta), z0 = p.z || 0;
+    const test = (pts) => { let n = 0, h = 0;
+      for (const [x, y, z] of pts) { const q = v._project3D(x, y, z, cam); if (!q) continue;
+        const ix = Math.round(q.px), iy = Math.round(q.py); if (ix < 0 || iy < 0 || ix >= sp.w || iy >= sp.h) continue;
+        n++; if (sp.zbuf[iy * sp.w + ix] < q.depth - 0.03) h++; }
+      return n ? h / n : 0; };
+    const truck = [], floor = [];
+    for (let a = -0.12; a <= 0.12; a += 0.03) for (let b = -0.035; b <= 0.035; b += 0.035) for (const z of [0.03, 0.07, 0.12])
+      truck.push([p.x + a * ct - b * st, p.y + a * st + b * ct, z0 + z]);
+    for (let r = 0.15; r <= 0.7; r += 0.1) for (let t = 0; t < 6.28; t += 0.35) floor.push([p.x + r * Math.cos(t), p.y + r * Math.sin(t), z0 + 0.01]);
+    // the screen in front of the truck: share of the middle of the picture covered by solid points
+    // more than 15 cm nearer the camera than the truck
+    const q = v._project3D(p.x, p.y, z0 + 0.06, cam); let blk = 0, nb = 0;
+    if (q) for (let y = Math.floor(sp.h * 0.15); y < sp.h * 0.95; y += 4) for (let x = Math.floor(sp.w * 0.2); x < sp.w * 0.8; x += 4) {
+      nb++; if (sp.zbuf[y * sp.w + x] < q.depth - 0.15) blk++; }
+    return { truck: test(truck), floor: test(floor), screen: nb ? blk / nb : 0, cut: !!cam.cut, yaw: v.mapView.orbitYaw, pitch: v.mapView.orbitPitch };
+  };
+  const stats = (arr, k) => { const xs = arr.map((h) => h[k]).sort((a, b) => a - b);
+    return { mean: +(xs.reduce((a, b) => a + b, 0) / xs.length).toFixed(3), p90: +xs[Math.floor(xs.length * 0.9)].toFixed(3),
+      over20: +(xs.filter((x) => x > 0.2).length / xs.length).toFixed(3) }; };
+  const drive = async (label, n) => {
+    const samples = { on: [], off: [] }, worst = [];
+    for (let i = 0; i < n; i++) {
+      const on = i % 2 === 0;
+      v.mapView.cutaway = on;
+      await sleep(600);
+      const h = hidden(); if (!h) continue;
+      samples[on ? 'on' : 'off'].push(h);
+      const sc = h.truck + h.floor + h.screen;
+      if (on && sc > 0.1) {
+        worst.push({ s: sc, i, h, pic: canvas0().toDataURL('image/png') });
+        worst.sort((a, b) => b.s - a.s); worst.length = Math.min(worst.length, 4);
+      }
+      if (!on && i % 40 === 1) pics[`${label}_off_${i}`] = canvas0().toDataURL('image/png');
+    }
+    v.mapView.cutaway = true;
+    const r = { n: samples.on.length };
+    for (const k of ['truck', 'floor', 'screen']) { r[k + 'On'] = stats(samples.on, k); r[k + 'Off'] = stats(samples.off, k); }
+    r.worst = worst.map((w) => ({ i: w.i, ...w.h }));
+    worst.forEach((w, k) => { pics[`${label}_worst_${k}`] = w.pic; });
+    report[label] = r;
+  };
+  await drive('drive', 120);
+  // A real room's walls go up to the ceiling: every wall point the map has (over 30 cm) is extended
+  // up to 2.4 m for the rest of the drive (this page only, by wrapping the map's iterator)
+  const vm = v.voxelMap, each = vm.forEachOccupied.bind(vm);
+  vm.forEachOccupied = (x0, y0, x1, y1, fn) => each(x0, y0, x1, y1, (x, y, z, l, isFloor, cell) => {
+    fn(x, y, z, l, isFloor, cell);
+    if (!isFloor && z > 0.3 && z < 0.4) for (let zz = z + 0.05; zz < 2.4; zz += 0.05) fn(x, y, zz, l, false, undefined);
+  });
+  await drive('tall', 160);
+  v.setMapOrientation('map');
+  v.autoExplore = false; v.clearGoal();
+  await sleep(1500);
+  const canvas = () => f.contentDocument.getElementById('map-canvas');
+  const shoot = async (name, yaw, pitch, span) => {
+    const p = v._shownPose();
+    Object.assign(v.mapView, { cx: p.x, cy: p.y, orbitYaw: p.theta + yaw, orbitPitch: pitch, spanM: span, spanTarget: null });
+    await sleep(900);
+    const cam = v._get3DCameraParams(canvas().width, canvas().height);
+    report[name] = { cut: cam.cut, dist: cam.dist };
+    pics[name] = canvas().toDataURL('image/png');
+  };
+  for (const [i, yaw] of [Math.PI, Math.PI / 2, 0].entries()) {
+    v.mapView.cutaway = true;
+    await shoot(`on_${i}`, yaw, 0.35, 2.6);
+    v.mapView.cutaway = false;
+    await shoot(`off_${i}`, yaw, 0.35, 2.6);
+  }
+  v.mapView.cutaway = true;
+  await shoot('top', 0, 1.45, 2.6);
+  await shoot('mid', Math.PI, 0.9, 2.6);
+  f.contentDocument.getElementById('chk-cutaway').click();
+  report.checkboxOff = v.mapView.cutaway === false && f.contentWindow.localStorage.getItem('teleplisence.cutaway') === '0';
+  f.contentDocument.getElementById('chk-cutaway').click();
+  report.checkboxOn = v.mapView.cutaway === true;
+} catch (e) { errs.push(String(e && e.stack || e)); }
+report.errs = errs;
+step('done');
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
+ws.onopen = () => {
+  for (const [k, d] of Object.entries(pics)) {
+    for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'cutaway', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
+  }
+  ws.send(JSON.stringify({ type: 'map_feed', session: 'cutaway', m: [{ type: 'feed_meta', report }] }));
+  setTimeout(() => ws.close(), 1500);
+};
+</script></body></html>

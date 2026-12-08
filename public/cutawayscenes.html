@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>3D map cutaway: room scenes (cockpit simulator)</title>
+<style>body{margin:0;background:#111;color:#ccc;font:12px monospace}iframe{width:1280px;height:800px;border:0;display:block}</style></head>
+<body><div id="bar">starting</div><iframe id="f" src="/"></iframe>
+<script type="module">
+// The cutaway in the views people actually use: the car view (camera sprung round behind the truck,
+// 28° tilt) and zoomed-out / lower orbits, in a room with walls up to the ceiling (2.4 m), built
+// round wherever the parked simulator truck is: backed up to a wall, in a corner, alongside a wall
+// while turning, in a corridor, behind a table, zoomed out. The map's own points are replaced by
+// the room's (this page only). For each scene, with the cutaway on and off: how much of the truck,
+// of the floor within 0.7 m of it and of the middle of the screen is hidden behind solid points.
+// Results go to the stream store as feed_meta (pictures in chunks).
+const f = document.getElementById('f'), bar = document.getElementById('bar');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const report = { scenes: {} }, pics = {}, errs = [];
+const step = (s) => { report.steps = (report.steps || []).concat(s); bar.textContent = s; };
+f.addEventListener('load', () => { f.contentWindow.addEventListener('error', (e) => errs.push(String(e.message))); f.contentWindow.addEventListener('unhandledrejection', (e) => errs.push('rej ' + e.reason)); });
+async function app() {
+  for (let i = 0; i < 300; i++) { const a = f.contentWindow?.__SCX30_APP__; if (a?.vslam) return a; await sleep(100); }
+  throw new Error('cockpit did not start');
+}
+try {
+  const a = await app();
+  step('cockpit up');
+  await sleep(5000);
+  const v = a.vslam;
+  a.state.mapLayers.camColour = false;     // the room's points only
+  v.mapView.is3D = true;
+  const canvas = () => f.contentDocument.getElementById('map-canvas');
+  const P = v._shownPose(), ct = Math.cos(P.theta), st = Math.sin(P.theta);
+  // truck frame: a ahead, b to the left → map
+  const W = (a2, b2) => [P.x + a2 * ct - b2 * st, P.y + a2 * st + b2 * ct];
+  let room = [];
+  const wall = (a0, b0, a1, b1, z0 = 0, z1 = 2.4) => {     // a vertical wall between two truck-frame points
+    const L = Math.hypot(a1 - a0, b1 - b0), n = Math.max(1, Math.round(L / 0.03));
+    for (let i = 0; i <= n; i++) for (let z = z0 + 0.015; z < z1; z += 0.03) {
+      const [x, y] = W(a0 + (a1 - a0) * i / n, b0 + (b1 - b0) * i / n); room.push([x, y, z]); }
+  };
+  const slab = (a0, b0, a1, b1, z) => {                   // a horizontal slab (table top, soffit)
+    for (let a2 = a0; a2 <= a1; a2 += 0.03) for (let b2 = b0; b2 <= b1; b2 += 0.03) { const [x, y] = W(a2, b2); room.push([x, y, z]); }
+  };
+  const vm = v.voxelMap;
+  vm.forEachOccupied = (x0, y0, x1, y1, fn) => { for (const [x, y, z] of room) if (x >= x0 && x <= x1 && y >= y0 && y <= y1) fn(x, y, z, 3, false, undefined); };
+  const hidden = () => {
+    const c = canvas(), cam = v._get3DCameraParams(c.width, c.height), sp = v._splat;
+    const p = v._shownPose(), z0 = p.z || 0, c2 = Math.cos(p.theta), s2 = Math.sin(p.theta);
+    const test = (pts) => { let n = 0, h = 0;
+      for (const [x, y, z] of pts) { const q = v._project3D(x, y, z, cam); if (!q) continue;
+        const ix = Math.round(q.px), iy = Math.round(q.py); if (ix < 0 || iy < 0 || ix >= sp.w || iy >= sp.h) continue;
+        n++; if (sp.zbuf[iy * sp.w + ix] < q.depth - 0.03) h++; }
+      return n ? +(h / n).toFixed(3) : null; };
+    const truck = [], floor = [];
+    for (let a2 = -0.12; a2 <= 0.12; a2 += 0.03) for (let b2 = -0.035; b2 <= 0.035; b2 += 0.035) for (const z of [0.03, 0.07, 0.12])
+      truck.push([p.x + a2 * c2 - b2 * s2, p.y + a2 * s2 + b2 * c2, z0 + z]);
+    for (let r = 0.15; r <= 0.7; r += 0.1) for (let t = 0; t < 6.28; t += 0.35) floor.push([p.x + r * Math.cos(t), p.y + r * Math.sin(t), z0 + 0.01]);
+    const q = v._project3D(p.x, p.y, z0 + 0.06, cam); let blk = 0, nb = 0;
+    if (q) for (let y = Math.floor(sp.h * 0.15); y < sp.h * 0.95; y += 4) for (let x = Math.floor(sp.w * 0.2); x < sp.w * 0.8; x += 4) {
+      nb++; if (sp.zbuf[y * sp.w + x] < q.depth - 0.15) blk++; }
+    return { truck: test(truck), floor: test(floor), screen: nb ? +(blk / nb).toFixed(3) : null, cut: cam.cut && { k: +cam.cut.k.toFixed(2), d0: +cam.cut.d0.toFixed(2) } };
+  };
+  // walls: a rectangle in the truck frame, [back, front, right, left] distances (null = no wall)
+  const box = (back, front, right, left) => {
+    const A0 = back == null ? -6 : -back, A1 = front == null ? 6 : front, B0 = right == null ? -6 : -right, B1 = left == null ? 6 : left;
+    if (back != null) wall(A0, B0, A0, B1);
+    if (front != null) wall(A1, B0, A1, B1);
+    if (right != null) wall(A0, B0, A1, B0);
+    if (left != null) wall(A0, B1, A1, B1);
+  };
+  const scenes = [
+    // name, walls(), view: car (yaw offset, pitch, span) | orbit
+    ['backed_up', () => box(0.3, 3, 1.5, 1.5), { yawOff: 0, pitch: 28, span: 1.6 }],
+    ['backed_up_far', () => box(0.8, 3, 1.5, 1.5), { yawOff: 0, pitch: 28, span: 1.6 }],
+    ['corner', () => box(0.3, 3, 0.3, 2), { yawOff: 0, pitch: 28, span: 1.6 }],
+    ['turning_by_wall', () => box(2, 3, 0.35, 2), { yawOff: -0.8, pitch: 28, span: 1.6 }],
+    ['corridor', () => box(null, null, 0.5, 0.5), { yawOff: 0, pitch: 28, span: 1.6 }],
+    ['corridor_side', () => box(null, null, 0.5, 0.5), { yawOff: 1.4, pitch: 28, span: 1.6 }],
+    ['table_behind', () => { box(2.5, 3, 2, 2); slab(-1.2, -0.5, -0.4, 0.5, 0.75); wall(-1.2, -0.5, -1.2, -0.47, 0, 0.75); wall(-1.2, 0.47, -1.2, 0.5, 0, 0.75); }, { yawOff: 0, pitch: 28, span: 1.6 }],
+    ['soffit', () => { box(0.6, 3, 1.5, 1.5); slab(-0.6, -1.5, -0.2, 1.5, 2.1); }, { yawOff: 0, pitch: 28, span: 1.6 }],
+    ['zoomed_out', () => box(0.4, 3, 1.5, 1.5), { yawOff: 0, pitch: 28, span: 3.2 }],
+    ['zoomed_out_low', () => box(0.4, 3, 1.5, 1.5), { yawOff: 0, pitch: 18, span: 3.2 }],
+    ['low_close', () => box(0.4, 3, 1.5, 1.5), { yawOff: 0, pitch: 12, span: 1.2 }],
+    ['high_orbit', () => box(0.4, 3, 1.5, 1.5), { yawOff: 0, pitch: 50, span: 3.2 }],
+  ];
+  const only = new URLSearchParams(location.search).get('only');
+  v.setMapOrientation('car');
+  for (const [name, build, view] of scenes) {
+    if (only && !only.split(',').includes(name)) continue;
+    room = []; build();
+    const mv = v.mapView;
+    mv.mode = 'follow'; mv.carYawOffset = view.yawOff; mv.orbitPitch = view.pitch * Math.PI / 180; mv.spanM = view.span; mv.spanTarget = null;
+    const r = {};
+    for (const on of [true, false]) {
+      mv.cutaway = on;
+      await sleep(2500);
+      r[on ? 'on' : 'off'] = hidden();
+      pics[`${name}_${on ? 'on' : 'off'}`] = canvas().toDataURL('image/png');
+    }
+    mv.cutaway = true;
+    report.scenes[name] = r;
+    step(name);
+  }
+} catch (e) { errs.push(String(e && e.stack || e)); }
+report.errs = errs;
+step('done');
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
+ws.onopen = () => {
+  for (const [k, d] of Object.entries(pics)) {
+    for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'cutscenes', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
+  }
+  ws.send(JSON.stringify({ type: 'map_feed', session: 'cutscenes', m: [{ type: 'feed_meta', report }] }));
+  setTimeout(() => ws.close(), 1500);
+};
+</script></body></html>

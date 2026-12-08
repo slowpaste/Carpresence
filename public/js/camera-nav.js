@@ -283,7 +283,7 @@ function texTri(ctx, img, x0, y0, x1, y1, x2, y2, u0, v0, u1, v1, u2, v2) {
  * project(x, y, z) → {px, py} | null is the map's own projection.
  * frame: {src (drawable), sw, sh, pose {x, y, z, theta}, attitude}.
  */
-export function drawMapProjection(ctx, project, frame, { opacity = 0.85, outline = true, blocked = null, floor = true, maxM = PROJ_MAX_M, gl = true } = {}) {
+export function drawMapProjection(ctx, project, frame, { opacity = 1, outline = true, blocked = null, floor = true, maxM = PROJ_MAX_M, gl = true } = {}) {
   if (!frame?.src || !frame.pose) return 0;
   const sw = frame.sw, sh = frame.sh;
   if (!(sw > 0 && sh > 0)) return 0;

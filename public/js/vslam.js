@@ -62,6 +62,7 @@ import {
 } from './mapping.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, TOF_SENSORS, proximityWarning, yawOffset } from './truck-shape.js';
 import { TruckModelView, mat3 } from './truck-model.js';
+import { cutawayFor, isGhost, compositeGhosts } from './map-cutaway.js';
 
 export const VSLAM_IMG_W = 160;
 export const VSLAM_IMG_H = 120;
@@ -4916,7 +4917,7 @@ export class MonocularIMUVSLAM {
     const yaw = this.mapView.orbitYaw;
     const pitch = this.mapView.orbitPitch;
     const spanM = this.mapView.spanM;
-    return {
+    const cam = {
       width,
       height,
       cx: this.mapView.cx,
@@ -4929,7 +4930,21 @@ export class MonocularIMUVSLAM {
       cosP: Math.cos(pitch),
       sinP: Math.sin(pitch),
       spanM,
+      // near walls above the truck drawn as ghosts (map-cutaway.js; Layers: Cut away near walls)
+      cut: null,
     };
+    // measured from whichever is nearer the camera, the orbit's centre or the truck (car-locked
+    // views put the centre ahead of it): only what's between you and the truck is cut away
+    const P = this.pose || { x: cam.cx, y: cam.cy, z: 0 };
+    const truckDepth = cam.dist + (-(P.x - cam.cx) * cam.sinY + (P.y - cam.cy) * cam.cosY) * cam.cosP - ((P.z || 0) - cam.cz) * cam.sinP;
+    const truckInView = Math.hypot(P.x - cam.cx, P.y - cam.cy) < spanM * 0.8;
+    const onTruck = truckInView && truckDepth > 0.3;
+    // where the truck is on the screen (view x, y over depth): the low cut is round it
+    const rx = (P.x - cam.cx) * cam.cosY + (P.y - cam.cy) * cam.sinY, ry = -(P.x - cam.cx) * cam.sinY + (P.y - cam.cy) * cam.cosY;
+    const yv = ry * cam.sinP + ((P.z || 0) + 0.06 - cam.cz) * cam.cosP;
+    cam.cut = cutawayFor(this.mapView.cutaway !== false, pitch, onTruck ? Math.min(cam.dist, truckDepth) : cam.dist, P.z || 0,
+      onTruck ? rx / truckDepth : 0, onTruck ? yv / truckDepth : 0);
+    return cam;
   }
 
   _project3D(wx, wy, wz, cam) {
@@ -4954,7 +4969,7 @@ export class MonocularIMUVSLAM {
     canvas.height = h;
     const cctx = canvas.getContext('2d');
     const img = cctx.createImageData(w, h);
-    this._splat = { w, h, canvas, ctx: cctx, img, pix: new Uint32Array(img.data.buffer), zbuf: new Float32Array(w * h) };
+    this._splat = { w, h, canvas, ctx: cctx, img, pix: new Uint32Array(img.data.buffer), zbuf: new Float32Array(w * h), gpix: new Uint32Array(w * h), gz: new Float32Array(w * h) };
     return this._splat;
   }
 
@@ -4965,9 +4980,12 @@ export class MonocularIMUVSLAM {
   _render3DOrbitMap(ctx, width, height, { layers = {} } = {}) {
     const cam = this._get3DCameraParams(width, height);
     const sp = this._ensureSplatBuffers(width, height);
-    const { pix, zbuf } = sp;
+    const { pix, zbuf, gpix, gz } = sp;
     pix.fill(0);
     zbuf.fill(1e9);
+    const cut = cam.cut;
+    let ghosts = 0;
+    if (cut) gz.fill(Infinity);
 
     ctx.save();
     const bg = ctx.createLinearGradient(0, 0, 0, height);
@@ -5016,9 +5034,11 @@ export class MonocularIMUVSLAM {
       const ry = -dx * cam.sinY + dy * cam.cosY;
       const zc = cam.dist + ry * cam.cosP - dz * cam.sinP;
       if (zc <= 0.15) return false;
+      const yv = ry * cam.sinP + dz * cam.cosP;
+      const ghost = cut !== null && isGhost(cut, wx, wy, wz, zc, rx / zc, yv / zc);
       const s = cam.focalPx / zc;
       const px = W * 0.5 + rx * s;
-      const py = Hh * 0.5 - (ry * cam.sinP + dz * cam.cosP) * s;
+      const py = Hh * 0.5 - yv * s;
       let sz = sizeM * s;
       if (sz < minPx) sz = minPx;
       if (sz > 9) sz = 9;
@@ -5029,6 +5049,14 @@ export class MonocularIMUVSLAM {
       if (x1 <= x0 || y1 <= y0) return false;
       const fog = 1 - 0.5 * Math.min(1, Math.max(0, (zc - near) / (far - near)));
       const val = (0xff << 24) | ((b * fog) << 16) | ((g * fog) << 8) | (r * fog);
+      if (ghost) {   // between the camera and the truck: kept aside, laid over faintly at the end
+        ghosts++;
+        for (let yy = y0; yy < y1; yy++) {
+          let idx = yy * W + x0;
+          for (let xx = x0; xx < x1; xx++, idx++) if (zc < gz[idx]) { gz[idx] = zc; gpix[idx] = val; }
+        }
+        return true;
+      }
       for (let yy = y0; yy < y1; yy++) {
         let idx = yy * W + x0;
         for (let xx = x0; xx < x1; xx++, idx++) {
@@ -5142,6 +5170,7 @@ export class MonocularIMUVSLAM {
       }
     }
 
+    if (ghosts) compositeGhosts(pix, zbuf, gpix, gz, 1e9);
     sp.ctx.putImageData(sp.img, 0, 0);
     ctx.drawImage(sp.canvas, 0, 0);
 
@@ -5351,6 +5380,7 @@ export class MonocularIMUVSLAM {
         if (isFloor || occluded) return;
         const p = this._project3D(vx, vy, vz, cam);
         if (!p || p.depth >= depth - 0.025) return;
+        if (cam.cut && isGhost(cam.cut, vx, vy, vz, p.depth, (p.px - width * 0.5) / cam.focalPx, (height * 0.5 - p.py) / cam.focalPx)) return;   // cut away: doesn't hide what's behind
         const radius = Math.max(2, Math.min(9, GRID_RES_M * 0.95 * p.scale) / 2) + 2;
         if (Math.abs(p.px - canvasX) <= radius && Math.abs(p.py - canvasY) <= radius) occluded = true;
       });

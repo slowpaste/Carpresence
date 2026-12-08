@@ -20,6 +20,7 @@
  */
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { GaussianView } from './splat-gl.js';
+import { isGhost, compositeGhosts } from './map-cutaway.js';
 
 const SELECTED_KEY = 'carpresence.splat.selected.v1';
 const SHOW_KEY = 'carpresence.splat.show.v1';
@@ -499,17 +500,20 @@ export class SplatLayer {
 
   _draw3D(ctx, W, H) {
     const v = this.vslam, cam = v._get3DCameraParams(W, H);
-    const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H].map((x) => (+x).toFixed(4)).join(',');
+    const cut = cam.cut;
+    const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.tx : 0, cut ? cut.ty : 0].map((x) => (+x).toFixed(4)).join(',');
     if (this.photo && this.gview?.count && this._drawPhoto(ctx, cam, key, W, H)) return;
     let c = this.view3d;
     if (!c || c.key !== key) {
       if (!c || c.w !== W || c.h !== H) {
         const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
         const cctx = canvas.getContext('2d'), img = cctx.createImageData(W, H);
-        c = { canvas, cctx, img, pix: new Uint32Array(img.data.buffer), z: new Float32Array(W * H), w: W, h: H };
+        c = { canvas, cctx, img, pix: new Uint32Array(img.data.buffer), z: new Float32Array(W * H), gpix: new Uint32Array(W * H), gz: new Float32Array(W * H), w: W, h: H };
       }
       c.key = key;
       c.pix.fill(0); c.z.fill(Infinity);
+      if (cut) c.gz.fill(Infinity);
+      let ghosts = 0;
       const { xyz, rgba, order } = this.world;
       const step = Math.max(1, Math.floor(order.length / MAX_3D_POINTS));
       for (let k = 0; k < order.length; k += step) {
@@ -519,11 +523,16 @@ export class SplatLayer {
         const sz = Math.max(1, Math.min(6, Math.round(0.03 * p.scale * Math.sqrt(step))));
         const x0 = Math.round(p.px - sz / 2), y0 = Math.round(p.py - sz / 2);
         const col = (255 << 24) | (rgba[i * 4 + 2] << 16) | (rgba[i * 4 + 1] << 8) | rgba[i * 4];
+        // between the camera and the truck (map-cutaway.js): kept aside, laid over faintly
+        const ghost = cut && isGhost(cut, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2], p.depth, (p.px - W / 2) / cam.focalPx, (H / 2 - p.py) / cam.focalPx);
+        const zb = ghost ? c.gz : c.z, pb = ghost ? c.gpix : c.pix;
+        if (ghost) ghosts++;
         for (let y = Math.max(0, y0); y < Math.min(H, y0 + sz); y++) for (let x = Math.max(0, x0); x < Math.min(W, x0 + sz); x++) {
           const j = y * W + x;
-          if (p.depth < c.z[j]) { c.z[j] = p.depth; c.pix[j] = col; }
+          if (p.depth < zb[j]) { zb[j] = p.depth; pb[j] = col; }
         }
       }
+      if (ghosts) compositeGhosts(c.pix, c.z, c.gpix, c.gz, Infinity);
       c.cctx.putImageData(c.img, 0, 0);
       this.view3d = c;
     }

@@ -968,6 +968,18 @@ $('slider-cam-project').addEventListener('input', (e) => { state.mapLayers.camPr
 for (const [key, el] of [['scan', chkScan], ['trajectory', chkTrajectory], ['loops', chkLoops], ['keyframes', chkKeyframes]]) {
   el.addEventListener('change', () => { state.mapLayers[key] = el.checked; });
 }
+// Cutaway in the 3D map (map-cutaway.js): near walls drawn faint; remembered on this device
+{
+  const chk = $('chk-cutaway');
+  try { vslam.mapView.cutaway = localStorage.getItem('teleplisence.cutaway') !== '0'; } catch { /* storage off */ }
+  if (chk) {
+    chk.checked = vslam.mapView.cutaway !== false;
+    chk.addEventListener('change', () => {
+      vslam.mapView.cutaway = chk.checked;
+      try { localStorage.setItem('teleplisence.cutaway', chk.checked ? '1' : '0'); } catch { /* storage off */ }
+    });
+  }
+}
 // Scanned truck in the 3D map (truck-model.js) or the wireframe; remembered on this device
 {
   const chk = $('chk-truck-model');
