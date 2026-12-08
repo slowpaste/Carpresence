@@ -169,6 +169,8 @@ class SplatStore:
         POST /api/splats/<id>/align      {"T": [12 numbers], "quality", "accepted"} the alignment last
                                          found (accepted: a person confirmed a best guess)
         POST /api/splats/<id>/delete
+        POST /api/splats/<id>/gaussians  the full Gaussians for the photographic view (b"GSP1": position,
+        GET  /api/splats/<id>/gaussians  size, rotation, colour, opacity; public/js/splat-gauss.js)
     """
 
     MAX_BYTES = 48 * 1024 * 1024
@@ -229,11 +231,23 @@ class SplatStore:
         if not meta:
             return js("404 Not Found", {"error": "no such splat"})
         action = parts[4] if len(parts) > 4 else ""
-        if not action and method == "GET":
+        if method == "GET" and action in ("", "gaussians"):
             try:
-                return "200 OK", "application/octet-stream", (self.root / f"{sid}.cps").read_bytes()
+                return "200 OK", "application/octet-stream", (self.root / f"{sid}.{'gsp' if action else 'cps'}").read_bytes()
             except OSError:
                 return js("404 Not Found", {"error": "file missing"})
+        if action == "gaussians" and method == "POST":
+            if who.get("kind") != "browser":
+                return js("403 Forbidden", {"error": "log in with a user to load splats"})
+            if not body.startswith(b"GSP1") or len(body) > self.MAX_BYTES:
+                return js("400 Bad Request", {"error": "not a Gaussian set (the cockpit converts the file before upload)"})
+            tmp = self.root / f"{sid}.gtmp"
+            tmp.write_bytes(body)
+            tmp.replace(self.root / f"{sid}.gsp")
+            meta["gaussians"] = {"n": struct.unpack_from("<I", body, 8)[0] if len(body) >= 12 else 0, "bytes": len(body)}
+            (self.root / f"{sid}.json").write_text(json.dumps(meta))
+            print(f"[relay] splat {sid}: {meta['gaussians']['n']} Gaussians uploaded by {who.get('user')}", flush=True)
+            return js("200 OK", meta)
         if method != "POST":
             return js("405 Method Not Allowed", {"error": "POST"})
         if who.get("kind") not in ("browser", "guest"):
@@ -254,7 +268,7 @@ class SplatStore:
         if action == "delete":
             if who.get("kind") != "browser":
                 return js("403 Forbidden", {"error": "log in with a user to delete splats"})
-            for ext in (".cps", ".json"):
+            for ext in (".cps", ".gsp", ".json"):
                 (self.root / f"{sid}{ext}").unlink(missing_ok=True)
             print(f"[relay] splat {sid} deleted by {who.get('user')}", flush=True)
             return js("200 OK", {"deleted": sid})
@@ -1452,7 +1466,7 @@ class Server:
                 want = 0
             cap = 16384
             # A splat upload is large: allowed only to a logged-in user, checked before reading it
-            if path == "/api/splats" and want > cap:
+            if (path == "/api/splats" or (path.startswith("/api/splats/") and path.endswith("/gaussians"))) and want > cap:
                 who = self.auth(headers)
                 if not who or who["kind"] != "browser" or want > SplatStore.MAX_BYTES:
                     writer.write(response("413 Payload Too Large", "application/json",

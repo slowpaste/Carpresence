@@ -13,13 +13,20 @@
  * the map still roughly agrees with it.
  *
  * Drawn on the map: top-down (2D) as an image of what is near the floor, coloured; in the 3D map
- * as coloured points with their own depth test. The ceiling is left out so the room can be seen.
+ * photographic (every Gaussian as the trainer made it, splat-gl.js; the full set is uploaded next
+ * to the compact copy and kept in its own worker, splat-gauss-worker.js), or as coloured points
+ * when the full set isn't there (uploaded before it was kept) or WebGL2 isn't. The ceiling is left
+ * out so the room can be seen.
  */
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
+import { GaussianView } from './splat-gl.js';
 
 const SELECTED_KEY = 'carpresence.splat.selected.v1';
 const SHOW_KEY = 'carpresence.splat.show.v1';
 const OPACITY_KEY = 'carpresence.splat.opacity.v1';
+const PHOTO_KEY = 'carpresence.splat.photo.v1';
+// Phones draw fewer Gaussians (softer, but smooth)
+const GAUSS_BUDGET = (navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 900) ? 500_000 : 2_000_000;
 const CHECK_EVERY_MS = 8000;
 const TOPDOWN_RES_M = 0.02;
 const MAX_3D_POINTS = 90000;
@@ -54,6 +61,18 @@ export class SplatLayer {
       this.pending.delete(e.data.rid);
       e.data.ok ? p.resolve(e.data) : p.reject(new Error(e.data.error));
     };
+    // Photographic view: the full Gaussians in their own worker, drawn with WebGL2
+    this.photo = localStorage.getItem(PHOTO_KEY) !== '0';
+    this.gview = null;
+    this.gauss = { n: 0, gen: 0, placing: false, placeAgain: null, sorting: false, sortKey: '', drawnKey: '', note: '' };
+    this.gworker = new Worker(new URL('./splat-gauss-worker.js', import.meta.url), { type: 'module' });
+    this.gworker.onmessage = this.worker.onmessage;
+    // A worker that fails (a module that doesn't load, out of memory) answers nothing: fail what waits
+    const failed = (e) => {
+      for (const [rid, p] of this.pending) { this.pending.delete(rid); p.reject(new Error(e.message || 'splat worker failed')); }
+    };
+    this.worker.onerror = failed;
+    this.gworker.onerror = failed;
     this._wire();
     this.refreshList().then(() => {
       const id = localStorage.getItem(SELECTED_KEY);
@@ -61,12 +80,78 @@ export class SplatLayer {
     });
   }
 
-  call(op, data = {}, transfer = []) {
+  call(op, data = {}, transfer = [], worker = this.worker) {
     const rid = ++this.rid;
     return new Promise((resolve, reject) => {
       this.pending.set(rid, { resolve, reject });
-      this.worker.postMessage({ rid, op, ...data }, transfer);
+      worker.postMessage({ rid, op, ...data }, transfer);
     });
+  }
+
+  gcall(op, data = {}, transfer = []) { return this.call(op, data, transfer, this.gworker); }
+
+  photoNote(text) {
+    this.gauss.note = text;
+    const el = this.$('splat-photo');
+    if (el) el.textContent = text;
+  }
+
+  /** A full Gaussian set (GSP1) for the current splat: into the worker, then placed when the splat is. */
+  async _setGaussians(buf, gen = this.gauss.gen) {
+    if (!GaussianView.supported()) { this.photoNote('Photographic view needs WebGL2: shown as points.'); return; }
+    const { n } = await this.gcall('set', { buf }, [buf]);
+    if (gen !== this.gauss.gen) return;
+    this.gauss.n = n;
+    this.photoNote(`Photographic view: ${n.toLocaleString()} Gaussians${n > GAUSS_BUDGET ? ` (${GAUSS_BUDGET.toLocaleString()} on this device)` : ''}.`);
+    const r = this.result?.ok ? this.result : this.maybe;
+    if (r?.T) this._placeGaussians(r);
+  }
+
+  async _loadGaussians(entry) {
+    const gen = this.gauss.gen;
+    if (!entry.gaussians) { this.photoNote('Shown as points: load the original file again for the photographic view.'); return; }
+    try {
+      this.photoNote(`Downloading the photographic copy (${(entry.gaussians.bytes / 1e6).toFixed(0)} MB)…`);
+      const r = await fetch(`/api/splats/${entry.id}/gaussians`);
+      if (!r.ok) throw new Error(`${r.status}`);
+      const buf = await r.arrayBuffer();
+      if (gen === this.gauss.gen) await this._setGaussians(buf, gen);
+    } catch (err) {
+      if (gen === this.gauss.gen) this.photoNote(`Photographic copy not loaded (${err.message}): shown as points.`);
+    }
+  }
+
+  /** Put the Gaussians where placement r puts the splat (in the worker), then sort for the view. */
+  async _placeGaussians(r) {
+    if (!this.gauss.n || !r?.T) return;
+    const last = this.gauss.placedT;
+    if (last && this.gview?.count && r.T.every((v, i) => Math.abs(v - last[i]) < 0.003)) return;   // refits that hardly move
+    if (this.gauss.placing) { this.gauss.placeAgain = r; return; }
+    this.gauss.placing = true;
+    const gen = this.gauss.gen;
+    try {
+      const zMax = r.plan?.hasCeil ? 0.8 * r.plan.heightM : 1.8;
+      const res = await this.gcall('place', { T: r.T, zMin: -0.15, zMax, budget: GAUSS_BUDGET });
+      if (gen !== this.gauss.gen) return;
+      this.gview = this.gview || new GaussianView();
+      this.gview.setData(res);
+      this.gauss.placedT = r.T;
+      this.gauss.sortKey = ''; this.gauss.drawnKey = '';
+    } catch (err) {
+      this.photoNote(`Photographic view failed (${err.message}): shown as points.`);
+    } finally {
+      this.gauss.placing = false;
+      const again = this.gauss.placeAgain;
+      this.gauss.placeAgain = null;
+      if (again && gen === this.gauss.gen) this._placeGaussians(again);
+    }
+  }
+
+  _resetGaussians() {
+    this.gauss.gen++;
+    this.gauss.n = 0; this.gauss.sortKey = ''; this.gauss.drawnKey = ''; this.gauss.placedT = null;
+    if (this.gview) this.gview.count = 0;
+    this.photoNote('');
   }
 
   status(text) {
@@ -84,6 +169,8 @@ export class SplatLayer {
     this.$('splat-select')?.addEventListener('change', (e) => this.select(e.target.value));
     const show = this.$('chk-splat-show');
     if (show) { show.checked = this.show; show.addEventListener('change', () => { this.show = show.checked; localStorage.setItem(SHOW_KEY, this.show ? '1' : '0'); }); }
+    const photo = this.$('chk-splat-photo');
+    if (photo) { photo.checked = this.photo; photo.addEventListener('change', () => { this.photo = photo.checked; localStorage.setItem(PHOTO_KEY, this.photo ? '1' : '0'); this.gauss.drawnKey = ''; this.view3d = null; }); }
     const op = this.$('slider-splat-opacity');
     if (op) { op.value = this.opacity; op.addEventListener('input', () => { this.opacity = +op.value; localStorage.setItem(OPACITY_KEY, String(this.opacity)); }); }
     // Drop a file anywhere on the map
@@ -135,7 +222,23 @@ export class SplatLayer {
         await this.refreshList();
       }
       this.busy = false;
-      await this.match(true);
+      const placing = this.match(true);
+      if (r.gauss) {
+        // The full Gaussians: saved on the server too (for the photographic view on every device)
+        const gauss = r.gauss, gen = this.gauss.gen;
+        if (entry) {
+          this.photoNote(`Saving the photographic copy (${(gauss.byteLength / 1e6).toFixed(0)} MB) on the server…`);
+          try {
+            const up = await fetch(`/api/splats/${entry.id}/gaussians`, { method: 'POST', body: gauss, headers: { 'Content-Type': 'application/octet-stream' } });
+            if (!up.ok) throw new Error((await up.json().catch(() => ({}))).error || up.status);
+            await this.refreshList();
+          } catch (err) {
+            this.photoNote(`Photographic copy not saved on the server (${err.message}).`);
+          }
+        }
+        if (gen === this.gauss.gen) await this._setGaussians(gauss, gen);
+      } else this.photoNote('This file has no Gaussian shapes (a point cloud): shown as points.');
+      await placing;
     } catch (err) {
       this.status(`Couldn't load ${f.name}: ${err.message}`);
     } finally { this.busy = false; }
@@ -155,6 +258,7 @@ export class SplatLayer {
       const buf = await r0.arrayBuffer();
       const r = await this.call('load', { buf }, [buf]);
       this._setCloud({ id, name: entry.name, n: r.n, pos: r.pos, rgba: r.rgba });
+      this._loadGaussians(entry);
       localStorage.setItem(SELECTED_KEY, id);
       const sel = this.$('splat-select');
       if (sel) sel.value = id;
@@ -185,6 +289,7 @@ export class SplatLayer {
 
   _clear() {
     this.active = null; this.result = null; this._setMaybe(null); this.world = null; this.topdown = null; this.view3d = null;
+    this._resetGaussians();
     const s = this.$('splat-summary'); if (s) s.textContent = '';
     this.status('Load a splat to place it on the map.');
   }
@@ -192,6 +297,7 @@ export class SplatLayer {
   _setCloud(c) {
     this.active = c;
     this.result = null; this._setMaybe(null); this.world = null; this.topdown = null; this.view3d = null;
+    this._resetGaussians();
     this.misses = 0; this.lastFullOcc = 0; this.savedT = null;
   }
 
@@ -316,6 +422,7 @@ export class SplatLayer {
     ctx.putImageData(img, 0, 0);
     this.topdown = { canvas, x0, y1, res };
     this.view3d = null;
+    this._placeGaussians(r);
   }
 
   /** Called every frame; cheap unless a check is due. */
@@ -349,6 +456,7 @@ export class SplatLayer {
   _draw3D(ctx, W, H) {
     const v = this.vslam, cam = v._get3DCameraParams(W, H);
     const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H].map((x) => (+x).toFixed(4)).join(',');
+    if (this.photo && this.gview?.count && this._drawPhoto(ctx, cam, key, W, H)) return;
     let c = this.view3d;
     if (!c || c.key !== key) {
       if (!c || c.w !== W || c.h !== H) {
@@ -378,6 +486,26 @@ export class SplatLayer {
     ctx.drawImage(c.canvas, 0, 0);
   }
 }
+
+/** Photographic: re-sort when the camera has turned or moved enough, redraw when it moved at all. */
+SplatLayer.prototype._drawPhoto = function (ctx, cam, key, W, H) {
+  const g = this.gauss, view = this.gview;
+  const r = GaussianView.rows(cam);
+  const cx = cam.cx - r.z[0] * cam.dist, cy = cam.cy - r.z[1] * cam.dist, cz = cam.cz - r.z[2] * cam.dist;   // eye
+  const sortKey = [r.z[0], r.z[1], r.z[2]].map((x) => x.toFixed(2)).concat([cx, cy, cz].map((x) => x.toFixed(1))).join(',');
+  if (sortKey !== g.sortKey && !g.sorting) {
+    g.sorting = true;
+    const gen = g.gen, count = view.count;
+    this.gcall('sort', { zRow: r.z, cam: [cam.cx, cam.cy, cam.cz], dist: cam.dist })
+      .then(({ order }) => { if (gen === g.gen && order.length === view.count && count === view.count) { view.setOrder(order); g.sortKey = sortKey; g.drawnKey = ''; } })
+      .catch(() => {})
+      .finally(() => { g.sorting = false; });
+  }
+  if (!view.ready) return false;
+  if (g.drawnKey !== key) { view.render(cam, W, H); g.drawnKey = key; }
+  ctx.drawImage(view.canvas, 0, 0);
+  return true;
+};
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

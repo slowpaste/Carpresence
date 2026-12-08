@@ -3,9 +3,10 @@
  * copy the relay keeps for every device (relay/relay.py SplatStore).
  *
  * Read: 3DGS .ply (binary little-endian: x y z, f_dc_0..2 or red/green/blue, opacity; laser-scan
- * .ply point clouds too), .splat (32-byte records) and .spz (gzip; Niantic's open format). Only
- * where each Gaussian sits, its colour and how opaque it is matter here: matching to the map and
- * drawing it on the map, not rendering the full splat.
+ * .ply point clouds too), .splat (32-byte records) and .spz (gzip; Niantic's open format). Where
+ * each Gaussian sits, its colour and how opaque it is go into the compact copy (matching to the map,
+ * the point view); with its size and rotation too, the full set goes to splat-gauss.js for the
+ * photographic view.
  *
  * Compact copy ("CPS1", little-endian):
  *   u32 magic 'CPS1'  u32 version (1)  u32 n  u32 json length  json (name, format, original count)
@@ -21,14 +22,19 @@ const SH_C0 = 0.28209479177387814;
 const sigmoid = (x) => 1 / (1 + Math.exp(-x));
 const clamp255 = (v) => (v <= 0 ? 0 : v >= 1 ? 255 : Math.round(v * 255));
 
-/** Read a splat file. Returns { n, pos: Float32Array(3n), rgba: Uint8Array(4n), format, original }. */
+/**
+ * Read a splat file. Returns { n, pos: Float32Array(3n), rgba: Uint8Array(4n), format, original,
+ * full } where full is every Gaussian with its shape ({ n, pos, rgba, scale (linear, 3n),
+ * rot (w x y z, 4n) }), or null for a plain point cloud.
+ */
 export async function readSplatFile(buffer, name = '') {
   const u8 = new Uint8Array(buffer);
   const lower = name.toLowerCase();
-  if (u8[0] === 0x70 && u8[1] === 0x6c && u8[2] === 0x79) return thin(readPly(buffer));       // "ply"
-  if (u8[0] === 0x1f && u8[1] === 0x8b) return thin(await readSpz(buffer));                   // gzip
-  if (lower.endsWith('.splat')) return thin(readDotSplat(buffer));
-  if (lower.endsWith('.spz')) return thin(await readSpz(buffer));
+  const done = (c) => ({ ...thin(c), full: c.scale ? c : null });
+  if (u8[0] === 0x70 && u8[1] === 0x6c && u8[2] === 0x79) return done(readPly(buffer));       // "ply"
+  if (u8[0] === 0x1f && u8[1] === 0x8b) return done(await readSpz(buffer));                   // gzip
+  if (lower.endsWith('.splat')) return done(readDotSplat(buffer));
+  if (lower.endsWith('.spz')) return done(await readSpz(buffer));
   if (lower.endsWith('.sog') || lower.endsWith('.ksplat') || lower.endsWith('.zip')) {
     throw new Error('This format is not read yet: export a .ply (or .splat / .spz) instead');
   }
@@ -86,43 +92,53 @@ function readPly(buffer) {
   const dc = [reader(P.f_dc_0), reader(P.f_dc_1), reader(P.f_dc_2)];
   const rgb = [reader(P.red), reader(P.green), reader(P.blue)];
   const op = reader(P.opacity), al = reader(P.alpha);
+  const sc = [reader(P.scale_0), reader(P.scale_1), reader(P.scale_2)];
+  const ro = [reader(P.rot_0), reader(P.rot_1), reader(P.rot_2), reader(P.rot_3)];
+  const shaped = sc.every(Boolean) && ro.every(Boolean);
   const n = Math.min(v.count, Math.floor((buffer.byteLength - offset) / v.stride));
   const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4);
+  const scale = shaped ? new Float32Array(n * 3) : null, rot = shaped ? new Float32Array(n * 4) : null;
   for (let i = 0; i < n; i++) {
     const b = offset + i * v.stride;
     pos[i * 3] = x(b); pos[i * 3 + 1] = y(b); pos[i * 3 + 2] = z(b);
+    if (shaped) {
+      for (let c = 0; c < 3; c++) scale[i * 3 + c] = Math.exp(sc[c](b));        // stored as log
+      for (let c = 0; c < 4; c++) rot[i * 4 + c] = ro[c](b);                     // w x y z, normalised later
+    }
     for (let c = 0; c < 3; c++) {
       rgba[i * 4 + c] = dc[c] ? clamp255(0.5 + SH_C0 * dc[c](b)) : rgb[c] ? clamp255(rgb[c](b)) : 200;
     }
     rgba[i * 4 + 3] = op ? clamp255(sigmoid(op(b))) : al ? clamp255(al(b)) : 255;
   }
-  return { n, pos, rgba, format: dc[0] ? '3dgs-ply' : 'ply', original: v.count };
+  return { n, pos, rgba, scale, rot, format: dc[0] ? '3dgs-ply' : 'ply', original: v.count };
 }
 
 function readDotSplat(buffer) {
   const n = Math.floor(buffer.byteLength / 32);
   const f = new Float32Array(buffer, 0, n * 8);
   const b = new Uint8Array(buffer);
-  const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4);
+  const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4), scale = new Float32Array(n * 3), rot = new Float32Array(n * 4);
   for (let i = 0; i < n; i++) {
     pos[i * 3] = f[i * 8]; pos[i * 3 + 1] = f[i * 8 + 1]; pos[i * 3 + 2] = f[i * 8 + 2];
+    scale[i * 3] = f[i * 8 + 3]; scale[i * 3 + 1] = f[i * 8 + 4]; scale[i * 3 + 2] = f[i * 8 + 5];
     rgba.set(b.subarray(i * 32 + 24, i * 32 + 28), i * 4);
+    for (let c = 0; c < 4; c++) rot[i * 4 + c] = (b[i * 32 + 28 + c] - 128) / 128;   // w x y z
   }
-  return { n, pos, rgba, format: 'splat', original: n };
+  return { n, pos, rgba, scale, rot, format: 'splat', original: n };
 }
 
 async function readSpz(buffer) {
   const raw = new Uint8Array(await new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
   const dv = new DataView(raw.buffer, raw.byteOffset, raw.byteLength);
   if (dv.getUint32(0, true) !== 0x5053474e) throw new Error('Not an .spz file');
-  const n = dv.getUint32(8, true), frac = raw[13];
-  const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4);
+  const version = dv.getUint32(4, true), n = dv.getUint32(8, true), frac = raw[13];
+  const pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4), scale = new Float32Array(n * 3), rot = new Float32Array(n * 4);
   let o = 16;
-  const scale = 1 / (1 << frac);
+  const posScale = 1 / (1 << frac);
   for (let i = 0; i < n * 3; i++, o += 3) {
     let v = raw[o] | (raw[o + 1] << 8) | (raw[o + 2] << 16);
     if (v & 0x800000) v |= ~0xffffff;
-    pos[i] = v * scale;
+    pos[i] = v * posScale;
   }
   const aOff = o, cOff = o + n;
   for (let i = 0; i < n; i++) {
@@ -132,7 +148,32 @@ async function readSpz(buffer) {
       rgba[i * 4 + c] = clamp255(0.5 + SH_C0 * dc);
     }
   }
-  return { n, pos, rgba, format: 'spz', original: n };
+  const sOff = cOff + n * 3, rOff = sOff + n * 3;
+  for (let i = 0; i < n * 3; i++) scale[i] = Math.exp(raw[sOff + i] / 16 - 10);
+  for (let i = 0; i < n; i++) {
+    let qx, qy, qz, qw;
+    if (version >= 3) {                          // "smallest three": 2 bits which is largest, 3 x (9 bits + sign)
+      const o4 = rOff + i * 4;
+      let comp = (raw[o4] | (raw[o4 + 1] << 8) | (raw[o4 + 2] << 16) | (raw[o4 + 3] << 24)) >>> 0;
+      const largest = comp >>> 30, q = [0, 0, 0, 0];
+      let ss = 0;
+      for (let k = 3; k >= 0; k--) {
+        if (k === largest) continue;
+        const mag = comp & 511, neg = (comp >>> 9) & 1;
+        comp >>>= 10;
+        q[k] = Math.SQRT1_2 * mag / 511 * (neg ? -1 : 1);
+        ss += q[k] * q[k];
+      }
+      q[largest] = Math.sqrt(Math.max(0, 1 - ss));
+      [qx, qy, qz, qw] = q;
+    } else {
+      const o3 = rOff + i * 3;
+      qx = raw[o3] / 127.5 - 1; qy = raw[o3 + 1] / 127.5 - 1; qz = raw[o3 + 2] / 127.5 - 1;
+      qw = Math.sqrt(Math.max(0, 1 - qx * qx - qy * qy - qz * qz));
+    }
+    rot[i * 4] = qw; rot[i * 4 + 1] = qx; rot[i * 4 + 2] = qy; rot[i * 4 + 3] = qz;
+  }
+  return { n, pos, rgba, scale, rot, format: 'spz', original: n };
 }
 
 /** Drop faint Gaussians and non-finite positions, then thin to MAX_POINTS (weighted by opacity). */

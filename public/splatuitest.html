@@ -48,6 +48,7 @@ function randomRotation() {
   const [x, y, z, w] = [Math.sqrt(1 - u1) * Math.sin(2 * Math.PI * u2), Math.sqrt(1 - u1) * Math.cos(2 * Math.PI * u2), Math.sqrt(u1) * Math.sin(2 * Math.PI * u3), Math.sqrt(u1) * Math.cos(2 * Math.PI * u3)];
   return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]];
 }
+const LOG_SIZE = Math.log(0.012);   // round Gaussians about the sample spacing, so surfaces read as solid
 // A 3DGS .ply like a trainer writes (x y z nx ny nz f_dc_0..2 opacity scale_0..2 rot_0..3)
 function writePly(P, C, R, s, t) {
   const props = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
@@ -58,7 +59,7 @@ function writePly(P, C, R, s, t) {
   const fv = new DataView(buf, hb.length);
   P.forEach((p, i) => {
     const q = [0, 1, 2].map((r) => s * (R[r][0] * p[0] + R[r][1] * p[1] + R[r][2] * p[2]) + t[r]);
-    const vals = [...q, 0, 0, 0, ...C[i].map((c) => (c - 0.5) / 0.28209479), 3, -5, -5, -7, 1, 0, 0, 0];
+    const vals = [...q, 0, 0, 0, ...C[i].map((c) => (c - 0.5) / 0.28209479), 3, LOG_SIZE, LOG_SIZE, LOG_SIZE, 1, 0, 0, 0];
     vals.forEach((v, k) => fv.setFloat32((i * props.length + k) * 4, v, true));
   });
   return buf;
@@ -117,17 +118,25 @@ try {
   const placed2 = await waitPlaced(a, 90000);
   report.second = { placedMs: placed2, status: f.contentDocument.getElementById('splat-status').textContent, quality: a.splatLayer.result?.quality, savedAlign: !!a.splatLayer.list.find((x) => x.id === id)?.align };
   if (a.splatLayer.result?.T) report.second.errXY = errorOf(a.splatLayer.result.T, P, posS);
-  // 3D view picture
+  // 3D view pictures: photographic (the full Gaussians from the server), then as points
   a.vslam.mapView.is3D = true;
+  const t3 = performance.now();
+  while (performance.now() - t3 < 60000 && !a.splatLayer.gview?.ready) await sleep(500);
+  await sleep(1500);
+  report.photo = { readyMs: Math.round(performance.now() - t3), ready: !!a.splatLayer.gview?.ready, count: a.splatLayer.gview?.count || 0,
+    note: f.contentDocument.getElementById('splat-photo').textContent, stored: a.splatLayer.list.find((x) => x.id === id)?.gaussians || null };
+  report.pngPhoto = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+  a.splatLayer.photo = false; a.splatLayer.view3d = null;
   await sleep(1500);
   report.png3d = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+  a.splatLayer.photo = true;
 } catch (e) { errs.push(String(e)); }
 report.errs = errs;
 step('done');
 const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
 ws.onopen = () => {
   // Pictures in chunks (the stream store keeps lines under 64 KB)
-  for (const k of ['png2d', 'png3d']) {
+  for (const k of ['png2d', 'png3d', 'pngPhoto']) {
     const d = report[k] || ''; delete report[k];
     for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'splatui', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
   }

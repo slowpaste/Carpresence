@@ -1,0 +1,174 @@
+/**
+ * Photographic view of a splat in the 3D map: every Gaussian drawn as the soft, stretched ellipse
+ * it projects to, blended back to front, as a 3DGS viewer does (the view-dependent colour aside).
+ *
+ * WebGL2 on its own canvas, composited into the map's 2D canvas by splat-ui.js. The camera is the
+ * 3D map's own (vslam.js _project3D: orbit target cx,cy,cz, yaw, pitch, distance, focal length), so
+ * the splat sits exactly where the map's points and walls are drawn. Gaussians come from
+ * splat-gauss.js placeGaussians (map metres, covariance in dm^2), the order from sortByDepth.
+ */
+
+const VS = `#version 300 es
+precision highp float;
+precision highp int;
+uniform highp usampler2D u_tex;
+uniform mat3 u_view;          // world offset -> camera (x right, y up, z forward)
+uniform vec3 u_cam;           // orbit target
+uniform float u_dist, u_focal;
+uniform vec2 u_size;
+in vec2 a_quad;
+in uint a_index;
+out vec4 v_col;
+out vec2 v_pos;
+void main() {
+  ivec2 tc = ivec2(int(a_index & 1023u) * 2, int(a_index >> 10));
+  uvec4 t0 = texelFetch(u_tex, tc, 0);
+  vec3 v = u_view * (uintBitsToFloat(t0.xyz) - u_cam);
+  v.z += u_dist;
+  if (v.z < 0.15) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  float iz = 1.0 / v.z, f = u_focal;
+  vec2 c = vec2(0.5 * u_size.x + f * v.x * iz, 0.5 * u_size.y - f * v.y * iz);
+  if (c.x < -0.3 * u_size.x || c.x > 1.3 * u_size.x || c.y < -0.3 * u_size.y || c.y > 1.3 * u_size.y) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  uvec4 t1 = texelFetch(u_tex, tc + ivec2(1, 0), 0);
+  vec2 h1 = unpackHalf2x16(t1.x), h2 = unpackHalf2x16(t1.y), h3 = unpackHalf2x16(t1.z);
+  mat3 S = mat3(h1.x, h1.y, h2.x,  h1.y, h2.y, h3.x,  h2.x, h3.x, h3.y) * 0.01;   // dm^2 -> m^2
+  mat3 J = mat3(f * iz, 0.0, 0.0,  0.0, -f * iz, 0.0,  -f * v.x * iz * iz, f * v.y * iz * iz, 0.0);
+  mat3 C = J * u_view * S * transpose(u_view) * transpose(J);
+  float a = C[0][0] + 0.3, b = C[0][1], d = C[1][1] + 0.3;
+  float mid = 0.5 * (a + d), rad = length(vec2(0.5 * (a - d), b));
+  float l1 = mid + rad, l2 = max(mid - rad, 0.1);
+  vec2 dir = abs(b) > 1e-9 ? normalize(vec2(b, l1 - a)) : (a >= d ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
+  vec2 major = min(sqrt(2.0 * l1), 1024.0) * dir, minor = min(sqrt(2.0 * l2), 1024.0) * vec2(dir.y, -dir.x);
+  vec2 p = c + a_quad.x * major + a_quad.y * minor;
+  gl_Position = vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, 0.0, 1.0);
+  uint rgba = t0.w;
+  v_col = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
+  v_pos = a_quad;
+}`;
+
+const FS = `#version 300 es
+precision highp float;
+in vec4 v_col;
+in vec2 v_pos;
+out vec4 o;
+void main() {
+  float A = -dot(v_pos, v_pos);
+  if (A < -4.0) discard;
+  float B = exp(A) * v_col.a;
+  o = vec4(B * v_col.rgb, B);
+}`;
+
+export class GaussianView {
+  constructor() {
+    this.canvas = document.createElement('canvas');
+    this.gl = this.canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, preserveDrawingBuffer: true, antialias: false, depth: false });
+    this.count = 0;
+    this.ordered = 0;
+    this.ok = !!this.gl && this._init();
+  }
+
+  _init() {
+    const gl = this.gl;
+    const sh = (type, src) => {
+      const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+      if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s));
+      return s;
+    };
+    try {
+      const p = gl.createProgram();
+      gl.attachShader(p, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(p, sh(gl.FRAGMENT_SHADER, FS));
+      gl.linkProgram(p);
+      if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+      this.prog = p;
+    } catch (err) {
+      console.warn('[splat-gl]', err);
+      return false;
+    }
+    gl.useProgram(this.prog);
+    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
+    this.vao = gl.createVertexArray();
+    gl.bindVertexArray(this.vao);
+    const quad = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, quad);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-2, -2, 2, -2, -2, 2, 2, 2]), gl.STATIC_DRAW);
+    const aq = gl.getAttribLocation(this.prog, 'a_quad');
+    gl.enableVertexAttribArray(aq);
+    gl.vertexAttribPointer(aq, 2, gl.FLOAT, false, 0, 0);
+    this.indexBuf = gl.createBuffer();
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.indexBuf);
+    const ai = gl.getAttribLocation(this.prog, 'a_index');
+    gl.enableVertexAttribArray(ai);
+    gl.vertexAttribIPointer(ai, 1, gl.UNSIGNED_INT, 0, 0);
+    gl.vertexAttribDivisor(ai, 1);
+    this.tex = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.disable(gl.DEPTH_TEST);
+    gl.enable(gl.BLEND);
+    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);   // premultiplied, back to front
+    this.maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
+    return true;
+  }
+
+  /** Gaussians placed on the map (splat-gauss.js placeGaussians). */
+  setData({ tex, texW, texH, count }) {
+    if (!this.ok) return;
+    const gl = this.gl;
+    if (texH > this.maxTex) throw new Error(`too many Gaussians for this GPU (${count})`);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, texW, texH, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, tex);
+    this.count = count;
+    this.ordered = 0;
+  }
+
+  /** Back-to-front order for the current camera. */
+  setOrder(order) {
+    if (!this.ok || order.length !== this.count) return;
+    const gl = this.gl;
+    gl.bindBuffer(gl.ARRAY_BUFFER, this.indexBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, order, gl.DYNAMIC_DRAW);
+    this.ordered = order.length;
+  }
+
+  static supported() {
+    if (GaussianView._supported === undefined) {
+      try { GaussianView._supported = !!document.createElement('canvas').getContext('webgl2'); } catch { GaussianView._supported = false; }
+    }
+    return GaussianView._supported;
+  }
+
+  get ready() { return this.ok && this.count > 0 && this.ordered === this.count; }
+
+  /** The camera's rows as the sort wants them (depth = zRow . (p - target) + dist). */
+  static rows(cam) {
+    const { cosY, sinY, cosP, sinP } = cam;
+    return { x: [cosY, sinY, 0], y: [-sinY * sinP, cosY * sinP, cosP], z: [-sinY * cosP, cosY * cosP, -sinP] };
+  }
+
+  /** Draw for the 3D map's camera (vslam._get3DCameraParams); returns the canvas to composite. */
+  render(cam, W, H) {
+    const gl = this.gl;
+    if (this.canvas.width !== W || this.canvas.height !== H) { this.canvas.width = W; this.canvas.height = H; }
+    gl.viewport(0, 0, W, H);
+    gl.clearColor(0, 0, 0, 0);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (!this.ready) return this.canvas;
+    const r = GaussianView.rows(cam);
+    gl.useProgram(this.prog);
+    gl.bindVertexArray(this.vao);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, this.tex);
+    gl.uniform1i(this.u.u_tex, 0);
+    // column-major: column j = (x[j], y[j], z[j])
+    gl.uniformMatrix3fv(this.u.u_view, false, [r.x[0], r.y[0], r.z[0], r.x[1], r.y[1], r.z[1], r.x[2], r.y[2], r.z[2]]);
+    gl.uniform3f(this.u.u_cam, cam.cx, cam.cy, cam.cz);
+    gl.uniform1f(this.u.u_dist, cam.dist);
+    gl.uniform1f(this.u.u_focal, cam.focalPx);
+    gl.uniform2f(this.u.u_size, W, H);
+    gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
+    return this.canvas;
+  }
+}
