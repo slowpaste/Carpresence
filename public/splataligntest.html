@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Splat matching test (synthetic rooms, known placements)</title></head><body><pre id="out">running…</pre>
+<script type="module">
+import { analyseCloud, alignToMap, transformPoint } from './js/splat-align.js';
+import { roomSolids } from './js/sim-room.js';
+import { encodeCompact, decodeCompact } from './js/splat-file.js';
+
+const S = 2.0, NY = 4.6, DX0 = -1.45, DX1 = -0.45;
+let seed = 1234567;
+const rand = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+
+// World geometry: (x, y, z) metres, z up
+function sampleWorld({ ceiling = true, onlyMain = false, density = 600 }) {
+  const P = [];
+  const rect = (o, a, b) => {            // parallelogram o + s a + t b
+    const area = Math.hypot(...crossv(a, b));
+    const n = Math.round(area * density);
+    for (let i = 0; i < n; i++) { const s = rand(), t = rand(); P.push([o[0] + s * a[0] + t * b[0] + 0.005 * gauss(), o[1] + s * a[1] + t * b[1] + 0.005 * gauss(), o[2] + s * a[2] + t * b[2] + 0.005 * gauss()]); }
+  };
+  const H = 2.4, yTop = onlyMain ? S : NY;
+  rect([-S, -S, 0], [2 * S, 0, 0], [0, yTop + S, 0]);                         // floor
+  if (ceiling) rect([-S, -S, H], [2 * S, 0, 0], [0, yTop + S, 0]);
+  rect([-S, -S, 0], [2 * S, 0, 0], [0, 0, H]);                                 // south
+  rect([-S, -S, 0], [0, yTop + S, 0], [0, 0, H]);                              // west
+  rect([S, -S, 0], [0, yTop + S, 0], [0, 0, H]);                               // east
+  if (!onlyMain) {
+    rect([-S, NY, 0], [2 * S, 0, 0], [0, 0, H]);                               // north
+    rect([-S, S, 0], [DX0 + S, 0, 0], [0, 0, H]);                              // partition, west of door
+    rect([DX1, S, 0], [S - DX1, 0, 0], [0, 0, H]);
+    rect([DX0, S, 2.0], [DX1 - DX0, 0, 0], [0, 0, H - 2.0]);                   // above the door
+  } else rect([-S, S, 0], [2 * S, 0, 0], [0, 0, H]);
+  for (const b of roomSolids({ arenaHalf: S, annexNorthY: NY, doorXMin: DX0, doorXMax: DX1 })) {
+    const dx = b.x1 - b.x0, dy = b.y1 - b.y0, dz = b.z1 - b.z0;
+    rect([b.x0, b.y0, b.z1], [dx, 0, 0], [0, dy, 0]);
+    rect([b.x0, b.y0, b.z0], [dx, 0, 0], [0, 0, dz]); rect([b.x0, b.y1, b.z0], [dx, 0, 0], [0, 0, dz]);
+    rect([b.x0, b.y0, b.z0], [0, dy, 0], [0, 0, dz]); rect([b.x1, b.y0, b.z0], [0, dy, 0], [0, 0, dz]);
+  }
+  for (const r of [[0.45, 0.18, 0.25, 0.28], [-0.15, 0.88, 0.24, 0.25], [1.12, 0.92, 0.24, 0.3], [-1.08, 0.55, 0.22, 0.22], [-0.25, 3.15, 0.23, 0.26], [0.88, 3.55, 0.25, 0.28]]) {
+    if (onlyMain && r[1] > S) continue;
+    const n = Math.round(2 * Math.PI * r[2] * r[3] * density);
+    for (let i = 0; i < n; i++) { const a = rand() * 2 * Math.PI; P.push([r[0] + r[2] * Math.cos(a), r[1] + r[2] * Math.sin(a), rand() * r[3]]); }
+  }
+  // Floaters
+  const nf = Math.round(P.length * 0.03);
+  for (let i = 0; i < nf; i++) P.push([(rand() - 0.5) * 12, (rand() - 0.5) * 12, (rand() - 0.5) * 6]);
+  return P;
+}
+function crossv(a, b) { return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]; }
+
+// Map like the truck's: 5 cm, obstacles where something stands 2-20 cm up, free inside what was seen
+function makeMap({ onlyMain = false }) {
+  const dim = 320, res = 0.05, x0 = -8, y0 = -8;
+  const lo = new Float32Array(dim * dim);
+  const cell = (x, y) => [Math.floor((x - x0) / res), Math.floor((y - y0) / res)];
+  const yTop = onlyMain ? S : NY;
+  // free inside
+  for (let y = -S; y < yTop; y += res / 2) for (let x = -S; x < S; x += res / 2) { const [gx, gy] = cell(x, y); lo[gy * dim + gx] = -1.5; }
+  const occ = (x, y) => { const [gx, gy] = cell(x, y); if (gx >= 0 && gy >= 0 && gx < dim && gy < dim) lo[gy * dim + gx] = 2; };
+  for (let t = -S; t <= S; t += res / 2) { occ(t, -S); occ(t, onlyMain ? S - 0.01 : NY - 0.01); }
+  for (let t = -S; t <= yTop; t += res / 2) { occ(-S, t); occ(S - 0.01, t); }
+  if (!onlyMain) for (let x = -S; x <= S; x += res / 2) if (x < DX0 || x > DX1) occ(x, S);
+  for (const b of roomSolids({ arenaHalf: S, annexNorthY: NY, doorXMin: DX0, doorXMax: DX1 })) {
+    if (!(b.z0 < 0.16 && b.z1 > 0.03)) continue;
+    for (let x = b.x0; x <= b.x1; x += res / 2) { occ(x, b.y0); occ(x, b.y1); }
+    for (let y = b.y0; y <= b.y1; y += res / 2) { occ(b.x0, y); occ(b.x1, y); }
+  }
+  for (const r of [[0.45, 0.18, 0.25], [-0.15, 0.88, 0.24], [1.12, 0.92, 0.24], [-1.08, 0.55, 0.22], [-0.25, 3.15, 0.23], [0.88, 3.55, 0.25]]) {
+    if (onlyMain && r[1] > S) continue;
+    for (let a = 0; a < 2 * Math.PI; a += 0.05) occ(r[0] + r[2] * Math.cos(a), r[1] + r[2] * Math.sin(a));
+  }
+  return { lo, dim, res, x0, y0 };
+}
+
+function randomRotation() {
+  const u1 = rand(), u2 = rand(), u3 = rand();
+  const q = [Math.sqrt(1 - u1) * Math.sin(2 * Math.PI * u2), Math.sqrt(1 - u1) * Math.cos(2 * Math.PI * u2), Math.sqrt(u1) * Math.sin(2 * Math.PI * u3), Math.sqrt(u1) * Math.cos(2 * Math.PI * u3)];
+  const [x, y, z, w] = q;
+  return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]];
+}
+
+const results = [];
+const cases = [
+  { name: 'full map, ceiling', splat: { ceiling: true }, map: {} },
+  { name: 'full map, no ceiling', splat: { ceiling: false }, map: {} },
+  { name: 'map of main room only', splat: { ceiling: true }, map: { onlyMain: true } },
+  { name: 'splat of main room only', splat: { ceiling: true, onlyMain: true }, map: {} },
+  { name: 'metric splat, no ceiling', splat: { ceiling: false }, map: {}, scale: 1 },
+];
+for (const c of cases) {
+  for (let trial = 0; trial < 4; trial++) {
+    const W = sampleWorld(c.splat);
+    const R = randomRotation(), s = c.scale || (0.3 + rand() * 3), t = [(rand() - 0.5) * 20, (rand() - 0.5) * 20, (rand() - 0.5) * 20];
+    const n = W.length, pos = new Float32Array(n * 3), rgba = new Uint8Array(n * 4).fill(220);
+    W.forEach((p, i) => { for (let r = 0; r < 3; r++) pos[i * 3 + r] = s * (R[r][0] * p[0] + R[r][1] * p[1] + R[r][2] * p[2]) + t[r]; });
+    // round trip through the compact format
+    const cloud = decodeCompact(encodeCompact({ n, pos, rgba, format: 'test', original: n }, { name: 'test' }));
+    const tA = performance.now();
+    let res;
+    try {
+      const an = analyseCloud(cloud.pos, cloud.rgba, cloud.n);
+      // true T: world = R^T (p - t) / s
+      const Rt = [[R[0][0], R[1][0], R[2][0]], [R[0][1], R[1][1], R[2][1]], [R[0][2], R[1][2], R[2][2]]];
+      const truthT = [];
+      for (let r = 0; r < 3; r++) truthT.push(Rt[r][0] / s, Rt[r][1] / s, Rt[r][2] / s, -(Rt[r][0] * t[0] + Rt[r][1] * t[1] + Rt[r][2] * t[2]) / s);
+      res = alignToMap(an, makeMap(c.map), { truthT });
+      res.analyseMs = Math.round(performance.now() - tA - (res.quality?.ms || 0));
+      res.rejected = an.rejected; res.frameSupport = an.frame.support.map(Math.round);
+      res.plans = an.plans.map((p) => ({ axis: p.axis, sign: p.sign, hasCeil: p.hasCeil, pts: p.pts.length / 3 }));
+    } catch (e) { res = { ok: false, reason: String(e) }; }
+    // error: world points through splat and back
+    const errs = [], zerrs = [];
+    if (res.T) for (let i = 0; i < n * 0.97; i += 37) {
+      const q = transformPoint(res.T, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+      errs.push(Math.hypot(q[0] - W[i][0], q[1] - W[i][1])); zerrs.push(Math.abs(q[2] - W[i][2]));
+    }
+    errs.sort((a, b) => a - b); zerrs.sort((a, b) => a - b);
+    // Debug: splat points in the lidar band that land on map free space far from obstacles
+    let dbg = null;
+    if (res.T && errs.length && errs[errs.length >> 1] < 0.1) {
+      const mp = makeMap(c.map), zs = {}, ws = {};
+      let nb = 0, nf = 0;
+      for (let i = 0; i < n; i++) {
+        const q = transformPoint(res.T, pos[i * 3], pos[i * 3 + 1], pos[i * 3 + 2]);
+        if (q[2] < 0.05 || q[2] > 0.6) continue;
+        nb++;
+        const gx = Math.floor((q[0] - mp.x0) / mp.res), gy = Math.floor((q[1] - mp.y0) / mp.res);
+        if (mp.lo[gy * mp.dim + gx] >= -0.3) continue;
+        let near = false;
+        for (let dy = -2; dy <= 2 && !near; dy++) for (let dx = -2; dx <= 2; dx++) if (mp.lo[(gy + dy) * mp.dim + gx + dx] > 0.6) { near = true; break; }
+        if (near) continue;
+        nf++;
+        const zk = (Math.floor(q[2] * 10) / 10).toFixed(1); zs[zk] = (zs[zk] || 0) + 1;
+        const wk = `${Math.round(W[i][0] * 2) / 2},${Math.round(W[i][1] * 2) / 2}`; ws[wk] = (ws[wk] || 0) + 1;
+      }
+      dbg = { band: nb, freeFar: nf, z: zs, where: Object.entries(ws).sort((a, b) => b[1] - a[1]).slice(0, 8) };
+    }
+    results.push({ case: c.name, trial, ok: res.ok, reason: res.reason, trueScale: +(1 / s).toFixed(4), foundScale: res.scaleMPerUnit && +res.scaleMPerUnit.toFixed(4),
+      medianErrXY: errs.length ? +errs[errs.length >> 1].toFixed(3) : null, p90ErrXY: errs.length ? +errs[Math.floor(errs.length * 0.9)].toFixed(3) : null,
+      medianErrZ: zerrs.length ? +zerrs[zerrs.length >> 1].toFixed(3) : null, quality: res.quality, plans: res.plans, analyseMs: res.analyseMs, truth: res.truth, rejected: res.rejected, frameSupport: res.frameSupport, winnerRank: res.winnerCoarseRank, winnerPlan: res.pose && res.pose.plan });
+    document.getElementById('out').textContent = JSON.stringify(results, null, 1);
+    await new Promise((r) => setTimeout(r, 0));
+  }
+}
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
+ws.onopen = () => { ws.send(JSON.stringify({ type: 'map_feed', session: 'splattest', m: [{ type: 'feed_meta', report: results }] })); setTimeout(() => { ws.close(); document.title = 'done'; }, 500); };
+</script></body></html>

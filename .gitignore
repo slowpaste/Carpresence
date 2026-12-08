@@ -14,3 +14,5 @@ android/.kotlin/
 target/
 # Sensor stream written by server.py for the server mapper (mapper/)
 stream/
+# Splats uploaded to server.py (relay: /data/splats)
+splats/

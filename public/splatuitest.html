@@ -1,0 +1,137 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Splat end-to-end test (cockpit simulator)</title>
+<style>body{margin:0;background:#111;color:#ccc;font:12px monospace}iframe{width:1280px;height:800px;border:0;display:block}</style></head>
+<body><div id="bar">starting</div><iframe id="f" src="/"></iframe>
+<script type="module">
+import { roomSolids } from './js/sim-room.js';
+const f = document.getElementById('f'), bar = document.getElementById('bar');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const report = { steps: [] };
+const errs = [];
+const step = (s) => { report.steps.push(s); bar.textContent = s; };
+async function app() {
+  for (let i = 0; i < 300; i++) { const a = f.contentWindow?.__SCX30_APP__; if (a?.splatLayer && a?.vslam) return a; await sleep(100); }
+  throw new Error('cockpit did not start');
+}
+f.addEventListener('load', () => { f.contentWindow.addEventListener('error', (e) => errs.push(String(e.message))); f.contentWindow.addEventListener('unhandledrejection', (e) => errs.push('rej ' + e.reason)); });
+
+let seed = 98765;
+const rand = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
+const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
+const S = 2.0, NY = 4.6, DX0 = -1.45, DX1 = -0.45;
+function sampleWorld() {
+  const P = [], C = [];
+  const rect = (o, a, b, col, density = 2500) => {
+    const ax = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    const n = Math.round(Math.hypot(...ax) * density);
+    for (let i = 0; i < n; i++) { const s = rand(), t = rand(); P.push([o[0] + s * a[0] + t * b[0] + 0.004 * gauss(), o[1] + s * a[1] + t * b[1] + 0.004 * gauss(), o[2] + s * a[2] + t * b[2] + 0.004 * gauss()]); C.push(col); }
+  };
+  const H = 2.4;
+  rect([-S, -S, 0], [2 * S, 0, 0], [0, NY + S, 0], [0.62, 0.5, 0.38]);
+  rect([-S, -S, H], [2 * S, 0, 0], [0, NY + S, 0], [0.95, 0.95, 0.95], 800);
+  rect([-S, -S, 0], [2 * S, 0, 0], [0, 0, H], [0.85, 0.83, 0.78]);
+  rect([-S, -S, 0], [0, NY + S, 0], [0, 0, H], [0.8, 0.82, 0.85]);
+  rect([S, -S, 0], [0, NY + S, 0], [0, 0, H], [0.8, 0.85, 0.8]);
+  rect([-S, NY, 0], [2 * S, 0, 0], [0, 0, H], [0.85, 0.8, 0.8]);
+  rect([-S, S, 0], [DX0 + S, 0, 0], [0, 0, H], [0.75, 0.75, 0.8]);
+  rect([DX1, S, 0], [S - DX1, 0, 0], [0, 0, H], [0.75, 0.75, 0.8]);
+  for (const b of roomSolids({ arenaHalf: S, annexNorthY: NY, doorXMin: DX0, doorXMax: DX1 })) {
+    const dx = b.x1 - b.x0, dy = b.y1 - b.y0, dz = b.z1 - b.z0;
+    rect([b.x0, b.y0, b.z1], [dx, 0, 0], [0, dy, 0], b.colour);
+    rect([b.x0, b.y0, b.z0], [dx, 0, 0], [0, 0, dz], b.colour); rect([b.x0, b.y1, b.z0], [dx, 0, 0], [0, 0, dz], b.colour);
+    rect([b.x0, b.y0, b.z0], [0, dy, 0], [0, 0, dz], b.colour); rect([b.x1, b.y0, b.z0], [0, dy, 0], [0, 0, dz], b.colour);
+  }
+  return { P, C };
+}
+function randomRotation() {
+  const u1 = rand(), u2 = rand(), u3 = rand();
+  const [x, y, z, w] = [Math.sqrt(1 - u1) * Math.sin(2 * Math.PI * u2), Math.sqrt(1 - u1) * Math.cos(2 * Math.PI * u2), Math.sqrt(u1) * Math.sin(2 * Math.PI * u3), Math.sqrt(u1) * Math.cos(2 * Math.PI * u3)];
+  return [[1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)], [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)], [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)]];
+}
+// A 3DGS .ply like a trainer writes (x y z nx ny nz f_dc_0..2 opacity scale_0..2 rot_0..3)
+function writePly(P, C, R, s, t) {
+  const props = ['x', 'y', 'z', 'nx', 'ny', 'nz', 'f_dc_0', 'f_dc_1', 'f_dc_2', 'opacity', 'scale_0', 'scale_1', 'scale_2', 'rot_0', 'rot_1', 'rot_2', 'rot_3'];
+  const head = `ply\nformat binary_little_endian 1.0\nelement vertex ${P.length}\n${props.map((p) => `property float ${p}`).join('\n')}\nend_header\n`;
+  const hb = new TextEncoder().encode(head);
+  const buf = new ArrayBuffer(hb.length + P.length * props.length * 4);
+  new Uint8Array(buf).set(hb);
+  const fv = new DataView(buf, hb.length);
+  P.forEach((p, i) => {
+    const q = [0, 1, 2].map((r) => s * (R[r][0] * p[0] + R[r][1] * p[1] + R[r][2] * p[2]) + t[r]);
+    const vals = [...q, 0, 0, 0, ...C[i].map((c) => (c - 0.5) / 0.28209479), 3, -5, -5, -7, 1, 0, 0, 0];
+    vals.forEach((v, k) => fv.setFloat32((i * props.length + k) * 4, v, true));
+  });
+  return buf;
+}
+function errorOf(T, truthPts, pos) {
+  const e = [];
+  for (let i = 0; i < truthPts.length; i += 97) {
+    const p = pos[i];
+    const q = [T[0] * p[0] + T[1] * p[1] + T[2] * p[2] + T[3], T[4] * p[0] + T[5] * p[1] + T[6] * p[2] + T[7], T[8] * p[0] + T[9] * p[1] + T[10] * p[2] + T[11]];
+    e.push(Math.hypot(q[0] - truthPts[i][0], q[1] - truthPts[i][1]));
+  }
+  e.sort((a, b) => a - b);
+  return +e[e.length >> 1].toFixed(3);
+}
+async function waitPlaced(a, ms) {
+  const t0 = performance.now();
+  while (performance.now() - t0 < ms) { if (a.splatLayer.result?.ok && !a.splatLayer.busy) return Math.round(performance.now() - t0); await sleep(500); }
+  return null;
+}
+try {
+  let a = await app();
+  step('exploring');
+  await sleep(6000);
+  a.vslam.startAutoExplore();
+  await sleep(120000);
+  report.vslamPose = { x: a.vslam.pose.x, y: a.vslam.pose.y, th: a.vslam.pose.theta ?? a.vslam.pose.yaw };
+  report.simPose = { x: a.simWorld.vehicle.x, y: a.simWorld.vehicle.y, th: a.simWorld.vehicle.yaw ?? a.simWorld.vehicle.heading };
+  report.occ = a.splatLayer.occupiedCells();
+  step('loading the splat file');
+  const { P, C } = sampleWorld();
+  const R = randomRotation(), s = 1.7, t = [3, -2, 5];
+  const file = new File([writePly(P, C, R, s, t)], 'synthetic-room.ply');
+  report.fileMB = +(file.size / 1e6).toFixed(1);
+  const tl = performance.now();
+  a.splatLayer.loadFile(file);
+  const placedMs = await waitPlaced(a, 90000);
+  report.first = { placedMs, loadToPlacedMs: Math.round(performance.now() - tl), status: f.contentDocument.getElementById('splat-status').textContent,
+    quality: a.splatLayer.result?.quality, id: a.splatLayer.active?.id, list: a.splatLayer.list.map((x) => x.name) };
+  const posS = P.map((p) => [0, 1, 2].map((r) => s * (R[r][0] * p[0] + R[r][1] * p[1] + R[r][2] * p[2]) + t[r]));
+  if (a.splatLayer.result?.T) report.first.errXY = errorOf(a.splatLayer.result.T, P, posS);
+  await sleep(1500);
+  report.png2d = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+  // Second device: fresh page, nothing remembered, picks the saved splat from the server's list
+  step('second device');
+  const id = a.splatLayer.active?.id;
+  f.contentWindow.localStorage.removeItem('carpresence.splat.selected.v1');
+  f.src = '/?second=1';
+  await sleep(1000);
+  a = await app();
+  await sleep(6000);
+  a.vslam.startAutoExplore();
+  await sleep(60000);
+  await a.splatLayer.refreshList();
+  const t2 = performance.now();
+  a.splatLayer.select(id);
+  const placed2 = await waitPlaced(a, 90000);
+  report.second = { placedMs: placed2, status: f.contentDocument.getElementById('splat-status').textContent, quality: a.splatLayer.result?.quality, savedAlign: !!a.splatLayer.list.find((x) => x.id === id)?.align };
+  if (a.splatLayer.result?.T) report.second.errXY = errorOf(a.splatLayer.result.T, P, posS);
+  // 3D view picture
+  a.vslam.mapView.is3D = true;
+  await sleep(1500);
+  report.png3d = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
+} catch (e) { errs.push(String(e)); }
+report.errs = errs;
+step('done');
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
+ws.onopen = () => {
+  // Pictures in chunks (the stream store keeps lines under 64 KB)
+  for (const k of ['png2d', 'png3d']) {
+    const d = report[k] || ''; delete report[k];
+    for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'splatui', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
+  }
+  ws.send(JSON.stringify({ type: 'map_feed', session: 'splatui', m: [{ type: 'feed_meta', report }] }));
+  setTimeout(() => ws.close(), 1500);
+};
+</script></body></html>

@@ -105,8 +105,10 @@ class RelayHub:
 # Same sensor-stream store as the internet relay (one implementation, imported from there)
 import sys as _sys
 _sys.path.insert(0, str(PROJECT_DIR / "relay"))
-from relay import StreamStore, is_map_feed  # noqa: E402
+from relay import StreamStore, SplatStore, is_map_feed  # noqa: E402
 STREAMS = StreamStore(Path(os.environ.get("STREAM_DIR", PROJECT_DIR / "stream")))
+# Splats loaded in the cockpit (relay/relay.py SplatStore); locally everyone is the user "local"
+SPLATS = SplatStore(Path(os.environ.get("SPLAT_DIR", PROJECT_DIR / "splats")))
 
 SIM_SHARE_TYPES = (b'"brain_state"', b'"brain_model"', b'"brain_event"', b'"brain_cmd"', b'"control"', b'"honk"', b'"sim_watch"')
 
@@ -267,6 +269,26 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
     if path == "/api/status":
         body = json.dumps(hub.status_dict()).encode("utf-8")
         writer.write(http_response(200, "OK", "application/json", body))
+        await writer.drain()
+        writer.close()
+        return
+
+    if path == "/api/splats" or path.startswith("/api/splats/"):
+        body = b""
+        if method == "POST":
+            try:
+                n = int(headers.get("content-length", "0") or 0)
+            except ValueError:
+                n = 0
+            if n > SplatStore.MAX_BYTES:
+                writer.write(http_response(413, "Payload Too Large", "application/json", b'{"error":"limited to 48 MB"}'))
+                await writer.drain()
+                writer.close()
+                return
+            body = await reader.readexactly(n) if n else b""
+        status, ctype, out = SPLATS.http(method, path, query, body, {"user": "local", "kind": "browser"})
+        code, _, reason = status.partition(" ")
+        writer.write(http_response(int(code), reason, ctype, out))
         await writer.drain()
         writer.close()
         return

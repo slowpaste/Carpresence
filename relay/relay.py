@@ -155,6 +155,110 @@ class StreamStore:
         return self.write(source, str(obj.get("session", ""))[:80], obj.get("m"))
 
 
+class SplatStore:
+    """Gaussian splats (or other 3D scans) loaded in the cockpit, kept for every device that logs in.
+
+    The cockpit reads the file (Spirula Studio / 3DGS .ply, .splat, .spz) itself and uploads a compact
+    copy - positions and colours, at most a few hundred thousand points (public/js/splat-file.js,
+    starts with b"CPS1") - never the original. Next to it the last alignment found against a map, so
+    another device starts from it (and checks it against its own map).
+
+        GET  /api/splats                 list
+        POST /api/splats?name=...        upload (body: the compact copy) -> its entry
+        GET  /api/splats/<id>            the compact copy
+        POST /api/splats/<id>/align      {"T": [12 numbers], ...} the alignment last found
+        POST /api/splats/<id>/delete
+    """
+
+    MAX_BYTES = 48 * 1024 * 1024
+    MAX_COUNT = 40
+    MAX_ALIGN = 16384
+
+    def __init__(self, root: Path):
+        self.root = root
+
+    def _meta(self, sid: str):
+        try:
+            return json.loads((self.root / f"{sid}.json").read_text())
+        except (OSError, ValueError):
+            return None
+
+    @staticmethod
+    def _valid_id(sid: str) -> bool:
+        return 0 < len(sid) <= 40 and all(c.isalnum() or c == "-" for c in sid)
+
+    def list(self):
+        if not self.root.is_dir():
+            return []
+        out = [m for m in (self._meta(p.stem) for p in self.root.glob("*.json")) if m]
+        return sorted(out, key=lambda m: m.get("created", 0), reverse=True)
+
+    def http(self, method: str, path: str, query: dict, body: bytes, who: dict):
+        """(status, content type, body) for /api/splats..., or None for any other path."""
+        def js(status, obj):
+            return status, "application/json", json.dumps(obj).encode()
+        if path == "/api/splats":
+            if method == "GET":
+                return js("200 OK", self.list())
+            if method != "POST":
+                return js("405 Method Not Allowed", {"error": "GET or POST"})
+            if who.get("kind") != "browser":
+                return js("403 Forbidden", {"error": "log in with a user to load splats"})
+            if not body.startswith(b"CPS1") or len(body) > self.MAX_BYTES:
+                return js("400 Bad Request", {"error": "not a compact splat (the cockpit converts the file before upload)"})
+            if len(self.list()) >= self.MAX_COUNT:
+                return js("409 Conflict", {"error": f"{self.MAX_COUNT} splats stored already: delete one first"})
+            name = str((query.get("name") or ["splat"])[0])[:120] or "splat"
+            sid = time.strftime("%Y%m%d-%H%M%S") + "-" + secrets.token_hex(3)
+            self.root.mkdir(parents=True, exist_ok=True)
+            tmp = self.root / f"{sid}.tmp"
+            tmp.write_bytes(body)
+            tmp.replace(self.root / f"{sid}.cps")
+            n = struct.unpack_from("<I", body, 8)[0] if len(body) >= 12 else 0
+            meta = {"id": sid, "name": name, "user": who.get("user"), "created": int(time.time() * 1000),
+                    "points": n, "bytes": len(body), "align": None}
+            (self.root / f"{sid}.json").write_text(json.dumps(meta))
+            print(f"[relay] splat {sid} ({name}, {n} points) uploaded by {who.get('user')}", flush=True)
+            return js("200 OK", meta)
+        parts = path.split("/")          # ['', 'api', 'splats', id, (action)]
+        if len(parts) < 4 or not self._valid_id(parts[3]):
+            return js("404 Not Found", {"error": "no such splat"})
+        sid = parts[3]
+        meta = self._meta(sid)
+        if not meta:
+            return js("404 Not Found", {"error": "no such splat"})
+        action = parts[4] if len(parts) > 4 else ""
+        if not action and method == "GET":
+            try:
+                return "200 OK", "application/octet-stream", (self.root / f"{sid}.cps").read_bytes()
+            except OSError:
+                return js("404 Not Found", {"error": "file missing"})
+        if method != "POST":
+            return js("405 Method Not Allowed", {"error": "POST"})
+        if who.get("kind") not in ("browser", "guest"):
+            return js("403 Forbidden", {"error": "not allowed"})
+        if action == "align":
+            if len(body) > self.MAX_ALIGN:
+                return js("400 Bad Request", {"error": "too large"})
+            try:
+                a = json.loads(body or b"{}")
+                T = [float(x) for x in a["T"]]
+                assert len(T) == 12 and all(math.isfinite(x) for x in T)
+            except Exception:
+                return js("400 Bad Request", {"error": "need {\"T\": 12 numbers}"})
+            meta["align"] = {"T": T, "quality": a.get("quality"), "by": who.get("user"), "t": int(time.time() * 1000)}
+            (self.root / f"{sid}.json").write_text(json.dumps(meta))
+            return js("200 OK", meta)
+        if action == "delete":
+            if who.get("kind") != "browser":
+                return js("403 Forbidden", {"error": "log in with a user to delete splats"})
+            for ext in (".cps", ".json"):
+                (self.root / f"{sid}{ext}").unlink(missing_ok=True)
+            print(f"[relay] splat {sid} deleted by {who.get('user')}", flush=True)
+            return js("200 OK", {"deleted": sid})
+        return js("404 Not Found", {"error": "unknown action"})
+
+
 def is_map_feed(payload: bytes) -> bool:
     head = payload[:48]
     return head.startswith(b'{') and b'"map_feed"' in head and b'"type"' in head
@@ -1306,6 +1410,7 @@ class Server:
         self.limiter = LoginLimiter()
         self.agents = Agents(relay)
         self.streams = StreamStore(DATA_DIR / "stream")   # sensor stream for the server mapper
+        self.splats = SplatStore(DATA_DIR / "splats")     # splats loaded in the cockpit, for every device
 
     def auth(self, headers: dict):
         authz = headers.get("authorization", "")
@@ -1339,8 +1444,27 @@ class Server:
         path, query = url.path, parse_qs(url.query)
         body = b""
         if method == "POST":
-            n = min(int(headers.get("content-length", "0") or 0), 16384)
-            body = await reader.readexactly(n) if n else b""
+            try:
+                want = int(headers.get("content-length", "0") or 0)
+            except ValueError:
+                want = 0
+            cap = 16384
+            # A splat upload is large: allowed only to a logged-in user, checked before reading it
+            if path == "/api/splats" and want > cap:
+                who = self.auth(headers)
+                if not who or who["kind"] != "browser" or want > SplatStore.MAX_BYTES:
+                    writer.write(response("413 Payload Too Large", "application/json",
+                                          b'{"error":"log in with a user; splat uploads are limited to 48 MB"}'))
+                    await writer.drain()
+                    writer.close()
+                    return
+                cap = SplatStore.MAX_BYTES
+            n = min(want, cap)
+            try:
+                body = await asyncio.wait_for(reader.readexactly(n), timeout=300) if n else b""
+            except (asyncio.TimeoutError, asyncio.IncompleteReadError):
+                writer.close()
+                return
         try:
             if path in ("/ws", "/uplink") and headers.get("upgrade", "").lower() == "websocket":
                 await self.websocket(reader, writer, headers, path, query)
@@ -1477,6 +1601,13 @@ class Server:
             return response("200 OK", "application/json", json.dumps(self.agents.overview()).encode())
         if path == "/api/whoami":
             return response("200 OK", "application/json", json.dumps(who).encode())
+        if path == "/api/splats" or path.startswith("/api/splats/"):
+            if method == "POST":
+                origin = headers.get("origin")
+                if origin and urlparse(origin).netloc != headers.get("host"):
+                    return response("403 Forbidden", "application/json", b'{"error":"cross-site request"}')
+            status, ctype, out = self.splats.http(method, path, query, body, who)
+            return response(status, ctype, out)
         if method not in ("GET", "HEAD"):
             return response("405 Method Not Allowed", "text/plain", b"method not allowed")
 

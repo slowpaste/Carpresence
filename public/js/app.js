@@ -34,6 +34,7 @@ import { setCameraCalOverride, simCameraCal, normalizeCameraCal } from './camera
 import { wireCaptureUi } from './capture-ui.js';
 import { SimShare } from './sim-share.js';
 import { MapFeed } from './map-feed.js';
+import { SplatLayer } from './splat-ui.js';
 import { LiveColourFeed } from './live-colour.js';
 import { drawMapProjection } from './camera-nav.js';
 import { LegFollower } from './leg-follow.js';
@@ -236,7 +237,9 @@ const state = {
   orientPref: { desk: 'map', gamepad: 'car' },
 };
 
-window.__SCX30_APP__ = { state, simWorld, simSensors, vslam, espEmulator, gamepad, aids, applyInputProfile: (...a) => applyInputProfile(...a) };
+// Splats (Options → Splats, or dropped on the map): kept on the server, placed on the map by themselves
+const splatLayer = new SplatLayer({ vslam, mapCanvas });
+window.__SCX30_APP__ = { state, simWorld, simSensors, vslam, espEmulator, gamepad, aids, splatLayer, applyInputProfile: (...a) => applyInputProfile(...a) };
 
 // --- Rollover: the phone stopped the truck because it fell over --------------------------------
 // It stays stopped (and the brain doesn't map) until it is flat and steady again and a driver
@@ -2482,6 +2485,8 @@ function frameStep(nowMs) {
       drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: false, maxM: state.mapLayers.camProjectM });
     } catch (err) { console.warn('camera projection', err); }
   }
+  splatLayer.tick(nowMs);
+  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height);
   drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
   const followState = followNow();
   drawFollow(mapCtx, mapCanvas.width, mapCanvas.height, followState);
