@@ -166,8 +166,9 @@ class SplatStore:
         GET  /api/splats                 list
         POST /api/splats?name=...        upload (body: the compact copy) -> its entry
         GET  /api/splats/<id>            the compact copy
-        POST /api/splats/<id>/align      {"T": [12 numbers], "quality", "accepted"} the alignment last
-                                         found (accepted: a person confirmed a best guess)
+        POST /api/splats/<id>/align      {"T": [12 numbers], "quality", "accepted", "provisional"} the
+                                         alignment last found (provisional: a best guess in use, not
+                                         confident; accepted: a person confirmed one, from before)
         POST /api/splats/<id>/delete
         POST /api/splats/<id>/gaussians  the full Gaussians for the photographic view (b"GSP1": position,
         GET  /api/splats/<id>/gaussians  size, rotation, colour, opacity; public/js/splat-gauss.js)
@@ -287,6 +288,7 @@ class SplatStore:
             except Exception:
                 return js("400 Bad Request", {"error": "need {\"T\": 12 numbers}"})
             meta["align"] = {"T": T, "quality": a.get("quality"), "accepted": bool(a.get("accepted")),
+                             "provisional": bool(a.get("provisional")),
                              "by": who.get("user"), "t": int(time.time() * 1000)}
             (self.root / f"{sid}.json").write_text(json.dumps(meta))
             return js("200 OK", meta)

@@ -708,11 +708,11 @@ export function refineAlignment(an, map, pose, opts = {}) {
   const plan = an.plans[pose.plan];
   const r0 = refine(samplePlan(plan, 5000, pose.s), M, D, pose, { sigmas: [0.12, 0.06], thStep: 1, sStep: 0.015, tStep: 0.08 });
   const r = { ...r0, ...fullScore(scoringContext(M, D), samplePlan(plan, 3000, r0.s), samplePlan({ pts: plan.floorPts }, 3000), r0) };
-  // A placement a person accepted is kept while the map still roughly agrees with it
-  const ok = opts.accepted
-    ? r.precision >= 0.45 && r.freeHits <= 0.45 && r.recall >= 0.5
-    : r.precision >= 0.5 && r.freeHits <= 0.2 && r.known >= 0.3 && r.recall >= 0.6 && (r.floorCover >= 0.3 || (r.floorCover >= 0.12 && r.floorOnFree >= 0.75));
-  return { ok, reason: ok ? '' : 'the match no longer fits', T: makeT(plan, r.th, r.s, r.tx, r.ty, map.groundZ || 0),
+  // A placement a person accepted, or a best guess in use until a confident one (opts.loose), is kept
+  // while the map still roughly agrees with it; confident: it passes the full test too
+  const confident = r.precision >= 0.5 && r.freeHits <= 0.2 && r.known >= 0.3 && r.recall >= 0.6 && (r.floorCover >= 0.3 || (r.floorCover >= 0.12 && r.floorOnFree >= 0.75));
+  const ok = opts.accepted || opts.loose ? r.precision >= 0.45 && r.freeHits <= 0.45 && r.recall >= 0.5 : confident;
+  return { ok, confident, reason: ok ? '' : 'the match no longer fits', T: makeT(plan, r.th, r.s, r.tx, r.ty, map.groundZ || 0),
     pose: { plan: pose.plan, th: r.th, s: r.s, tx: r.tx, ty: r.ty },
     quality: { score: +r.score.toFixed(3), precision: +r.precision.toFixed(3), freeHits: +r.freeHits.toFixed(3), known: +r.known.toFixed(3), recall: +r.recall.toFixed(3), floorCover: +r.floorCover.toFixed(3), floorOnFree: +r.floorOnFree.toFixed(3) },
     scaleMPerUnit: r.s, plan: { hasCeil: plan.hasCeil, heightM: plan.H * r.s, floor: plan.floor } };
