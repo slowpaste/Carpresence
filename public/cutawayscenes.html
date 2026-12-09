@@ -108,6 +108,7 @@ ws.onopen = () => {
     for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'cutscenes', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
   }
   ws.send(JSON.stringify({ type: 'map_feed', session: 'cutscenes', m: [{ type: 'feed_meta', report }] }));
+  ws.send(JSON.stringify({ type: 'bench_result', result: report, shots: pics }));   // tests/mapping_bench.py --page cutawayscenes.html
   setTimeout(() => ws.close(), 1500);
 };
 </script></body></html>

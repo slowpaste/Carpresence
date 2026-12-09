@@ -65,7 +65,7 @@ export class SplatLayer {
     };
     // Photographic view: the full Gaussians in their own worker, drawn with WebGL2
     this.gview = null;
-    this.gauss = { n: 0, gen: 0, placing: false, placeAgain: null, sorting: false, sortKey: '', drawnKey: '', note: '' };
+    this.gauss = { n: 0, gen: 0, placing: false, placeAgain: null, sorting: false, sortKey: '', drawn: {}, note: '' };   // drawn: per pass, the key it was last drawn for and its picture
     this.gworker = new Worker(new URL('./splat-gauss-worker.js', import.meta.url), { type: 'module' });
     this.gworker.onmessage = this.worker.onmessage;
     // A worker that fails (a module that doesn't load, out of memory) answers nothing: fail what waits
@@ -165,7 +165,7 @@ export class SplatLayer {
       this.gview = this.gview || new GaussianView();
       this.gview.setData(res, r.T);
       this.gauss.placedT = r.T;
-      this.gauss.sortKey = ''; this.gauss.drawnKey = '';
+      this.gauss.sortKey = ''; this.gauss.drawn = {};
     } catch (err) {
       this.photoNote(`Photographic view failed (${err.message}).`);
     } finally {
@@ -178,7 +178,7 @@ export class SplatLayer {
 
   _resetGaussians() {
     this.gauss.gen++;
-    this.gauss.n = 0; this.gauss.shK = 0; this.gauss.sortKey = ''; this.gauss.drawnKey = ''; this.gauss.placedT = null;
+    this.gauss.n = 0; this.gauss.shK = 0; this.gauss.sortKey = ''; this.gauss.drawn = {}; this.gauss.placedT = null;
     if (this.gview) this.gview.count = 0;
     this.photoNote('');
   }
@@ -477,13 +477,18 @@ export class SplatLayer {
     if (occ > this.lastFullOcc * 1.15 + 20 || nowMs - this.lastFullAt > 60000) { this.misses = 0; this.match(true); }
   }
 
-  draw(ctx, W, H) {
+  /**
+   * pass (3D): undefined draws it all; 'far' what isn't in front of the truck and 'near' what is,
+   * for the cockpit to draw the truck between the two (truck-occlusion.js).
+   */
+  draw(ctx, W, H, pass) {
     const placed = this.result?.ok;
     if (!this.show || !this.world || !(placed || this.maybe)) return;
+    if (pass === 'near' && !this.vslam.mapView.is3D) return;
     const v = this.vslam;
     ctx.save();
     ctx.globalAlpha = placed ? this.opacity : 0.4 * this.opacity;   // a best guess shows faint
-    if (v.mapView.is3D) this._draw3D(ctx, W, H);
+    if (v.mapView.is3D) this._draw3D(ctx, W, H, pass);
     else if (this.topdown) {
       const t = this.topdown;
       const o = v.worldToCanvas(t.x0, t.y1, W, H), ax = v.worldToCanvas(t.x0 + 1, t.y1, W, H), ay = v.worldToCanvas(t.x0, t.y1 + 1, W, H);
@@ -495,16 +500,20 @@ export class SplatLayer {
     ctx.restore();
   }
 
-  _draw3D(ctx, W, H) {
+  _draw3D(ctx, W, H, pass) {
     if (!this.gview?.count) return;
     const cam = this.vslam._get3DCameraParams(W, H), cut = cam.cut;
-    const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.tx : 0, cut ? cut.ty : 0].map((x) => (+x).toFixed(4)).join(',');
-    this._drawPhoto(ctx, cam, key, W, H);
+    const boxes = cam.truckBoxes || [];
+    const p = !boxes.length || pass === undefined ? 0 : pass === 'near' ? 2 : 1;
+    if (pass === 'near' && p !== 2) return;
+    const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.tx : 0, cut ? cut.ty : 0,
+      ...boxes.flatMap((b) => [b.c[0], b.c[1], b.c[2], b.cos, b.sin])].map((x) => (+x).toFixed(3)).join(',');
+    this._drawPhoto(ctx, cam, key, W, H, p);
   }
 }
 
 /** Photographic: re-sort when the camera has turned or moved enough, redraw when it moved at all. */
-SplatLayer.prototype._drawPhoto = function (ctx, cam, key, W, H) {
+SplatLayer.prototype._drawPhoto = function (ctx, cam, key, W, H, pass = 0) {
   const g = this.gauss, view = this.gview;
   const r = GaussianView.rows(cam);
   const cx = cam.cx - r.z[0] * cam.dist, cy = cam.cy - r.z[1] * cam.dist, cz = cam.cz - r.z[2] * cam.dist;   // eye
@@ -513,13 +522,24 @@ SplatLayer.prototype._drawPhoto = function (ctx, cam, key, W, H) {
     g.sorting = true;
     const gen = g.gen, count = view.count;
     this.gcall('sort', { zRow: r.z, cam: [cam.cx, cam.cy, cam.cz], dist: cam.dist })
-      .then(({ order }) => { if (gen === g.gen && order.length === view.count && count === view.count) { view.setOrder(order); g.sortKey = sortKey; g.drawnKey = ''; } })
+      .then(({ order }) => { if (gen === g.gen && order.length === view.count && count === view.count) { view.setOrder(order); g.sortKey = sortKey; g.drawn = {}; } })
       .catch(() => {})
       .finally(() => { g.sorting = false; });
   }
   if (!view.ready) return false;
-  if (g.drawnKey !== key) { view.render(cam, W, H); g.drawnKey = key; }
-  ctx.drawImage(view.canvas, 0, 0);
+  // one picture a pass (0 all; with the truck in view 1 behind it, 2 in front of it), each kept
+  // until the view, the truck or the order changes
+  let d = g.drawn[pass];
+  if (!d || d.key !== key) {
+    view.render(cam, W, H, pass);
+    if (!d) { d = { canvas: document.createElement('canvas') }; g.drawn[pass] = d; }
+    if (d.canvas.width !== W || d.canvas.height !== H) { d.canvas.width = W; d.canvas.height = H; }
+    const c2 = d.canvas.getContext('2d');
+    c2.clearRect(0, 0, W, H);
+    c2.drawImage(view.canvas, 0, 0);
+    d.key = key;
+  }
+  ctx.drawImage(d.canvas, 0, 0);
   return true;
 };
 

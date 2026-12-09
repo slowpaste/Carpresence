@@ -141,6 +141,9 @@ report.errs = errs;
 step('done');
 const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
 ws.onopen = () => {
+  // tests/mapping_bench.py --page splatuitest.html
+  const shots = Object.fromEntries(['png2d', 'pngPhoto', 'pngPhotoB'].filter((k) => report[k]).map((k) => [k, report[k]]));
+  ws.send(JSON.stringify({ type: 'bench_result', result: Object.fromEntries(Object.entries(report).filter(([k]) => !k.startsWith('png'))), shots }));
   // Pictures in chunks (the stream store keeps lines under 64 KB)
   for (const k of ['png2d', 'pngPhoto', 'pngPhotoB']) {
     const d = report[k] || ''; delete report[k];

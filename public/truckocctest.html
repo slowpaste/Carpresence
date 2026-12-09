@@ -1,0 +1,119 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Truck depth order: camera picture and splat</title>
+<style>body{margin:0;background:#111;color:#ccc;font:12px monospace}canvas{display:inline-block;margin:2px;border:1px solid #333}</style></head>
+<body><div id="bar">starting</div><div id="pics"></div>
+<script type="module">
+// truck-occlusion.js and the splat shader (splat-gl.js) without the cockpit. A truck box at the
+// origin, the 3D map's camera behind it (yaw 0, tilt 28°, 1.6 m), and synthetic Gaussians: a floor
+// (grey), a scan's floating floor over it where the truck stands (red), a wall between the camera
+// and the truck (green, low enough to see over) and a wall well behind (blue).
+// Checks: the ray test; pass 1 (behind the truck) has no green and no red; pass 2 (in front) only
+// green; no pass shows red; without truck boxes red is drawn (control). And the cutaway: above
+// the cut height, only near the truck on screen.
+// Posts {type:'bench_result'} (python3 tests/mapping_bench.py --page truckocctest.html).
+import { obb, inFrontOfTruck, rayEntry } from './js/truck-occlusion.js';
+import { GaussianView } from './js/splat-gl.js';
+import { placeGaussians, sortByDepth } from './js/splat-gauss.js';
+import { cutawayFor, cutAmount } from './js/map-cutaway.js';
+const bar = document.getElementById('bar');
+const errs = [], checks = {}, data = {}, shots = {};
+window.addEventListener('error', (e) => errs.push(String(e.message)));
+try {
+  // --- the ray test
+  const box = obb([0, 0, 0.06], 0, [0.2, 0.08, 0.06]);
+  const eye = [0, -2, 1];
+  checks.wallBetweenInFront = inFrontOfTruck(eye, [0, -0.6, 0.3], [box]);
+  checks.wallBehindNotInFront = !inFrontOfTruck(eye, [0, 1.2, 0.5], [box]);
+  checks.besideNotInFront = !inFrontOfTruck(eye, [1.0, -0.6, 0.2], [box]);
+  checks.floorUnderNotInFront = !inFrontOfTruck(eye, [0, 0, 0], [box]);
+  checks.surfaceNotInFront = !inFrontOfTruck(eye, [0, -0.08, 0.06], [box]);   // its own face
+  const yawed = obb([0, 0, 0.06], Math.PI / 2, [0.2, 0.08, 0.06]);
+  checks.yawedBox = rayEntry([2, 0, 0.06], [3, 0, 0.06], yawed) === Infinity && rayEntry([0, -2, 0.06], [0, -1, 0.06], yawed) < Infinity;
+
+  // --- the shader
+  const W = 480, H = 320;
+  const pitch = 28 * Math.PI / 180, dist = 1.6;
+  const focal = 0.5 * W / Math.tan(0.5 * 60 * Math.PI / 180);
+  const cam = { cx: 0, cy: 0, cz: 0.06, cosY: 1, sinY: 0, cosP: Math.cos(pitch), sinP: Math.sin(pitch), dist, focalPx: focal, width: W, height: H, cut: null };
+  const eyeC = [cam.cx, cam.cy - cam.cosP * dist, cam.cz + cam.sinP * dist];
+  const pts = [], cols = [];
+  const add = (x, y, z, c) => { pts.push([x, y, z]); cols.push(c); };
+  for (let x = -1.5; x <= 1.5; x += 0.02) for (let y = -1.2; y <= 1.6; y += 0.02) add(x, y, 0, [120, 120, 120]);
+  for (let x = -0.22; x <= 0.22; x += 0.012) for (let y = -0.1; y <= 0.1; y += 0.012) add(x, y, 0.05, [255, 0, 0]);   // floating floor, within the truck's footprint
+  for (let x = -0.5; x <= 0.5; x += 0.012) for (let z = 0.0; z <= 0.5; z += 0.012) add(x, -0.45, z, [0, 255, 0]);   // wall between (its top hides the truck, its foot is below it on screen)
+  for (let x = -1.5; x <= 1.5; x += 0.02) for (let z = 0.0; z <= 1.0; z += 0.02) add(x, 1.5, z, [0, 0, 255]);       // wall behind
+  const n = pts.length;
+  const g = { n, pos: new Float32Array(n * 3), scale: new Float32Array(n * 3), rot: new Float32Array(n * 4), rgba: new Uint8Array(n * 4) };
+  pts.forEach((p, i) => {
+    g.pos.set(p, i * 3); g.scale.set([0.008, 0.008, 0.008], i * 3); g.rot.set([1, 0, 0, 0], i * 4);
+    g.rgba.set([...cols[i], 255], i * 4);
+  });
+  const T = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0];
+  const placed = placeGaussians(g, T);
+  const view = new GaussianView();
+  if (!view.ok) throw new Error('no WebGL2 splat view');
+  view.setData(placed, T);
+  const r = GaussianView.rows(cam);
+  view.setOrder(sortByDepth(placed.world, placed.count, r.z, [cam.cx, cam.cy, cam.cz], dist));
+  const tc = [0, 0, 0.06], hw = [0.2, 0.08, 0.06];
+  const boxes = [obb(tc, 0, hw)];
+  const grab = (name, c, pass) => {
+    const out = view.render(c, W, H, pass);
+    const cv = document.createElement('canvas'); cv.width = W; cv.height = H;
+    const x = cv.getContext('2d'); x.fillStyle = '#000'; x.fillRect(0, 0, W, H); x.drawImage(out, 0, 0);
+    document.getElementById('pics').appendChild(cv);
+    shots[name] = cv.toDataURL('image/png');
+    const px = x.getImageData(0, 0, W, H).data;
+    pixAt[name] = (u, v) => Array.from(px.slice((v * W + u) * 4, (v * W + u) * 4 + 3));
+    let red = 0, green = 0, blue = 0;
+    for (let i = 0; i < px.length; i += 4) {
+      const [R, G, B] = [px[i], px[i + 1], px[i + 2]];
+      if (R > 150 && G < 90 && B < 90) red++;
+      if (G > 150 && R < 90 && B < 90) green++;
+      if (B > 150 && R < 90 && G < 90) blue++;
+    }
+    return { red, green, blue };
+  };
+  const pixAt = {};
+  const control = grab('control', { ...cam, truckBoxes: null }, 0);
+  const all = grab('all', { ...cam, truckBoxes: boxes }, 0);
+  const far = grab('far', { ...cam, truckBoxes: boxes }, 1);
+  const near = grab('near', { ...cam, truckBoxes: boxes }, 2);
+  Object.assign(data, { control, all, far, near, eye: eyeC });
+  const nearPix = pixAt.near, farPix = pixAt.far;
+  // from above (nothing in the way): drawn without the truck's boxes, gone with them
+  const top = { ...cam, cosP: Math.cos(1.3), sinP: Math.sin(1.3) };
+  view.setOrder(sortByDepth(placed.world, placed.count, GaussianView.rows(top).z, [top.cx, top.cy, top.cz], dist));
+  const topControl = grab('top_control', { ...top, truckBoxes: null }, 0), topBoxes = grab('top_boxes', { ...top, truckBoxes: boxes }, 0);
+  Object.assign(data, { topControl, topBoxes });
+  checks.controlShowsFloatingFloor = topControl.red > 500;
+  checks.floatingFloorGoneFromAbove = topBoxes.red === 0;
+  checks.floatingFloorGone = all.red === 0 && far.red === 0 && near.red === 0;
+  // the wall splits: what hides the truck in front of it, its foot (below it on screen) behind
+  checks.wallSplits = near.green > 200 && far.green > 200 && Math.abs(near.green + far.green - all.green) < 0.05 * all.green;
+  checks.nothingElseInFront = near.blue === 0 && near.red === 0;
+  checks.farHasTheBackWall = far.blue > 1000;
+  // the truck's middle on screen: the wall hides it in the near pass, not in the far one
+  const proj = (x, y, z) => { const ry = y - cam.cy, dz = z - cam.cz, zc = dist + ry * cam.cosP - dz * cam.sinP; return [Math.round(W / 2 + (x - cam.cx) * focal / zc), Math.round(H / 2 - (ry * cam.sinP + dz * cam.cosP) * focal / zc)]; };
+  const [mx, my] = proj(0, 0, 0.1);
+  data.truckPixel = [mx, my];
+  data.wallAtTruckPixel = { near: nearPix(mx, my), far: farPix(mx, my) };
+  checks.wallCoversTruckInNearPass = data.wallAtTruckPixel.near[1] > 150 && data.wallAtTruckPixel.near[0] < 90 && !(data.wallAtTruckPixel.far[1] > 150 && data.wallAtTruckPixel.far[0] < 90);
+
+  // --- the cutaway: above the cut height only near the truck on screen
+  const cut = cutawayFor(true, pitch, dist, 0, 0, 0);
+  // (cutawayFor with the camera and the truck in the map; points half way to the truck, 0.4 m up)
+  const cutW = cutawayFor(true, pitch, dist, 0, 0, 0, eyeC, [0, 0]);
+  const mid = (x) => { const p = [x, eyeC[1] * 0.5, 0.4]; const ry = p[1] - cam.cy, dz = p[2] - cam.cz, zc = dist + ry * cam.cosP - dz * cam.sinP; return cutAmount(cutW, p[0], p[1], p[2], zc, p[0] / zc, (ry * cam.sinP + dz * cam.cosP) / zc); };
+  checks.cutInLine = mid(0) > 0.9;
+  checks.notCutToTheSide = mid(1.2) === 0;     // its line of sight lands on the floor well off to the side
+  checks.lowBesideStays = cutAmount(cutW, 1.5, -0.7, 0.1, 0.9, 1.5, 0) === 0;
+  data.cut = { R0: cutW.R0, R1: cutW.R1, r0: cutW.r0, mid0: mid(0), mid06: mid(0.6), mid12: mid(1.2) };
+} catch (e) { errs.push(String(e && e.stack || e)); }
+checks.noErrors = errs.length === 0;
+const ok = Object.values(checks).every(Boolean);
+bar.textContent = ok ? 'ok' : 'FAIL ' + JSON.stringify(checks);
+const result = { ok, checks, data, errors: errs };
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', result, shots })); setTimeout(() => ws.close(), 1000); };
+</script></body></html>

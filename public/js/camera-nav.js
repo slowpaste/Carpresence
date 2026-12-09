@@ -10,6 +10,7 @@
 
 import { cameraCal, forFrame, mountAxes, pixelToNormalised, distortToPixel } from './camera-model.js';
 import { curvatureForSteering } from './navigation.js';
+import { inFrontOfTruck } from './truck-occlusion.js';
 
 const BODY_HALF_W = 0.036;
 const MAX_GOAL_M = 6;
@@ -282,11 +283,14 @@ function texTri(ctx, img, x0, y0, x1, y1, x2, y2, u0, v0, u1, v1, u2, v2) {
  * edge) are left out rather than smeared. Fades with distance.
  * project(x, y, z) → {px, py} | null is the map's own projection.
  * frame: {src (drawable), sw, sh, pose {x, y, z, theta}, attitude}.
+ * truck {eye, boxes} (the 3D map's eye and cam.truckBoxes, truck-occlusion.js): only the cells that
+ * aren't in front of the truck are drawn now (with the outline); the call returns a function that
+ * draws the rest, for after the truck. Otherwise returns the number of triangles drawn.
  */
-export function drawMapProjection(ctx, project, frame, { opacity = 1, outline = true, blocked = null, floor = true, maxM = PROJ_MAX_M, gl = true } = {}) {
-  if (!frame?.src || !frame.pose) return 0;
+export function drawMapProjection(ctx, project, frame, { opacity = 1, outline = true, blocked = null, floor = true, maxM = PROJ_MAX_M, gl = true, truck = null } = {}) {
+  if (!frame?.src || !frame.pose) return truck ? () => {} : 0;
   const sw = frame.sw, sh = frame.sh;
-  if (!(sw > 0 && sh > 0)) return 0;
+  if (!(sw > 0 && sh > 0)) return truck ? () => {} : 0;
   // A small copy: cheaper to draw many times, and a video element can't be drawn mid-update
   const pw = 320, ph = Math.round((320 * sh) / sw);
   if (!projCanvas) projCanvas = document.createElement('canvas');
@@ -316,55 +320,70 @@ export function drawMapProjection(ctx, project, frame, { opacity = 1, outline = 
         }
       }
       const bx = cam.C[0] + d[0] * r, by = cam.C[1] + d[1] * r, bz = cam.C[2] + d[2] * r;
-      const q = project(pose.x + bx * c - by * s, pose.y + bx * s + by * c, z0 + bz);
-      V.push(q ? { x: q.px, y: q.py, u, v, r } : null);
+      const wx = pose.x + bx * c - by * s, wy = pose.y + bx * s + by * c, wz = z0 + bz;
+      const q = project(wx, wy, wz);
+      V.push(q ? { x: q.px, y: q.py, u, v, r, w: [wx, wy, wz] } : null);
     }
   }
   const at = (i, j) => V[j * (PROJ_NX + 1) + i];
   const out = ctx;
   const torn = (...p) => { let lo = Infinity, hi = 0; for (const q of p) { lo = Math.min(lo, q.r); hi = Math.max(hi, q.r); } return hi / Math.max(1e-3, lo) > PROJ_TEAR; };
-  const L = gl ? projectionGL() : null;
-  let drawn = 0;
-  if (L) {
-    // Vertices go to device pixels through the map context's transform (the canvas path's layer
-    // inherits it), then the layer is laid on unscaled, as there.
-    const m = out.getTransform();
-    const tris = L.data;
-    let k = 0;
-    const put = (p) => {
-      tris[k++] = m.a * p.x + m.c * p.y + m.e; tris[k++] = m.b * p.x + m.d * p.y + m.f;
-      tris[k++] = p.u; tris[k++] = p.v;
-    };
-    for (let j = 0; j < PROJ_NY; j++) {
-      for (let i = 0; i < PROJ_NX; i++) {
-        const p00 = at(i, j), p10 = at(i + 1, j), p01 = at(i, j + 1), p11 = at(i + 1, j + 1);
-        if (!p00 || !p10 || !p01 || !p11 || torn(p00, p10, p01, p11)) continue;
-        put(p00); put(p10); put(p11); put(p00); put(p11); put(p01);
-        drawn += 2;
-      }
-    }
-    drawTrianglesGL(L, out.canvas.width, out.canvas.height, projCanvas, pw, ph, tris, drawn);
-    out.save();
-    out.setTransform(1, 0, 0, 1, 0, 0);
-    out.globalAlpha = opacity;
-    out.drawImage(L.canvas, 0, 0);
-    out.restore();
-    drawOutline(out, at, outline);
-    return drawn;
-  }
-  if (!layerCanvas) layerCanvas = document.createElement('canvas');
-  if (layerCanvas.width !== out.canvas.width || layerCanvas.height !== out.canvas.height) { layerCanvas.width = out.canvas.width; layerCanvas.height = out.canvas.height; }
-  ctx = layerCanvas.getContext('2d');
-  ctx.setTransform(out.getTransform());
-  ctx.clearRect(0, 0, layerCanvas.width, layerCanvas.height);
-  ctx.save();
+  // The cells, split by whether they're in front of the truck (their centre, seen from the eye)
+  const cells = [], front = [];
   for (let j = 0; j < PROJ_NY; j++) {
     for (let i = 0; i < PROJ_NX; i++) {
       const p00 = at(i, j), p10 = at(i + 1, j), p01 = at(i, j + 1), p11 = at(i + 1, j + 1);
       if (!p00 || !p10 || !p01 || !p11 || torn(p00, p10, p01, p11)) continue;
-      { texTri(ctx, projCanvas, p00.x, p00.y, p10.x, p10.y, p11.x, p11.y, p00.u, p00.v, p10.u, p10.v, p11.u, p11.v); drawn++; }
-      { texTri(ctx, projCanvas, p00.x, p00.y, p11.x, p11.y, p01.x, p01.y, p00.u, p00.v, p11.u, p11.v, p01.u, p01.v); drawn++; }
+      const q = [p00, p10, p01, p11];
+      if (truck?.boxes?.length) {
+        const m = [0, 1, 2].map((k) => (p00.w[k] + p10.w[k] + p01.w[k] + p11.w[k]) / 4);
+        if (inFrontOfTruck(truck.eye, m, truck.boxes)) { front.push(q); continue; }
+      }
+      cells.push(q);
     }
+  }
+  const L = gl ? projectionGL() : null;
+  const draw = (list) => (L ? drawCellsGL(out, L, list, projCanvas, pw, ph, opacity) : drawCellsCanvas(out, list, projCanvas, opacity));
+  const drawn = draw(cells);
+  drawOutline(out, at, outline);
+  if (!truck) return drawn;
+  return () => { if (front.length) draw(front); };
+}
+
+/** Cells [p00, p10, p01, p11] drawn through the WebGL layer, laid on at opacity. */
+function drawCellsGL(out, L, list, img, pw, ph, opacity) {
+  // Vertices go to device pixels through the map context's transform (the canvas path's layer
+  // inherits it), then the layer is laid on unscaled, as there.
+  const m = out.getTransform();
+  const tris = L.data;
+  let k = 0, drawn = 0;
+  const put = (p) => {
+    tris[k++] = m.a * p.x + m.c * p.y + m.e; tris[k++] = m.b * p.x + m.d * p.y + m.f;
+    tris[k++] = p.u; tris[k++] = p.v;
+  };
+  for (const [p00, p10, p01, p11] of list) { put(p00); put(p10); put(p11); put(p00); put(p11); put(p01); drawn += 2; }
+  drawTrianglesGL(L, out.canvas.width, out.canvas.height, img, pw, ph, tris, drawn);
+  out.save();
+  out.setTransform(1, 0, 0, 1, 0, 0);
+  out.globalAlpha = opacity;
+  out.drawImage(L.canvas, 0, 0);
+  out.restore();
+  return drawn;
+}
+
+/** The same without WebGL: textured triangles on a layer canvas. */
+function drawCellsCanvas(out, list, img, opacity) {
+  if (!layerCanvas) layerCanvas = document.createElement('canvas');
+  if (layerCanvas.width !== out.canvas.width || layerCanvas.height !== out.canvas.height) { layerCanvas.width = out.canvas.width; layerCanvas.height = out.canvas.height; }
+  const ctx = layerCanvas.getContext('2d');
+  ctx.setTransform(out.getTransform());
+  ctx.clearRect(0, 0, layerCanvas.width, layerCanvas.height);
+  ctx.save();
+  let drawn = 0;
+  for (const [p00, p10, p01, p11] of list) {
+    texTri(ctx, img, p00.x, p00.y, p10.x, p10.y, p11.x, p11.y, p00.u, p00.v, p10.u, p10.v, p11.u, p11.v);
+    texTri(ctx, img, p00.x, p00.y, p11.x, p11.y, p01.x, p01.y, p00.u, p00.v, p11.u, p11.v, p01.u, p01.v);
+    drawn += 2;
   }
   ctx.restore();
   out.save();
@@ -372,7 +391,6 @@ export function drawMapProjection(ctx, project, frame, { opacity = 1, outline = 
   out.globalAlpha = opacity;
   out.drawImage(layerCanvas, 0, 0);
   out.restore();
-  drawOutline(out, at, outline);
   return drawn;
 }
 

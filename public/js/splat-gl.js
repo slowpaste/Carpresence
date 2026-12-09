@@ -9,7 +9,8 @@
  * splat-gauss.js placeGaussians (map metres, covariance in dm^2), the order from sortByDepth.
  */
 
-import { GHOST_ALPHA_GAUSS } from './map-cutaway.js';
+import { GHOST_ALPHA_GAUSS, FLOOR_AHEAD_K } from './map-cutaway.js';
+import { TRUCK_GLSL, boxUniforms } from './truck-occlusion.js';
 
 const VS = `#version 300 es
 precision highp float;
@@ -27,7 +28,11 @@ uniform mat3 u_toSplat;       // map direction -> the splat's own frame (where i
 uniform vec4 u_cut;           // cutaway (map-cutaway.js): strength, height, depth where it starts, where it's full
 uniform vec4 u_cone;          // the low cut: truck's screen position (view x, y over depth), radius full and faded out
 uniform float u_cutLow;       // the low cut's height
+uniform vec4 u_cutFloor;      // the cut above the height: truck x, y (map), radius on the floor round it, full and faded out
+uniform float u_cutFz;        // the floor's height
 uniform float u_ghost;        // how much of a cut-away Gaussian shows
+uniform int u_pass;           // around the truck (truck-occlusion.js): 0 all, 1 what isn't in front of it, 2 what is
+${TRUCK_GLSL}
 in vec2 a_quad;
 in uint a_index;
 out vec4 v_col;
@@ -35,6 +40,12 @@ out vec2 v_pos;
 void main() {
   ivec2 tc = ivec2(int(a_index & 1023u) * 2, int(a_index >> 10));
   uvec4 t0 = texelFetch(u_tex, tc, 0);
+  if (u_nBox > 0) {   // the truck: nothing inside its space (a floor floating over it); in front of it or not
+    vec3 wp = uintBitsToFloat(t0.xyz);
+    bool hide = insideTruck(wp);
+    if (!hide && u_pass > 0) { bool nearT = inFrontOfTruck(u_eye, wp); hide = u_pass == 1 ? nearT : !nearT; }
+    if (hide) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
+  }
   vec3 v = u_view * (uintBitsToFloat(t0.xyz) - u_cam);
   v.z += u_dist;
   if (v.z < 0.15) { gl_Position = vec4(0.0, 0.0, 2.0, 1.0); return; }
@@ -57,8 +68,18 @@ void main() {
   v_col = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
   if (u_cut.x > 0.0) {   // between the camera and the truck, above the cut: faint
     float wz = uintBitsToFloat(t0.z);
-    float hi = smoothstep(u_cut.y, u_cut.y + 0.05, wz);
-    float cone = (1.0 - smoothstep(u_cone.z, u_cone.w, length(vec2(v.x, v.y) * iz - u_cone.xy))) * smoothstep(u_cutLow, u_cutLow + 0.05, wz);
+    float rs = length(vec2(v.x, v.y) * iz - u_cone.xy);
+    // above the cut: only what hides the floor round the truck (its line of sight lands there)
+    float dh = u_eye.z - wz, rf = 1e9;
+    if (dh > 1e-6) {   // map-cutaway.js floorHitDistance: round the truck, or in the wedge ahead of it
+      vec3 wp3 = uintBitsToFloat(t0.xyz);
+      vec2 fo = u_eye.xy + (u_eye.z - u_cutFz) / dh * (wp3.xy - u_eye.xy) - u_cutFloor.xy, ax = u_cutFloor.xy - u_eye.xy;
+      float La = length(ax);
+      if (La < 1e-6) rf = length(fo);
+      else { ax /= La; float al = dot(fo, ax), sd = abs(-fo.x * ax.y + fo.y * ax.x); rf = al <= 0.0 ? length(vec2(al, sd)) : max(0.0, sd - ${FLOOR_AHEAD_K.toFixed(3)} * al); }
+    }
+    float hi = smoothstep(u_cut.y, u_cut.y + 0.05, wz) * (1.0 - smoothstep(u_cutFloor.z, u_cutFloor.w, rf));
+    float cone = (1.0 - smoothstep(u_cone.z, u_cone.w, rs)) * smoothstep(u_cutLow, u_cutLow + 0.05, wz);
     float cutA = u_cut.x * (1.0 - smoothstep(u_cut.w, u_cut.z, v.z)) * max(hi, cone);
     v_col.a *= 1.0 - cutA * (1.0 - u_ghost);
   }
@@ -130,7 +151,7 @@ export class GaussianView {
       return false;
     }
     gl.useProgram(this.prog);
-    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat', 'u_cut', 'u_cone', 'u_cutLow', 'u_ghost'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
+    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat', 'u_cut', 'u_cone', 'u_cutFloor', 'u_cutFz', 'u_cutLow', 'u_ghost', 'u_pass', 'u_nBox', 'u_boxC', 'u_boxCS', 'u_boxH'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     const quad = gl.createBuffer();
@@ -213,8 +234,11 @@ export class GaussianView {
     return { x: [cosY, sinY, 0], y: [-sinY * sinP, cosY * sinP, cosP], z: [-sinY * cosP, cosY * cosP, -sinP] };
   }
 
-  /** Draw for the 3D map's camera (vslam._get3DCameraParams); returns the canvas to composite. */
-  render(cam, W, H) {
+  /**
+   * Draw for the 3D map's camera (vslam._get3DCameraParams); returns the canvas to composite.
+   * pass (with cam.truckBoxes): 0 everything, 1 what isn't in front of the truck, 2 what is.
+   */
+  render(cam, W, H, pass = 0) {
     const gl = this.gl;
     if (this.canvas.width !== W || this.canvas.height !== H) { this.canvas.width = W; this.canvas.height = H; }
     gl.viewport(0, 0, W, H);
@@ -237,7 +261,16 @@ export class GaussianView {
     gl.uniform4f(this.u.u_cut, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.d1 : -1);
     gl.uniform4f(this.u.u_cone, cut ? cut.tx : 0, cut ? cut.ty : 0, cut ? cut.r0 : 0, cut ? cut.r1 : 1);
     gl.uniform1f(this.u.u_cutLow, cut ? cut.zLow : 1e9);
+    gl.uniform4f(this.u.u_cutFloor, cut ? cut.wx : 0, cut ? cut.wy : 0, cut ? cut.R0 : 0, cut ? cut.R1 : 1);
+    gl.uniform1f(this.u.u_cutFz, cut ? cut.fz : 0);
     gl.uniform1f(this.u.u_ghost, GHOST_ALPHA_GAUSS);
+    const tb = boxUniforms(cam.truckBoxes);
+    gl.uniform1i(this.u.u_nBox, tb.n);
+    gl.uniform3fv(this.u.u_boxC, tb.c);
+    gl.uniform2fv(this.u.u_boxCS, tb.cs);
+    gl.uniform3fv(this.u.u_boxH, tb.h);
+    gl.uniform1i(this.u.u_pass, tb.n ? pass : 0);
+    gl.uniform3f(this.u.u_eye, cam.cx - r.z[0] * cam.dist, cam.cy - r.z[1] * cam.dist, cam.cz - r.z[2] * cam.dist);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, this.shTex);
     gl.uniform1i(this.u.u_sh, 1);
@@ -245,7 +278,6 @@ export class GaussianView {
     if (this.shK) {
       gl.uniform3fv(this.u.u_shScale, this.shScale);
       gl.uniformMatrix3fv(this.u.u_toSplat, false, this.toSplat);
-      gl.uniform3f(this.u.u_eye, cam.cx - r.z[0] * cam.dist, cam.cy - r.z[1] * cam.dist, cam.cz - r.z[2] * cam.dist);
     }
     gl.drawArraysInstanced(gl.TRIANGLE_STRIP, 0, 4, this.count);
     return this.canvas;

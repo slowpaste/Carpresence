@@ -2488,7 +2488,10 @@ function frameStep(nowMs) {
     mapCanvas.width = dispW;
     mapCanvas.height = dispH;
   }
-  vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers });
+  // 3D: the truck is drawn after what's behind it of the camera picture and the splat, and before
+  // what's in front of it (truck-occlusion.js), not under both whatever the angle
+  vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers, deferTruck: true });
+  let projectionFront = null;
   // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
   if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
     // The optional floating camera picture is a reference, never map geometry.
@@ -2506,11 +2509,16 @@ function frameStep(nowMs) {
         drawToF8x8Overlay(projectedCameraCtx,0,0,frame.sw,frame.sh);
         frame = {...frame,src:projectedCameraCanvas};
       }
-      drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude }, { floor: false, maxM: state.mapLayers.camProjectM });
+      const eye = [cam3.cx + cam3.sinY * cam3.cosP * cam3.dist, cam3.cy - cam3.cosY * cam3.cosP * cam3.dist, cam3.cz + cam3.sinP * cam3.dist];
+      projectionFront = drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude },
+        { floor: false, maxM: state.mapLayers.camProjectM, truck: cam3.truckBoxes ? { eye, boxes: cam3.truckBoxes } : null });
     } catch (err) { console.warn('camera projection', err); }
   }
   splatLayer.tick(nowMs);
-  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height);
+  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'far');
+  vslam.drawDeferredTruck(mapCtx);
+  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'near');
+  if (typeof projectionFront === 'function') { try { projectionFront(); } catch (err) { console.warn('camera projection', err); } }
   drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
   const followState = followNow();
   drawFollow(mapCtx, mapCanvas.width, mapCanvas.height, followState);
