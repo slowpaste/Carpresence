@@ -30,17 +30,17 @@
         app.gamepad.gamepadIndex = null;
         d.getElementById('btn-skip-arm').click();
         await sleep(2000);
-        // The open south lane: the truck at its west end facing east, SLAM restarted there; the
-        // walker 1 m ahead walks east along it, then turns north-east
+        // The open lane between the sofa and the kitchen peninsula: the truck at its west end facing
+        // east, SLAM restarted there; the walker 1 m ahead walks east along it, then turns north-east
         const v = sim.vehicle;
-        v.x = -1.5; v.y = -1.62; v.theta = 0; v.v = 0;
+        v.x = -2.3; v.y = -0.12; v.theta = 0; v.v = 0;
         if (sim.physics) { sim.physics.reset(v.x, v.y, v.theta, sim.getGroundElevation(v.x, v.y)); sim._physLast = { x: v.x, y: v.y, theta: v.theta }; }
         vs.reset({ x: v.x, y: v.y, theta: v.theta });
         await sleep(1500);
-        const path = [[-0.5, -1.62], [0.9, -1.62], [1.45, -1.15]];
-        // Nothing leg-like in the empty room (walls, rock edges, the sofa), from a few spots
+        const path = [[-1.3, -0.12], [0.9, -0.12], [1.6, 0.55]];
+        // Nothing leg-like in the empty room (walls, table legs, the sofa), from a few spots
         const LF = await w.eval("import('/js/leg-follow.js')");
-        const falseLegs = [], spots = [[-1.5, -1.62, 0], [0, -1.6, 1.2], [-1.2, 1.4, -0.6], [0.9, 1.5, -2.2], [-0.2, 2.6, 1.57]];
+        const falseLegs = [], spots = [[-2.3, -0.12, 0], [-1.3, -0.45, 1.57], [1.2, -1.9, 3.14], [1.6, 2.0, -1.57], [-1.0, -2.5, 0.5]];
         const keep = { x: v.x, y: v.y, theta: v.theta };
         for (const [x, y, th] of spots) {
           Object.assign(v, { x, y, theta: th });

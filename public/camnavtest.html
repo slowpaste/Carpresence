@@ -58,7 +58,7 @@
 
         // Parked with the left side 6 cm from the west wall: left ToF warns on the 3D map
         const v = app.simWorld.vehicle;
-        v.x = -1.90; v.y = -1.3; v.theta = Math.PI / 2; v.v = 0;
+        v.x = -2.57; v.y = -0.3; v.theta = Math.PI / 2; v.v = 0;
         await sleep(1500);
         const prox = app.vslam.proximity ? { clear: { ...app.vslam.proximity.clear }, tof: app.vslam.proximity.tof ? { ...app.vslam.proximity.tof } : null } : null;
         d.getElementById('btn-mview-map').click();

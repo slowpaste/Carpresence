@@ -14,7 +14,7 @@ async function main() {
   const qs = new URLSearchParams(location.search);
   globalThis.__physDbg = { arm: qs.has('arm') ? +qs.get('arm') : undefined, kv: qs.has('kv') ? +qs.get('kv') : undefined, tilt: qs.has('tilt') ? +qs.get('tilt') : undefined };
   globalThis.__physFlatFloor = new URLSearchParams(location.search).get('flat') === '1';
-  const sim = new SyntheticSCX30World();
+  const sim = new SyntheticSCX30World({ room: 'legacy' });   // its rocks
   const t0 = performance.now();
   const ok = await sim.initPhysics();
   const res = { physics: ok, loadMs: Math.round(performance.now() - t0), error: sim.physicsError || null };

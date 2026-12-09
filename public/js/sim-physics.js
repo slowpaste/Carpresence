@@ -94,26 +94,21 @@ function trailerXml() {
       </body>`;
 }
 
+/**
+ * The room's cuboids in the physics world: roomSolids (every wall and piece of furniture), plus, in
+ * the legacy room (where roomSolids is its furniture alone), its walls; the door jambs only show.
+ */
+function physicsBoxes(world) {
+  const walls = world._legacy ? (world.room?.walls || []).filter((b) => b.solid !== false) : [];
+  return [...walls, ...(world.roomSolids || [])];
+}
+
 function buildXml(world, hf, { trailer = false } = {}) {
   const T = TRUCK;
-  const S = world.dims.arenaHalf;
-  const NY = world.dims.annexNorthY;
-  const wallH = 0.5;
-  const t = 0.05;
-  const walls = [
-    // name, cx, cy, hx, hy
-    ['wall-w', -S - t, (NY - S) / 2, t, (NY + S) / 2 + t],
-    ['wall-e', S + t, (NY - S) / 2, t, (NY + S) / 2 + t],
-    ['wall-s', 0, -S - t, S + 2 * t, t],
-    ['wall-n', 0, NY + t, S + 2 * t, t],
-    ['part-w', (-S + world.dims.doorXMin) / 2, S, (world.dims.doorXMin + S) / 2, 0.04],
-    ['part-e', (world.dims.doorXMax + S) / 2, S, (S - world.dims.doorXMax) / 2, 0.04],
-  ];
-  const wallXml = walls.map(([n, x, y, hx, hy]) =>
-    `<geom name="${n}" class="static" type="box" pos="${f(x)} ${f(y)} ${f(wallH / 2)}" size="${f(hx)} ${f(hy)} ${f(wallH / 2)}"/>`).join('\n    ');
+  // Walls and furniture: the room's cuboids (roomXml below, sim-room.js)
   const rockXml = world.obstacles.map((o) =>
     `<geom name="${o.id}" class="static" type="ellipsoid" pos="${f(o.x)} ${f(o.y)} 0" size="${f(o.radius * 0.9)} ${f(o.radius * 0.9)} ${f(o.height * 0.95)}"/>`).join('\n    ');
-  const roomXml = (world.roomSolids || []).map((b) =>
+  const roomXml = physicsBoxes(world).map((b) =>
     `<geom name="room-${b.id}" class="static" type="box" pos="${f((b.x0+b.x1)/2)} ${f((b.y0+b.y1)/2)} ${f((b.z0+b.z1)/2)}" size="${f((b.x1-b.x0)/2)} ${f((b.y1-b.y0)/2)} ${f((b.z1-b.z0)/2)}"/>`).join('\n    ');
 
   const terrainAssets = (world.terrainFixtures || []).map(p=>
@@ -198,7 +193,6 @@ function buildXml(world, hf, { trailer = false } = {}) {
   </asset>
   <worldbody>
     ${globalThis.__physFlatFloor ? '<geom name="terrain" class="static" type="plane" size="0 0 1"/>' : `<geom name="terrain" class="static" type="hfield" hfield="terrain" pos="${f(hf.cx)} ${f(hf.cy)} 0"/>`}
-    ${wallXml}
     ${rockXml}
     ${roomXml}
     ${terrainXml}
@@ -248,7 +242,7 @@ function colMajor(xm, o) {
 }
 
 export class VehiclePhysics {
-  /** @param world SyntheticSCX30World (needs obstacles, getGroundElevation, dims) */
+  /** @param world SyntheticSCX30World (needs room, roomSolids, obstacles, getGroundElevation) */
   static async create(world, opts = {}) {
     const mj = await loadMujoco();
     return new VehiclePhysics(mj, world, opts);
@@ -257,10 +251,9 @@ export class VehiclePhysics {
   constructor(mj, world, { trailer = false } = {}) {
     this.mj = mj;
     this.hasTrailer = trailer;
-    const S = world.dims.arenaHalf;
-    const NY = world.dims.annexNorthY;
+    const B = world.room.bounds;
     const step = 0.025;
-    const hf = { cx: 0, cy: (NY - S) / 2, rx: S + 0.1, ry: (NY + S) / 2 + 0.1 };
+    const hf = { cx: (B.x0 + B.x1) / 2, cy: (B.y0 + B.y1) / 2, rx: (B.x1 - B.x0) / 2 + 0.1, ry: (B.y1 - B.y0) / 2 + 0.1 };
     hf.ncol = Math.round((2 * hf.rx) / step) + 1;
     hf.nrow = Math.round((2 * hf.ry) / step) + 1;
     const heights = new Float32Array(hf.nrow * hf.ncol);
@@ -310,11 +303,7 @@ export class VehiclePhysics {
       const g = id(OBJ_GEOM, o.id);
       if (g >= 0) { this.geomKind[g] = 2; this.rockTall[g] = o.height > 0.12 ? 1 : 0; }
     }
-    for (const n of ['wall-w', 'wall-e', 'wall-s', 'wall-n', 'part-w', 'part-e']) {
-      const g = id(OBJ_GEOM, n);
-      if (g >= 0) this.geomKind[g] = 1;
-    }
-    for (const b of world.roomSolids || []) {
+    for (const b of physicsBoxes(world)) {
       const g = id(OBJ_GEOM, `room-${b.id}`);
       if (g >= 0) this.geomKind[g] = 1;
     }

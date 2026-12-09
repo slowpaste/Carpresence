@@ -194,7 +194,7 @@ async function run() {
     noiseSeeds.range = (seed ^ 0x9e3779b9) >>> 0;
   }
   reseed(noiseSeeds.range);
-  const sim = new SyntheticSCX30World({terrain:params.get('terrain')!=='legacy'});
+  const sim = new SyntheticSCX30World({terrain:params.get('terrain')!=='legacy',room:'legacy'});   // its tasks are laid out in the legacy room
   sim.cameraModel = params.get('simlens') === 'ideal' ? 'ideal' : 'real';
   setCameraCalOverride(simCameraCal(sim.cameraModel));
   sim.rng = SyntheticSCX30World.seededRandomFor(noiseSeeds.simulation);

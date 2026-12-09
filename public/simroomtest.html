@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Simulator room (cockpit)</title>
+<style>body{margin:0;background:#111;color:#ccc;font:12px monospace}iframe{width:1280px;height:800px;border:0;display:block}</style></head>
+<body><div id="bar">starting</div><iframe id="f" src="/"></iframe>
+<script type="module">
+// The cockpit simulator's room (sim-room.js): opens the cockpit, checks where the truck starts,
+// lets it explore by itself, and checks that it never ends up inside a wall or a piece of furniture
+// and that the map's occupied cells lie on the room's real surfaces (precision) and cover its
+// outline (recall). Pictures: the onboard camera, the 2D map, the 3D map from above. Run with
+// python3 tests/mapping_bench.py --page simroomtest.html [--save-shots DIR]; ?explore=S sets the time.
+import { roomBoxClearance } from './js/sim-room.js';
+import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './js/vslam.js';
+const f = document.getElementById('f'), bar = document.getElementById('bar');
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const report = { steps: [] }, pics = {}, errs = [];
+const step = (s) => { report.steps.push(s); bar.textContent = s; };
+const EXPLORE_S = +(new URLSearchParams(location.search).get('explore') || 120);
+f.addEventListener('load', () => { f.contentWindow.addEventListener('error', (e) => errs.push(String(e.message))); f.contentWindow.addEventListener('unhandledrejection', (e) => errs.push('rej ' + e.reason)); });
+async function app() {
+  for (let i = 0; i < 300; i++) { const a = f.contentWindow?.__SCX30_APP__; if (a?.vslam) return a; await sleep(100); }
+  throw new Error('cockpit did not start');
+}
+try {
+  const a = await app();
+  step('cockpit up');
+  await sleep(4000);
+  const sim = a.simWorld, v = a.vslam, d = f.contentDocument;
+  report.room = sim.room.name;
+  report.boxes = sim.roomSolids.length;
+  report.physics = Boolean(sim.physics);
+  report.start = { x: +sim.vehicle.x.toFixed(2), y: +sim.vehicle.y.toFixed(2), theta: +sim.vehicle.theta.toFixed(2) };
+  pics.camera_start = d.getElementById('camera-canvas').toDataURL('image/png');
+  const inside = () => sim.groundRoomSolids.filter((b) => roomBoxClearance(b, sim.vehicle.x, sim.vehicle.y) < 0).map((b) => b.id);
+  v.startAutoExplore();
+  let worstInside = [], collisions = 0, moved = 0, last = { x: sim.vehicle.x, y: sim.vehicle.y };
+  const visited = new Set();
+  for (let t = 0; t < EXPLORE_S * 2; t++) {
+    await sleep(500);
+    const ins = inside(); if (ins.length) worstInside = ins;
+    if (sim.vehicle.collision) collisions++;
+    moved += Math.hypot(sim.vehicle.x - last.x, sim.vehicle.y - last.y); last = { x: sim.vehicle.x, y: sim.vehicle.y };
+    visited.add(`${Math.floor(sim.vehicle.x / 0.5)},${Math.floor(sim.vehicle.y / 0.5)}`);
+    if (t === 40) pics.camera_mid = d.getElementById('camera-canvas').toDataURL('image/png');
+  }
+  v.autoExplore = false; v.clearGoal();
+  report.drive = { movedM: +moved.toFixed(1), cells05: visited.size, collisionSamples: collisions, endedInside: worstInside };
+  // The map against the room: occupied cells within 10 cm of a real surface, and the room's
+  // outline (cuboid edges the lidar plane crosses, not covered) within 10 cm of an occupied cell
+  const occ = [];
+  for (let gy = 0; gy < GRID_DIM; gy++) for (let gx = 0; gx < GRID_DIM; gx++)
+    if (v.logOdds[gy * GRID_DIM + gx] > 0.65) occ.push([v.gridOriginX - MAP_HALF_M + (gx + 0.5) * GRID_RES_M, v.gridOriginY - MAP_HALF_M + (gy + 0.5) * GRID_RES_M]);
+  const solids = sim.groundRoomSolids;
+  const near = (x, y) => solids.some((b) => roomBoxClearance(b, x, y) < 0.1);
+  const good = occ.filter(([x, y]) => near(x, y)).length;
+  const edge = [];
+  const boxes = sim.roomSolids.filter((b) => b.z0 < 0.1 && b.z1 > 0.1);
+  for (const b of boxes) {
+    const seg = (x0, y0, x1, y1) => { const n = Math.max(1, Math.round(Math.hypot(x1 - x0, y1 - y0) / 0.05));
+      for (let i = 0; i <= n; i++) { const x = x0 + (x1 - x0) * i / n, y = y0 + (y1 - y0) * i / n;
+        if (!boxes.some((o) => o !== b && x > o.x0 + 0.01 && x < o.x1 - 0.01 && y > o.y0 + 0.01 && y < o.y1 - 0.01)) edge.push([x, y]); } };
+    seg(b.x0, b.y0, b.x1, b.y0); seg(b.x1, b.y0, b.x1, b.y1); seg(b.x1, b.y1, b.x0, b.y1); seg(b.x0, b.y1, b.x0, b.y0);
+  }
+  // only edges facing the inside of the room (the outer faces of walls can't be seen)
+  const B = sim.room.bounds, inRoom = ([x, y]) => x > B.x0 - 0.01 && x < B.x1 + 0.01 && y > B.y0 - 0.01 && y < B.y1 + 0.01;
+  const seenEdge = edge.filter(inRoom);
+  const found = seenEdge.filter(([x, y]) => occ.some(([ox, oy]) => Math.abs(ox - x) < 0.1 && Math.abs(oy - y) < 0.1)).length;
+  report.map = { occupied: occ.length, precision: +(good / Math.max(1, occ.length)).toFixed(3), outlinePts: seenEdge.length, recall: +(found / Math.max(1, seenEdge.length)).toFixed(3) };
+  pics.camera_end = d.getElementById('camera-canvas').toDataURL('image/png');
+  v.mapView.is3D = false; v.setMapViewMode?.('auto_fit');
+  await sleep(1500);
+  pics.map2d = d.getElementById('map-canvas').toDataURL('image/png');
+  v.mapView.is3D = true;
+  Object.assign(v.mapView, { mode: 'manual', cx: (B.x0 + B.x1) / 2, cy: (B.y0 + B.y1) / 2, orbitYaw: 0, orbitPitch: 1.0, spanM: 7, spanTarget: null });
+  await sleep(1500);
+  pics.map3d = d.getElementById('map-canvas').toDataURL('image/png');
+} catch (e) { errs.push(String(e && e.stack || e)); }
+report.errs = errs;
+report.pass = {
+  noErrors: errs.length === 0,
+  livingRoom: report.room === 'livingroom',
+  physics: report.physics === true,
+  drove: (report.drive?.movedM || 0) > 3,
+  neverInside: Array.isArray(report.drive?.endedInside) && report.drive.endedInside.length === 0,
+  mapOnSurfaces: (report.map?.precision || 0) >= 0.9,
+};
+report.ok = Object.values(report.pass).every(Boolean);
+step('done');
+// To tests/mapping_bench.py (--page simroomtest.html, --save-shots DIR for the pictures)
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', result: report, shots: pics })); setTimeout(() => ws.close(), 1500); };
+</script></body></html>

@@ -3,7 +3,7 @@
 <style>body{margin:0;background:#111;color:#ccc;font:12px monospace}iframe{width:1280px;height:800px;border:0;display:block}</style></head>
 <body><div id="bar">starting</div><iframe id="f" src="/"></iframe>
 <script type="module">
-import { roomSolids } from './js/sim-room.js';
+import { roomLayout, roomBoxes } from './js/sim-room.js';
 const f = document.getElementById('f'), bar = document.getElementById('bar');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const report = { steps: [] };
@@ -18,7 +18,8 @@ f.addEventListener('load', () => { f.contentWindow.addEventListener('error', (e)
 let seed = 98765;
 const rand = () => { seed ^= seed << 13; seed ^= seed >>> 17; seed ^= seed << 5; return (seed >>> 0) / 4294967296; };
 const gauss = () => Math.sqrt(-2 * Math.log(rand() + 1e-12)) * Math.cos(2 * Math.PI * rand());
-const S = 2.0, NY = 4.6, DX0 = -1.45, DX1 = -0.45;
+// The cockpit simulator's room (sim-room.js, the living room from the scan), sampled like a splat
+const ROOM = roomLayout('livingroom');
 function sampleWorld() {
   const P = [], C = [];
   const rect = (o, a, b, col, density = 2500) => {
@@ -26,16 +27,10 @@ function sampleWorld() {
     const n = Math.round(Math.hypot(...ax) * density);
     for (let i = 0; i < n; i++) { const s = rand(), t = rand(); P.push([o[0] + s * a[0] + t * b[0] + 0.004 * gauss(), o[1] + s * a[1] + t * b[1] + 0.004 * gauss(), o[2] + s * a[2] + t * b[2] + 0.004 * gauss()]); C.push(col); }
   };
-  const H = 2.4;
-  rect([-S, -S, 0], [2 * S, 0, 0], [0, NY + S, 0], [0.62, 0.5, 0.38]);
-  rect([-S, -S, H], [2 * S, 0, 0], [0, NY + S, 0], [0.95, 0.95, 0.95], 800);
-  rect([-S, -S, 0], [2 * S, 0, 0], [0, 0, H], [0.85, 0.83, 0.78]);
-  rect([-S, -S, 0], [0, NY + S, 0], [0, 0, H], [0.8, 0.82, 0.85]);
-  rect([S, -S, 0], [0, NY + S, 0], [0, 0, H], [0.8, 0.85, 0.8]);
-  rect([-S, NY, 0], [2 * S, 0, 0], [0, 0, H], [0.85, 0.8, 0.8]);
-  rect([-S, S, 0], [DX0 + S, 0, 0], [0, 0, H], [0.75, 0.75, 0.8]);
-  rect([DX1, S, 0], [S - DX1, 0, 0], [0, 0, H], [0.75, 0.75, 0.8]);
-  for (const b of roomSolids({ arenaHalf: S, annexNorthY: NY, doorXMin: DX0, doorXMax: DX1 })) {
+  const { x0, x1, y0, y1 } = ROOM.bounds, H = ROOM.wallH;
+  rect([x0, y0, 0], [x1 - x0, 0, 0], [0, y1 - y0, 0], [0.62, 0.5, 0.38]);
+  rect([x0, y0, H], [x1 - x0, 0, 0], [0, y1 - y0, 0], [0.95, 0.95, 0.95], 800);
+  for (const b of roomBoxes(ROOM)) {
     const dx = b.x1 - b.x0, dy = b.y1 - b.y0, dz = b.z1 - b.z0;
     rect([b.x0, b.y0, b.z1], [dx, 0, 0], [0, dy, 0], b.colour);
     rect([b.x0, b.y0, b.z0], [dx, 0, 0], [0, 0, dz], b.colour); rect([b.x0, b.y1, b.z0], [dx, 0, 0], [0, 0, dz], b.colour);

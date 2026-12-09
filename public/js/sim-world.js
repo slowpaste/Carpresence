@@ -7,9 +7,9 @@
  *     specular wood-plank reflections, hemisphere GI, and ACES filmic tone mapping
  *   - High-polygon displaced photogrammetry-style rock meshes (~900 tris/rock)
  *     with ridged multifractal strata + 512x512 granite/sandstone/moss textures
- *   - Detailed indoor room architecture: oak hardwood planks, woven area rug,
- *     plastered walls with baseboards, sunlit window, door, sofa, coffee table,
- *     and stacked crawler books
+ *   - The room from sim-room.js: by default the living room and kitchen the truck drives in,
+ *     measured from its splat scan; 'legacy' is the earlier room with an annex, rocks and
+ *     crawler terrain (the benches use it)
  */
 
 import { SPEC, COMPONENTS, DERIVED, LAYOUT } from './vehicle-spec.js';
@@ -18,13 +18,14 @@ import { clamp, PWM_NEUTRAL_US } from './protocol.js';
 import { TriangleScene } from './ray-scene.js';
 import { advanceMidpoint } from './vehicle-kinematics.js';
 import { crawlerTerrain, terrainHeight, prismVertices, PRISM_FACES, TERRAIN_VERSION, traceTerrain } from './sim-terrain.js';
-import { roomSolids, groundRoomSolids, roomBoxClearance } from './sim-room.js';
+import { LEGACY, roomLayout, roomBoxes, groundRoomSolids, roomBoxClearance, traceRoomBoxes } from './sim-room.js';
 import { TRAILER, TRAILER_BODY, phiRate } from './trailer.js';
 
-export const ARENA_HALF_SIZE = 2.0; // Main 4.0m x 4.0m room
-export const ANNEX_NORTH_Y = 4.6;   // Connected North Annex Room extends to y = +4.6m
-export const DOORWAY_X_MIN = -1.45; // Open doorway in North partition wall (y = +2.0m)
-export const DOORWAY_X_MAX = -0.45;
+// The legacy room's measures (sim-room.js LEGACY), for the benches laid out in it
+export const ARENA_HALF_SIZE = LEGACY.arenaHalf; // main 4.0 m x 4.0 m room
+export const ANNEX_NORTH_Y = LEGACY.annexNorthY; // connected north annex to y = +4.6 m
+export const DOORWAY_X_MIN = LEGACY.doorXMin;    // open doorway in the north partition (y = +2.0 m)
+export const DOORWAY_X_MAX = LEGACY.doorXMax;
 export const VEHICLE_RADIUS = 0.11;
 export const SIM_TRUTH_VERSION = 'native-single-sample-v3-' + TERRAIN_VERSION;
 export const WHEELBASE = SPEC.wheelbaseM; // 99 mm (Axial)
@@ -676,7 +677,7 @@ void main() {
 export class SyntheticSCX30World {
   static seededRandomFor(seed) { return seededRandom(seed); }
 
-  constructor({ terrain = true } = {}) {
+  constructor({ terrain = true, room = 'livingroom' } = {}) {
     this.rng = seededRandom(42069);
     this.time = 0;
     // Driving camera: 'ideal' = the vehicle-spec.js estimates as a plain pinhole (what the benches'
@@ -684,33 +685,22 @@ export class SyntheticSCX30World {
     // length, off-centre lens and distortion). simCameraCal(world.cameraModel) describes either.
     this.cameraModel = 'ideal';
 
-    // Ground-truth obstacles (impassable photogrammetry rock boulders + low rocks)
-    this.obstacles = [
-      { id: 'rock-1', x: -0.42, y: -0.22, radius: 0.22, height: 0.085, color: [0.95, 0.92, 0.88], seed: 101 }, // Low 8.5cm rock (below 14.2cm D500 turret!)
-      { id: 'rock-2', x: 0.45, y: 0.18, radius: 0.25, height: 0.28, color: [0.88, 0.86, 0.84], seed: 202 },
-      { id: 'rock-3', x: -0.15, y: 0.88, radius: 0.24, height: 0.25, color: [0.96, 0.90, 0.82], seed: 303 },
-      { id: 'rock-4', x: 1.05, y: -0.58, radius: 0.23, height: 0.11, color: [0.84, 0.84, 0.86], seed: 404 }, // Mid 11cm rock
-      { id: 'rock-5', x: -1.08, y: 0.55, radius: 0.22, height: 0.22, color: [0.92, 0.87, 0.80], seed: 505 },
-      { id: 'rock-6', x: 1.12, y: 0.92, radius: 0.24, height: 0.30, color: [0.90, 0.88, 0.84], seed: 606 },
-      { id: 'rock-7', x: 0.18, y: -1.12, radius: 0.21, height: 0.075, color: [0.94, 0.89, 0.82], seed: 707 }, // Low 7.5cm rock
-      { id: 'rock-8', x: -1.35, y: -0.12, radius: 0.19, height: 0.20, color: [0.86, 0.83, 0.79], seed: 808 },
-      // Connected North Annex Room boulders (beyond y = +2.0m doorway)
-      { id: 'rock-9', x: -0.25, y: 3.15, radius: 0.23, height: 0.26, color: [0.92, 0.88, 0.82], seed: 909 },
-      { id: 'rock-10', x: 0.88, y: 3.55, radius: 0.25, height: 0.28, color: [0.87, 0.85, 0.81], seed: 1010 },
-    ];
+    // The room (sim-room.js): walls and furniture as cuboids, plus (legacy) rocks and terrain
+    this.room = roomLayout(room);
+    // Ground-truth obstacles: impassable photogrammetry rock boulders + low rocks (legacy room)
+    this.obstacles = this.room.rocks;
+    this.terrainBumps = this.room.bumps;
+    this.terrainFixtures = terrain && this.room.terrain ? crawlerTerrain() : [];
+    if (this.terrainFixtures.length) this.terrainBumps = [];
 
-    this.terrainBumps = [
-      { x: -0.65, y: -0.68, radius: 0.28, height: 0.025 },
-      { x: 0.12, y: 0.42, radius: 0.30, height: 0.028 },
-      { x: 0.72, y: -0.15, radius: 0.26, height: 0.024 },
-      { x: -0.55, y: 1.18, radius: 0.30, height: 0.026 },
-    ];
-
-    this.terrainFixtures = terrain ? crawlerTerrain() : [];
-    if (terrain) this.terrainBumps = [];
-
-    this.dims = { arenaHalf: ARENA_HALF_SIZE, annexNorthY: ANNEX_NORTH_Y, doorXMin: DOORWAY_X_MIN, doorXMax: DOORWAY_X_MAX };
-    this.roomSolids = roomSolids(this.dims);
+    this.dims = { ...this.room.bounds };
+    if (this.room.name === 'legacy') Object.assign(this.dims, LEGACY);
+    // Every cuboid (walls and furniture) builds the drawn room, the physics world, collision and the
+    // sensors. The legacy room keeps its walls' own collision and analytic-sensor code, exactly as the
+    // benches were tuned on: there roomSolids is its furniture alone (as it always was) and its walls
+    // are drawn and put in the physics world from room.walls.
+    this._legacy = this.room.name === 'legacy';
+    this.roomSolids = this._legacy ? this.room.solids : roomBoxes(this.room);
     this.groundRoomSolids = groundRoomSolids(this.roomSolids);
     this.physics = null;
     this._initWebGL2();
@@ -958,28 +948,26 @@ export class SyntheticSCX30World {
   }
 
   _buildSceneBatches(gl) {
-    const S = ARENA_HALF_SIZE;
+    const { x0: bx0, x1: bx1, y0: by0, y1: by1 } = this.room.bounds;
 
-    // 1. Hardwood Floor Batch (covers Main Room [-2..+2] AND North Annex Room [+2..+4.6m]!)
+    // 1. Hardwood floor over the room's bounds (10 cm cells: the legacy room's bumps show)
     const floorB = new MeshBuilder();
-    const divX = 40;
-    const divY = 66;
-    const yMin = -S;
-    const yMax = ANNEX_NORTH_Y;
+    const divX = Math.round((bx1 - bx0) / 0.1);
+    const divY = Math.round((by1 - by0) / 0.1);
     for (let ix = 0; ix < divX; ix++) {
       for (let iy = 0; iy < divY; iy++) {
-        const x0 = -S + (ix / divX) * (2 * S);
-        const x1 = -S + ((ix + 1) / divX) * (2 * S);
-        const y0 = yMin + (iy / divY) * (yMax - yMin);
-        const y1 = yMin + ((iy + 1) / divY) * (yMax - yMin);
+        const x0 = bx0 + (ix / divX) * (bx1 - bx0);
+        const x1 = bx0 + ((ix + 1) / divX) * (bx1 - bx0);
+        const y0 = by0 + (iy / divY) * (by1 - by0);
+        const y1 = by0 + ((iy + 1) / divY) * (by1 - by0);
 
         const z00 = this.getBaseElevation(x0, y0);
         const z10 = this.getBaseElevation(x1, y0);
         const z11 = this.getBaseElevation(x1, y1);
         const z01 = this.getBaseElevation(x0, y1);
 
-        const u0 = (x0 + S) * 1.4, u1 = (x1 + S) * 1.4;
-        const v0 = (y0 + S) * 1.4, v1 = (y1 + S) * 1.4;
+        const u0 = (x0 - bx0) * 1.4, u1 = (x1 - bx0) * 1.4;
+        const v0 = (y0 - by0) * 1.4, v1 = (y1 - by0) * 1.4;
 
         const i0 = floorB.addVertex(x0, y0, z00, 0, 0, 1, u0, v0, 1, 1, 1);
         const i1 = floorB.addVertex(x1, y0, z10, 0, 0, 1, u1, v0, 1, 1, 1);
@@ -1004,11 +992,11 @@ export class SyntheticSCX30World {
     this.batchRug = this._uploadMeshBatch(gl, rugB, {texture:this.texRug,roughness:.88,castShadow:false});
     this.batchTerrain = this._uploadMeshBatch(gl, terrainB, {texture:this.texWood,roughness:.55,castShadow:false});
 
-    if (!this.terrainFixtures.length) {
-    // 2. Woven Living-Room Area Rug (center of room, great visual texture for KLT)
+    if (!this.terrainFixtures.length && this.room.rug) {
+    // 2. Woven area rug (legacy room, center: great visual texture for KLT)
     const rugB = new MeshBuilder();
     const rDiv = 24;
-    const rx0 = -1.15, rx1 = 1.15, ry0 = -0.95, ry1 = 0.95;
+    const { x0: rx0, x1: rx1, y0: ry0, y1: ry1 } = this.room.rug;
     for (let ix = 0; ix < rDiv; ix++) {
       for (let iy = 0; iy < rDiv; iy++) {
         const u0 = ix / rDiv, u1 = (ix + 1) / rDiv;
@@ -1031,29 +1019,10 @@ export class SyntheticSCX30World {
 
     }
 
-    // 3. Room Walls, Open North Doorway into Annex Room, Baseboards, Window, Door & Furniture
+    // 3. The room's walls and furniture (sim-room.js)
     const roomB = new MeshBuilder();
-    const wallH = 1.35;
-    const NY = ANNEX_NORTH_Y;
-    // Partition Wall at y = +2.0m with an Open Doorway at x in [DOORWAY_X_MIN, DOORWAY_X_MAX]
-    roomB.addBox(-S, DOORWAY_X_MIN, S - 0.04, S + 0.04, 0, wallH, [0.94, 0.93, 0.89]);
-    roomB.addBox(DOORWAY_X_MAX, S, S - 0.04, S + 0.04, 0, wallH, [0.94, 0.93, 0.89]);
-    // Doorway header lintel & wooden doorframe jambs
-    roomB.addBox(DOORWAY_X_MIN, DOORWAY_X_MAX, S - 0.045, S + 0.045, 0.92, wallH, [0.94, 0.93, 0.89]);
-    roomB.addBox(DOORWAY_X_MIN - 0.03, DOORWAY_X_MIN + 0.02, S - 0.055, S + 0.055, 0, 0.94, [0.58, 0.39, 0.24]);
-    roomB.addBox(DOORWAY_X_MAX - 0.02, DOORWAY_X_MAX + 0.03, S - 0.055, S + 0.055, 0, 0.94, [0.58, 0.39, 0.24]);
-
-    // Far North Wall of Annex Room (+Y = ANNEX_NORTH_Y)
-    roomB.addQuad([-S, NY, 0], [S, NY, 0], [S, NY, wallH], [-S, NY, wallH], 4, 1, [0.95, 0.94, 0.90]);
-    // South Wall (-Y = -2.0)
-    roomB.addQuad([S, -S, 0], [-S, -S, 0], [-S, -S, wallH], [S, -S, wallH], 4, 1, [0.90, 0.89, 0.86]);
-    // East Wall (+X = +2.0, extending to ANNEX_NORTH_Y)
-    roomB.addQuad([S, NY, 0], [S, -S, 0], [S, -S, wallH], [S, NY, wallH], 6, 1, [0.92, 0.91, 0.88]);
-    // West Wall (-X = -2.0, extending to ANNEX_NORTH_Y)
-    roomB.addQuad([-S, -S, 0], [-S, NY, 0], [-S, NY, wallH], [-S, -S, wallH], 6, 1, [0.88, 0.87, 0.84]);
-
     // The same cuboids also build the physics world and collision-scoring proxy.
-    for (const b of this.roomSolids) roomB.addBox(b.x0, b.x1, b.y0, b.y1, b.z0, b.z1, b.colour);
+    for (const b of roomBoxes(this.room)) roomB.addBox(b.x0, b.x1, b.y0, b.y1, b.z0, b.z1, b.colour);
 
     this.batchRoom = this._uploadMeshBatch(gl, roomB, {
       texture: this.texWall,
@@ -1140,11 +1109,12 @@ export class SyntheticSCX30World {
 
   reset() {
     this.time = 0;
+    const st = this.room.start;
     this.vehicle = {
-      x: -1.18,
-      y: -1.05,
+      x: st.x,
+      y: st.y,
       z: 0,
-      theta: 0.58,
+      theta: st.theta,
       v: 0,
       omega: 0,
       steerAngle: 0,
@@ -1279,27 +1249,31 @@ export class SyntheticSCX30World {
     while (nextTheta < -Math.PI) nextTheta += Math.PI * 2;
 
     let collided = false;
-    const wallLimit = ARENA_HALF_SIZE - VEHICLE_RADIUS - 0.04;
-    const northLimit = ANNEX_NORTH_Y - VEHICLE_RADIUS - 0.04;
-    if (nextX < -wallLimit) { nextX = -wallLimit; collided = true; }
-    if (nextX > wallLimit)  { nextX = wallLimit;  collided = true; }
-    if (nextY < -wallLimit) { nextY = -wallLimit; collided = true; }
-    if (nextY > northLimit) { nextY = northLimit; collided = true; }
+    // The legacy room: its walls and partition as they always were (the benches' collision model,
+    // bench-common.js gtCollisionClearance); any other room: its cuboids (below), walls included
+    if (this._legacy) {
+      const wallLimit = ARENA_HALF_SIZE - VEHICLE_RADIUS - 0.04;
+      const northLimit = ANNEX_NORTH_Y - VEHICLE_RADIUS - 0.04;
+      if (nextX < -wallLimit) { nextX = -wallLimit; collided = true; }
+      if (nextX > wallLimit)  { nextX = wallLimit;  collided = true; }
+      if (nextY < -wallLimit) { nextY = -wallLimit; collided = true; }
+      if (nextY > northLimit) { nextY = northLimit; collided = true; }
 
-    // Partition wall at y = +2.0m (open doorway at x in [DOORWAY_X_MIN, DOORWAY_X_MAX])
-    const inDoorway =
-      nextX > DOORWAY_X_MIN + VEHICLE_RADIUS &&
-      nextX < DOORWAY_X_MAX - VEHICLE_RADIUS;
-    const partHalfThick = 0.05 + VEHICLE_RADIUS;
-    if (!inDoorway && Math.abs(nextY - ARENA_HALF_SIZE) < partHalfThick) {
-      collided = true;
-      if (this.vehicle.y <= ARENA_HALF_SIZE) {
-        nextY = ARENA_HALF_SIZE - partHalfThick;
-      } else {
-        nextY = ARENA_HALF_SIZE + partHalfThick;
+      // Partition wall at y = +2.0m (open doorway at x in [DOORWAY_X_MIN, DOORWAY_X_MAX])
+      const inDoorway =
+        nextX > DOORWAY_X_MIN + VEHICLE_RADIUS &&
+        nextX < DOORWAY_X_MAX - VEHICLE_RADIUS;
+      const partHalfThick = 0.05 + VEHICLE_RADIUS;
+      if (!inDoorway && Math.abs(nextY - ARENA_HALF_SIZE) < partHalfThick) {
+        collided = true;
+        if (this.vehicle.y <= ARENA_HALF_SIZE) {
+          nextY = ARENA_HALF_SIZE - partHalfThick;
+        } else {
+          nextY = ARENA_HALF_SIZE + partHalfThick;
+        }
       }
-    }
 
+    }
     for (const obs of this.obstacles) {
       const dx = nextX - obs.x;
       const dy = nextY - obs.y;
@@ -2000,44 +1974,51 @@ export class SyntheticSCX30World {
           }
         }
 
-        // 2. Room perimeter walls & partition wall at y = +2.0m (open doorway at [DOORWAY_X_MIN, DOORWAY_X_MAX])
-        const S = ARENA_HALF_SIZE;
-        const NY = ANNEX_NORTH_Y;
-        if (Math.abs(rdx) > 1e-4) {
-          const wallX = rdx > 0 ? S : -S;
-          const tW = (wallX - tofX) / rdx;
-          if (tW > 0.05 && tW < bestT) {
-            const hy = tofY + tW * rdy;
-            const hz = tofZ + tW * rdz;
-            if (hy >= -S - 0.02 && hy <= NY + 0.02 && hz >= -0.02 && hz <= 1.35) {
-              bestT = tW;
-              hitType = 'wall';
+        // 2. The room's walls and furniture (sim-room.js); the legacy room as it always was (the benches)
+        if (this._legacy) {
+          // 2. Room perimeter walls & partition wall at y = +2.0m (open doorway at [DOORWAY_X_MIN, DOORWAY_X_MAX])
+          const S = ARENA_HALF_SIZE;
+          const NY = ANNEX_NORTH_Y;
+          if (Math.abs(rdx) > 1e-4) {
+            const wallX = rdx > 0 ? S : -S;
+            const tW = (wallX - tofX) / rdx;
+            if (tW > 0.05 && tW < bestT) {
+              const hy = tofY + tW * rdy;
+              const hz = tofZ + tW * rdz;
+              if (hy >= -S - 0.02 && hy <= NY + 0.02 && hz >= -0.02 && hz <= 1.35) {
+                bestT = tW;
+                hitType = 'wall';
+              }
             }
           }
-        }
-        if (Math.abs(rdy) > 1e-4) {
-          // Outer South (-S) & North (NY) walls
-          const wallY = rdy > 0 ? NY : -S;
-          const tW = (wallY - tofY) / rdy;
-          if (tW > 0.05 && tW < bestT) {
-            const hx = tofX + tW * rdx;
-            const hz = tofZ + tW * rdz;
-            if (Math.abs(hx) <= S + 0.02 && hz >= -0.02 && hz <= 1.35) {
-              bestT = tW;
-              hitType = 'wall';
+          if (Math.abs(rdy) > 1e-4) {
+            // Outer South (-S) & North (NY) walls
+            const wallY = rdy > 0 ? NY : -S;
+            const tW = (wallY - tofY) / rdy;
+            if (tW > 0.05 && tW < bestT) {
+              const hx = tofX + tW * rdx;
+              const hz = tofZ + tW * rdz;
+              if (Math.abs(hx) <= S + 0.02 && hz >= -0.02 && hz <= 1.35) {
+                bestT = tW;
+                hitType = 'wall';
+              }
+            }
+            // Partition wall at y = +S (with doorway opening)
+            const tPart = (S - tofY) / rdy;
+            if (tPart > 0.05 && tPart < bestT) {
+              const hx = tofX + tPart * rdx;
+              const hz = tofZ + tPart * rdz;
+              const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX && hz < 0.92;
+              if (!throughDoor && Math.abs(hx) <= S + 0.02 && hz >= -0.02 && hz <= 1.35) {
+                bestT = tPart;
+                hitType = 'wall';
+              }
             }
           }
-          // Partition wall at y = +S (with doorway opening)
-          const tPart = (S - tofY) / rdy;
-          if (tPart > 0.05 && tPart < bestT) {
-            const hx = tofX + tPart * rdx;
-            const hz = tofZ + tPart * rdz;
-            const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX && hz < 0.92;
-            if (!throughDoor && Math.abs(hx) <= S + 0.02 && hz >= -0.02 && hz <= 1.35) {
-              bestT = tPart;
-              hitType = 'wall';
-            }
-          }
+
+        } else {
+          const roomHit = traceRoomBoxes(this.roomSolids, [tofX, tofY, tofZ], [rdx, rdy, rdz], 0.05, bestT);
+          if (roomHit) { bestT = roomHit.distance; hitType = roomHit.kind; }
         }
 
         // 3. 3D Rock Boulder ellipsoid domes
@@ -2095,8 +2076,6 @@ export class SyntheticSCX30World {
     const cosT = Math.cos(v.theta);
     const sinT = Math.sin(v.theta);
     const maxRange = 2.55;
-    const S = ARENA_HALF_SIZE;
-    const NY = ANNEX_NORTH_Y;
     const result = {};
 
     const Rb = this._bodyFrame();
@@ -2115,37 +2094,45 @@ export class SyntheticSCX30World {
       let bestT = terrainHit?.distance ?? maxRange;
       let hitType = terrainHit?.kind ?? 'max';
 
-      // 1. Outer walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
-      if (Math.abs(rdx) > 1e-4) {
-        const wallX = rdx > 0 ? S : -S;
-        const tW = (wallX - sx) / rdx;
-        if (tW > 0.03 && tW < bestT) {
-          const hy = sy + tW * rdy;
-          if (hy >= -S - 0.02 && hy <= NY + 0.02) {
-            bestT = tW;
-            hitType = 'wall';
+      // 1. The room's walls and furniture (sim-room.js); the legacy room as it always was (the benches)
+      if (this._legacy) {
+        const S = ARENA_HALF_SIZE, NY = ANNEX_NORTH_Y;
+        // 1. Outer walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
+        if (Math.abs(rdx) > 1e-4) {
+          const wallX = rdx > 0 ? S : -S;
+          const tW = (wallX - sx) / rdx;
+          if (tW > 0.03 && tW < bestT) {
+            const hy = sy + tW * rdy;
+            if (hy >= -S - 0.02 && hy <= NY + 0.02) {
+              bestT = tW;
+              hitType = 'wall';
+            }
           }
         }
-      }
-      if (Math.abs(rdy) > 1e-4) {
-        const wallY = rdy > 0 ? NY : -S;
-        const tW = (wallY - sy) / rdy;
-        if (tW > 0.03 && tW < bestT) {
-          const hx = sx + tW * rdx;
-          if (Math.abs(hx) <= S + 0.02) {
-            bestT = tW;
-            hitType = 'wall';
+        if (Math.abs(rdy) > 1e-4) {
+          const wallY = rdy > 0 ? NY : -S;
+          const tW = (wallY - sy) / rdy;
+          if (tW > 0.03 && tW < bestT) {
+            const hx = sx + tW * rdx;
+            if (Math.abs(hx) <= S + 0.02) {
+              bestT = tW;
+              hitType = 'wall';
+            }
+          }
+          const tPart = (S - sy) / rdy;
+          if (tPart > 0.03 && tPart < bestT) {
+            const hx = sx + tPart * rdx;
+            const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX;
+            if (!throughDoor && Math.abs(hx) <= S + 0.02) {
+              bestT = tPart;
+              hitType = 'wall';
+            }
           }
         }
-        const tPart = (S - sy) / rdy;
-        if (tPart > 0.03 && tPart < bestT) {
-          const hx = sx + tPart * rdx;
-          const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX;
-          if (!throughDoor && Math.abs(hx) <= S + 0.02) {
-            bestT = tPart;
-            hitType = 'wall';
-          }
-        }
+
+      } else {
+        const roomHit = traceRoomBoxes(this.roomSolids, [sx, sy, sz], [rdx, rdy, rdz], 0.03, bestT);
+        if (roomHit) { bestT = roomHit.distance; hitType = roomHit.kind; }
       }
 
       // 2. 3D ellipsoid intersection against rock boulders at z = 40mm height tier
@@ -2170,7 +2157,7 @@ export class SyntheticSCX30World {
 
       const th = this._traceTrailer([sx, sy, sz], [rdx, rdy, rdz], 0.0, bestT);
       if (th) { bestT = th.distance; hitType = 'trailer'; }
-      const hitZ = clamp(sz + bestT * rdz, 0.01, 1.35);
+      const hitZ = clamp(sz + bestT * rdz, 0.01, this._legacy ? 1.35 : this.room.wallH);
       result[sp.id] = {
         distM: bestT,
         hit: bestT < maxRange - 0.05,
@@ -2200,8 +2187,6 @@ export class SyntheticSCX30World {
     const Rb = this._bodyFrame();
     const [sx, sy, sz] = this._toWorldPt(Rb, LAYOUT.d500Centre[0], 0, D500_MOUNT_Z);
     const maxRange = 12.0;
-    const S = ARENA_HALF_SIZE;
-    const NY = ANNEX_NORTH_Y;
     const rays = [];
 
     for (let i = i0; i < i1; i++) {
@@ -2220,50 +2205,59 @@ export class SyntheticSCX30World {
       let bestT = terrainHit?.distance ?? maxRange;
       let hitType = terrainHit?.kind ?? 'max';
 
-      // 1. Room walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
-      if (Math.abs(rdx) > 1e-4) {
-        const wallX = rdx > 0 ? S : -S;
-        const tW = (wallX - sx) / rdx;
-        if (tW > 0.03 && tW < bestT) {
-          const hy = sy + tW * rdy;
-          if (hy >= -S - 0.02 && hy <= NY + 0.02) {
-            bestT = tW;
-            hitType = 'wall';
+      // 1-2. The room's walls and furniture (sim-room.js): the sofa's seat over the floor, a table's
+      // legs; the legacy room as it always was (walls, partition and the sofa's overhang: the benches)
+      if (this._legacy) {
+        const S = ARENA_HALF_SIZE, NY = ANNEX_NORTH_Y;
+        // 1. Room walls & partition wall at y = +2.0m (open doorway [DOORWAY_X_MIN..DOORWAY_X_MAX])
+        if (Math.abs(rdx) > 1e-4) {
+          const wallX = rdx > 0 ? S : -S;
+          const tW = (wallX - sx) / rdx;
+          if (tW > 0.03 && tW < bestT) {
+            const hy = sy + tW * rdy;
+            if (hy >= -S - 0.02 && hy <= NY + 0.02) {
+              bestT = tW;
+              hitType = 'wall';
+            }
           }
         }
-      }
-      if (Math.abs(rdy) > 1e-4) {
-        const wallY = rdy > 0 ? NY : -S;
-        const tW = (wallY - sy) / rdy;
-        if (tW > 0.03 && tW < bestT) {
-          const hx = sx + tW * rdx;
-          if (Math.abs(hx) <= S + 0.02) {
-            bestT = tW;
-            hitType = 'wall';
+        if (Math.abs(rdy) > 1e-4) {
+          const wallY = rdy > 0 ? NY : -S;
+          const tW = (wallY - sy) / rdy;
+          if (tW > 0.03 && tW < bestT) {
+            const hx = sx + tW * rdx;
+            if (Math.abs(hx) <= S + 0.02) {
+              bestT = tW;
+              hitType = 'wall';
+            }
+          }
+          const tPart = (S - sy) / rdy;
+          if (tPart > 0.03 && tPart < bestT) {
+            const hx = sx + tPart * rdx;
+            const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX;
+            if (!throughDoor && Math.abs(hx) <= S + 0.02) {
+              bestT = tPart;
+              hitType = 'wall';
+            }
           }
         }
-        const tPart = (S - sy) / rdy;
-        if (tPart > 0.03 && tPart < bestT) {
-          const hx = sx + tPart * rdx;
-          const throughDoor = hx > DOORWAY_X_MIN && hx < DOORWAY_X_MAX;
-          if (!throughDoor && Math.abs(hx) <= S + 0.02) {
-            bestT = tPart;
-            hitType = 'wall';
-          }
-        }
-      }
 
-      // 2. Living Room Sofa Overhang along East Wall (x in [1.58, 1.96], y in [-0.85, 0.65], z in [0.06, 0.34])
-      if (rdx > 0.05) {
-        const tSofa = (1.58 - sx) / rdx;
-        if (tSofa > 0.04 && tSofa < bestT) {
-          const hy = sy + tSofa * rdy;
-          const hz = sz + tSofa * rdz;
-          if (hy >= -0.88 && hy <= 0.68 && hz >= 0.06 && hz <= 0.45) {
-            bestT = tSofa;
-            hitType = 'overhang';
+        // 2. Living Room Sofa Overhang along East Wall (x in [1.58, 1.96], y in [-0.85, 0.65], z in [0.06, 0.34])
+        if (rdx > 0.05) {
+          const tSofa = (1.58 - sx) / rdx;
+          if (tSofa > 0.04 && tSofa < bestT) {
+            const hy = sy + tSofa * rdy;
+            const hz = sz + tSofa * rdz;
+            if (hy >= -0.88 && hy <= 0.68 && hz >= 0.06 && hz <= 0.45) {
+              bestT = tSofa;
+              hitType = 'overhang';
+            }
           }
         }
+
+      } else {
+        const roomHit = traceRoomBoxes(this.roomSolids, [sx, sy, sz], [rdx, rdy, rdz], 0.03, bestT);
+        if (roomHit) { bestT = roomHit.distance; hitType = roomHit.kind; }
       }
 
       // 3. Rock boulders at D500 turret height (~14.2cm + tilt):
@@ -2323,7 +2317,7 @@ export class SyntheticSCX30World {
         }
       }
 
-      const worldZ = clamp(sz + bestT * rdz, 0.0, 1.35);
+      const worldZ = clamp(sz + bestT * rdz, 0.0, this._legacy ? 1.35 : this.room.wallH);
       rays.push({
         relAngle,
         distM: bestT,

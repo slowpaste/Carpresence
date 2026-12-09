@@ -30,9 +30,10 @@
       d.getElementById('btn-skip-arm').click();
       await sleep(2000);
       if (off) app.peopleTracker.update = (rays) => ({ people: [], marked: 0 });
-      // The open south lane, truck at its west end facing east, SLAM restarted there
+      // The open lane between the sofa and the kitchen peninsula, truck at its west end facing east,
+      // SLAM restarted there
       const v = sim.vehicle;
-      v.x = -1.5; v.y = -1.62; v.theta = 0; v.v = 0;
+      v.x = -2.3; v.y = -0.12; v.theta = 0; v.v = 0;
       if (sim.physics) { sim.physics.reset(v.x, v.y, v.theta, sim.getGroundElevation(v.x, v.y)); sim._physLast = { x: v.x, y: v.y, theta: v.theta }; }
       vs.reset({ x: v.x, y: v.y, theta: v.theta });
       await sleep(2500); // map the room from here first
@@ -46,13 +47,14 @@
       const occCount = () => { let n = 0; for (let i = 0; i < G.length; i++) if (G[i] > 0.75) n++; return n; };
       const before = occCount();
       const trailPts = [];
-      const pathT = [[-0.3, -0.7], [-0.3, -2.3], [0.2, -2.3], [0.2, -0.7]];
+      const pathT = [[-1.15, 0.9], [-1.15, -0.95], [-0.7, -0.95], [-0.7, 0.15]];
       for (let k = 0; k < pathT.length - 1; k++) {
         const [ax, ay] = pathT[k], [bx, by] = pathT[k + 1], L = Math.hypot(bx - ax, by - ay);
         for (let s = 0; s <= L; s += 0.05) { const x = ax + (bx - ax) * s / L, y = ay + (by - ay) * s / L; trailPts.push([x, y, occAt(x, y)]); }
       }
-      // Someone walks across the lane 1.2 m ahead (north to south), turns, walks back
-      const path = [[-0.3, -0.7], [-0.3, -2.3], [0.2, -2.3], [0.2, -0.7]];
+      // Someone walks across the lane 1.2 m ahead (north to south, between the armchair and the
+      // sofa), turns, walks back
+      const path = [[-1.15, 0.9], [-1.15, -0.95], [-0.7, -0.95], [-0.7, 0.15]];
       const walker = sim.addWalker(path, { speed: 0.5 });
       let blockedSeen = 0, samples = 0, peopleSeen = 0; const dbg = [];
       const t0 = performance.now();

@@ -195,7 +195,7 @@ async function run() {
   progressWs = new WebSocket(`ws://${location.host}/ws?role=operator`);
   progressWs.onopen = () => { while (progressQueue.length) progressWs.send(progressQueue.shift()); };
   let frameNo = 0;
-  const sim = new SyntheticSCX30World();
+  const sim = new SyntheticSCX30World({ room: 'legacy' });   // its routes are laid out in the legacy room
   sim.cameraModel = params.get('simlens') === 'ideal' ? 'ideal' : 'real';
   setCameraCalOverride(simCameraCal(sim.cameraModel));
   const vslam = new MonocularIMUVSLAM();
