@@ -2,19 +2,19 @@
 import * as THREE from 'three';
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { HEIGHT_LUT_RGB, heightIndex, surfaceCell, Z_DIM, Z_MIN, Z_RES } from './mapping.js';
-import { GHOST_ALPHA, WALL_CUT_M } from './map-cutaway.js';
+import { GHOST_ALPHA } from './map-cutaway.js';
 import { VR_CUT_GLSL } from './vr-splat.js';
 
 export const MAX_POINTS = 300000;
-// aScale < 0: the point stands in a tall column (a wall), for the cutaway (VR_CUT_GLSL; uniforms
-// from vrCutUniforms, added by useCut). Cut points are thinned out to GHOST_ALPHA of them, steady
-// from frame to frame (a hash of the position), as the 3D map draws them faint.
+// The dollhouse cutaway (VR_CUT_GLSL; uniforms from vrCutUniforms, added by useCut): cut points are
+// thinned out to GHOST_ALPHA of them, steady from frame to frame (a hash of the position), as the
+// 3D map draws them faint.
 const VS = `attribute vec3 aColor; attribute float aScale;
 uniform float uSize,uPxScale,uWorldScale; varying vec3 vColor; varying float vKeep;
 ${VR_CUT_GLSL}
 void main(){vec4 mv=modelViewMatrix*vec4(position,1.0);gl_Position=projectionMatrix*mv;
-gl_PointSize=clamp(abs(aScale)*uSize*uWorldScale*projectionMatrix[1][1]*uPxScale/max(-mv.z,1e-3),1.5,26.0);vColor=aColor;
-vKeep=1.0;float a=vrCut(position,aScale<0.0?1.0:0.0);
+gl_PointSize=clamp(aScale*uSize*uWorldScale*projectionMatrix[1][1]*uPxScale/max(-mv.z,1e-3),1.5,26.0);vColor=aColor;
+vKeep=1.0;float a=vrCut(position);
 if(a>0.0){float h=fract(sin(dot(position,vec3(127.1,311.7,74.7)))*43758.5453);vKeep=h<1.0-a*(1.0-${GHOST_ALPHA.toFixed(3)})?1.0:0.0;}}`;
 const FS = `varying vec3 vColor; varying float vKeep; void main(){if(vKeep<0.5)discard;vec2 q=gl_PointCoord-.5;if(dot(q,q)>.25)discard;gl_FragColor=vec4(vColor,1.0);}`;
 
@@ -83,11 +83,9 @@ export class PointCloud {
     this.nVox=0;this.coloured=0;
     let minX=Infinity,maxX=-Infinity,minY=Infinity,maxY=-Infinity;
     const bounds=(x,y)=>{minX=Math.min(minX,x);maxX=Math.max(maxX,x);minY=Math.min(minY,y);maxY=Math.max(maxY,y);};
-    // a wall: its column, or one beside it, reaches over WALL_CUT_M (mapping.js maxZ)
-    const tall=(x,y)=>{for(const [dx,dy] of [[0,0],[1,0],[-1,0],[0,1],[0,-1]]){const c=vm.worldToCol(x+dx*vm.res,y+dy*vm.res);if(c>=0&&vm.maxZ[c]>WALL_CUT_M)return true;}return false;};
     vm.forEachOccupied(-1e9,-1e9,1e9,1e9,(x,y,z,l,isFloor,cell)=>{
       if(this.nVox>=MAX_POINTS)return;
-      const c=lookup.get(cell??surfaceCell(vm,x,y,z)),k=heightIndex(z,lo,hi)*3,sc=tall(x,y)?-1:1;
+      const c=lookup.get(cell??surfaceCell(vm,x,y,z)),k=heightIndex(z,lo,hi)*3,sc=1;
       if(c){measured.add(x,y,z,c.r,c.g,c.b,sc);this.coloured++;}
       else if(colours)measured.add(x,y,z,120/255,140/255,164/255,sc);
       else measured.add(x,y,z,HEIGHT_LUT_RGB[k]/255,HEIGHT_LUT_RGB[k+1]/255,HEIGHT_LUT_RGB[k+2]/255,sc);
@@ -95,7 +93,7 @@ export class PointCloud {
     });
     this.directPaint=0;
     for(let i=0;i<paint.length&&measured.n<MAX_POINTS;i+=6){
-      measured.add(paint[i],paint[i+1],paint[i+2],paint[i+3],paint[i+4],paint[i+5],tall(paint[i],paint[i+1])?-.58:.58);
+      measured.add(paint[i],paint[i+1],paint[i+2],paint[i+3],paint[i+4],paint[i+5],.58);
       bounds(paint[i],paint[i+1]);this.directPaint++;
     }
     this.coloured+=this.directPaint;

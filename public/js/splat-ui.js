@@ -164,6 +164,9 @@ export class SplatLayer {
       if (gen !== this.gauss.gen) return;
       this.gview = this.gview || new GaussianView();
       this.gview.setData(res, r.T);
+      // its walls, for the map's dollhouse cutaway (map-cutaway.js)
+      if (!this.vslam.diorama) this.vslam.cutawayView(false, [0, 0, 0], [0, 0]);
+      this.vslam.diorama.setSource('splat', res.tall || null);
       this.gauss.placeGen = (this.gauss.placeGen || 0) + 1;   // a sort begun before this is for the old set
       this.gauss.placedT = r.T;
       this.gauss.sortKey = ''; this.gauss.drawn = {};
@@ -181,6 +184,7 @@ export class SplatLayer {
     this.gauss.gen++;
     this.gauss.n = 0; this.gauss.shK = 0; this.gauss.sortKey = ''; this.gauss.drawn = {}; this.gauss.placedT = null;
     if (this.gview) { this.gview.count = 0; this.gview.pending = null; }
+    this.vslam.diorama?.setSource('splat', null);
     this.photoNote('');
   }
 
@@ -507,7 +511,7 @@ export class SplatLayer {
     const boxes = cam.truckBoxes || [];
     const p = !boxes.length || pass === undefined ? 0 : pass === 'near' ? 2 : 1;
     if (pass === 'near' && p !== 2) return;
-    const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.tx : 0, cut ? cut.ty : 0,
+    const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.grid.version : -1,
       ...boxes.flatMap((b) => [b.c[0], b.c[1], b.c[2], b.cos, b.sin])].map((x) => (+x).toFixed(3)).join(',');
     this._drawPhoto(ctx, cam, key, W, H, p);
   }

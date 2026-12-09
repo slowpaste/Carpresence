@@ -45,6 +45,7 @@ import { VrLink, FRAME_POSE_LAG_MS } from './vr-data.js';
 import { TruckModel, CameraProjection, Polyline } from './vr-world.js';
 import { PointCloud } from './vr-cloud.js';
 import { VrSplat, vrCutUniforms, setVrCut } from './vr-splat.js';
+import { DioramaWorker, voxelWalls } from './map-cutaway.js';
 import { Dashboard, DASH_H_M, DASH_W_M } from './vr-dash.js';
 import { cameraCal, forFrame, mountAxes, setCameraCalOverride, simCameraCal } from './camera-model.js';
 import { cameraPose } from './splat-capture.js';
@@ -80,7 +81,7 @@ const SETTINGS_KEY = 'teleplisence.vr.v2';
 
 const ui = {
   mode: 'god', variant: 'smooth', view: 'map', proj: false, opacity: 1, projDist: 1.5, colour: 'camera', tof: true,
-  cutaway: true,      // walls and what blocks the truck's surroundings, between you and the truck, faded (map-cutaway.js)
+  cutaway: true,      // the walls on the side you look in from, lowered (map-cutaway.js dollhouse)
   trail: true, floor: true, tau: 0.8, driverScale: 1, pointSize: 0.045, drive: true,
   driverLift: 0,      // driver view: your eyes this far above the truck's camera (m, your scale)
   pointer: 'arc',     // 'arc' | 'straight' (right thumbstick click): how rays reach the ground (goals)
@@ -143,7 +144,10 @@ grid.material.opacity = 0.5;
 // The cutaway (shared by the cloud and the splat), the splat's Gaussians, the solid truck and trailer
 const cutU = vrCutUniforms();
 cloud.useCut(cutU);
-const splat = new VrSplat({ shared: options.splat || null, cut: cutU });
+// the dollhouse cutaway: the splat's walls and floor (given when placed) and the map's own (refreshed below)
+const diorama = new DioramaWorker();
+let wallsAt = -1e9;
+const splat = new VrSplat({ shared: options.splat || null, cut: cutU, diorama });
 truck.loadSolid(new URL('../models/truck-mesh.tms', import.meta.url).href);
 mapFrame.add(grid, cloud.floorPoints, cloud.points, trail.line, plan.line, truck.group, truck.trailer, truck.footprint, truck.sensors, proj.group, splat.mesh);
 
@@ -931,7 +935,8 @@ function tick() {
   // The head in the map frame: the splat's sort and the cutaway (both views of a headset share it)
   const head = headInMap(presenting, worldScale);
   const boxes = pTrueNow ? link.vslam.truckBoxes(pTrueNow) : [];
-  setVrCut(cutU, head, pTrueNow, ui.cutaway);
+  if (now - wallsAt > 2000) { wallsAt = now; diorama.setSource('map', voxelWalls(link.vslam.voxelMap, pTrueNow?.z || 0)); }
+  setVrCut(cutU, diorama, head, pTrueNow?.z || 0, ui.cutaway);
   splat.setFrame(bl ? bl.framebufferWidth / 2 : renderer.domElement.width, bl ? bl.framebufferHeight : renderer.domElement.height, boxes);
   const shownBefore = splat.count;
   splat.tick(now, head);
@@ -976,7 +981,7 @@ controls.enabled = ui.mode === 'god';
 window.__VR__ = {
   link, ui, cloud, dash, colours, setMode, resetView, toggleMode, consoleErrors, driver,
   /** vrtest.html drives the XR input code with synthetic controllers (no headset in CI). */
-  _test: { THREE, renderer, controllers, xrInput, godM, worldRoot, anchor, groundHit, aimMarker, goalMarker, testXr, truck, proj, camera, controls, frameCanvas, splat, cutU, headInMap: () => headInMap(renderer.xr.isPresenting, new THREE.Vector3().setFromMatrixScale(worldRoot.matrix).x), getShownFrame:()=>shownFrame, getFramePose: () => framePoseForGround, getFrameK: () => frameK },
+  _test: { THREE, renderer, controllers, xrInput, godM, worldRoot, anchor, groundHit, aimMarker, goalMarker, testXr, truck, proj, camera, controls, frameCanvas, splat, cutU, diorama, headInMap: () => headInMap(renderer.xr.isPresenting, new THREE.Vector3().setFromMatrixScale(worldRoot.matrix).x), getShownFrame:()=>shownFrame, getFramePose: () => framePoseForGround, getFrameK: () => frameK },
   /** Render now and return the canvas as a PNG data URL (no preserveDrawingBuffer needed). */
   snapshot() { tick(); return renderer.domElement.toDataURL('image/png'); },
   stats() {

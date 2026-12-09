@@ -62,8 +62,7 @@ import {
 } from './mapping.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, TOF_SENSORS, proximityWarning, yawOffset } from './truck-shape.js';
 import { TruckModelView, mat3 } from './truck-model.js';
-import { cutawayFor, isGhost, compositeGhosts, WALL_CUT_M } from './map-cutaway.js';
-const TALL_NEIGHBOURS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
+import { DioramaWorker, voxelWalls, isGhost, compositeGhosts } from './map-cutaway.js';
 import { obb } from './truck-occlusion.js';
 
 export const VSLAM_IMG_W = 160;
@@ -4953,27 +4952,22 @@ export class MonocularIMUVSLAM {
       // the truck and trailer as boxes (truck-occlusion.js), from the last 3D frame
       truckBoxes: this._truckBoxes3D || null,
     };
-    // measured from whichever is nearer the camera, the orbit's centre or the truck (car-locked
-    // views put the centre ahead of it): only what's between you and the truck is cut away
-    const P = this.pose || { x: cam.cx, y: cam.cy, z: 0 };
-    const truckDepth = cam.dist + (-(P.x - cam.cx) * cam.sinY + (P.y - cam.cy) * cam.cosY) * cam.cosP - ((P.z || 0) - cam.cz) * cam.sinP;
-    const truckInView = Math.hypot(P.x - cam.cx, P.y - cam.cy) < spanM * 0.8;
-    const onTruck = truckInView && truckDepth > 0.3;
-    // where the truck is on the screen (view x, y over depth): the low cut is round it
-    const rx = (P.x - cam.cx) * cam.cosY + (P.y - cam.cy) * cam.sinY, ry = -(P.x - cam.cx) * cam.sinY + (P.y - cam.cy) * cam.cosY;
-    const yv = ry * cam.sinP + ((P.z || 0) + 0.06 - cam.cz) * cam.cosP;
+    // the dollhouse cutaway (map-cutaway.js): the walls on the side you look in from, lowered
     const eye = [cam.cx + cam.sinY * cam.cosP * cam.dist, cam.cy - cam.cosY * cam.cosP * cam.dist, cam.cz + cam.sinP * cam.dist];
-    cam.cut = cutawayFor(this.mapView.cutaway !== false, pitch, onTruck ? Math.min(cam.dist, truckDepth) : cam.dist, P.z || 0,
-      onTruck ? rx / truckDepth : 0, onTruck ? yv / truckDepth : 0, eye, onTruck ? [P.x, P.y] : [cam.cx, cam.cy], spanM);
-    // walls for the cutaway: a column (or one beside it) whose top is over WALL_CUT_M (mapping.js maxZ)
-    if (cam.cut) {
-      const vm = this.voxelMap, r = vm.res;
-      cam.cut.tall = (x, y) => {
-        for (const [dx, dy] of TALL_NEIGHBOURS) { const c = vm.worldToCol(x + dx * r, y + dy * r); if (c >= 0 && vm.maxZ[c] > WALL_CUT_M) return true; }
-        return false;
-      };
-    }
+    cam.cut = this.cutawayView(this.mapView.cutaway !== false, eye, [cam.cx, cam.cy]);
     return cam;
+  }
+
+  /**
+   * The dollhouse cut for a view (map-cutaway.js Diorama.cutFor): its walls from the map's own
+   * columns (now and then, as the map grows) and whatever else was given (diorama.setSource: the
+   * splat's). eye: the camera (map xyz), at: the middle of the view (map xy).
+   */
+  cutawayView(on, eye, at) {
+    if (!this.diorama) this.diorama = new DioramaWorker();
+    const now = performance.now();
+    if (!(now - (this._wallsAt || -1e9) < 2000)) { this._wallsAt = now; this.diorama.setSource('map', voxelWalls(this.voxelMap, this.pose?.z || 0)); }
+    return this.diorama.cutFor(on, eye, at, this.pose?.z || 0);
   }
 
   _project3D(wx, wy, wz, cam) {

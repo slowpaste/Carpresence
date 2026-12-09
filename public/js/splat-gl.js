@@ -9,7 +9,7 @@
  * splat-gauss.js placeGaussians (map metres, covariance in dm^2), the order from sortByDepth.
  */
 
-import { GHOST_ALPHA_GAUSS, WALL_FADE_M } from './map-cutaway.js';
+import { GHOST_ALPHA_GAUSS, STUB_FADE_M } from './map-cutaway.js';
 import { TRUCK_GLSL, boxUniforms } from './truck-occlusion.js';
 
 const VS = `#version 300 es
@@ -25,13 +25,8 @@ uniform int u_shK;            // coefficients a channel (0: none, 3, 8, 15)
 uniform vec3 u_shScale;       // per band
 uniform vec3 u_eye;           // camera position (map)
 uniform mat3 u_toSplat;       // map direction -> the splat's own frame (where its colours were trained)
-uniform vec4 u_cut;           // cutaway (map-cutaway.js): strength, height, depth where it starts, where it's full
-uniform vec4 u_cone;          // the low cut: truck's screen position (view x, y over depth), radius full and faded out
-uniform float u_cutLow;       // the low cut's height
-uniform vec4 u_cutFloor;      // the cut above the height: truck x, y (map), radius on the floor round it, full and faded out
-uniform float u_cutFz;        // the floor's height
-uniform float u_cutWall;      // the high walls' cut height
-uniform sampler2D u_tall;     // tall columns (map-cutaway.js tallColumns): r = 1 where tall
+uniform vec4 u_cut;           // dollhouse cutaway (map-cutaway.js): strength, the stub's top (map z)
+uniform sampler2D u_tall;     // the cut a cell (map-cutaway.js Diorama grid): r 0..1
 uniform vec4 u_tallGrid;      // its x0, y0, cell size, and 1 when there is one
 uniform float u_ghost;        // how much of a cut-away Gaussian shows
 uniform int u_pass;           // around the truck (truck-occlusion.js): 0 all, 1 what isn't in front of it, 2 what is
@@ -69,22 +64,12 @@ void main() {
   gl_Position = vec4(p.x / u_size.x * 2.0 - 1.0, 1.0 - p.y / u_size.y * 2.0, 0.0, 1.0);
   uint rgba = t0.w;
   v_col = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
-  if (u_cut.x > 0.0) {   // between the camera and the truck, above the cut: faint
-    float wz = uintBitsToFloat(t0.z);
-    float rs = length(vec2(v.x, v.y) * iz - u_cone.xy);
-    // above the cut: only what hides the floor round the truck (its line of sight lands there)
-    float dh = u_eye.z - wz, rf = 1e9;
-    if (dh > 1e-6) { vec3 wp3 = uintBitsToFloat(t0.xyz); rf = length(u_eye.xy + (u_eye.z - u_cutFz) / dh * (wp3.xy - u_eye.xy) - u_cutFloor.xy); }
-    float tallC = 0.0;   // in a tall column (a wall): cut whatever the floor rule says
-    if (u_tallGrid.w > 0.0) {
-      vec2 wxy = uintBitsToFloat(t0.xy);
-      ivec2 tsz = textureSize(u_tall, 0), tc2 = ivec2(floor((wxy - u_tallGrid.xy) / u_tallGrid.z));
-      if (tc2.x >= 0 && tc2.y >= 0 && tc2.x < tsz.x && tc2.y < tsz.y) tallC = texelFetch(u_tall, tc2, 0).r;
-    }
-    float hi = smoothstep(u_cut.y, u_cut.y + 0.05, wz) * max(1.0 - smoothstep(u_cutFloor.z, u_cutFloor.w, rf), step(0.5, tallC));
-    hi = max(hi, smoothstep(u_cutWall, u_cutWall + ${WALL_FADE_M.toFixed(3)}, wz));   // high walls, anywhere in view
-    float cone = (1.0 - smoothstep(u_cone.z, u_cone.w, rs)) * smoothstep(u_cutLow, u_cutLow + 0.05, wz);
-    float cutA = u_cut.x * (1.0 - smoothstep(u_cut.w, u_cut.z, v.z)) * max(hi, cone);
+  if (u_cut.x > 0.0 && u_tallGrid.w > 0.0) {   // a wall on the side you look in from (or beyond it), above the stub: faint
+    vec3 wp3 = uintBitsToFloat(t0.xyz);
+    ivec2 tsz = textureSize(u_tall, 0), tc2 = ivec2(floor((wp3.xy - u_tallGrid.xy) / u_tallGrid.z));
+    float c = 0.0;
+    if (tc2.x >= 0 && tc2.y >= 0 && tc2.x < tsz.x && tc2.y < tsz.y) c = texelFetch(u_tall, tc2, 0).r;
+    float cutA = u_cut.x * c * smoothstep(u_cut.y, u_cut.y + ${STUB_FADE_M.toFixed(3)}, wp3.z);
     v_col.a *= 1.0 - cutA * (1.0 - u_ghost);
   }
   if (u_shK > 0) {
@@ -155,7 +140,7 @@ export class GaussianView {
       return false;
     }
     gl.useProgram(this.prog);
-    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat', 'u_cut', 'u_cone', 'u_cutFloor', 'u_cutFz', 'u_cutWall', 'u_tall', 'u_tallGrid', 'u_cutLow', 'u_ghost', 'u_pass', 'u_nBox', 'u_boxC', 'u_boxCS', 'u_boxH'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
+    this.u = Object.fromEntries(['u_tex', 'u_view', 'u_cam', 'u_dist', 'u_focal', 'u_size', 'u_sh', 'u_shK', 'u_shScale', 'u_eye', 'u_toSplat', 'u_cut', 'u_tall', 'u_tallGrid', 'u_ghost', 'u_pass', 'u_nBox', 'u_boxC', 'u_boxCS', 'u_boxH'].map((n) => [n, gl.getUniformLocation(this.prog, n)]));
     this.vao = gl.createVertexArray();
     gl.bindVertexArray(this.vao);
     const quad = gl.createBuffer();
@@ -180,7 +165,7 @@ export class GaussianView {
     gl.bindTexture(gl.TEXTURE_2D, this.shTex);
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, 1, 1, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, new Uint32Array(4));
-    this.tallTex = gl.createTexture();   // tall columns (walls) for the cutaway
+    this.tallTex = gl.createTexture();   // the cutaway's grid (map-cutaway.js Diorama)
     gl.bindTexture(gl.TEXTURE_2D, this.tallTex);
     for (const [k, v] of [[gl.TEXTURE_MIN_FILTER, gl.NEAREST], [gl.TEXTURE_MAG_FILTER, gl.NEAREST], [gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE], [gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE]]) gl.texParameteri(gl.TEXTURE_2D, k, v);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, 1, 1, 0, gl.RED, gl.UNSIGNED_BYTE, new Uint8Array(1));
@@ -213,16 +198,8 @@ export class GaussianView {
   /** How many entries the next setOrder needs: the waiting set's, or the shown one's. */
   get sortCount() { return this.pending ? this.pending.data.count : this.count; }
 
-  _upload({ tex, texW, texH, count, shTex, shW, shH, shK, shScale, tall }, T) {
+  _upload({ tex, texW, texH, count, shTex, shW, shH, shK, shScale }, T) {
     const gl = this.gl;
-    this.tallGrid = null;
-    if (tall && tall.w <= this.maxTex && tall.h <= this.maxTex) {
-      gl.bindTexture(gl.TEXTURE_2D, this.tallTex);
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
-      gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, tall.w, tall.h, 0, gl.RED, gl.UNSIGNED_BYTE, tall.data.map((v) => v * 255));
-      gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
-      this.tallGrid = { x0: tall.x0, y0: tall.y0, res: tall.res };
-    }
     if (texH > this.maxTex) throw new Error(`too many Gaussians for this GPU (${count})`);
     gl.bindTexture(gl.TEXTURE_2D, this.tex);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32UI, texW, texH, 0, gl.RGBA_INTEGER, gl.UNSIGNED_INT, tex);
@@ -291,16 +268,20 @@ export class GaussianView {
     gl.uniform1f(this.u.u_focal, cam.focalPx);
     gl.uniform2f(this.u.u_size, W, H);
     const cut = cam.cut;
-    gl.uniform4f(this.u.u_cut, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.d1 : -1);
-    gl.uniform4f(this.u.u_cone, cut ? cut.tx : 0, cut ? cut.ty : 0, cut ? cut.r0 : 0, cut ? cut.r1 : 1);
-    gl.uniform1f(this.u.u_cutLow, cut ? cut.zLow : 1e9);
-    gl.uniform4f(this.u.u_cutFloor, cut ? cut.wx : 0, cut ? cut.wy : 0, cut ? cut.R0 : 0, cut ? cut.R1 : 1);
-    gl.uniform1f(this.u.u_cutFz, cut ? cut.fz : 0);
-    gl.uniform1f(this.u.u_cutWall, cut ? cut.zWall : 1e9);
+    gl.uniform4f(this.u.u_cut, cut ? cut.k : 0, cut ? cut.z : 0, 0, 0);
     gl.activeTexture(gl.TEXTURE2);
     gl.bindTexture(gl.TEXTURE_2D, this.tallTex);
+    const g = cut?.grid;
+    if (g && g !== this.tallGrid?.src || g && g.version !== this.tallGrid?.version) {   // the view's cut changed
+      if (g.w <= this.maxTex && g.h <= this.maxTex) {
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+        gl.texImage2D(gl.TEXTURE_2D, 0, gl.R8, g.w, g.h, 0, gl.RED, gl.UNSIGNED_BYTE, g.data);
+        gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+        this.tallGrid = { x0: g.x0, y0: g.y0, res: g.res, src: g, version: g.version };
+      } else this.tallGrid = null;
+    }
     gl.uniform1i(this.u.u_tall, 2);
-    const tg = this.tallGrid;
+    const tg = g ? this.tallGrid : null;
     gl.uniform4f(this.u.u_tallGrid, tg ? tg.x0 : 0, tg ? tg.y0 : 0, tg ? tg.res : 1, tg ? 1 : 0);
     gl.uniform1f(this.u.u_ghost, GHOST_ALPHA_GAUSS);
     const tb = boxUniforms(cam.truckBoxes);

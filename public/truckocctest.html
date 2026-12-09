@@ -14,7 +14,7 @@
 import { obb, inFrontOfTruck, rayEntry } from './js/truck-occlusion.js';
 import { GaussianView } from './js/splat-gl.js';
 import { placeGaussians, sortByDepth } from './js/splat-gauss.js';
-import { cutawayFor, cutAmount, tallColumns } from './js/map-cutaway.js';
+import { Diorama, cutAmount, tallColumns } from './js/map-cutaway.js';
 const bar = document.getElementById('bar');
 const errs = [], checks = {}, data = {}, shots = {};
 window.addEventListener('error', (e) => errs.push(String(e.message)));
@@ -90,29 +90,35 @@ try {
   Object.assign(data, { topControl, topBoxes });
   checks.controlShowsFloatingFloor = topControl.red > 500;
   checks.floatingFloorGoneFromAbove = topBoxes.red === 0;
-  // The cutaway's wall rule, in a scene of its own: off to the side, nearer than the truck and in
-  // view, a wall (cyan, to 1.3 m) and a sofa-height block (yellow, to 0.5 m). The wall is cut (its
-  // column is tall), the block stays.
+  // The dollhouse cutaway in the shader, in a scene of its own: between the camera and the middle,
+  // a wall (cyan, 2 m long, to 1.8 m) and in front of it a sofa-height block (yellow, to 0.5 m).
+  // The wall is lowered (it faces the camera), the block stays.
+  const wy = eyeC[1] * 0.35;
   {
     const P2 = [], C2 = [];
     const add2 = (x, y, z, c) => { P2.push([x, y, z]); C2.push(c); };
-    for (let x = -1.5; x <= 1.5; x += 0.02) for (let y = -1.2; y <= 1.6; y += 0.02) add2(x, y, 0, [120, 120, 120]);
-    for (let y = -0.9; y <= -0.5; y += 0.012) for (let z = 0.0; z <= 1.3; z += 0.012) add2(0.3, y, z, [0, 255, 255]);
-    for (let y = -0.9; y <= -0.5; y += 0.012) for (let x = -0.55; x <= -0.42; x += 0.012) for (const z of [0.3, 0.4, 0.5]) add2(x, y, z, [255, 255, 0]);
+    for (let x = -1.5; x <= 1.5; x += 0.02) for (let y = wy + 0.06; y <= 1.6; y += 0.02) add2(x, y, 0, [120, 120, 120]);   // the room's floor, up to the wall
+    for (let x = -1.0; x <= 1.0; x += 0.012) for (let z = 0.0; z <= 1.8; z += 0.012) add2(x, wy, z, [0, 255, 255]);
+    for (let y = wy * 0.6; y <= wy * 0.6 + 0.15; y += 0.012) for (let x = -0.9; x <= -0.5; x += 0.012) for (const z of [0.3, 0.4, 0.5]) add2(x, y, z, [255, 255, 0]);
     const g2 = { n: P2.length, pos: new Float32Array(P2.length * 3), scale: new Float32Array(P2.length * 3), rot: new Float32Array(P2.length * 4), rgba: new Uint8Array(P2.length * 4) };
     P2.forEach((p, i) => { g2.pos.set(p, i * 3); g2.scale.set([0.008, 0.008, 0.008], i * 3); g2.rot.set([1, 0, 0, 0], i * 4); g2.rgba.set([...C2[i], 255], i * 4); });
     const placed2 = placeGaussians(g2, T);
     placed2.tall = tallColumns(placed2.world, placed2.count);
+    window.__tall2 = placed2.tall;
     view.count = 0; view.pending = null;   // a fresh set: in at once
     view.setData(placed2, T);
     view.setOrder(sortByDepth(placed2.world, placed2.count, r.z, [cam.cx, cam.cy, cam.cz], dist));
-    data.tallCells = placed2.tall.data.reduce((a, v) => a + v, 0);
+    data.tallCells = placed2.tall ? placed2.tall.data.reduce((a, v) => a + v, 0) : 0;
   }
-  const camCut = { ...cam, truckBoxes: null, cut: cutawayFor(true, pitch, dist, 0, 0, 0, eyeC, [0, 0], 1.6) };
+  const placed2Tall = () => window.__tall2;
+  const dio = new Diorama();
+  dio.setSource('splat', placed2Tall());
+  const camCut = { ...cam, truckBoxes: null, cut: dio.cutFor(true, eyeC, [0, 0], 0) };
   const wallsOff = grab('walls_nocut', { ...cam, truckBoxes: null }, 0), wallsOn = grab('walls_cut', camCut, 0);
   Object.assign(data, { wallsOff, wallsOn });
-  checks.tallWallCut = wallsOff.cyan > 1000 && wallsOn.cyan < 0.7 * wallsOff.cyan;   // its foot, under the 25 cm cut, stays
-  checks.sofaStays = wallsOff.yellow > 500 && wallsOn.yellow > 0.9 * wallsOff.yellow;
+  checks.tallWallCut = wallsOff.cyan > 1000 && wallsOn.cyan < 0.5 * wallsOff.cyan;   // its foot, under the 25 cm stub, stays
+  // behind the wall from here: hidden by it until the wall is lowered, then seen solid (not faded itself)
+  checks.sofaStays = wallsOff.yellow < 100 && wallsOn.yellow > 500 && cutAmount(camCut.cut, -0.7, wy * 0.6 + 0.07, 0.4) === 0;
   checks.floatingFloorGone = all.red === 0 && far.red === 0 && near.red === 0;
   // the wall splits: what hides the truck in front of it, its foot (below it on screen) behind
   checks.wallSplits = near.green > 200 && far.green > 200 && Math.abs(near.green + far.green - all.green) < 0.05 * all.green;
@@ -125,19 +131,36 @@ try {
   data.wallAtTruckPixel = { near: nearPix(mx, my), far: farPix(mx, my) };
   checks.wallCoversTruckInNearPass = data.wallAtTruckPixel.near[1] > 150 && data.wallAtTruckPixel.near[0] < 90 && !(data.wallAtTruckPixel.far[1] > 150 && data.wallAtTruckPixel.far[0] < 90);
 
-  // --- the cutaway: above the cut height only near the truck on screen
-  const cut = cutawayFor(true, pitch, dist, 0, 0, 0);
-  // (cutawayFor with the camera and the truck in the map; points half way to the truck, 0.4 m up)
-  const cutW = cutawayFor(true, pitch, dist, 0, 0, 0, eyeC, [0, 0]);
-  const mid = (x, z = 0.4) => { const p = [x, eyeC[1] * 0.5, z]; const ry = p[1] - cam.cy, dz = p[2] - cam.cz, zc = dist + ry * cam.cosP - dz * cam.sinP; return cutAmount(cutW, p[0], p[1], p[2], zc, p[0] / zc, (ry * cam.sinP + dz * cam.cosP) / zc); };
-  checks.cutInLine = mid(0) > 0.9;
-  checks.furnitureToTheSideStays = mid(0.6) === 0 && mid(1.2) === 0;   // its line of sight lands on the floor off to the side
-  cutW.tall = (x) => x > 1.0;
-  checks.wallToTheSideCut = mid(1.2) > 0.9 && mid(0.6) === 0;            // the same spot in a tall column (a wall)
-  cutW.tall = null;
-  checks.highWallToTheSideCut = mid(1.2, 1.2) > 0.9;                    // over 1 m: a wall in the way when rotating
-  checks.lowBesideStays = cutAmount(cutW, 1.5, -0.7, 0.1, 0.9, 1.5, 0) === 0;
-  data.cut = { R0: cutW.R0, R1: cutW.R1, r0: cutW.r0, zWall: cutW.zWall, mid0: mid(0), mid03: mid(0.3), mid06: mid(0.6), mid12: mid(1.2), high12: mid(1.2, 1.2) };
+  // --- the dollhouse rule, on a 4 x 4 m room (walls to 2.2 m, a floor), a fridge (0.7 m wide, to 1.8 m)
+  // and a counter island (1.2 m long, to 0.9 m): which walls a camera cuts
+  {
+    const pts = [];
+    const wall = (x0, y0, x1, y1) => { const n = Math.ceil(Math.hypot(x1 - x0, y1 - y0) / 0.02); for (let k = 0; k <= n; k++) for (let z = 0; z <= 2.2; z += 0.1) pts.push(x0 + (x1 - x0) * k / n, y0 + (y1 - y0) * k / n, z); };
+    wall(-2, -2, 2, -2); wall(2, -2, 2, 2); wall(2, 2, -2, 2); wall(-2, 2, -2, -2);
+    for (let x = -1.95; x <= 1.95; x += 0.02) for (let y = -1.95; y <= 1.95; y += 0.02) if (!(x > -0.65 && x < 0.65 && y > 0.45 && y < 0.55)) pts.push(x, y, 0.02);   // floor (not under the island)
+    for (let i = 0; i < 30; i++) pts.push(0.3 + (i % 5) * 0.01, -2.8, 1.0);   // a floater outside, 1 m up
+    for (let x = 0.8; x <= 1.5; x += 0.02) for (let z = 0; z <= 1.8; z += 0.1) pts.push(x, 1.3, z);          // fridge front
+    for (let x = -0.6; x <= 0.6; x += 0.02) for (let z = 0; z <= 0.9; z += 0.1) pts.push(x, 0.5, z);          // island
+    const world = Float32Array.from(pts), d = new Diorama();
+    d.setSource('splat', tallColumns(world, world.length / 3));
+    const at = [0, 0];
+    const amt = (eye, x, y, z) => cutAmount(d.cutFor(true, eye, at, 0), x, y, z);
+    const south = [0, -4.5, 2.2], corner = [-4, -4, 2.2], above = [0.1, 0.1, 3], car = [0, -1.5, 0.2];
+    const r = {
+      southWall: amt(south, 0, -2, 1.2), southWallFoot: amt(south, 0, -2, 0.1), northWall: amt(south, 0, 2, 1.2), eastWall: amt(south, 2, 0, 1.2),
+      beyondSouth: amt(south, 0.32, -2.8, 1.0), beyondNorth: amt(south, 0, 2.8, 1.0), fridge: amt(south, 1.1, 1.3, 1.5), island: amt(south, 0, 0.5, 0.8),
+      cornerSouth: amt(corner, 0, -2, 1.2), cornerWest: amt(corner, -2, 0, 1.2), cornerNorth: amt(corner, 0, 2, 1.2), cornerEast: amt(corner, 2, 0, 1.2),
+      aboveSouth: amt(above, 0, -2, 1.2), aboveNorth: amt(above, 0, 2, 1.2), carNorth: amt(car, 0, 2, 1.2), carEast: amt(car, 2, 0, 1.2),
+    };
+    data.dollhouse = Object.fromEntries(Object.entries(r).map(([k, v]) => [k, +v.toFixed(2)]));
+    checks.nearWallLowered = r.southWall > 0.9 && r.southWallFoot === 0;
+    checks.farAndSideWallsStand = r.northWall === 0 && r.eastWall === 0;
+    checks.outsideTheNearWallCut = r.beyondSouth > 0.9 && r.beyondNorth === 0;   // a floater outside it; outside the far wall is hidden by it anyway
+    checks.furnitureStays = r.fridge === 0 && r.island === 0;
+    checks.cornerViewLowersTwoWalls = r.cornerSouth > 0.9 && r.cornerWest > 0.9 && r.cornerNorth === 0 && r.cornerEast === 0;
+    checks.nothingCutFromInsideAbove = r.aboveSouth === 0 && r.aboveNorth === 0;
+    checks.farWallsStandInCarView = r.carNorth === 0 && r.carEast === 0;
+  }
 } catch (e) { errs.push(String(e && e.stack || e)); }
 checks.noErrors = errs.length === 0;
 const ok = Object.values(checks).every(Boolean);

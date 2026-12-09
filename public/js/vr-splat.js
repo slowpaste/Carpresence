@@ -15,7 +15,7 @@
  * for the point cloud).
  */
 import * as THREE from 'three';
-import { cutawayFor, GHOST_ALPHA_GAUSS, WALL_FADE_M } from './map-cutaway.js';
+import { GHOST_ALPHA_GAUSS, STUB_FADE_M } from './map-cutaway.js';
 import { TRUCK_GLSL, boxUniforms, MAX_BOXES } from './truck-occlusion.js';
 
 const SELECTED_KEY = 'carpresence.splat.selected.v1';   // as splat-ui.js
@@ -29,80 +29,68 @@ const SORT_TURN = Math.cos((2 * Math.PI) / 180);        // re-sort past 2° of t
 const CHECK_MS = 2000;
 
 /**
- * The cutaway in a VR view: what lies between the head (uEye, map frame) and the truck, by depth
- * along the head's view (uFwd), with the screen position over that depth (uRight, uUp). The same
- * rule as map-cutaway.js cutAmount; tall: 1 when the point stands in a tall column (a wall).
+ * The dollhouse cutaway in a VR view (map-cutaway.js Diorama): a texture of how much of each cell
+ * of the map is cut (the walls on the side you look in from, and beyond them), applied above the
+ * stub's top. Shared by the splat and the point cloud (vr-cloud.js); GLSL1 and 3 alike.
  */
 export const VR_CUT_GLSL = `
-uniform vec4 uCut;        // strength, cut height, depth where it starts, where it's full
-uniform vec4 uCone;       // the low cut: the truck on screen (right, up over depth), radius full and faded out
-uniform float uCutLow;
-uniform vec4 uCutFloor;   // truck x, y (map), radius on the floor round it, full and faded out
-uniform float uCutFz;
-uniform float uCutWall;
-uniform vec3 uEye;
-uniform vec3 uFwd;
-uniform vec3 uRight;
-uniform vec3 uUp;
-float vrCut(vec3 p, float tall) {
-  if (uCut.x <= 0.0) return 0.0;
-  vec3 o = p - uEye;
-  float d = dot(o, uFwd);
-  if (d <= 1e-4 || d >= uCut.z || p.z <= uCutLow) return 0.0;
-  float above = smoothstep(uCut.y, uCut.y + 0.05, p.z), a = 0.0;
-  if (above > 0.0) {
-    float dh = uEye.z - p.z, rf = 1e9;
-    if (dh > 1e-6) rf = length(uEye.xy + (uEye.z - uCutFz) / dh * (p.xy - uEye.xy) - uCutFloor.xy);
-    a = above * max(1.0 - smoothstep(uCutFloor.z, uCutFloor.w, rf), step(0.5, tall));
-  }
-  a = max(a, smoothstep(uCutWall, uCutWall + ${WALL_FADE_M.toFixed(3)}, p.z));
-  float rs = length(vec2(dot(o, uRight), dot(o, uUp)) / d - uCone.xy);
-  a = max(a, (1.0 - smoothstep(uCone.z, uCone.w, rs)) * smoothstep(uCutLow, uCutLow + 0.05, p.z));
-  return uCut.x * (1.0 - smoothstep(uCut.w, uCut.z, d)) * a;
+uniform vec2 uCut;        // strength, the stub's top (map z)
+uniform sampler2D uCutTex;
+uniform vec4 uCutGrid;    // x0, y0, cell size, 1 when there is a cut
+uniform vec2 uCutSize;    // cells across, down
+float vrCut(vec3 p) {
+  if (uCut.x <= 0.0 || uCutGrid.w <= 0.0) return 0.0;
+  vec2 c = floor((p.xy - uCutGrid.xy) / uCutGrid.z);
+  if (c.x < 0.0 || c.y < 0.0 || c.x >= uCutSize.x || c.y >= uCutSize.y) return 0.0;
+  return uCut.x * texture2D(uCutTex, (c + 0.5) / uCutSize).r * smoothstep(uCut.y, uCut.y + ${STUB_FADE_M.toFixed(3)}, p.z);
 }
 `;
 
 /** Uniforms for VR_CUT_GLSL (shared by every material that cuts; setVrCut fills them). */
 export function vrCutUniforms() {
-  return {
-    uCut: { value: new THREE.Vector4(0, 0, 0, -1) }, uCone: { value: new THREE.Vector4(0, 0, 0, 1) },
-    uCutLow: { value: 1e9 }, uCutFloor: { value: new THREE.Vector4(0, 0, 0, 1) }, uCutFz: { value: 0 }, uCutWall: { value: 1e9 },
-    uEye: { value: new THREE.Vector3() }, uFwd: { value: new THREE.Vector3(0, 1, 0) },
-    uRight: { value: new THREE.Vector3(1, 0, 0) }, uUp: { value: new THREE.Vector3(0, 0, 1) },
-  };
+  const t = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
+  t.needsUpdate = true;
+  return { uCut: { value: new THREE.Vector2(0, 0) }, uCutTex: { value: t }, uCutGrid: { value: new THREE.Vector4(0, 0, 1, 0) }, uCutSize: { value: new THREE.Vector2(1, 1) } };
 }
 
 /**
- * The cut for this frame. head: {eye, fwd, right, up} (map frame, unit axes), pose: the truck's
- * (or null), on: the setting. Returns the cutawayFor result (or null) after filling u.
+ * The cut for this frame (diorama: map-cutaway.js Diorama, which cuts what you see of a room from
+ * outside it). head: {eye, fwd, mapPerM} (map frame), fz: the floor, on: the setting. The room
+ * looked at: where the head looks on the floor (or a little ahead, looking level). Returns the cut
+ * (or null) after filling u.
  */
-export function setVrCut(u, head, pose, on) {
+export function setVrCut(u, diorama, head, fz, on) {
   let cut = null;
-  if (on && head && pose) {
-    const { eye, fwd, right, up } = head;
-    const o = [pose.x - eye[0], pose.y - eye[1], (pose.z || 0) + 0.06 - eye[2]];
-    const d = o[0] * fwd[0] + o[1] * fwd[1] + o[2] * fwd[2];
-    if (d > 0.3) {
-      const tx = (o[0] * right[0] + o[1] * right[1] + o[2] * right[2]) / d, ty = (o[0] * up[0] + o[1] * up[1] + o[2] * up[2]) / d;
-      // only with the truck in view; looking down steeply nothing is in the way (cutawayFor)
-      if (Math.abs(tx) < 1.5 && Math.abs(ty) < 1.5) cut = cutawayFor(true, Math.asin(Math.max(-1, Math.min(1, -fwd[2]))), d, pose.z || 0, tx, ty, eye, [pose.x, pose.y]);
-    }
-    u.uEye.value.set(...eye); u.uFwd.value.set(...fwd); u.uRight.value.set(...right); u.uUp.value.set(...up);
+  if (on && head) {
+    const { eye, fwd } = head, ahead = 1.5 * (head.mapPerM || 1);
+    let at;
+    if (fwd[2] < -0.1) { const t = Math.min((fz - eye[2]) / fwd[2], 8 * ahead); at = [eye[0] + fwd[0] * t, eye[1] + fwd[1] * t]; }
+    else { const n = Math.hypot(fwd[0], fwd[1]) || 1; at = [eye[0] + fwd[0] / n * ahead, eye[1] + fwd[1] / n * ahead]; }
+    cut = diorama.cutFor(true, eye, at, fz);
   }
-  u.uCut.value.set(cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.d1 : -1);
-  u.uCone.value.set(cut ? cut.tx : 0, cut ? cut.ty : 0, cut ? cut.r0 : 0, cut ? cut.r1 : 1);
-  u.uCutLow.value = cut ? cut.zLow : 1e9;
-  u.uCutFloor.value.set(cut ? cut.wx : 0, cut ? cut.wy : 0, cut ? cut.R0 : 0, cut ? cut.R1 : 1);
-  u.uCutFz.value = cut ? cut.fz : 0;
-  u.uCutWall.value = cut ? cut.zWall : 1e9;
+  const g = cut?.grid;
+  if (g) {
+    let t = u.uCutTex.value;
+    if (t.image.data !== g.data) {   // new walls: a new grid
+      t.dispose();
+      t = new THREE.DataTexture(g.data, g.w, g.h, THREE.RedFormat, THREE.UnsignedByteType);
+      t.unpackAlignment = 1;
+      t.minFilter = t.magFilter = THREE.NearestFilter;
+      t.generateMipmaps = false;
+      u.uCutTex.value = t;
+      t.userData.version = -1;
+    }
+    if (t.userData.version !== g.version) { t.userData.version = g.version; t.needsUpdate = true; }
+    u.uCutGrid.value.set(g.x0, g.y0, g.res, 1);
+    u.uCutSize.value.set(g.w, g.h);
+  } else u.uCutGrid.value.set(0, 0, 1, 0);
+  u.uCut.value.set(cut ? cut.k : 0, cut ? cut.z : 0);
   return cut;
 }
 
 const VS = `
 precision highp usampler2D;
 uniform highp usampler2D uTex;
-uniform sampler2D uTall;
-uniform vec4 uTallGrid;   // tall columns: x0, y0, cell, 1 when there is a grid
 uniform vec2 uVp;         // one view's size, px
 uniform float uGhost, uOpacity;
 ${VR_CUT_GLSL}
@@ -140,14 +128,7 @@ void main() {
   uint rgba = t0.w;
   vCol = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
   vCol.a *= uOpacity;
-  if (uCut.x > 0.0) {
-    float tall = 0.0;
-    if (uTallGrid.w > 0.0) {
-      ivec2 tsz = textureSize(uTall, 0), c2 = ivec2(floor((wp.xy - uTallGrid.xy) / uTallGrid.z));
-      if (c2.x >= 0 && c2.y >= 0 && c2.x < tsz.x && c2.y < tsz.y) tall = texelFetch(uTall, c2, 0).r;
-    }
-    vCol.a *= 1.0 - vrCut(wp, tall) * (1.0 - uGhost);
-  }
+  vCol.a *= 1.0 - vrCut(wp) * (1.0 - uGhost);
   vPos = position.xy;
 }`;
 
@@ -163,8 +144,12 @@ void main() {
 }`;
 
 export class VrSplat {
-  /** shared: the cockpit's SplatLayer (splat-ui.js), or null on vr.html; cut: vrCutUniforms (shared with the cloud). */
-  constructor({ shared = null, cut = null } = {}) {
+  /**
+   * shared: the cockpit's SplatLayer (splat-ui.js), or null on vr.html; cut: vrCutUniforms (shared
+   * with the cloud); diorama: the view's cutaway (map-cutaway.js Diorama), given the splat's walls.
+   */
+  constructor({ shared = null, cut = null, diorama = null } = {}) {
+    this.diorama = diorama;
     this.shared = shared;
     this.note = '';
     this.want = null;             // { id, T } being shown or loaded
@@ -190,11 +175,9 @@ export class VrSplat {
 
     const dummyU = new THREE.DataTexture(new Uint32Array(4), 1, 1, THREE.RGBAIntegerFormat, THREE.UnsignedIntType);
     dummyU.internalFormat = 'RGBA32UI'; dummyU.needsUpdate = true;
-    const dummyT = new THREE.DataTexture(new Uint8Array(1), 1, 1, THREE.RedFormat, THREE.UnsignedByteType);
-    dummyT.needsUpdate = true;
     this.cut = cut || vrCutUniforms();
     this.uniforms = {
-      uTex: { value: dummyU }, uTall: { value: dummyT }, uTallGrid: { value: new THREE.Vector4(0, 0, 1, 0) },
+      uTex: { value: dummyU },
       uVp: { value: new THREE.Vector2(1, 1) }, uGhost: { value: GHOST_ALPHA_GAUSS }, uOpacity: { value: 1 },
       u_nBox: { value: 0 }, u_boxC: { value: Array.from({ length: MAX_BOXES }, () => new THREE.Vector3()) },
       u_boxCS: { value: Array.from({ length: MAX_BOXES }, () => new THREE.Vector2(1, 0)) },
@@ -322,16 +305,7 @@ export class VrSplat {
     t.needsUpdate = true;
     this.uniforms.uTex.value.dispose();
     this.uniforms.uTex.value = t;
-    if (tall) {
-      const tt = new THREE.DataTexture(tall.data.map((v) => v * 255), tall.w, tall.h, THREE.RedFormat, THREE.UnsignedByteType);
-      tt.unpackAlignment = 1;
-      tt.minFilter = tt.magFilter = THREE.NearestFilter;
-      tt.generateMipmaps = false;
-      tt.needsUpdate = true;
-      this.uniforms.uTall.value.dispose();
-      this.uniforms.uTall.value = tt;
-      this.uniforms.uTallGrid.value.set(tall.x0, tall.y0, tall.res, 1);
-    } else this.uniforms.uTallGrid.value.set(0, 0, 1, 0);
+    this.diorama?.setSource('splat', tall || null);   // its walls, for the cutaway
     this.count = count;
     this.mesh.geometry.instanceCount = 0;
   }

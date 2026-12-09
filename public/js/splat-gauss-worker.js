@@ -12,6 +12,18 @@ import { decodeGaussians, decodeSH, placeGaussians, sortByDepth } from './splat-
 import { tallColumns } from './map-cutaway.js';
 
 let g = null;
+
+/** Every Gaussian's centre placed on the map (T: splat -> map, row-major 3x4), flat xyz. */
+function allPlaced(g, T) {
+  const out = new Float32Array(g.n * 3), p = g.pos;
+  for (let i = 0; i < g.n; i++) {
+    const x = p[i * 3], y = p[i * 3 + 1], z = p[i * 3 + 2];
+    out[i * 3] = T[0] * x + T[1] * y + T[2] * z + T[3];
+    out[i * 3 + 1] = T[4] * x + T[5] * y + T[6] * z + T[7];
+    out[i * 3 + 2] = T[8] * x + T[9] * y + T[10] * z + T[11];
+  }
+  return out;
+}
 let sh = null;
 let placed = null;           // { world, count }
 
@@ -34,7 +46,7 @@ self.onmessage = (e) => {
       const r = placeGaussians(g, e.data.T, e.data, e.data.withSH ? sh : null);
       placed = { world: r.world, count: r.count };
       const { world, ...msg } = r;
-      msg.tall = tallColumns(r.world, r.count);   // walls, for the cutaway (map-cutaway.js)
+      msg.tall = tallColumns(allPlaced(g, e.data.T), g.n);   // walls, for the cutaway (map-cutaway.js): from every Gaussian, whatever the budget or height cut
       self.postMessage({ rid, ok: true, ...msg }, [r.tex.buffer, ...(r.shTex ? [r.shTex.buffer] : []), ...(msg.tall ? [msg.tall.data.buffer] : [])]);
     } else if (op === 'sort') {
       if (!placed) throw new Error('not placed');

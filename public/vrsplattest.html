@@ -20,10 +20,15 @@
       w.addEventListener('error', (e) => errors.push(`${tag}: ${e.message} @ ${e.filename}:${e.lineno}`));
       w.addEventListener('unhandledrejection', (e) => errors.push(`${tag}: ${String(e.reason && e.reason.stack || e.reason)}`));
     };
-    function send(payload) {
+    // shots as JPEG: a real splat's PNGs overrun the test server's 8 MB message
+    async function send(payload) {
+      const toJpeg = (u) => new Promise((r) => { const i = new Image(); i.onload = () => { const c = document.createElement('canvas'); c.width = i.width; c.height = i.height; c.getContext('2d').drawImage(i, 0, 0); r(c.toDataURL('image/jpeg', 0.9)); }; i.onerror = () => r(u); i.src = u; });
+      for (const k of Object.keys(payload.shots || {})) payload.shots[k] = await toJpeg(payload.shots[k]);
       const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
       ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 1500); };
     }
+    const prog = new WebSocket(`ws://${location.host}/ws?role=operator`);
+    const step = (what) => { if (prog.readyState === 1) prog.send(JSON.stringify({ type: 'bench_progress', data: what })); };
     const until = async (fn, ms) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { if (fn()) return true; await sleep(250); } return false; };
     // fraction of pixels that differ between two snapshots (data URLs)
     async function diff(a, b) {
@@ -55,11 +60,14 @@
         if (!sl.result?.ok && entry?.align?.T) sl.result = { ok: true, T: entry.align.T, accepted: true, at: Date.now() };
         pass.splatPlaced = Boolean(sl.result?.ok);
 
+        step('cockpit up');
         await app.vr.open();
         await sleep(3000);
+        step('vr open');
         const VR = cw.__VR__, T = VR._test, V = T.THREE;
         const sp = T.splat;
         pass.splatShown = await until(() => sp.count > 0 && sp.mesh.geometry.instanceCount === sp.count && sp.mesh.visible, 60000);
+        step('splat shown ' + pass.splatShown);
         data.splatVr = { count: sp.count, instances: sp.mesh.geometry.instanceCount, note: sp.note };
         pass.solidTruck = await until(() => Boolean(T.truck.solid), 15000);
         VR.setMode('god');
@@ -77,31 +85,61 @@
         data.splatDiff = await diff(shots.vr_god_splat, shots.vr_god_nosplat);
         pass.splatDrawn = data.splatDiff > 0.05;
 
-        // Close to the truck, looking over it from behind and above (desk view): the cut works out
-        // what's between; looking from behind a wall at it makes uCut.x > 0
+        // The dollhouse cutaway (map-cutaway.js): from outside the room the walls on that side are
+        // lowered; looking down from inside nothing is
         const p = VR.stats().pose;
         const ZUP = new V.Matrix4().makeRotationX(-Math.PI / 2);
         const w = (x, y, z) => new V.Vector3(x, y, z).applyMatrix4(ZUP).applyMatrix4(T.worldRoot.matrix);
-        T.controls.enabled = false;
-        const back = 1.2, c = Math.cos(p.theta), s = Math.sin(p.theta);
         const look = (eye, at) => { T.camera.position.copy(eye); T.controls.target.copy(at); T.camera.lookAt(at); T.camera.updateMatrixWorld(); };
-        look(w(p.x - back * c, p.y - back * s, 0.9), w(p.x + 0.3 * c, p.y + 0.3 * s, 0));
-        shots.vr_behind_truck = VR.snapshot();
-        const head = T.headInMap();
-        data.head = { eye: head.eye.map((v) => +v.toFixed(2)), fwd: head.fwd.map((v) => +v.toFixed(2)) };
-        data.cutK = +T.cutU.uCut.value.x.toFixed(3);
-        pass.cutOn = data.cutK > 0.5;
-        VR.ui.cutaway = false; await sleep(200);
-        shots.vr_behind_truck_nocut = VR.snapshot();
-        data.cutOffK = T.cutU.uCut.value.x;
-        pass.cutOffWhenOff = data.cutOffK === 0;
+        const cutCells = () => { const g = T.diorama.grid; let n = 0; if (g) for (const v of g.data) if (v > 128) n++; return n; };
+        step('cut checks');
+        pass.wallsFound = await until(() => { VR.snapshot(); return Boolean(T.diorama.sources.splat); }, 20000);
+        const Wg = T.diorama.sources.splat;   // the splat's tall (bit 1) and floor (bit 2) cells
+        // the room: where the wall cells are (10th to 90th percentile, past stray ones)
+        let room = { x0: p.x - 2, y0: p.y - 2, x1: p.x + 2, y1: p.y + 2 };
+        if (Wg) {
+          const xs = [], ys = [];
+          for (let cy = 0; cy < Wg.h; cy++) for (let cx = 0; cx < Wg.w; cx++) if (Wg.data[cy * Wg.w + cx] & 1) { xs.push(Wg.x0 + (cx + 0.5) * Wg.res); ys.push(Wg.y0 + (cy + 0.5) * Wg.res); }
+          const q = (a, f) => { a.sort((u, v) => u - v); return a[Math.floor(f * (a.length - 1))]; };
+          if (xs.length) room = { x0: q(xs, 0.05), y0: q(ys, 0.05), x1: q(xs, 0.95), y1: q(ys, 0.95) };
+        }
+        const mid = [(room.x0 + room.x1) / 2, (room.y0 + room.y1) / 2];
+        const cnt = (g, bit = 1) => g ? g.data.reduce((a, v) => a + (v & bit ? 1 : 0), 0) : 0;
+        data.wallDiag = { sources: Object.fromEntries(Object.entries(T.diorama.sources).map(([k, g]) => [k, g && { tall: cnt(g), floor: cnt(g, 2), w: g.w, h: g.h }])), 
+          splatZ: (() => { const t = T.splat.uniforms.uTex.value.image; if (!t?.data) return null; const f = new Float32Array(t.data.buffer); const zs = []; for (let k = 0; k < Math.min(T.splat.count, 30000); k++) zs.push(f[k * 8 + 2]); zs.sort((a, b) => a - b); return [0.5, 0.9, 0.99, 1].map((q) => +zs[Math.floor(q * (zs.length - 1))].toFixed(2)); })() };
+        data.room = Object.fromEntries(Object.entries(room).map(([k, v]) => [k, +v.toFixed(2)]));
+        T.controls.enabled = false;
+        look(w(mid[0], room.y0 - 1.5, 2.2), w(mid[0], mid[1], 0));
+        VR.snapshot(); await sleep(500);   // (the cut comes from a worker)
+        shots.vr_dollhouse = VR.snapshot();
+        data.cutCellsOutside = cutCells();
+        pass.cutFromOutside = T.cutU.uCut.value.x === 1 && data.cutCellsOutside > 100;
+        VR.ui.cutaway = false; VR.snapshot();
+        shots.vr_dollhouse_nocut = VR.snapshot();
+        pass.cutOffWhenOff = T.cutU.uCut.value.x === 0;
         VR.ui.cutaway = true;
-        // the head straight above the truck looking down: nothing in the way, no cut
-        look(w(p.x - 0.02 * c, p.y - 0.02 * s, 2.0), w(p.x, p.y, 0));
-        VR.snapshot();
-        pass.noCutFromAbove = T.cutU.uCut.value.x === 0;
+        look(w(mid[0] + 0.05, mid[1], 2.4), w(mid[0], mid[1], 0));
+        VR.snapshot(); await sleep(500); VR.snapshot();
+        data.cutCellsInside = cutCells();
+        pass.noCutFromInside = data.cutCellsInside === 0;
         T.controls.enabled = true;
 
+        step('map shots');
+        // The cockpit's 3D map from outside the room, cut and not (map-canvas)
+        {
+          const v = app.vslam, mc = cw.document.getElementById('map-canvas');
+          await app.vr.close(); await sleep(500);
+          const span = Math.max(room.x1 - room.x0, room.y1 - room.y0);
+          Object.assign(v.mapView, { is3D: true, mode: 'manual', cx: mid[0], cy: mid[1], orbitPitch: 0.6, spanM: span * 1.1 });
+          for (const [name, yaw] of [['south', 0], ['east', Math.PI / 2], ['north', Math.PI]]) {
+            v.mapView.orbitYaw = yaw; v.mapView.cutaway = true; await sleep(700);
+            shots[`map_dollhouse_${name}`] = mc.toDataURL('image/png');
+            if (name === 'south') { v.mapView.cutaway = false; await sleep(700); shots.map_dollhouse_south_nocut = mc.toDataURL('image/png'); v.mapView.cutaway = true; }
+          }
+          await app.vr.open(); await sleep(1500);
+        }
+
+        step('trailer');
         // The trailer, hitched in the simulator: on its hitch behind the truck
         const chk = cw.document.getElementById('chk-trailer');
         chk.checked = true; chk.dispatchEvent(new cw.Event('change'));

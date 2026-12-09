@@ -58,7 +58,7 @@ try {
     const q = v._project3D(p.x, p.y, z0 + 0.06, cam); let blk = 0, nb = 0;
     if (q) for (let y = Math.floor(sp.h * 0.15); y < sp.h * 0.95; y += 4) for (let x = Math.floor(sp.w * 0.2); x < sp.w * 0.8; x += 4) {
       nb++; if (sp.zbuf[y * sp.w + x] < q.depth - 0.15) blk++; }
-    return { truck: test(truck), floor: test(floor), screen: nb ? +(blk / nb).toFixed(3) : null, cut: cam.cut && { k: +cam.cut.k.toFixed(2), d0: +cam.cut.d0.toFixed(2) } };
+    return { truck: test(truck), floor: test(floor), screen: nb ? +(blk / nb).toFixed(3) : null, cut: cam.cut && { k: +cam.cut.k.toFixed(2), version: cam.cut.grid.version } };
   };
   // walls: a rectangle in the truck frame, [back, front, right, left] distances (null = no wall)
   const box = (back, front, right, left) => {
@@ -95,7 +95,7 @@ try {
       mv.cutaway = on;
       await sleep(2500);
       r[on ? 'on' : 'off'] = hidden();
-      pics[`${name}_${on ? 'on' : 'off'}`] = canvas().toDataURL('image/png');
+      pics[`${name}_${on ? 'on' : 'off'}`] = canvas().toDataURL('image/jpeg', 0.85);   // (PNGs overran the test server's 8 MB message)
     }
     mv.cutaway = true;
     report.scenes[name] = r;
