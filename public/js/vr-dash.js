@@ -228,6 +228,15 @@ export class Dashboard {
     c.fillStyle = '#94a3b8';
     c.font = '500 19px system-ui, sans-serif';
     c.fillText(I.lines.join('   '), 16, 442, 990);
+    // What each controller reports, one line each, over the bottom of the picture
+    if (I.controllers?.length) {
+      const r = CAM_RECT, n = I.controllers.length;
+      c.fillStyle = 'rgba(2, 6, 16, 0.82)';
+      c.fillRect(r.x, r.y + r.h - 12 - 26 * n, r.w, 12 + 26 * n);
+      c.fillStyle = '#e2e8f0';
+      c.font = '500 18px ui-monospace, monospace';
+      I.controllers.forEach((t, i) => c.fillText(t, r.x + 10, r.y + r.h - 12 - 26 * (n - 1 - i), r.w - 20));
+    }
 
     // Buttons
     for (const b of this.buttons) {

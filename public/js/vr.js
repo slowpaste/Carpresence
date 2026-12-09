@@ -330,7 +330,7 @@ const dash = new Dashboard(frameTex, {
     return {
       mode: ui.mode,
       modeLabel: ui.mode === 'god' ? 'GOD VIEW (tabletop)' : `DRIVER · ${VARIANT_LABEL[ui.variant]}`,
-      status: st, lines, heading: p ? p.theta : null, hasFrame: Boolean(shownFrame),showCamera:false,recovery:options.recovery?.status(),
+      status: st, lines, controllers: renderer.xr.isPresenting ? controllerInfo() : [], heading: p ? p.theta : null, hasFrame: Boolean(shownFrame),showCamera:false,recovery:options.recovery?.status(),
     };
   },
   buttons: [
@@ -572,9 +572,14 @@ const controllers = [0, 1].map((i) => {
   scene.add(cursor);
   c.add(ray);
   c.userData = { ray, cursor, source: null, hit: null, pressed: {}, stickLatch: false, arc: makeArcLine() };
-  c.addEventListener('connected', (e) => { c.userData.source = e.data; ray.visible = e.data.targetRayMode !== 'gaze'; });
-  c.addEventListener('disconnected', () => { c.userData.source = null; releaseGrip(c); cursor.visible = false; c.userData.arc.visible = false; });
-  c.addEventListener('selectstart', () => { if (c.userData.hit) dash.click(c.userData.hit.uv); });
+  c.addEventListener('connected', (e) => {
+    c.userData.source = e.data; ray.visible = e.data.targetRayMode !== 'gaze';
+    const gp = e.data.gamepad;
+    console.info('[vr] controller', e.data.handedness, e.data.profiles, gp ? `${gp.mapping || 'no mapping'}, ${gp.buttons.length} buttons, ${gp.axes.length} axes` : 'no gamepad');
+  });
+  c.addEventListener('disconnected', () => { c.userData.source = null; c.userData.selecting = false; releaseGrip(c); cursor.visible = false; c.userData.arc.visible = false; });
+  c.addEventListener('selectstart', () => { c.userData.selecting = true; if (c.userData.hit) dash.click(c.userData.hit.uv); });
+  c.addEventListener('selectend', () => { c.userData.selecting = false; });
   c.addEventListener('squeezestart', () => {
     if (c.userData.hit) { dashGrab = { c, off: c.matrixWorld.clone().invert().multiply(dash.group.matrixWorld) }; return; }
     if (ui.mode === 'god' && !grabbers.includes(c) && grabbers.length < 2) { grabbers.push(c); snapGrab(); }
@@ -590,6 +595,39 @@ const controllers = [0, 1].map((i) => {
   scene.add(hand);
   return c;
 });
+
+/**
+ * A controller's buttons and stick, whatever layout the browser gives it. xr-standard: trigger 0,
+ * grip 1, stick click 3, A/X 4, B/Y 5, stick on axes 2/3. Controllers a browser doesn't know (e.g.
+ * the Steam Frame's in some browsers) can come with no mapping, the stick on axes 0/1, or fewer
+ * buttons: the stick is whichever pair moves, and the trigger falls back to the select event.
+ */
+function padState(u, gp) {
+  const b = gp.buttons, ax = gp.axes;
+  const pair = (i) => [ax[i] || 0, ax[i + 1] || 0];
+  let [sx, sy] = ax.length >= 4 ? pair(2) : pair(0);
+  if (ax.length >= 4) { const [x0, y0] = pair(0); if (Math.hypot(x0, y0) > Math.hypot(sx, sy) + 0.1) { sx = x0; sy = y0; } }
+  let trig = b[0] ? (b[0].value || (b[0].pressed ? 1 : 0)) : 0;
+  if (u.selecting) trig = Math.max(trig, 1);
+  return { trig, sx, sy, stickClick: 3, goal: 4, menu: 5 };
+}
+
+/** What each controller reports (dashboard): hand, profile, mapping, buttons, buttons held, axes. */
+function controllerInfo() {
+  const out = [];
+  for (const c of controllers) {
+    const src = c.userData.source;
+    if (!src) continue;
+    const gp = src.gamepad;
+    const hand = src.handedness === 'left' ? 'L' : src.handedness === 'right' ? 'R' : '?';
+    if (src.hand) { out.push(`${hand} hand`); continue; }
+    if (!gp) { out.push(`${hand} ${src.profiles?.[0] || '?'}: no gamepad`); continue; }
+    const held = gp.buttons.map((x, i) => (x.pressed || x.value > 0.1 ? i : -1)).filter((i) => i >= 0);
+    const ax = gp.axes.map((v) => v.toFixed(1)).join(' ');
+    out.push(`${hand} ${src.profiles?.[0] || '?'} ${gp.mapping || 'no-mapping'} ${gp.buttons.length}b [${held.join(',')}] ax ${ax}`);
+  }
+  return out;
+}
 
 function releaseGrip(c) {
   if (dashGrab && dashGrab.c === c) dashGrab = null;
@@ -628,22 +666,22 @@ function xrInput(dt) {
         : groundHit(raycaster.ray.origin.clone(), raycaster.ray.direction.clone());
       if (u.aim && (!aim || !left)) aim = u.aim;
     }
-    const gp = u.source.gamepad;
-    if (!gp) continue;
+    const gp = u.source.gamepad || { buttons: [], axes: [], mapping: '' };   // (no gamepad: the select event still drives)
     const edge = (i) => { const now = Boolean(gp.buttons[i]?.pressed); const was = u.pressed[i]; u.pressed[i] = now; return now && !was; };
+    const pst = padState(u, gp);
     // Trigger: drives, unless it was pulled while pointing at the dashboard (then it clicked)
-    const trig = gp.buttons[0]?.value ?? (gp.buttons[0]?.pressed ? 1 : 0);
+    const trig = pst.trig;
     if (trig > 0.05 && !u.trigHeld) { u.trigHeld = true; u.trigOnDash = Boolean(hit); }
     else if (trig <= 0.05) { u.trigHeld = false; u.trigOnDash = false; }
     // Controllers only: a tracked hand's pinch is its trigger, and a pinch must never drive
     const isPad = !u.source.hand && u.source.targetRayMode === 'tracked-pointer';
     if (!u.trigOnDash && isPad) { if (left) rev = Math.max(rev, trig); else fwd = Math.max(fwd, trig); }
-    if (edge(4)) sendGoal(u.aim);                                   // A / X: go where this ray points
-    if (edge(5)) { if (left) dash.group.visible = !dash.group.visible; else driver.toggleEstop(); } // Y / B
-    const sx = gp.axes[2] || 0, sy = gp.axes[3] || 0;
+    if (edge(pst.goal)) sendGoal(u.aim);                            // A / X: go where this ray points
+    if (edge(pst.menu)) { if (left) dash.group.visible = !dash.group.visible; else driver.toggleEstop(); } // Y / B
+    const { sx, sy } = pst;
     if (left) { if (isPad && Math.abs(sx) > Math.abs(steer)) steer = sx; continue; } // left stick steers
     // Right thumbstick click: arc / straight pointer
-    if (edge(3) && isPad) { ui.pointer = ui.pointer === 'arc' ? 'straight' : 'arc'; save(); }
+    if (edge(pst.stickClick) && isPad) { ui.pointer = ui.pointer === 'arc' ? 'straight' : 'arc'; save(); }
     // Arc pointer: right stick forward / back throws further / shorter (instead of scaling the world)
     const arcStick = ui.pointer === 'arc' && isPad;
     if (arcStick && Math.abs(sy) > 0.2) {
@@ -830,7 +868,7 @@ function tick() {
   proj.group.visible = Boolean(camPoseFrame);
   proj.lines.visible = ui.mode === 'god'; // the yellow camera frustum: god view only
   if (camPoseFrame) proj.setPose(camPoseFrame);
-  proj.material.opacity = ui.opacity;
+  proj.setOpacity(ui.opacity);
   proj.setSurface('sphere',{radius:ui.projDist});
 
   if(!link.shared)link.colourFeed.tick(now,link.vslam);

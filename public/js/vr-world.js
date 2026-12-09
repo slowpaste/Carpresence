@@ -294,12 +294,24 @@ export class TruckModel {
 
 /** The camera frame on its image plane (unit depth, scaled by distance) plus the frustum edges. */
 export class CameraProjection {
+  /**
+   * Opaque (1): drawn before the splat and in depth, so it hides only the Gaussians behind it (as on
+   * the 3D map); see-through: after it, over it.
+   */
+  setOpacity(v) {
+    this.material.opacity = v;
+    const solid = v >= 1;
+    this.material.depthWrite = solid;
+    this.mesh.renderOrder = solid ? 0 : 2;
+  }
+
   constructor(frameTexture) {
     this.group = new THREE.Group();
     this.group.matrixAutoUpdate = false;
     this.material = new THREE.MeshBasicMaterial({ map: frameTexture, transparent: true, opacity: 1, side: THREE.DoubleSide, depthWrite: false });
     this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.material);
     this.mesh.renderOrder = 2;
+    this.setOpacity(1);
     this.lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.7 }));
     this.inner = new THREE.Group();
     this.inner.add(this.mesh, this.lines);

@@ -125,6 +125,21 @@
         cL.userData.source.gamepad.axes[2] = 0;
         await sleep(1500);
 
+        // A controller the browser has no layout for (no mapping, the stick on axes 0/1, one button):
+        // it still drives and steers (padState)
+        let oddCtl;
+        {
+          const gR = cR.userData.source.gamepad, gL = cL.userData.source.gamepad;
+          cR.userData.source.gamepad = { mapping: '', buttons: [{ pressed: true, value: 0.6 }], axes: [0, 0] };
+          cL.userData.source.gamepad = { mapping: '', buttons: [{ pressed: false, value: 0 }], axes: [1, 0] };
+          const o0 = { ...app.simWorld.vehicle };
+          await sleep(1500);
+          const o1 = { ...app.simWorld.vehicle };
+          oddCtl = { moved: +((o1.x - o0.x) * Math.cos(o0.theta) + (o1.y - o0.y) * Math.sin(o0.theta)).toFixed(3), steer: +T.truck.motion.steer.toFixed(3) };
+          cR.userData.source.gamepad = gR; cL.userData.source.gamepad = gL;
+          await sleep(1500);
+        }
+
         // Laser goal on the ground 0.7 m ahead (in the shared map's frame), A to send
         const p = VR.stats().pose;
         const goal = { x: p.x + 0.7 * Math.cos(p.theta), y: p.y + 0.7 * Math.sin(p.theta) };
@@ -224,7 +239,7 @@
 
         const result = {
           idleInfo, shareInfo, simLive, first: { link: first.link, cloud: first.cloud, pose: first.pose },
-          surf, simCamUsed, dashLens, arc, lift, godLook, arcCtl, wheels: { spinFwd: +spinFwd.toFixed(2), steerRight: +steerRight.toFixed(3), wheelYaw },
+          surf, simCamUsed, dashLens, arc, lift, godLook, arcCtl, oddCtl, wheels: { spinFwd: +spinFwd.toFixed(2), steerRight: +steerRight.toFixed(3), wheelYaw },
           simMovedM: +simMoved.toFixed(3), cockpitGoal, speedAfterEstop: +vE.toFixed(3), espEstop, stillPublishing, statesAt, errors,
         };
         const pass = {
@@ -236,6 +251,7 @@
           sharedSimUsesSimCamera: simCamUsed,
           dashUndistorted: dashLens,
           wheelsRollForward: spinFwd > 0.3 / 0.0175 * 0.5,
+          oddControllerDrives: oddCtl.moved > 0.03 && oddCtl.steer < -0.1,
           wheelsSteerRight: steerRight < -0.1 && wheelYaw[0] < 0 && wheelYaw[1] < wheelYaw[0],
           arcLandsOnGround: arc.visible && arc.onGround && arc.aheadM > 0.3,
           arcGoalPlanned: arc.goalSent === 1 && arc.planEndErrM !== null && arc.planEndErrM < 0.15,
