@@ -13,26 +13,26 @@
  * the map still roughly agrees with it.
  *
  * Drawn on the map: top-down (2D) as an image of what is near the floor, coloured; in the 3D map
- * photographic (every Gaussian as the trainer made it, splat-gl.js; the full set is uploaded next
- * to the compact copy and kept in its own worker, splat-gauss-worker.js), or as coloured points
- * when the full set isn't there (uploaded before it was kept) or WebGL2 isn't. The ceiling is left
- * out so the room can be seen.
+ * photographic only (every Gaussian as the trainer made it, splat-gl.js; the full set is uploaded
+ * next to the compact copy and kept in its own worker, splat-gauss-worker.js). A splat without the
+ * full set (uploaded before it was kept) or a browser without WebGL2 shows nothing in 3D. The
+ * ceiling is left out so the room can be seen.
+ *
+ * With nothing chosen on this device (never, not None), the server's only splat loads by itself.
  */
 import { GRID_DIM, GRID_RES_M, MAP_HALF_M } from './vslam.js';
 import { GaussianView } from './splat-gl.js';
-import { isGhost, compositeGhosts } from './map-cutaway.js';
 
 const SELECTED_KEY = 'carpresence.splat.selected.v1';
+const NONE = 'none';             // SELECTED_KEY when None was chosen: no automatic loading
 const SHOW_KEY = 'carpresence.splat.show.v1';
 const OPACITY_KEY = 'carpresence.splat.opacity.v1';
-const PHOTO_KEY = 'carpresence.splat.photo.v1';
 // Phones draw fewer Gaussians (softer, but smooth)
 const PHONE = navigator.maxTouchPoints > 0 && Math.min(screen.width, screen.height) < 900;
 const GAUSS_BUDGET = PHONE ? 500_000 : 2_000_000;
 const WITH_SH = !PHONE;          // view-dependent colour: tens of MB more to download and three more texture reads a Gaussian
 const CHECK_EVERY_MS = 8000;
 const TOPDOWN_RES_M = 0.02;
-const MAX_3D_POINTS = 90000;
 
 export class SplatLayer {
   constructor({ vslam, mapCanvas, log = () => {} }) {
@@ -46,7 +46,6 @@ export class SplatLayer {
     this.maybe = null;           // best guess when nothing is confident (shown faint, can be accepted)
     this.world = null;           // the placed points: { n, xyz: Float32Array, rgba, order (by z) }
     this.topdown = null;         // { canvas, x0, y1, res }
-    this.view3d = null;          // cached 3D projection
     this.busy = false;
     this.lastCheck = 0;
     this.lastFullAt = 0;
@@ -65,7 +64,6 @@ export class SplatLayer {
       e.data.ok ? p.resolve(e.data) : p.reject(new Error(e.data.error));
     };
     // Photographic view: the full Gaussians in their own worker, drawn with WebGL2
-    this.photo = localStorage.getItem(PHOTO_KEY) !== '0';
     this.gview = null;
     this.gauss = { n: 0, gen: 0, placing: false, placeAgain: null, sorting: false, sortKey: '', drawnKey: '', note: '' };
     this.gworker = new Worker(new URL('./splat-gauss-worker.js', import.meta.url), { type: 'module' });
@@ -80,6 +78,7 @@ export class SplatLayer {
     this.refreshList().then(() => {
       const id = localStorage.getItem(SELECTED_KEY);
       if (id && this.list.some((s) => s.id === id)) this.select(id);
+      else if (id !== NONE && this.list.length === 1) this.select(this.list[0].id);   // the only one
     });
   }
 
@@ -101,7 +100,7 @@ export class SplatLayer {
 
   /** A full Gaussian set (GSP1) for the current splat: into the worker, then placed when the splat is. */
   async _setGaussians(buf, gen = this.gauss.gen) {
-    if (!GaussianView.supported()) { this.photoNote('Photographic view needs WebGL2: shown as points.'); return; }
+    if (!GaussianView.supported()) { this.photoNote('The 3D view of a splat needs WebGL2: not shown in 3D on this browser.'); return; }
     const { n } = await this.gcall('set', { buf }, [buf]);
     if (gen !== this.gauss.gen) return;
     this.gauss.n = n; this.gauss.shK = 0;
@@ -128,7 +127,7 @@ export class SplatLayer {
 
   async _loadGaussians(entry) {
     const gen = this.gauss.gen;
-    if (!entry.gaussians) { this.photoNote('Shown as points: load the original file again for the photographic view.'); return; }
+    if (!entry.gaussians) { this.photoNote('Not shown in 3D: this splat was saved without its Gaussians. Load the original file again.'); return; }
     try {
       this.photoNote(`Downloading the photographic copy (${(entry.gaussians.bytes / 1e6).toFixed(0)} MB)…`);
       const r = await fetch(`/api/splats/${entry.id}/gaussians`);
@@ -136,7 +135,7 @@ export class SplatLayer {
       const buf = await r.arrayBuffer();
       if (gen === this.gauss.gen) await this._setGaussians(buf, gen);
     } catch (err) {
-      if (gen === this.gauss.gen) this.photoNote(`Photographic copy not loaded (${err.message}): shown as points.`);
+      if (gen === this.gauss.gen) this.photoNote(`Photographic copy not loaded (${err.message}): not shown in 3D.`);
       return;
     }
     if (!WITH_SH || !entry.sh || gen !== this.gauss.gen) return;
@@ -168,7 +167,7 @@ export class SplatLayer {
       this.gauss.placedT = r.T;
       this.gauss.sortKey = ''; this.gauss.drawnKey = '';
     } catch (err) {
-      this.photoNote(`Photographic view failed (${err.message}): shown as points.`);
+      this.photoNote(`Photographic view failed (${err.message}).`);
     } finally {
       this.gauss.placing = false;
       const again = this.gauss.placeAgain;
@@ -199,8 +198,6 @@ export class SplatLayer {
     this.$('splat-select')?.addEventListener('change', (e) => this.select(e.target.value));
     const show = this.$('chk-splat-show');
     if (show) { show.checked = this.show; show.addEventListener('change', () => { this.show = show.checked; localStorage.setItem(SHOW_KEY, this.show ? '1' : '0'); }); }
-    const photo = this.$('chk-splat-photo');
-    if (photo) { photo.checked = this.photo; photo.addEventListener('change', () => { this.photo = photo.checked; localStorage.setItem(PHOTO_KEY, this.photo ? '1' : '0'); this.gauss.drawnKey = ''; this.view3d = null; }); }
     const op = this.$('slider-splat-opacity');
     if (op) { op.value = this.opacity; op.addEventListener('input', () => { this.opacity = +op.value; localStorage.setItem(OPACITY_KEY, String(this.opacity)); }); }
     // Drop a file anywhere on the map
@@ -282,7 +279,7 @@ export class SplatLayer {
           if (WITH_SH && gen === this.gauss.gen) await this._setSH(sh, gen);
           else if (gen === this.gauss.gen) this._photoSummary();
         }
-      } else this.photoNote('This file has no Gaussian shapes (a point cloud): shown as points.');
+      } else this.photoNote('This file has no Gaussian shapes (a point cloud): placed and shown in 2D only.');
       await placing;
     } catch (err) {
       this.status(`Couldn't load ${f.name}: ${err.message}`);
@@ -290,7 +287,7 @@ export class SplatLayer {
   }
 
   async select(id) {
-    if (!id) { this._clear(); localStorage.removeItem(SELECTED_KEY); return; }
+    if (!id) { this._clear(); localStorage.setItem(SELECTED_KEY, NONE); return; }
     if (this.active?.id === id) return;
     if (this.busy) return;
     const entry = this.list.find((s) => s.id === id);
@@ -333,7 +330,7 @@ export class SplatLayer {
   }
 
   _clear() {
-    this.active = null; this.result = null; this._setMaybe(null); this.world = null; this.topdown = null; this.view3d = null;
+    this.active = null; this.result = null; this._setMaybe(null); this.world = null; this.topdown = null;
     this._resetGaussians();
     const s = this.$('splat-summary'); if (s) s.textContent = '';
     this.status('Load a splat to place it on the map.');
@@ -341,7 +338,7 @@ export class SplatLayer {
 
   _setCloud(c) {
     this.active = c;
-    this.result = null; this._setMaybe(null); this.world = null; this.topdown = null; this.view3d = null;
+    this.result = null; this._setMaybe(null); this.world = null; this.topdown = null;
     this._resetGaussians();
     this.misses = 0; this.lastFullOcc = 0; this.savedT = null;
   }
@@ -466,7 +463,7 @@ export class SplatLayer {
     }
     ctx.putImageData(img, 0, 0);
     this.topdown = { canvas, x0, y1, res };
-    this.view3d = null;
+   
     this._placeGaussians(r);
   }
 
@@ -499,44 +496,10 @@ export class SplatLayer {
   }
 
   _draw3D(ctx, W, H) {
-    const v = this.vslam, cam = v._get3DCameraParams(W, H);
-    const cut = cam.cut;
+    if (!this.gview?.count) return;
+    const cam = this.vslam._get3DCameraParams(W, H), cut = cam.cut;
     const key = [cam.cx, cam.cy, cam.cz, cam.cosY, cam.sinY, cam.cosP, cam.sinP, cam.dist, cam.focalPx, W, H, cut ? cut.k : 0, cut ? cut.z : 0, cut ? cut.d0 : 0, cut ? cut.tx : 0, cut ? cut.ty : 0].map((x) => (+x).toFixed(4)).join(',');
-    if (this.photo && this.gview?.count && this._drawPhoto(ctx, cam, key, W, H)) return;
-    let c = this.view3d;
-    if (!c || c.key !== key) {
-      if (!c || c.w !== W || c.h !== H) {
-        const canvas = document.createElement('canvas'); canvas.width = W; canvas.height = H;
-        const cctx = canvas.getContext('2d'), img = cctx.createImageData(W, H);
-        c = { canvas, cctx, img, pix: new Uint32Array(img.data.buffer), z: new Float32Array(W * H), gpix: new Uint32Array(W * H), gz: new Float32Array(W * H), w: W, h: H };
-      }
-      c.key = key;
-      c.pix.fill(0); c.z.fill(Infinity);
-      if (cut) c.gz.fill(Infinity);
-      let ghosts = 0;
-      const { xyz, rgba, order } = this.world;
-      const step = Math.max(1, Math.floor(order.length / MAX_3D_POINTS));
-      for (let k = 0; k < order.length; k += step) {
-        const i = order[k];
-        const p = v._project3D(xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2], cam);
-        if (!p) continue;
-        const sz = Math.max(1, Math.min(6, Math.round(0.03 * p.scale * Math.sqrt(step))));
-        const x0 = Math.round(p.px - sz / 2), y0 = Math.round(p.py - sz / 2);
-        const col = (255 << 24) | (rgba[i * 4 + 2] << 16) | (rgba[i * 4 + 1] << 8) | rgba[i * 4];
-        // between the camera and the truck (map-cutaway.js): kept aside, laid over faintly
-        const ghost = cut && isGhost(cut, xyz[i * 3], xyz[i * 3 + 1], xyz[i * 3 + 2], p.depth, (p.px - W / 2) / cam.focalPx, (H / 2 - p.py) / cam.focalPx);
-        const zb = ghost ? c.gz : c.z, pb = ghost ? c.gpix : c.pix;
-        if (ghost) ghosts++;
-        for (let y = Math.max(0, y0); y < Math.min(H, y0 + sz); y++) for (let x = Math.max(0, x0); x < Math.min(W, x0 + sz); x++) {
-          const j = y * W + x;
-          if (p.depth < zb[j]) { zb[j] = p.depth; pb[j] = col; }
-        }
-      }
-      if (ghosts) compositeGhosts(c.pix, c.z, c.gpix, c.gz, Infinity);
-      c.cctx.putImageData(c.img, 0, 0);
-      this.view3d = c;
-    }
-    ctx.drawImage(c.canvas, 0, 0);
+    this._drawPhoto(ctx, cam, key, W, H);
   }
 }
 

@@ -11,7 +11,7 @@
  * low camera the foot of a wall just behind the truck would otherwise still cover it, while low
  * things beside it stay solid.
  * Looking down steeply nothing can be in the way, so the cutaway fades out between 55° and 75°
- * of tilt. Used by vslam.js (the map's points), splat-ui.js (a splat as points) and splat-gl.js
+ * of tilt. Used by vslam.js (the map's points) and splat-gl.js
  * (photographic splats, the same rule in the shader).
  */
 

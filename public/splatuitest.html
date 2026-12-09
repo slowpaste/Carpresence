@@ -104,7 +104,7 @@ try {
   if (a.splatLayer.result?.T) report.first.errXY = errorOf(a.splatLayer.result.T, P, posS);
   await sleep(1500);
   report.png2d = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
-  // Second device: fresh page, nothing remembered, picks the saved splat from the server's list
+  // Second device: fresh page, nothing remembered: the server's only splat loads by itself
   step('second device');
   const id = a.splatLayer.active?.id;
   f.contentWindow.localStorage.removeItem('carpresence.splat.selected.v1');
@@ -114,13 +114,10 @@ try {
   await sleep(6000);
   a.vslam.startAutoExplore();
   await sleep(60000);
-  await a.splatLayer.refreshList();
-  const t2 = performance.now();
-  a.splatLayer.select(id);
   const placed2 = await waitPlaced(a, 90000);
-  report.second = { placedMs: placed2, status: f.contentDocument.getElementById('splat-status').textContent, quality: a.splatLayer.result?.quality, savedAlign: !!a.splatLayer.list.find((x) => x.id === id)?.align };
+  report.second = { autoLoaded: a.splatLayer.active?.id === id, placedMs: placed2, status: f.contentDocument.getElementById('splat-status').textContent, quality: a.splatLayer.result?.quality, savedAlign: !!a.splatLayer.list.find((x) => x.id === id)?.align };
   if (a.splatLayer.result?.T) report.second.errXY = errorOf(a.splatLayer.result.T, P, posS);
-  // 3D view pictures: photographic (the full Gaussians from the server), then as points
+  // 3D view pictures: photographic (the full Gaussians from the server)
   a.vslam.mapView.is3D = true;
   const t3 = performance.now();
   while (performance.now() - t3 < 60000 && !a.splatLayer.gview?.ready) await sleep(500);
@@ -136,17 +133,21 @@ try {
   report.photo.meanB = mean();
   report.pngPhotoB = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
   a.vslam.mapView.orbitYaw -= Math.PI;
-  a.splatLayer.photo = false; a.splatLayer.view3d = null;
-  await sleep(1500);
-  report.png3d = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
-  a.splatLayer.photo = true;
+  // None chosen is remembered: a reload doesn't load it again
+  f.contentDocument.getElementById('splat-select').value = '';
+  f.contentDocument.getElementById('splat-select').dispatchEvent(new Event('change'));
+  f.src = '/?third=1';
+  await sleep(1000);
+  a = await app();
+  await sleep(5000);
+  report.noneKept = !a.splatLayer.active && f.contentWindow.localStorage.getItem('carpresence.splat.selected.v1') === 'none';
 } catch (e) { errs.push(String(e)); }
 report.errs = errs;
 step('done');
 const ws = new WebSocket(`ws://${location.host}/ws?role=operator&feed=1`);
 ws.onopen = () => {
   // Pictures in chunks (the stream store keeps lines under 64 KB)
-  for (const k of ['png2d', 'png3d', 'pngPhoto', 'pngPhotoB']) {
+  for (const k of ['png2d', 'pngPhoto', 'pngPhotoB']) {
     const d = report[k] || ''; delete report[k];
     for (let i = 0; i * 50000 < d.length; i++) ws.send(JSON.stringify({ type: 'map_feed', session: 'splatui', m: [{ type: 'feed_meta', pic: k, i, data: d.slice(i * 50000, (i + 1) * 50000) }] }));
   }
