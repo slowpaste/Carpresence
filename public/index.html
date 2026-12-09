@@ -205,6 +205,17 @@
                 <p id="splat-photo" class="menu-note"></p>
               </div>
             </details>
+            <details id="lasting-menu" class="section">
+              <summary><span>Lasting map</span><span id="lasting-summary" class="summary-meta"></span></summary>
+              <div class="opt-body">
+                <div class="inline-buttons">
+                  <button id="btn-lasting-save" class="btn btn-small" type="button" title="Save the map now (it saves by itself once the truck has found its place, then every minute while the map changes)">Save now</button>
+                  <button id="btn-lasting-rollback" class="btn btn-small" type="button" title="Drop the last save and go back to the one before (if the truck placed itself wrongly or the map went bad); the truck looks for its place again">Roll back</button>
+                  <button id="btn-lasting-forget" class="btn btn-small" type="button" title="Forget the remembered map: the truck starts a new one from nothing">Forget</button>
+                </div>
+                <p id="lasting-status" class="menu-note">The truck remembers its map between drives, finds its place on it when it starts, and keeps it up to date.</p>
+              </div>
+            </details>
             <details class="section sim-only">
               <summary>
                 <span>Sensors</span>

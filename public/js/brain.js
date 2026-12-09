@@ -28,6 +28,7 @@ import { RangePaintStream } from './range-paint-stream.js';
 import { readFrameStamp } from './frame-stamp.js';
 import { ImuShake, PassScorer, TraverseMemory, bodyQuery } from './traverse.js';
 import { cameraCal, normalizeCameraCal, saveCameraCal, setCameraCalOverride } from './camera-model.js';
+import { LastingKeeper } from './lasting-keeper.js';
 
 const TICK_MS = 33;           // SLAM / autonomy rate (~30 Hz)
 const STATE_MS = 100;         // brain_state to operators
@@ -428,6 +429,7 @@ function rolloverStep(now, imu) {
 }
 
 function clearMap() {
+  lasting?.beforeReset();   // the session saved; the next one looks for its place on that map
   // Keep usable-range times: map reset cannot turn a missing fitted sensor into
   // an optional sensor or certify a new reading that has not arrived.
   rangePaint.clear();
@@ -443,6 +445,35 @@ function clearMap() {
   st.lastMapMs = 0;
   send({ type: 'brain_event', event: 'mapCleared' });
 }
+
+/** The map's frame moved under everything (the lasting map merged in, rolled back, forgotten). */
+function frameMoved() {
+  follower.stop(vslam);
+  st.mapFrame = crypto.randomUUID();   // world-anchored colours need fresh observations
+  traverse.reset(); passScore.reset();
+  rangePaint.clear();
+  peopleTracker.reset();
+  st.lastMapMs = 0;
+}
+
+// The lasting map, kept on the phone; each save also goes to the relay (its copy, for backup and
+// the server mapper), in chunks the relay takes out of the stream to operators
+const MIRROR_CHUNK = 48 * 1024;
+const mirrorQueue = [];
+const lasting = new LastingKeeper(vslam, 'truck', { log, mirror: async (raw, entry) => {
+  // gzip'd for the trip (about half); the relay unpacks it
+  let bytes = raw;
+  try { bytes = new Uint8Array(await new Response(new Blob([raw]).stream().pipeThrough(new CompressionStream('gzip'))).arrayBuffer()); } catch { /* sent as it is */ }
+  const n = Math.ceil(bytes.length / MIRROR_CHUNK), id = `${entry.version}-${entry.saved}`;
+  mirrorQueue.length = 0;   // a newer save replaces one still going out
+  for (let k = 0; k < n; k++) {
+    let bin = '';
+    const part = bytes.subarray(k * MIRROR_CHUNK, (k + 1) * MIRROR_CHUNK);
+    for (let i = 0; i < part.length; i += 8192) bin += String.fromCharCode.apply(null, part.subarray(i, i + 8192));
+    mirrorQueue.push({ type: 'lasting_map_chunk', source: 'truck', id, k, n, size: bytes.length, ...(k === 0 ? { meta: entry.meta, saved: entry.saved } : {}), b64: btoa(bin) });
+  }
+} });
+setInterval(() => { for (let i = 0; i < 4 && mirrorQueue.length; i++) send(mirrorQueue.shift()); }, 250);
 
 // Calibration changes the mapping frame; do not carry drive/follow intent across it.
 function stopForCalibration() {
@@ -492,6 +523,14 @@ function onCommand(msg) {
       break;
     }
     case 'reset': clearMap(); log('map cleared'); break;
+    case 'lasting':
+      // The lasting map (lasting-keeper.js): save now, roll back to the save before, forget it
+      if (msg.op === 'save') lasting.saveNow().then((e) => send({ type: 'brain_event', event: 'lasting', op: 'save', ok: Boolean(e), version: e?.version ?? null }));
+      else if (msg.op === 'rollback' || msg.op === 'forget') {
+        stopForCalibration();
+        lasting[msg.op]().then(() => { frameMoved(); send({ type: 'brain_event', event: 'lasting', op: msg.op, ok: !lasting.error, versions: lasting.versions }); });
+      }
+      break;
     case 'resetSpeedCurve': speedCurve.reset(); saveCurve(); motion.reset(); saveMotion(); applyMotion(vslam.vehicle); log('learned driving model reset'); break;
     case 'stitch': {
       const r = vslam.stitchMapNow();
@@ -692,6 +731,7 @@ function publish(now) {
         traverse: { ...traverse.summary(), score: passScore.last },   // what's been driven over; how the driving scores now
         sensorTimeMs: st.lastImu?.t > 0 ? st.lastImu.t * 1000 : null,
         mapFrame: st.mapFrame,
+        lasting: lasting.status(),
         paintScans: rangePaint.snapshot(vslam, performance.now(), st.mapFrame),
         paintStreamStats: { ...rangePaint.stats },
         rangeStats: { ...vslam.rangeStats },
@@ -770,6 +810,13 @@ setInterval(() => {
     } : null,
   };
   st.lidarStats = null;
+  // The lasting map: saved when due; the truck just found its place on it → the map frame moved
+  if (lasting.tick()) {
+    frameMoved();
+    const s = lasting.status();
+    log(`lasting map: found the truck's place (search ${s.searches}, score ${s.lastScore})`);
+    send({ type: 'brain_event', event: 'lasting', op: 'located', ok: true });
+  }
   P.n = 0; P.sum = 0; P.max = 0; P.ticks = 0; P.frames = 0; P.imu = 0; P.scans = 0;
   const pose = vslam.pose;
   $('stats').textContent =
@@ -786,5 +833,6 @@ setInterval(() => {
   setTimeout(loop, Math.max(1, TICK_MS - spent));
 })();
 
+lasting.start().then(() => frameMoved());
 connect();
 window.__BRAIN__ = { vslam, st, speedCurve, motion, obstacles, assist, onPhoneRollover };

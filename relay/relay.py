@@ -31,6 +31,7 @@ import argparse
 import asyncio
 import base64
 import getpass
+import gzip
 import hashlib
 import hmac
 import html
@@ -302,6 +303,119 @@ class SplatStore:
         return js("404 Not Found", {"error": "unknown action"})
 
 
+class MapStore:
+    """Copies of the truck's lasting map (public/js/lasting-map.js, b"LMP1": its pose graph with
+    every keyframe's scan), kept next to the phone's own (lasting-store.js) for backup, for viewing
+    from other devices and for the server mapper. The phone's brain sends each save as
+    {"type":"lasting_map_chunk", source, id, k, n, size, b64, (k=0: meta, saved)} (the bytes gzip'd) in its stream to
+    operators; the relay takes them out (one copy per remote operator arrives) and keeps the last
+    MAX_VERSIONS complete ones per source under <root>/<source>/<id>.lmp (+ .json).
+
+        GET /api/maps                    {source: [entries, newest first]}
+        GET /api/maps/<source>/<id>      the map's bytes
+    """
+
+    MAX_VERSIONS = 10
+    MAX_BYTES = 256 * 1024 * 1024
+    PARTIAL_S = 600
+
+    def __init__(self, root: Path):
+        self.root = Path(root)
+        self.partial: dict[tuple, dict] = {}
+
+    @staticmethod
+    def _valid(name: str) -> bool:
+        return 0 < len(name) <= 60 and all(c.isalnum() or c in "-_" for c in name)
+
+    def chunk(self, obj: dict, now: float | None = None):
+        """One chunk; returns the stored entry when it completed a map."""
+        now = time.time() if now is None else now
+        try:
+            source, mid = str(obj["source"]), str(obj["id"])
+            k, n, size = int(obj["k"]), int(obj["n"]), int(obj["size"])
+            assert self._valid(source) and self._valid(mid) and 0 <= k < n <= 100000 and 0 < size <= self.MAX_BYTES
+            data = base64.b64decode(obj["b64"], validate=True)
+        except Exception:
+            return None
+        for key in [key for key, p in self.partial.items() if now - p["t"] > self.PARTIAL_S]:
+            del self.partial[key]
+        if (self.root / source / f"{mid}.lmp").exists():
+            return None                    # already complete (another operator's copy)
+        key = (source, mid)
+        p = self.partial.get(key)
+        if p is None:
+            # A newer save of the same source replaces one still arriving
+            for other in [o for o in self.partial if o[0] == source]:
+                del self.partial[other]
+            p = self.partial[key] = {"n": n, "size": size, "parts": {}, "meta": None, "saved": None, "t": now}
+        if p["n"] != n or p["size"] != size:
+            return None
+        p["t"] = now
+        p["parts"][k] = data
+        if k == 0:
+            p["meta"], p["saved"] = obj.get("meta"), obj.get("saved")
+        if len(p["parts"]) < n:
+            return None
+        del self.partial[key]
+        body = b"".join(p["parts"][i] for i in range(n))
+        if len(body) != size:
+            return None
+        if body.startswith(b"\x1f\x8b"):          # sent gzip'd (brain.js)
+            try:
+                body = gzip.decompress(body)
+            except Exception:
+                return None
+            size = len(body)
+            if size > self.MAX_BYTES:
+                return None
+        if not body.startswith(b"LMP1"):
+            return None
+        d = self.root / source
+        d.mkdir(parents=True, exist_ok=True)
+        tmp = d / f"{mid}.tmp"
+        tmp.write_bytes(body)
+        tmp.replace(d / f"{mid}.lmp")
+        entry = {"id": mid, "source": source, "bytes": size, "saved": p["saved"], "received": int(now * 1000),
+                 "meta": p["meta"] if isinstance(p["meta"], dict) else None}
+        (d / f"{mid}.json").write_text(json.dumps(entry))
+        for old in self.entries(source)[self.MAX_VERSIONS:]:
+            for ext in (".lmp", ".json"):
+                (d / f"{old['id']}{ext}").unlink(missing_ok=True)
+        print(f"[relay] lasting map {source}/{mid} stored ({size} bytes)", flush=True)
+        return entry
+
+    def entries(self, source: str):
+        d = self.root / source
+        if not self._valid(source) or not d.is_dir():
+            return []
+        out = []
+        for f in d.glob("*.json"):
+            try:
+                out.append(json.loads(f.read_text()))
+            except (OSError, ValueError):
+                pass
+        return sorted(out, key=lambda e: e.get("received", 0), reverse=True)
+
+    def http(self, method: str, path: str, who: dict):
+        """(status, content type, body) for /api/maps..."""
+        def js(status, obj):
+            return status, "application/json", json.dumps(obj).encode()
+        if method != "GET":
+            return js("405 Method Not Allowed", {"error": "GET"})
+        if who.get("kind") != "browser":
+            return js("403 Forbidden", {"error": "log in with a user"})
+        parts = path.split("/")            # ['', 'api', 'maps', source, id]
+        if len(parts) <= 3 or parts[3] == "":
+            srcs = [d.name for d in self.root.iterdir() if d.is_dir()] if self.root.is_dir() else []
+            return js("200 OK", {s: self.entries(s) for s in sorted(srcs) if self._valid(s)})
+        if len(parts) != 5 or not self._valid(parts[3]) or not self._valid(parts[4]):
+            return js("404 Not Found", {"error": "no such map"})
+        try:
+            return "200 OK", "application/octet-stream", (self.root / parts[3] / f"{parts[4]}.lmp").read_bytes()
+        except OSError:
+            return js("404 Not Found", {"error": "no such map"})
+
+
 def is_map_feed(payload: bytes) -> bool:
     head = payload[:48]
     return head.startswith(b'{') and b'"map_feed"' in head and b'"type"' in head
@@ -521,6 +635,7 @@ class Relay:
         self.op_kinds: dict[int, str] = {}
         self.pair_codes: dict[str, float] = {}   # code → expiry
         self.sessions = None                     # set by Server (guest sign-out)
+        self.maps: MapStore | None = None        # set by Server (the lasting map's copies)
 
     # --- scan-to-drive pairing ---
     def new_pair_code(self):
@@ -631,6 +746,14 @@ class Relay:
                 return
             to, m = int(env.get("to", 0)), env["m"]
         except Exception:
+            return
+        if '"lasting_map_chunk"' in m[:40]:
+            # The truck's lasting map going to the relay's copy (MapStore): kept, not forwarded
+            if self.maps is not None:
+                try:
+                    self.maps.chunk(json.loads(m))
+                except Exception:
+                    pass
             return
         if '"phone_status"' in m[:40]:
             try:
@@ -1454,6 +1577,7 @@ class Server:
         self.agents = Agents(relay)
         self.streams = StreamStore(DATA_DIR / "stream")   # sensor stream for the server mapper
         self.splats = SplatStore(DATA_DIR / "splats")     # splats loaded in the cockpit, for every device
+        self.maps = relay.maps = MapStore(DATA_DIR / "maps")   # copies of the truck's lasting map
 
     def auth(self, headers: dict):
         authz = headers.get("authorization", "")
@@ -1645,6 +1769,9 @@ class Server:
             return response("200 OK", "application/json", json.dumps(self.agents.overview()).encode())
         if path == "/api/whoami":
             return response("200 OK", "application/json", json.dumps(who).encode())
+        if path == "/api/maps" or path.startswith("/api/maps/"):
+            status, ctype, out = self.maps.http(method, path, who)
+            return response(status, ctype, out)
         if path == "/api/splats" or path.startswith("/api/splats/"):
             if method == "POST":
                 origin = headers.get("origin")

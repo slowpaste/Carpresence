@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><title>Lasting map: remembered, found again, changed, not scarred</title></head>
+<body style="background:#0b1120;color:#e2e8f0;font:13px monospace;padding:16px">
+<pre id="out">running…</pre>
+<!-- The lasting map (lasting-map.js, vslam.js setLastingBase / exportLastingMap) in the simulator's
+     legacy room, two sessions as two restarts of the truck:
+       1. A lap of the room from the usual start; the map saved (encoded and decoded, as stored).
+       2. A rock moved (furniture moved), a fresh brain with the saved map, started elsewhere on the
+          route with no idea where it is: it must find itself, merge, and then see the rock's new
+          place and clear its old one.
+       3. A wrong loop closure put into the merged graph: it must be switched off, the map unscarred.
+     python3 tests/mapping_bench.py --page lastingmaptest.html -->
+<script type="module">
+import { SyntheticSCX30World } from './js/sim-world.js';
+import { MonocularIMUVSLAM, GRID_DIM, GRID_RES_M, MAP_HALF_M } from './js/vslam.js';
+import { MAPPING_ROUTE, gauss, perturbScans } from './js/bench-common.js';
+import { encodeLastingMap, decodeLastingMap } from './js/lasting-map.js';
+import { LastingKeeper } from './js/lasting-keeper.js';
+const SRC = `test-${Date.now().toString(36)}`;
+
+const out = document.getElementById('out');
+const pass = {}, data = {}, errors = [];
+addEventListener('error', (e) => errors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+const prog = new WebSocket(`ws://${location.host}/ws?role=operator`);
+const step = (what) => { out.textContent += `\n${what}`; if (prog.readyState === 1) prog.send(JSON.stringify({ type: 'bench_progress', data: what })); };
+const DT = 1 / 60;
+
+/** Drives the route from waypoint wp for up to `seconds` (or until done()), feeding the brain. */
+async function drive(sim, vslam, wp, seconds, done = () => false) {
+  let t = 0, n = 0;
+  while (t < seconds && !done()) {
+    const v = sim.vehicle, [gx, gy] = MAPPING_ROUTE[wp % MAPPING_ROUTE.length];
+    if (Math.hypot(gx - v.x, gy - v.y) < 0.18) { wp++; continue; }
+    let a = Math.atan2(gy - v.y, gx - v.x) - v.theta;
+    while (a > Math.PI) a -= 2 * Math.PI;
+    while (a < -Math.PI) a += 2 * Math.PI;
+    const st = sim.step(1500 + (Math.abs(a) > 1.2 ? 0.35 : 0.65) * 500, 1500 + Math.max(-1, Math.min(1, -a * 1.8)) * 350, DT, { crawlMode: true });
+    const tofZones = sim.sampleToFGrid8x8(), perimeterToF = sim.samplePerimeterToF3(), d500Scan = sim.sampleD500Lidar360(90);
+    perturbScans(d500Scan, perimeterToF, tofZones, true);
+    vslam.processFrame(null, st.imu, { v: st.vehicle.v * 1.12 + gauss() * 0.03, omega: st.vehicle.omega }, DT, { ...st.vehicle, tofZones, perimeterToF, d500Scan, d500Partial: false });
+    t += DT;
+    if (++n % 120 === 0) await new Promise((r) => setTimeout(r, 0));
+  }
+  return { wp, t };
+}
+
+/** Occupied 2D cells within r of a point (the brain's grid). */
+function occupiedNear(vslam, x, y, r) {
+  let n = 0;
+  for (let gy = 0; gy < GRID_DIM; gy++) for (let gx = 0; gx < GRID_DIM; gx++) {
+    const wx = vslam.gridOriginX - MAP_HALF_M + (gx + 0.5) * GRID_RES_M, wy = vslam.gridOriginY - MAP_HALF_M + (gy + 0.5) * GRID_RES_M;
+    if (Math.hypot(wx - x, wy - y) <= r && vslam.logOdds[gy * GRID_DIM + gx] > 0.75) n++;
+  }
+  return n;
+}
+
+const newBrain = () => {
+  const v = new MonocularIMUVSLAM();
+  Object.assign(v.sensorConfig, { nx1Camera: false, d500Lidar360: true, tof400c3x: true, frontTof8x8: true });
+  return v;
+};
+
+try {
+  // --- 1. First session: a lap, the map saved
+  const sim = new SyntheticSCX30World({ room: 'legacy' });
+  sim.reset();
+  const rock = sim.obstacles.find((o) => o.id === 'rock-2');
+  const oldRock = { x: rock.x, y: rock.y }, newRock = { x: 0.5, y: -0.6 };
+  const v1 = newBrain();
+  v1.reset({ x: sim.vehicle.x, y: sim.vehicle.y, theta: sim.vehicle.theta });
+  await drive(sim, v1, 0, 75);
+  data.session1 = { kfs: v1.keyframes.length, loops: v1.loopClosures.length, poseErrCm: +(Math.hypot(v1.pose.x - sim.vehicle.x, v1.pose.y - sim.vehicle.y) * 100).toFixed(1),
+    rockOld: occupiedNear(v1, oldRock.x, oldRock.y, 0.32), rockNew: occupiedNear(v1, newRock.x, newRock.y, 0.32) };
+  const ex1 = v1.exportLastingMap();
+  const bytes = encodeLastingMap(ex1.graph);
+  const g = decodeLastingMap(bytes);
+  data.saved = { bytes: bytes.byteLength, kfs: g.keyframes.length, edges: g.edges.length, sessions: g.meta.sessions, rays: g.keyframes.reduce((a, k) => a + k.rayCount, 0) };
+  pass.roundTrip = g.keyframes.length === ex1.graph.keyframes.length && g.edges.length === ex1.graph.edges.length
+    && Math.abs(g.keyframes[5].pose.x - ex1.graph.keyframes[5].pose.x) < 1e-5 && g.keyframes[5].rayCount === ex1.graph.keyframes[5].rayCount;
+  // Kept as the app keeps it (IndexedDB, compressed)
+  const k1 = new LastingKeeper(v1, SRC);
+  const e1 = await k1.saveNow();
+  data.stored = e1 && { version: e1.version, bytes: e1.bytes, stored: e1.stored, gzRatio: +(e1.stored / e1.bytes).toFixed(2) };
+  pass.storedFirst = e1?.version === 1;
+  step(`session 1: ${JSON.stringify(data.session1)}; saved ${JSON.stringify(data.saved)} stored ${JSON.stringify(data.stored)}`);
+
+  // --- 2. The rock moved; a fresh brain, started elsewhere, not knowing where
+  rock.x = newRock.x; rock.y = newRock.y;
+  sim._sensorScene = null;
+  const startWp = 4;   // the east side, facing north: far from session 1's start (the annex's ramp is no place to spawn)
+  const [sx, sy] = MAPPING_ROUTE[startWp];
+  sim.room.start = { x: sx, y: sy, theta: Math.atan2(MAPPING_ROUTE[startWp + 1][1] - sy, MAPPING_ROUTE[startWp + 1][0] - sx) };
+  sim.reset();   // the truck switched off, carried there and switched on (trailer and all)
+  const v2 = newBrain();
+  const k2 = new LastingKeeper(v2, SRC);
+  await k2.start();   // the save loaded from storage (as at the app's start)
+  pass.loadedFromStore = v2._lastingBase?.keyframes.length === g.keyframes.length;
+  v2.reset({ x: 0, y: 0, theta: 0 });   // its own frame: no idea where it is
+  data.session2Start = v2.lastingStatus();
+  pass.startsSearching = data.session2Start.state === 'searching' && data.session2Start.session === 2;
+  const r2 = await drive(sim, v2, startWp + 1, 40, () => v2.lasting.state === 'located');
+  data.locate = { ...v2.lastingStatus(), afterS: +r2.t.toFixed(1), T: v2.lasting.T };
+  pass.savedOnceFound = k2.tick() === true && (await k2._chain)?.version === 2;
+  pass.foundItself = v2.lasting.state === 'located';
+  data.locate.poseErrCm = +(Math.hypot(v2.pose.x - sim.vehicle.x, v2.pose.y - sim.vehicle.y) * 100).toFixed(1);
+  pass.foundRightPlace = pass.foundItself && data.locate.poseErrCm < 10;
+  step(`located: ${JSON.stringify(data.locate)}`);
+  // Carry on round the room: past the rock's old and new places
+  await drive(sim, v2, r2.wp, 70);
+  v2._rebuildGlobalMapFromKeyframes();
+  data.session2 = { kfs: v2.keyframes.length, poseErrCm: +(Math.hypot(v2.pose.x - sim.vehicle.x, v2.pose.y - sim.vehicle.y) * 100).toFixed(1),
+    rockOld: occupiedNear(v2, oldRock.x, oldRock.y, 0.32), rockNew: occupiedNear(v2, newRock.x, newRock.y, 0.32), rejected: v2.mapStats.rejectedLinks || 0 };
+  pass.staysLocated = data.session2.poseErrCm < 10;
+  pass.movedRockSeen = data.session2.rockNew >= 3;
+  pass.oldRockPlaceCleared = data.session2.rockOld <= Math.max(1, data.session1.rockOld * 0.3);
+  step(`session 2: ${JSON.stringify(data.session2)}`);
+  const ex2 = v2.exportLastingMap();
+  data.saved2 = { kfs: ex2.graph.keyframes.length, sessions: ex2.graph.meta.sessions, bytes: encodeLastingMap(ex2.graph).byteLength };
+  pass.keeperVersions = (await k2.saveNow())?.version === 3 && k2.versions === 3;
+  pass.mergedSaved = ex2.changed && ex2.graph.meta.sessions === 2 && ex2.graph.keyframes.some((k) => k.session === 1) && ex2.graph.keyframes.some((k) => k.session === 2);
+
+  // --- 3. A wrong loop closure: half a metre off, between two far-apart keyframes
+  const before = occupiedNear(v2, 0, 0, 9);
+  const kf = v2.keyframes, i = Math.floor(kf.length * 0.2), j = Math.floor(kf.length * 0.8);
+  const truth = { x: kf[j].pose.x - kf[i].pose.x, y: kf[j].pose.y - kf[i].pose.y };
+  const c = Math.cos(kf[i].pose.theta), s = Math.sin(kf[i].pose.theta);
+  const z = { x: truth.x * c + truth.y * s + 0.5, y: -truth.x * s + truth.y * c - 0.3, theta: wrap(kf[j].pose.theta - kf[i].pose.theta) + 0.2 };
+  const wrong = { i, j, z, info: [1 / (0.03 * 0.03), 1 / (0.015 * 0.015)], type: 'loop' };
+  v2.poseEdges.push(wrong);
+  const rej0 = v2.mapStats.rejectedLinks || 0;
+  const poseBefore = { x: kf[j].pose.x, y: kf[j].pose.y };
+  v2._optimizeAndRebuild({ sync: true });
+  data.wrongLoop = { off: !!wrong.off, rejected: (v2.mapStats.rejectedLinks || 0) - rej0, strain: v2.mapStats.maxStrainSigmas,
+    movedCm: +(Math.hypot(kf[j].pose.x - poseBefore.x, kf[j].pose.y - poseBefore.y) * 100).toFixed(1),
+    occBefore: before, occAfter: occupiedNear(v2, 0, 0, 9), poseErrCm: +(Math.hypot(v2.pose.x - sim.vehicle.x, v2.pose.y - sim.vehicle.y) * 100).toFixed(1) };
+  pass.wrongLoopSwitchedOff = wrong.off === true;
+  pass.mapNotScarred = data.wrongLoop.movedCm < 3 && data.wrongLoop.poseErrCm < 10;
+  step(`wrong loop: ${JSON.stringify(data.wrongLoop)}`);
+  // Roll back (to the save before: the truck looks for its place again), then forget
+  const left = await v2Rollback();
+  async function v2Rollback() { const k = new LastingKeeper(v2, SRC); await k.start(); const n = await k.rollback(); data.afterRollback = k.status(); const r = { n, k }; return r; }
+  pass.rolledBack = left.n === 2 && data.afterRollback.state === 'searching' && data.afterRollback.loaded === 2;
+  await left.k.forget();
+  data.afterForget = left.k.status();
+  pass.forgotten = data.afterForget.state === 'none' && data.afterForget.versions === 0 && (await left.k.store.versions()).length === 0;
+  step(`rollback ${JSON.stringify(data.afterRollback)} forget ${JSON.stringify(data.afterForget)}`);
+} catch (e) { errors.push(String(e?.stack || e)); }
+function wrap(a) { return Math.atan2(Math.sin(a), Math.cos(a)); }
+pass.noErrors = errors.length === 0;
+const allPass = Object.values(pass).every(Boolean);
+out.textContent += `\n${allPass ? 'PASS' : 'FAIL'} ${JSON.stringify(pass)}\n${errors.join('\n')}`;
+const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', result: { allPass, pass, data, errors } })); setTimeout(() => ws.close(), 800); };
+</script>
+</body></html>

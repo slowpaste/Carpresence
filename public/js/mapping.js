@@ -839,7 +839,8 @@ export function composePose(a, d) {
 /**
  * Gauss-Newton over SE(2) poses with a matrix-free Jacobi-preconditioned conjugate-gradient solve.
  * nodes: [{x,y,theta}] (modified in place); node 0 is held fixed.
- * edges: [{i, j, z:{x,y,theta}, info:[ixy, itheta]}] where z is pose j in frame i.
+ * edges: [{i, j, z:{x,y,theta}, info:[ixy, itheta], type?, off?}] where z is pose j in frame i.
+ * An edge with `off` set is left out (a loop closure found to be wrong, vslam.js).
  * Returns the final weighted squared error.
  */
 export function optimizePoseGraph(nodes, edges, { iterations = 6, cgIters = 400, fixed = 0 } = {}) {
@@ -899,8 +900,8 @@ export function optimizePoseGraph(nodes, edges, { iterations = 6, cgIters = 400,
       JB[o + 3] = m10;  JB[o + 4] = m11;  JB[o + 5] = 0;
       JB[o + 6] = 0;    JB[o + 7] = 0;    JB[o + 8] = 1;
       RES[k * 3] = e0; RES[k * 3 + 1] = e1; RES[k * 3 + 2] = e2;
-      const wxy = ed.info[0];
-      const wt = ed.info[1];
+      const wxy = ed.off ? 0 : ed.info[0];
+      const wt = ed.off ? 0 : ed.info[1];
       W[k * 3] = wxy; W[k * 3 + 1] = wxy; W[k * 3 + 2] = wt;
       chi2 += wxy * (e0 * e0 + e1 * e1) + wt * e2 * e2;
       // b = J^T W e ; diag(H) = sum J^2 W
@@ -992,6 +993,16 @@ export function optimizePoseGraph(nodes, edges, { iterations = 6, cgIters = 400,
   }
   linearize();
   return chi2;
+}
+
+/**
+ * How far an edge is from holding at the nodes' poses, in its own standard deviations (the larger
+ * of position and heading): RTAB-Map's check on an optimised graph (RGBD/OptimizeMaxError).
+ */
+export function edgeSigmas(nodes, ed) {
+  const pred = relativePose(nodes[ed.i], nodes[ed.j]);
+  const dxy = Math.hypot(pred.x - ed.z.x, pred.y - ed.z.y), dth = Math.abs(wrap(pred.theta - ed.z.theta));
+  return Math.max(dxy * Math.sqrt(ed.info[0]), dth * Math.sqrt(ed.info[1]));
 }
 
 /* ------------------------------------------------------------------------------------------ */

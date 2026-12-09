@@ -48,6 +48,7 @@ import {
   LikelihoodField,
   matchScan,
   optimizePoseGraph,
+  edgeSigmas,
   relativePose,
   composePose,
   BAND_LO,
@@ -128,6 +129,16 @@ const LOST_MAX_M = 1.5;            // ...for at most this far, then it waits (st
 const LOST_GIVE_UP_S = 20;         // lost this long (no scan has matched since): the goal ends
 const NO_ROUTE_GIVE_UP_S = 15;
 const KF_REBUILD_EVERY = 40;        // background prune + rebuild every N keyframes
+// After a solve, no link may be off by more than this many of its standard deviations; if one is,
+// a loop closure (or relocalisation link) is wrong: the newest unproven one is switched off and the
+// graph solved again without it (RTAB-Map's RGBD/OptimizeMaxError rule). Proven ones can be
+// switched off later too, if they are what strains the graph.
+const MAX_STRAIN_SIGMAS = 4;
+// Lasting map (lasting-map.js): finding the truck on it, and how much older sessions count
+const LASTING_SEARCH_MS = 3000;      // a new search this often while looking (or after 0.5 m)
+const LASTING_CONFIRM_MS = 1000;     // a found place is confirmed by the next search, this soon
+const LASTING_SLICE_MS = 3;          // search work per frame
+const LASTING_OLD_WEIGHT = 0.5;      // earlier sessions' scans count half: today's view of a moved sofa wins
 const IMU_AHEAD_OF_REAR_AXLE_M = SPEC.wheelbaseM / 2 + IMU_POS[0]; // phone IMU, ahead of the rear axle
 const ATT_GATE_MS2 = 0.6;           // accel innovation at which gravity weight halves
 const TRAIL_SHOW_M = 30;            // only the most recent 30 m of path is drawn
@@ -313,6 +324,9 @@ export class MonocularIMUVSLAM {
       this.mapView.spanTarget = null;
     }
     this.cumDist = 0;
+    // The lasting map (setLastingBase) survives a reset: a new session, looking for its place on it
+    this.sessionNo = this._lastingBase ? (this._lastingBase.meta?.sessions || 1) + 1 : 1;
+    this.lasting = { state: this._lastingBase ? 'searching' : 'none', searches: 0, lastSearchT: -1e9, lastSearchCum: -1e9, hyp: null, job: null, lastScore: null, lastMargin: null, mergedAt: null };
     this.keyframes = [];
     this.poseEdges = [];
     this.loopStats = { tried: 0, noAnchor: 0, fewRef: 0, fewSrc: 0, lowScore: 0, degenerate: 0, ok: 0 };
@@ -611,6 +625,7 @@ export class MonocularIMUVSLAM {
     // 6. Keyframe Place Recognition & Pose-Graph Loop Closure
     this._checkAndShiftGridOrigin();
     this._updateKeyframesAndLoopClosure(dtClamped);
+    this._serviceLasting();
 
     // 6. Compute Ground-Truth comparison metrics & Collision/Stall recognition
     if (groundTruth && Number.isFinite(groundTruth.x)) { // live sensor data comes in the same slot, without a true pose
@@ -2300,6 +2315,7 @@ export class MonocularIMUVSLAM {
     const prev = this.keyframes[this.keyframes.length - 1] || null;
     const kf = {
       id: (prev ? prev.id : 0) + 1,
+      session: this.sessionNo || 1,
       pose: { x: this.pose.x, y: this.pose.y, theta: this.pose.theta },
       z: this.pose.z,
       cumDist: this.cumDist,
@@ -2489,8 +2505,10 @@ export class MonocularIMUVSLAM {
         else visits.push({ kfs: [kf], last: kf.cumDist, q: q(kf), first: kf.cumDist });
       }
       if (visits.length <= keep) continue;
-      // Best localized first, newest on ties
-      visits.sort((a, c) => (c.q / c.kfs.length - a.q / a.kfs.length) || (c.first - a.first));
+      // Well localized ones first, newest first among those (a place that changed: today's view
+      // wins over an older session's), then best localized
+      const good = (v) => (v.q / v.kfs.length >= 0.6 ? 1 : 0);
+      visits.sort((a, c) => (good(c) - good(a)) || (good(a) ? c.first - a.first : (c.q / c.kfs.length - a.q / a.kfs.length) || (c.first - a.first)));
       for (let i = keep; i < visits.length; i++) {
         for (const kf of visits[i].kfs) {
           kf.pruned = true;
@@ -2511,7 +2529,34 @@ export class MonocularIMUVSLAM {
     const last = this.keyframes[this.keyframes.length - 1];
     const lastOld = { ...last.pose };
     const rel = relativePose(lastOld, this.pose);
+    const before = nodes.map((p) => ({ x: p.x, y: p.y, theta: p.theta }));
     optimizePoseGraph(nodes, this.poseEdges, { iterations: 3, cgIters: 150 });
+    // A wrong loop closure strains the solved graph: switch it off and solve again without it
+    for (let round = 0; round < 4; round++) {
+      let maxS = 0;
+      for (const ed of this.poseEdges) if (!ed.off) maxS = Math.max(maxS, edgeSigmas(nodes, ed));
+      this.mapStats.maxStrainSigmas = +maxS.toFixed(2);
+      if (maxS <= MAX_STRAIN_SIGMAS) break;
+      let suspect = null;
+      for (let k = this.poseEdges.length - 1; k >= 0 && !suspect; k--) {
+        const ed = this.poseEdges[k];
+        if (ed.type !== 'odom' && !ed.off && !ed.proven) suspect = ed;
+      }
+      if (!suspect) {
+        let worst = 0;
+        for (const ed of this.poseEdges) {
+          if (ed.type === 'odom' || ed.off) continue;
+          const sg = edgeSigmas(nodes, ed);
+          if (sg > worst) { worst = sg; suspect = ed; }
+        }
+      }
+      if (!suspect) break;
+      suspect.off = true;
+      this.mapStats.rejectedLinks = (this.mapStats.rejectedLinks || 0) + 1;
+      for (let k = 0; k < nodes.length; k++) Object.assign(nodes[k], before[k]);
+      optimizePoseGraph(nodes, this.poseEdges, { iterations: 3, cgIters: 150 });
+    }
+    for (const ed of this.poseEdges) if (ed.type !== 'odom' && !ed.off) ed.proven = true;
     this.mapRevision++;
     const np = composePose(last.pose, rel);
     this.pose.x = np.x;
@@ -2597,6 +2642,12 @@ export class MonocularIMUVSLAM {
       for (const pt of this.vioTrail) {
         if (pt.trusted === true && !pt.kf?.unreliable) vm.setGround(pt.x, pt.y, pt.z ?? 0, 0.5);
       }
+      // Earlier sessions' footprints (the lasting map's keyframes carry them)
+      for (const kf of this.keyframes) {
+        if (!kf.foot?.length) continue;
+        const c = Math.cos(kf.pose.theta), s = Math.sin(kf.pose.theta);
+        for (const f of kf.foot) vm.setGround(kf.pose.x + f.lx * c - f.ly * s, kf.pose.y + f.lx * s + f.ly * c, f.z, 0.5);
+      }
       job.phase = 1;
     }
     while (job.phase === 1) {
@@ -2608,6 +2659,7 @@ export class MonocularIMUVSLAM {
         const c = Math.cos(kf.pose.theta);
         const s = Math.sin(kf.pose.theta);
         const r = kf.rays;
+        const wOld = kf.session && kf.session !== this.sessionNo ? LASTING_OLD_WEIGHT : 1;
         const end = isLast ? kf.rayCount : Math.min(kf.rayCount, job.ray + Math.max(1, budgetRays - done));
         for (let i = job.ray; i < end; i++) {
           const o = i * KF_RAY_STRIDE;
@@ -2620,7 +2672,7 @@ export class MonocularIMUVSLAM {
           const oz = kf.z + r[o + 2];
           const ez = kf.z + r[o + 5];
           if (hit && ((flags >> 1) & 7) === CLS_FLOOR && ((flags >> 4) & 7) === SRC_TOF8) vm.setGround(ex, ey, ez, 0.2);
-          vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, Math.min(RAY_EVIDENCE_CAP, r[o + 7]));
+          vm.insertRay(ox, oy, oz, ex, ey, ez, hit, hit ? CARVE_STOP_M : 0, Math.min(RAY_EVIDENCE_CAP, r[o + 7]) * wOld);
         }
         done += end - job.ray;
         job.ray = end;
@@ -2632,8 +2684,9 @@ export class MonocularIMUVSLAM {
       // Bump stamps are kept even for unreliable keyframes (a real contact happened)
       const c = Math.cos(kf.pose.theta);
       const s = Math.sin(kf.pose.theta);
+      const wStamp = kf.session && kf.session !== this.sessionNo ? LASTING_OLD_WEIGHT : 1;
       for (const st of kf.stamps) {
-        vm.stampObstacle(kf.pose.x + st.lx * c - st.ly * s, kf.pose.y + st.lx * s + st.ly * c, st.strength);
+        vm.stampObstacle(kf.pose.x + st.lx * c - st.ly * s, kf.pose.y + st.lx * s + st.ly * c, st.strength * wStamp);
       }
       job.i++;
       job.ray = 0;
@@ -2646,6 +2699,14 @@ export class MonocularIMUVSLAM {
       const c = Math.cos(pt.theta ?? 0);
       const s = Math.sin(pt.theta ?? 0);
       for (let fx = -0.06; fx <= 0.0601; fx += 0.03) vm.clearFootprint(pt.x + fx * c, pt.y + fx * s);
+    }
+    for (const kf of this.keyframes) {
+      if (!kf.foot?.length) continue;
+      const kc = Math.cos(kf.pose.theta), ks = Math.sin(kf.pose.theta);
+      for (const f of kf.foot) {
+        const x = kf.pose.x + f.lx * kc - f.ly * ks, y = kf.pose.y + f.lx * ks + f.ly * kc, th = kf.pose.theta + f.dth;
+        for (let fx = -0.06; fx <= 0.0601; fx += 0.03) vm.clearFootprint(x + fx * Math.cos(th), y + fx * Math.sin(th));
+      }
     }
     vm.updateAllColumns();
     job.workMs += performance.now() - t0;
@@ -2695,6 +2756,275 @@ export class MonocularIMUVSLAM {
       b.minY=Math.min(b.minY,observed.minY);b.maxY=Math.max(b.maxY,observed.maxY);
     }
     this.exploredBounds = b;
+  }
+
+  /* ======================================================================================== */
+  /* Lasting map: remembered across restarts (lasting-map.js), found on start-up, merged into    */
+  /* ======================================================================================== */
+
+  /**
+   * The lasting map to find the truck on (a decoded lasting-map.js graph), or null to forget it.
+   * Starts a new session (a reset at the current pose): it maps as usual in its own frame and looks
+   * for its place on the lasting map; once found (and confirmed) it's merged in.
+   */
+  setLastingBase(graph) {
+    this._lastingBase = graph && graph.keyframes?.length ? graph : null;
+    this._lastingPrep = null;
+    this.reset({ x: this.pose.x, y: this.pose.y, theta: this.pose.theta });
+  }
+
+  /** For the cockpit: where the lasting map stands. */
+  lastingStatus() {
+    const L = this.lasting || {}, b = this._lastingBase;
+    return { state: L.state || 'none', session: this.sessionNo || 1, baseSessions: b?.meta?.sessions || 0, baseKeyframes: b?.keyframes.length || 0,
+      searches: L.searches || 0, lastScore: L.lastScore, lastMargin: L.lastMargin, mergedAt: L.mergedAt, rejectedLinks: this.mapStats.rejectedLinks || 0 };
+  }
+
+  /** The session's own lidar points (band hits) near the truck, in its frame; null if too few or one-sided. */
+  _lastingSessionCloud() {
+    const tmp = this._lcTmp, src = new Float32Array(MAX_LC_PTS * 2);
+    let ns = 0, octants = 0;
+    const c = Math.cos(this.pose.theta), s = Math.sin(this.pose.theta);
+    for (let j = this.keyframes.length - 1; j >= Math.max(0, this.keyframes.length - 5) && ns < MAX_LC_PTS; j--) {
+      const kf = this.keyframes[j];
+      if (kf.unreliable || kf.session !== this.sessionNo) continue;
+      const m = this._kfPointsWorld(kf, tmp, 0);
+      for (let k = 0; k < m && ns < MAX_LC_PTS; k++) {
+        const dx = tmp[2 * k] - this.pose.x, dy = tmp[2 * k + 1] - this.pose.y;
+        const lx = dx * c + dy * s, ly = -dx * s + dy * c;
+        if (lx * lx + ly * ly > 2.6 * 2.6) continue;   // within the fine field's reach (224 × 2.5 cm)
+        src[2 * ns] = lx; src[2 * ns + 1] = ly; ns++;
+        octants |= 1 << (((Math.atan2(ly, lx) + Math.PI) / (Math.PI / 4)) & 7);
+      }
+    }
+    let oc = 0;
+    for (let b = 0; b < 8; b++) if (octants & (1 << b)) oc++;
+    return ns >= 120 && oc >= 6 ? { src, ns } : null;
+  }
+
+  /** The lasting map's lidar points (5 cm apart), a coarse field over all of it, and where to look. */
+  _prepLasting() {
+    const base = this._lastingBase, pts = [], seen = new Set();
+    let tmp = new Float32Array(2);
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const kf of base.keyframes) {
+      if (kf.unreliable || !kf.rayCount) continue;
+      if (tmp.length < kf.rayCount * 2) tmp = new Float32Array(kf.rayCount * 2);
+      const m = this._kfPointsWorld(kf, tmp, 0);
+      for (let k = 0; k < m; k++) {
+        const x = tmp[2 * k], y = tmp[2 * k + 1], key = `${Math.round(x / 0.05)},${Math.round(y / 0.05)}`;
+        if (seen.has(key)) continue;
+        seen.add(key); pts.push(x, y);
+        if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      }
+    }
+    const cloud = Float32Array.from(pts), n = pts.length / 2;
+    if (n < 100) { this._lastingPrep = { n: 0 }; return; }
+    const res = 0.1, size = Math.min(600, Math.ceil(Math.max(x1 - x0, y1 - y0) / res) + 20);
+    const coarse = new LikelihoodField(size, res);
+    coarse.buildFromPoints(cloud, n, (x0 + x1) / 2, (y0 + y1) / 2, 0.12);
+    // Where the truck may be: within a metre of where it has been
+    const cand = new Set(), cs = 0.2;
+    for (const kf of base.keyframes) {
+      for (let dx = -1; dx <= 1.001; dx += cs) for (let dy = -1; dy <= 1.001; dy += cs) {
+        if (dx * dx + dy * dy > 1) continue;
+        cand.add(`${Math.round((kf.pose.x + dx) / cs)},${Math.round((kf.pose.y + dy) / cs)}`);
+      }
+    }
+    const cx = [], cy = [];
+    for (const k of cand) { const [a, b] = k.split(',').map(Number); cx.push(a * cs); cy.push(b * cs); }
+    this._lastingPrep = { cloud, n, coarse, cx, cy };
+  }
+
+  /** Looking for the truck's place on the lasting map: a slice of work per frame. */
+  _serviceLasting() {
+    const L = this.lasting;
+    if (!L || L.state !== 'searching' || !this._lastingBase) return;
+    const now = performance.now();
+    if (!L.job) {
+      const wait = L.hyp ? LASTING_CONFIRM_MS : LASTING_SEARCH_MS;
+      if (now - L.lastSearchT < wait && this.cumDist - L.lastSearchCum < 0.5) return;
+      const sc = this._lastingSessionCloud();
+      if (!sc) return;
+      if (!this._lastingPrep) this._prepLasting();
+      if (!this._lastingPrep.n) return;
+      // 64 of its points for the coarse search, spread over the whole cloud
+      const step = Math.max(1, Math.floor(sc.ns / 64)), sub = [];
+      for (let k = 0; k < sc.ns; k += step) sub.push(sc.src[2 * k], sc.src[2 * k + 1]);
+      L.job = { ps: { x: this.pose.x, y: this.pose.y, theta: this.pose.theta }, src: sc.src, ns: sc.ns, sub: Float32Array.from(sub), k: 0, hyps: [], top: null, r: 0, refined: [] };
+      L.lastSearchT = now; L.lastSearchCum = this.cumDist; L.searches++;
+      return;
+    }
+    const J = L.job, P = this._lastingPrep, t0 = now;
+    // 1. Every place × 72 headings against the coarse field
+    if (J.k < P.cx.length) {
+      const nh = 72, m = J.sub.length / 2, F = P.coarse;
+      while (J.k < P.cx.length && performance.now() - t0 < LASTING_SLICE_MS) {
+        const cx = P.cx[J.k], cy = P.cy[J.k];
+        J.k++;
+        for (let h = 0; h < nh; h++) {
+          const th = (h * 2 * Math.PI) / nh, c = Math.cos(th), s = Math.sin(th);
+          let sc = 0;
+          for (let i = 0; i < m; i++) { const px = J.sub[2 * i], py = J.sub[2 * i + 1]; sc += F.nearest(cx + px * c - py * s, cy + px * s + py * c); }
+          sc /= m;
+          if (sc > 0.35) J.hyps.push([sc, cx, cy, th]);
+        }
+      }
+      return;
+    }
+    // 2. The best few distinct ones, refined by scan matching (one per frame)
+    if (!J.top) {
+      J.hyps.sort((a, b) => b[0] - a[0]);
+      J.top = [];
+      for (const h of J.hyps) {
+        if (J.top.length >= 8) break;
+        if (J.top.some((t) => Math.hypot(t[1] - h[1], t[2] - h[2]) < 0.4 && Math.abs(wrapAngle(t[3] - h[3])) < 0.35)) continue;
+        J.top.push(h);
+      }
+      return;
+    }
+    if (J.r < J.top.length) {
+      const [, hx, hy, hth] = J.top[J.r++];
+      this._lcField.buildFromPoints(P.cloud, P.n, hx, hy, 0.045);
+      this._lcFieldCoarse.buildFromPoints(P.cloud, P.n, hx, hy, 0.09);
+      const m = matchScan(this._lcField, J.src, J.ns, { x: hx, y: hy, theta: hth }, {
+        xyWindow: 0.3, xyStep: 0.015, thWindow: 0.12, thStep: 0.01, maxCoarsePts: 90, gnIters: 10,
+        coarseField: this._lcFieldCoarse, coarseXYStep: 0.05, coarseThStep: 0.03,
+      });
+      if (m) {
+        let degenerate = false;
+        const H = m.hessian;
+        if (H) {
+          const tr = H[0] + H[3], det = H[0] * H[3] - H[1] * H[1], disc = Math.sqrt(Math.max(0, (tr * tr) / 4 - det));
+          const minEig = tr / 2 - disc, maxEig = tr / 2 + disc;
+          degenerate = minEig / J.ns < 1.5 || minEig / Math.max(1e-9, maxEig) < 0.12;
+        }
+        J.refined.push({ x: m.x, y: m.y, theta: m.theta, score: m.score, inlier: m.inlierFrac, degenerate });
+      }
+      return;
+    }
+    // 3. Decide: one clear winner, then the same place again on the next search
+    L.job = null;
+    const R = J.refined.sort((a, b) => b.score - a.score), b = R[0];
+    const s2 = b && R.find((r) => r !== b && (Math.hypot(r.x - b.x, r.y - b.y) > 0.4 || Math.abs(wrapAngle(r.theta - b.theta)) > 0.35));
+    L.lastScore = b ? +b.score.toFixed(2) : null;
+    L.lastMargin = b ? +(b.score - (s2 ? s2.score : 0)).toFixed(2) : null;
+    const good = b && b.score >= 0.55 && b.inlier >= 0.65 && !b.degenerate && (!s2 || b.score - s2.score >= 0.08);
+    if (!good) { L.hyp = null; return; }
+    const T = composePose(b, relativePose(J.ps, { x: 0, y: 0, theta: 0 }));   // lasting map ← session
+    if (L.hyp && Math.hypot(L.hyp.T.x - T.x, L.hyp.T.y - T.y) < 0.15 && Math.abs(wrapAngle(L.hyp.T.theta - T.theta)) < 0.07) {
+      this._mergeIntoLasting(T, b);
+    } else L.hyp = { T, at: now };
+  }
+
+  /**
+   * The session joins the lasting map: its keyframes move by T into the lasting map's frame, the
+   * two graphs become one, tied by a relocalisation link (switched off like a loop closure if it
+   * strains the graph), and the map is rebuilt from both.
+   */
+  _mergeIntoLasting(T, matched) {
+    const base = this._lastingBase, L = this.lasting;
+    const baseKfs = base.keyframes.map((kf) => ({ ...kf, pose: { ...kf.pose } }));
+    const nb = baseKfs.length, ses = this.keyframes;
+    const move = (p) => { const q = composePose(T, p); p.x = q.x; p.y = q.y; p.theta = q.theta; };
+    for (const kf of ses) move(kf.pose);
+    { const q = composePose(T, this.pose); this.pose.x = q.x; this.pose.y = q.y; this.pose.theta = q.theta; }
+    for (const pt of this.vioTrail) if (pt.theta != null) pt.theta = wrapAngle(pt.theta + T.theta);
+    // Travelled distance and ids carry on from the lasting map's (visits from different sessions stay apart)
+    let cum0 = 0, id0 = 0;
+    for (const kf of baseKfs) { cum0 = Math.max(cum0, kf.cumDist || 0); id0 = Math.max(id0, kf.id || 0); }
+    cum0 += 10;
+    for (const kf of ses) { kf.cumDist += cum0; kf.id += id0; }
+    this.cumDist += cum0;
+    for (const lc of this.loopClosures) lc.cumDist += cum0;
+    // The tie: the lasting map's keyframe nearest the found place, and the session's newest
+    let bi = 0, bd = Infinity;
+    for (let k = 0; k < nb; k++) {
+      const kf = baseKfs[k];
+      if (kf.unreliable) continue;
+      const d = Math.hypot(kf.pose.x - matched.x, kf.pose.y - matched.y) + (kf.pruned ? 0.5 : 0);
+      if (d < bd) { bd = d; bi = k; }
+    }
+    const last = ses[ses.length - 1];
+    const edges = base.edges.map((e) => ({ ...e, z: { ...e.z }, info: [...e.info] }));
+    for (const e of this.poseEdges) edges.push({ ...e, i: e.i + nb, j: e.j + nb });
+    edges.push({ i: bi, j: nb + ses.length - 1, z: relativePose(baseKfs[bi].pose, last.pose), info: [1 / (0.03 * 0.03), 1 / (0.015 * 0.015)], type: 'reloc' });
+    this.keyframes = baseKfs.concat(ses);
+    this.poseEdges = edges;
+    this._refreshTrail();
+    // What was in the session's frame: goals, plans, people, the view
+    this.clearGoal();
+    this.activeFrontier = null;
+    this._people = null;
+    this.followPerson = null;
+    if (this.mapView) { this.mapView.cx = this.pose.x; this.mapView.cy = this.pose.y; }
+    // The window round the truck's new place, then everything rebuilt there
+    this.voxelMap.originX = Math.round(this.pose.x / GRID_RES_M) * GRID_RES_M;
+    this.voxelMap.originY = Math.round(this.pose.y / GRID_RES_M) * GRID_RES_M;
+    this.gridOriginX = this.voxelMap.originX;
+    this.gridOriginY = this.voxelMap.originY;
+    if (this._spareMap) { this._spareMap.originX = this.voxelMap.originX; this._spareMap.originY = this.voxelMap.originY; }
+    this._rebuildJob = null;
+    this._aliasMapLayers();
+    this._mapImageKey = null;
+    L.state = 'located';
+    L.mergedAt = Date.now();
+    L.T = { x: +T.x.toFixed(3), y: +T.y.toFixed(3), theta: +T.theta.toFixed(4) };
+    L.hyp = null;
+    this.mapStats.lastingMerges = (this.mapStats.lastingMerges || 0) + 1;
+    this._optimizeAndRebuild({ sync: true });
+  }
+
+  /**
+   * The lasting map to keep (lasting-map.js graph): the lasting map with this session merged in
+   * (or this session alone, with none yet). With a lasting map the truck hasn't found itself on,
+   * it's the lasting map as it was (changed: false). Keyframes left without scans by pruning are
+   * dropped (their neighbours joined by a link at their solved poses), so the map doesn't grow
+   * with every session.
+   */
+  exportLastingMap() {
+    const base = this._lastingBase;
+    if (base && this.lasting.state !== 'located') return { graph: base, changed: false };
+    const kfs = this.keyframes, n = kfs.length;
+    // Footprints of this session (the trail), in their keyframes' frames
+    const foot = new Map();
+    for (const pt of this.vioTrail) {
+      if (pt.trusted !== true || !pt.kf || pt.kf.unreliable) continue;
+      let a = foot.get(pt.kf);
+      if (!a) foot.set(pt.kf, (a = []));
+      if (a.length < 64) a.push({ lx: pt.lx, ly: pt.ly, z: pt.z ?? 0, dth: wrapAngle((pt.theta ?? 0) - pt.kf.pose.theta) });
+    }
+    const keep = kfs.map((kf, i) => !kf.pruned || kf.stamps.length > 0 || i === 0 || i === n - 1 || kfs[i - 1].session !== kf.session || kfs[i + 1].session !== kf.session);
+    const idx = new Int32Array(n).fill(-1), out = [];
+    for (let i = 0; i < n; i++) {
+      if (!keep[i]) continue;
+      idx[i] = out.length;
+      const kf = kfs[i];
+      out.push({ ...kf, foot: foot.get(kf) || kf.foot || [] });
+    }
+    const odom = new Map();
+    for (const e of this.poseEdges) if (e.type === 'odom') odom.set(e.i, e);
+    const edges = [];
+    // Chains: consecutive kept keyframes of one session
+    let prevKept = -1;
+    for (let i = 0; i < n; i++) {
+      if (!keep[i]) continue;
+      if (prevKept >= 0 && kfs[prevKept].session === kfs[i].session) {
+        const e = odom.get(prevKept);
+        if (e && e.j === i) edges.push({ ...e, i: idx[prevKept], j: idx[i] });
+        else {
+          const z = relativePose(kfs[prevKept].pose, kfs[i].pose), d = Math.hypot(z.x, z.y);
+          const sXY = 0.01 + 0.02 * d, sTh = 0.005 + 0.02 * Math.abs(z.theta) + 0.01 * d;
+          edges.push({ i: idx[prevKept], j: idx[i], z, info: [1 / (sXY * sXY), 1 / (sTh * sTh)], type: 'odom' });
+        }
+      }
+      prevKept = i;
+    }
+    for (const e of this.poseEdges) {
+      if (e.type === 'odom' || idx[e.i] < 0 || idx[e.j] < 0) continue;
+      edges.push({ ...e, i: idx[e.i], j: idx[e.j] });
+    }
+    return { graph: { keyframes: out, edges, meta: { sessions: this.sessionNo || 1, saved: Date.now(), keyframes: out.length } }, changed: true };
   }
 
   _recordLoopClosure(edge, elapsedMs, mode = 'LOOP') {

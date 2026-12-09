@@ -42,6 +42,7 @@ import { PeopleTracker } from './people.js';
 import { validTofZones, Tof8FrameGate } from './tof8x8.js';
 import { Tof8FloorCalibration } from './tof8-floor-cal.js';
 import { drawTofZoneOverlay } from './tof-overlay.js';
+import { LastingKeeper } from './lasting-keeper.js';
 // Simulator's raw sensors for the server mapper (created first: resetSimulation uses it at startup)
 const mapFeed = new MapFeed();
 
@@ -647,6 +648,8 @@ function setMode(mode) {
     setSeg(btnModeLive, btnModeSim);
     mapFeed.setActive(false); // live: the truck feeds the mapper itself
     connectLiveRelay();
+    simLasting.beforeReset();
+    vslam.setLastingBase(null);   // the simulator's lasting map isn't the real truck's
     vslam.reset({ x: 0, y: 0, theta: 0 });
   } else {
     setSeg(btnModeSim, btnModeLive);
@@ -656,6 +659,7 @@ function setMode(mode) {
     aids.applyModel(null, vslam.vehicle); // the simulated truck is the spec one
     rolloverUi.fromPhone('OK');
     resetSimulation();
+    simLasting.start();
     mapFeed.setActive(true);
   }
 }
@@ -858,6 +862,7 @@ function adjustTrim(deltaUs) {
 }
 
 function resetSimulation() {
+  if (state.mode === 'sim') simLasting.beforeReset();   // the drive so far saved; the next looks for its place on it
   clearVrHistory();
   mapFeed.newSession(); // a new simulated drive is a new session for the server mapper
   simWorld.reset();
@@ -866,6 +871,59 @@ function resetSimulation() {
   espEmulator.reset(performance.now());
   toggleEstop(false);
 }
+
+// The lasting map (lasting-keeper.js): the simulator's brain keeps one per room in this browser,
+// as the truck's brain does on the phone; the menu shows whichever brain the cockpit is showing
+const simLasting = new LastingKeeper(vslam, `sim-${simWorld.room?.name || 'room'}`, { log: (m) => console.info(m) });
+if (state.mode === 'sim') simLasting.start();
+function lastingOn() { return remoteBrain() ? state.brainLasting : state.mode === 'sim' ? simLasting.status() : null; }
+function agoText(ms) {
+  const s = Math.max(0, Math.round(ms / 1000));
+  return s < 90 ? `${s} s ago` : s < 5400 ? `${Math.round(s / 60)} min ago` : s < 172800 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} days ago`;
+}
+function showLasting() {
+  const s = lastingOn();
+  const sum = $('lasting-summary'), el = $('lasting-status');
+  const on = Boolean(s);
+  for (const id of ['btn-lasting-save', 'btn-lasting-rollback', 'btn-lasting-forget']) $(id).disabled = !on;
+  if (!s) { sum.textContent = ''; el.textContent = state.mode === 'live' ? 'The truck’s brain hasn’t reported its lasting map (an older app, or not connected).' : 'Not kept here.'; return; }
+  sum.textContent = { none: 'new', searching: 'finding its place', located: 'on it' }[s.state] || '';
+  const saved = s.savedAt ? `saved ${agoText(Date.now() - s.savedAt)}` : 'not saved yet';
+  const kept = `${s.versions} save${s.versions === 1 ? '' : 's'} kept`;
+  let t;
+  if (s.state === 'searching') {
+    t = `Looking for its place on the remembered map (${s.baseSessions} drive${s.baseSessions === 1 ? '' : 's'}, ${s.baseKeyframes} places)` +
+      (s.searches ? ` · ${s.searches} search${s.searches === 1 ? '' : 'es'}, best ${s.lastScore ?? '–'}` : '') +
+      '. Until it finds it, the remembered map is left as it was.';
+  } else if (s.state === 'located') {
+    t = `On the remembered map (drive ${s.session}); today’s view replaces what moved · ${saved} · ${kept}.`;
+  } else t = `Mapping from nothing (no remembered map) · ${saved}${s.versions ? ` · ${kept}` : ''}.`;
+  if (s.rejectedLinks) t += ` ${s.rejectedLinks} wrong link${s.rejectedLinks === 1 ? '' : 's'} switched off.`;
+  if (s.error) t += ` Storage: ${s.error}.`;
+  el.textContent = t;
+}
+function flashLasting(op, ok, where = '') {
+  const what = { save: ok ? 'lasting map saved' : 'nothing new to save', rollback: 'lasting map rolled back: finding its place again', forget: 'lasting map forgotten: a new one from here', located: 'found its place on the lasting map' }[op] || op;
+  mapStats.dataset.flash = where ? `${what} (${where})` : what;
+  mapStats.dataset.flashUntil = String(performance.now() + 4000);
+}
+async function lastingOp(op) {
+  if (op === 'forget' && !confirm('Forget the remembered map? The truck starts a new one from nothing (the saves are deleted).')) return;
+  if (op === 'rollback' && !confirm('Drop the last save and go back to the one before? The truck looks for its place again.')) return;
+  if (remoteBrain()) { sendBrain({ cmd: 'lasting', op }); return; }
+  if (state.mode !== 'sim') return;
+  const r = op === 'save' ? await simLasting.saveNow() : await simLasting[op]();
+  if (op !== 'save') { capture.clear(); liveColour.reset(); clearVrHistory(); }
+  flashLasting(op, op === 'save' ? Boolean(r) : true);
+  showLasting();
+}
+$('btn-lasting-save').addEventListener('click', () => lastingOp('save'));
+$('btn-lasting-rollback').addEventListener('click', () => lastingOp('rollback'));
+$('btn-lasting-forget').addEventListener('click', () => lastingOp('forget'));
+setInterval(() => {
+  if (state.mode === 'sim' && !remoteBrain() && simLasting.tick()) flashLasting('located', true);
+  showLasting();
+}, 1000);
 
 btnModeSim.addEventListener('click', () => state.mode !== 'sim' && setMode('sim'));
 btnModeLive.addEventListener('click', () => state.mode !== 'live' && setMode('live'));
@@ -1308,6 +1366,7 @@ btnResetVslam.addEventListener('click', () => {
   const pose = state.mode === 'sim'
     ? { x: simWorld.vehicle.x, y: simWorld.vehicle.y, theta: simWorld.vehicle.theta }
     : { x: 0, y: 0, theta: 0 };
+  if (state.mode === 'sim') simLasting.beforeReset();
   vslam.reset(pose);
   capture.clear();liveColour.reset();clearVrHistory();
   simSensors.reset();
@@ -1648,6 +1707,7 @@ function connectLiveRelay() {
         makeReplica(vslam);
         applyBrainState(vslam, msg.data);
         state.brainFollow = msg.data.follow || null;
+        state.brainLasting = msg.data.lasting || null;
         state.brainPeople = msg.data.people || null;
         vslam.navMessage = msg.data.navMessage || '';
         if (msg.data.auto && performance.now() - (state.autoSetMs || -1e9) > 2000) syncAutoSwitches(msg.data.auto);
@@ -1678,6 +1738,11 @@ function connectLiveRelay() {
       }
       if (msg.type === 'phone_status') { runLog.fromStatus(msg.data?.recording); if (msg.data?.ble?.rolloverState) rolloverUi.fromPhone(msg.data.ble.rolloverState, msg.data.ble.rolloverAcked); state.phoneStatus = msg.data; state.phoneStatusMs = performance.now(); setTruckAspect(msg.data?.screen); if (msg.data?.relay) followTruck(msg.data); return; }
       if (typeof msg.type === 'string' && msg.type.startsWith('call_')) { truckCall.onMessage(msg); return; }
+      if (msg.type === 'brain_event' && msg.event === 'lasting') {
+        if (msg.op !== 'save') { clearVrHistory(); capture.clear(); liveColour.reset(); }
+        flashLasting(msg.op, msg.ok, 'on the truck');
+        return;
+      }
       if (msg.type === 'brain_event' && msg.event === 'stitched') {
         clearVrHistory();capture.clear(); liveColour.reset();
         mapStats.dataset.flash = `re-optimized on the truck: ${msg.stitched} new loop${msg.stitched === 1 ? '' : 's'} · ${msg.elapsedMs} ms`;
