@@ -2,12 +2,48 @@
  * VR view world content, all in the robot's world frame (x forward, y left, z up, metres): the
  * caller parents everything under one group rotated into three.js's y-up frame.
  *
- * Truck body, wheels, proximity beams, camera projection and path lines.
+ * Truck body, wheels, proximity beams, camera projection and path lines. The truck and trailer
+ * are the solid, lit model the cockpit's 3D map shows (truck-model.js, models/truck-mesh.tms) once
+ * it has loaded; the boxes from truck-shape.js until then, and for the ToF sides that warn.
  */
 
 import * as THREE from 'three';
 import { pixelToNormalised } from './camera-model.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, footprintOutline, TOF_SENSORS, proximityWarning } from './truck-shape.js';
+import { parseTruckMesh, wheelMesh, gunzip } from './truck-model.js';
+
+// Lit like the 3D map's model (truck-model.js): a key light from above and one from the eye
+const SOLID_VS = `varying vec3 vC, vN, vP;
+void main() {
+  vC = color; vN = normalize(normalMatrix * normal);
+  vec4 mv = modelViewMatrix * vec4(position, 1.0); vP = mv.xyz;
+  gl_Position = projectionMatrix * mv;
+}`;
+const SOLID_FS = `varying vec3 vC, vN, vP;
+void main() {
+  vec3 n = normalize(vN), toEye = normalize(-vP);
+  if (dot(n, toEye) < 0.0) n = -n;
+  vec3 key = normalize((viewMatrix * vec4(0.35, 0.9, -0.25, 0.0)).xyz);   // world up is +y
+  float diff = max(dot(n, key), 0.0), head = max(dot(n, toEye), 0.0);
+  float spec = pow(max(dot(reflect(-key, n), toEye), 0.0), 24.0) * 0.18;
+  gl_FragColor = vec4(min(vC * (0.30 + 0.50 * diff + 0.32 * head) + spec, vec3(1.0)), 1.0);
+}`;
+let solidMaterial = null;
+const solidMat = () => (solidMaterial ||= new THREE.ShaderMaterial({ vertexShader: SOLID_VS, fragmentShader: SOLID_FS, vertexColors: true }));
+
+/** A part of truck-mesh.tms (or wheelMesh) as a mesh in metres. */
+export function solidMesh({ pos, nrm, col, idx }) {
+  const g = new THREE.BufferGeometry();
+  const packed = pos instanceof Int16Array;
+  g.setAttribute('position', packed ? new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(pos, 4), 3, 0, false) : new THREE.BufferAttribute(pos, 3));
+  g.setAttribute('normal', nrm instanceof Int8Array ? new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(nrm, 4), 3, 0, true) : new THREE.BufferAttribute(nrm, 3));
+  g.setAttribute('color', new THREE.InterleavedBufferAttribute(new THREE.InterleavedBuffer(col, 4), 3, 0, true));
+  g.setIndex(new THREE.BufferAttribute(idx, 1));
+  const m = new THREE.Mesh(g, solidMat());
+  if (packed) m.scale.setScalar(1e-4);   // 0.1 mm units
+  m.frustumCulled = false;
+  return m;
+}
 
 /** Rotation body → world as vslam/splat-capture use it: Rz(theta) · Ry(-pitch) · Rx(roll). */
 export function attitudeQuaternion(theta, pitch, roll, out = new THREE.Quaternion()) {
@@ -23,6 +59,15 @@ export class TruckModel {
     this.group.matrixAutoUpdate = false;
     this.edgeMats = [];
     this.tofParts = {};
+    this.boxParts = [];
+    this.look = 'full';
+    this.collision = false;
+    this.solid = null;            // the loaded model's truck mesh
+    // The trailer (solid model only), placed by setTrailer at its hitch; the caller adds it to the map
+    this.trailer = new THREE.Group();
+    this.trailer.matrixAutoUpdate = false;
+    this.trailer.visible = false;
+    this.trailerWheels = [];
     // Body, phone, D500, camera, ToFs (truck-shape.js, from vehicle-spec.js)
     for (const b of TRUCK_BOXES) {
       const geo = b.round
@@ -36,9 +81,10 @@ export class TruckModel {
       const edges = new THREE.LineSegments(new THREE.EdgesGeometry(geo, 30), em);
       edges.position.copy(mesh.position);
       edges.rotation.z = mesh.rotation.z;
-      if (b.tof) { mesh.material.opacity = 0.95; this.tofParts[b.tof] = { mesh, em }; }
+      if (b.tof) { mesh.material.opacity = 0.95; this.tofParts[b.tof] = { mesh, em, edges, level: 0 }; }
       if (b.edge === 0x38bdf8) this.edgeMats.push(em);
       this.group.add(mesh, edges);
+      this.boxParts.push({ mesh, edges, tof: b.tof || null, body: b.edge === 0x38bdf8 });
     }
     // Wheels: a steering pivot (front) holding a rolling hub; tyre, rim and spokes so the rolling shows
     const tyreGeo = new THREE.CylinderGeometry(TYRE_R, TYRE_R, TYRE_W, 24, 1, true); // axis y = the axle
@@ -77,7 +123,7 @@ export class TruckModel {
       }
       pivot.add(hub);
       this.group.add(pivot);
-      return { ...w, pivot, hub };
+      return { ...w, pivot, hub, parts: [...hub.children] };
     });
     // A tall thin beacon so the truck can be found at tabletop scale
     const top = Math.max(...TRUCK_BOXES.map((b) => b.c[2] + b.s[2] / 2));
@@ -126,7 +172,9 @@ export class TruckModel {
       part.em.color.setHex(w.hex);
       const s = 1 + 0.6 * w.level;
       part.mesh.scale.set(s, s, s);
+      part.level = part.mesh.visible ? w.level : 0;
     }
+    if (this.solid) this._applyLook();
     for (const b of this.beams) {
       const d = tof?.[b.key];
       b.line.visible = d > 0 && d <= 1.2;
@@ -143,9 +191,75 @@ export class TruckModel {
 
   /** 'full' (god view), 'outline' (driver views) or 'none'. */
   setLook(look) {
-    for (const ch of this.group.children) ch.visible = look === 'full';
+    this.look = look;
+    this._applyLook();
+  }
+
+  _applyLook() {
+    const look = this.look, full = look === 'full';
+    for (const ch of this.group.children) ch.visible = full;
+    if (this.solid) {
+      // Over the model: only a side that warns, and the body's edges when it has hit something
+      for (const p of this.boxParts) {
+        const warn = Boolean(p.tof && this.tofParts[p.tof].level > 0);   // (three.js hides only visible === false)
+        p.mesh.visible = full && warn;
+        p.edges.visible = full && (warn || (p.body && this.collision));
+      }
+      for (const w of this.wheels) for (const c of w.parts) c.visible = false;
+    }
+    this.trailer.visible = Boolean(this.trailer.userData.placed) && look !== 'none';
     this.footprint.visible = look === 'outline';
     this.sensors.visible = look !== 'none';
+  }
+
+  /** Loads the solid model (models/truck-mesh.tms) in place of the boxes; the trailer with it. */
+  loadSolid(url) {
+    if (this._loading || typeof DecompressionStream === 'undefined') return this._loading;
+    this._loading = fetch(url)
+      .then((r) => { if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.arrayBuffer(); })
+      .then(gunzip)
+      .then((buf) => {
+        const { meta, parts } = parseTruckMesh(buf);
+        if (!parts.truck) throw new Error('no truck in the model');
+        this.solid = solidMesh(parts.truck);
+        this.group.add(this.solid);
+        const wheel = wheelMesh(TYRE_R, TYRE_W);
+        for (const w of this.wheels) w.hub.add(solidMesh(wheel));
+        if (parts.trailer) {
+          this.trailer.add(solidMesh(parts.trailer));
+          const tw = meta.trailerWheel;
+          if (tw) {
+            const tm = wheelMesh(tw.r, tw.w);
+            for (const sd of [-1, 1]) {
+              const g = new THREE.Group();
+              g.position.set(tw.x, sd * tw.y, tw.r);
+              g.add(solidMesh(tm));
+              this.trailer.add(g);
+              this.trailerWheels.push(g);
+            }
+            this.trailerWheelR = tw.r;
+          }
+        }
+        this._applyLook();
+        return true;
+      })
+      .catch((err) => { console.warn('[vr truck model]', err); return false; });
+    return this._loading;
+  }
+
+  /**
+   * The trailer at o (vslam._trailerOutline: hitch, heading), on the floor at z0; spin: the truck's
+   * wheels' roll (rad), the trailer's turn as far. null: no trailer.
+   */
+  setTrailer(o, z0 = 0, spin = 0) {
+    const on = Boolean(o && this.solid && this.trailer.children.length);
+    this.trailer.userData.placed = on;
+    this.trailer.visible = on && this.look !== 'none';
+    if (!on) return;
+    this.trailer.matrix.compose(new THREE.Vector3(o.hitch[0], o.hitch[1], z0), new THREE.Quaternion().setFromAxisAngle(new THREE.Vector3(0, 0, 1), o.heading), new THREE.Vector3(1, 1, 1));
+    this.trailer.matrixWorldNeedsUpdate = true;
+    const s = this.trailerWheelR ? (spin * TYRE_R) / this.trailerWheelR : 0;
+    for (const g of this.trailerWheels) g.rotation.y = s;
   }
 
   setPose(p) {
@@ -172,7 +286,10 @@ export class TruckModel {
     return m;
   }
 
-  setCollision(on) { for (const m of this.edgeMats) m.color.setHex(on ? 0xf43f5e : 0x38bdf8); }
+  setCollision(on) {
+    for (const m of this.edgeMats) m.color.setHex(on ? 0xf43f5e : 0x38bdf8);
+    if (on !== this.collision) { this.collision = on; if (this.solid) this._applyLook(); }
+  }
 }
 
 /** The camera frame on its image plane (unit depth, scaled by distance) plus the frustum edges. */
@@ -180,7 +297,7 @@ export class CameraProjection {
   constructor(frameTexture) {
     this.group = new THREE.Group();
     this.group.matrixAutoUpdate = false;
-    this.material = new THREE.MeshBasicMaterial({ map: frameTexture, transparent: true, opacity: 0.6, side: THREE.DoubleSide, depthWrite: false });
+    this.material = new THREE.MeshBasicMaterial({ map: frameTexture, transparent: true, opacity: 1, side: THREE.DoubleSide, depthWrite: false });
     this.mesh = new THREE.Mesh(new THREE.BufferGeometry(), this.material);
     this.mesh.renderOrder = 2;
     this.lines = new THREE.LineSegments(new THREE.BufferGeometry(), new THREE.LineBasicMaterial({ color: 0xfacc15, transparent: true, opacity: 0.7 }));

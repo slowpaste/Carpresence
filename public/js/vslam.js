@@ -62,7 +62,8 @@ import {
 } from './mapping.js';
 import { TRUCK_BOXES, WHEELS, TYRE_R, TYRE_W, WheelMotion, frontWheelAngles, TOF_SENSORS, proximityWarning, yawOffset } from './truck-shape.js';
 import { TruckModelView, mat3 } from './truck-model.js';
-import { cutawayFor, isGhost, compositeGhosts } from './map-cutaway.js';
+import { cutawayFor, isGhost, compositeGhosts, WALL_CUT_M } from './map-cutaway.js';
+const TALL_NEIGHBOURS = [[0, 0], [1, 0], [-1, 0], [0, 1], [0, -1]];
 import { obb } from './truck-occlusion.js';
 
 export const VSLAM_IMG_W = 160;
@@ -159,10 +160,10 @@ function wrapAngle(a) {
 
 // Map zoom limits (metres of floor across the shorter canvas side)
 const MAP_MIN_SPAN_M = 0.35;
-// Car view's starting framing (3D, landscape): the truck and trailer in the lower part of the
-// screen, the 1.5 m projected camera picture across the top (7%-35% of the height), and floor
-// between the two (truck front at ~60%). Worked out with vslam.js's own camera maths.
-const CAR_VIEW_SPAN_M = 1.6;
+// Car view's starting framing (3D, landscape, with CAR_VIEW_PITCH): the truck and trailer in the
+// lower part of the screen (its front at ~65% of the height), the 1.5 m projected camera picture
+// across the top (~6%-36%), and floor between the two (checked in camnavtest.html's car view picture).
+const CAR_VIEW_SPAN_M = 1.9;   // (1.6 at the old 28° tilt)
 // The truck's box in its own frame (truck-shape.js: body, phone, D500 and the wheels), for depth
 // order against the camera picture and the splat (truck-occlusion.js)
 const TRUCK_BOX_LOCAL = (() => {
@@ -172,7 +173,9 @@ const TRUCK_BOX_LOCAL = (() => {
   lo[2] = 0;
   return { c: lo.map((v, k) => (v + hi[k]) / 2), h: lo.map((v, k) => (hi[k] - v) / 2) };
 })();
-const CAR_VIEW_PITCH = 28 * Math.PI / 180;
+// Car view's tilt: well above the truck, looking down ahead of it (the splat reads best from above;
+// it was 28°)
+const CAR_VIEW_PITCH = 45 * Math.PI / 180;
 const MAP_MAX_SPAN_M = 16.0;
 
 export class MonocularIMUVSLAM {
@@ -290,7 +293,7 @@ export class MonocularIMUVSLAM {
         spanM: 4.3,
         is3D: false,
         orbitYaw: -0.68,
-        orbitPitch: 0.70, // radians above ground plane
+        orbitPitch: 1.0, // radians above ground plane (57°: rather from above, where the splat reads best; it was 40°)
         // Orientation lock: 'map' = north-up 2D / fixed 3D camera; 'car' = view turns with the
         // car's heading. Both position and rotation are driven by critically damped springs.
         orient: 'map',
@@ -4962,6 +4965,14 @@ export class MonocularIMUVSLAM {
     const eye = [cam.cx + cam.sinY * cam.cosP * cam.dist, cam.cy - cam.cosY * cam.cosP * cam.dist, cam.cz + cam.sinP * cam.dist];
     cam.cut = cutawayFor(this.mapView.cutaway !== false, pitch, onTruck ? Math.min(cam.dist, truckDepth) : cam.dist, P.z || 0,
       onTruck ? rx / truckDepth : 0, onTruck ? yv / truckDepth : 0, eye, onTruck ? [P.x, P.y] : [cam.cx, cam.cy], spanM);
+    // walls for the cutaway: a column (or one beside it) whose top is over WALL_CUT_M (mapping.js maxZ)
+    if (cam.cut) {
+      const vm = this.voxelMap, r = vm.res;
+      cam.cut.tall = (x, y) => {
+        for (const [dx, dy] of TALL_NEIGHBOURS) { const c = vm.worldToCol(x + dx * r, y + dy * r); if (c >= 0 && vm.maxZ[c] > WALL_CUT_M) return true; }
+        return false;
+      };
+    }
     return cam;
   }
 
@@ -5254,17 +5265,7 @@ export class MonocularIMUVSLAM {
     }
 
     // The truck and trailer as boxes, for the layers drawn after the map (truck-occlusion.js)
-    {
-      const sp0 = this._shownPose(), z0 = sp0.z || 0, ct = Math.cos(sp0.theta), st = Math.sin(sp0.theta);
-      const B = TRUCK_BOX_LOCAL;
-      const boxes = [obb([sp0.x + B.c[0] * ct - B.c[1] * st, sp0.y + B.c[0] * st + B.c[1] * ct, z0 + B.c[2]], sp0.theta, B.h)];
-      const tro = this._trailerOutline(sp0);
-      if (tro) {
-        const L = TRAILER.box.to + 0.01, hw = TRAILER.box.halfWidth + 0.016, tc = Math.cos(tro.heading), ts = Math.sin(tro.heading);
-        boxes.push(obb([tro.hitch[0] - (L / 2) * tc, tro.hitch[1] - (L / 2) * ts, z0 + 0.023], tro.heading, [L / 2, hw, 0.023]));
-      }
-      this._truckBoxes3D = boxes;
-    }
+    this._truckBoxes3D = this.truckBoxes(this._shownPose());
 
     // Vehicle wireframe (truck-shape.js: body, phone, D500, camera, wheels that steer and roll),
     // pitched / rolled by the estimated attitude; drawn now, or kept for drawDeferredTruck
@@ -5391,6 +5392,20 @@ export class MonocularIMUVSLAM {
     const count=camColour ? `${drawn.toLocaleString()} map · ${colouredDrawn.toLocaleString()} coloured` : `${drawn.toLocaleString()} pts`;
     this._drawMapBadge(ctx, width, height, `${count} · tilt ${pitchDeg}° · ${cam.spanM.toFixed(1)} m`);
     ctx.restore();
+  }
+
+  /** The truck (and the trailer, when hitched) at pose as boxes (truck-occlusion.js obb), map frame. */
+  truckBoxes(pose) {
+    if (!pose) return [];
+    const z0 = pose.z || 0, ct = Math.cos(pose.theta), st = Math.sin(pose.theta);
+    const B = TRUCK_BOX_LOCAL;
+    const boxes = [obb([pose.x + B.c[0] * ct - B.c[1] * st, pose.y + B.c[0] * st + B.c[1] * ct, z0 + B.c[2]], pose.theta, B.h)];
+    const tro = this._trailerOutline(pose);
+    if (tro) {
+      const L = TRAILER.box.to + 0.01, hw = TRAILER.box.halfWidth + 0.016, tc = Math.cos(tro.heading), ts = Math.sin(tro.heading);
+      boxes.push(obb([tro.hitch[0] - (L / 2) * tc, tro.hitch[1] - (L / 2) * ts, z0 + 0.023], tro.heading, [L / 2, hw, 0.023]));
+    }
+    return boxes;
   }
 
   /** Draws the truck kept by renderTopDownMap(..., { deferTruck: true }), if any. */

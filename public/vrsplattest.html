@@ -1,0 +1,133 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>VR: splat, solid truck and trailer, cutaway</title>
+  <style>html, body { margin: 0; background: #000; } iframe { width: 1280px; height: 800px; border: 0; }</style>
+</head>
+<body>
+  <!-- The cockpit's VR view as the 3D map shows the world now: the splat's Gaussians (vr-splat.js),
+       the solid truck and trailer (vr-world.js), the opaque camera picture, the cutaway.
+       Needs a splat with a saved placement in the server's store, the only one (it loads by itself):
+         SPLAT_DIR=<store> python3 tests/mapping_bench.py --page vrsplattest.html --save-shots DIR
+       (splatuitest.html leaves one in its store). -->
+  <script>localStorage.setItem('carpresence.vr.gaussBudget', '30000');   // headless: software WebGL</script>
+  <iframe id="cockpit" src="/"></iframe>
+  <script>
+    const errors = [];
+    const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+    const watch = (w, tag) => {
+      w.addEventListener('error', (e) => errors.push(`${tag}: ${e.message} @ ${e.filename}:${e.lineno}`));
+      w.addEventListener('unhandledrejection', (e) => errors.push(`${tag}: ${String(e.reason && e.reason.stack || e.reason)}`));
+    };
+    function send(payload) {
+      const ws = new WebSocket(`ws://${location.host}/ws?role=operator`);
+      ws.onopen = () => { ws.send(JSON.stringify({ type: 'bench_result', ...payload })); setTimeout(() => ws.close(), 1500); };
+    }
+    const until = async (fn, ms) => { const t0 = performance.now(); while (performance.now() - t0 < ms) { if (fn()) return true; await sleep(250); } return false; };
+    // fraction of pixels that differ between two snapshots (data URLs)
+    async function diff(a, b) {
+      const load = (u) => new Promise((r) => { const i = new Image(); i.onload = () => r(i); i.src = u; });
+      const [ia, ib] = await Promise.all([load(a), load(b)]);
+      const c = document.createElement('canvas'); c.width = ia.width; c.height = ia.height;
+      const x = c.getContext('2d');
+      x.drawImage(ia, 0, 0); const da = x.getImageData(0, 0, c.width, c.height).data;
+      x.drawImage(ib, 0, 0); const db = x.getImageData(0, 0, c.width, c.height).data;
+      let n = 0;
+      for (let i = 0; i < da.length; i += 4) if (Math.abs(da[i] - db[i]) + Math.abs(da[i + 1] - db[i + 1]) + Math.abs(da[i + 2] - db[i + 2]) > 30) n++;
+      return +(n / (da.length / 4)).toFixed(4);
+    }
+    const cf = document.getElementById('cockpit');
+    cf.addEventListener('load', async () => {
+      const cw = cf.contentWindow;
+      watch(cw, 'cockpit');
+      const pass = {}, data = {}, shots = {};
+      try {
+        await sleep(2500);
+        const app = cw.__SCX30_APP__;
+        Object.defineProperty(cw.navigator, 'getGamepads', { configurable: true, value: () => [] });
+        cw.document.getElementById('btn-skip-arm').click();
+        // The store's only splat loads by itself; placed at its saved placement if matching hasn't yet
+        const sl = app.splatLayer;
+        await until(() => sl.active && sl.list.length, 20000);
+        const entry = sl.list.find((e) => e.id === sl.active?.id);
+        data.splat = entry ? { name: entry.name, saved: Boolean(entry.align?.T) } : null;
+        if (!sl.result?.ok && entry?.align?.T) sl.result = { ok: true, T: entry.align.T, accepted: true, at: Date.now() };
+        pass.splatPlaced = Boolean(sl.result?.ok);
+
+        await app.vr.open();
+        await sleep(3000);
+        const VR = cw.__VR__, T = VR._test, V = T.THREE;
+        const sp = T.splat;
+        pass.splatShown = await until(() => sp.count > 0 && sp.mesh.geometry.instanceCount === sp.count && sp.mesh.visible, 60000);
+        data.splatVr = { count: sp.count, instances: sp.mesh.geometry.instanceCount, note: sp.note };
+        pass.solidTruck = await until(() => Boolean(T.truck.solid), 15000);
+        VR.setMode('god');
+        await sleep(1500);
+        // the boxes stay hidden over the model (only a warning side or a hit shows)
+        const shownBoxes = T.truck.boxParts.filter((p) => p.mesh.visible && !p.tof).length;
+        pass.boxesHidden = shownBoxes === 0;
+        pass.cameraOpaque = VR.ui.opacity === 1 && T.proj.material.opacity === 1;
+
+        // God view: the room with and without the splat
+        shots.vr_god_splat = VR.snapshot();
+        sp.setShow(false); await sleep(400);
+        shots.vr_god_nosplat = VR.snapshot();
+        sp.setShow(true); await sleep(2500);
+        data.splatDiff = await diff(shots.vr_god_splat, shots.vr_god_nosplat);
+        pass.splatDrawn = data.splatDiff > 0.05;
+
+        // Close to the truck, looking over it from behind and above (desk view): the cut works out
+        // what's between; looking from behind a wall at it makes uCut.x > 0
+        const p = VR.stats().pose;
+        const ZUP = new V.Matrix4().makeRotationX(-Math.PI / 2);
+        const w = (x, y, z) => new V.Vector3(x, y, z).applyMatrix4(ZUP).applyMatrix4(T.worldRoot.matrix);
+        T.controls.enabled = false;
+        const back = 1.2, c = Math.cos(p.theta), s = Math.sin(p.theta);
+        const look = (eye, at) => { T.camera.position.copy(eye); T.controls.target.copy(at); T.camera.lookAt(at); T.camera.updateMatrixWorld(); };
+        look(w(p.x - back * c, p.y - back * s, 0.9), w(p.x + 0.3 * c, p.y + 0.3 * s, 0));
+        shots.vr_behind_truck = VR.snapshot();
+        const head = T.headInMap();
+        data.head = { eye: head.eye.map((v) => +v.toFixed(2)), fwd: head.fwd.map((v) => +v.toFixed(2)) };
+        data.cutK = +T.cutU.uCut.value.x.toFixed(3);
+        pass.cutOn = data.cutK > 0.5;
+        VR.ui.cutaway = false; await sleep(200);
+        shots.vr_behind_truck_nocut = VR.snapshot();
+        data.cutOffK = T.cutU.uCut.value.x;
+        pass.cutOffWhenOff = data.cutOffK === 0;
+        VR.ui.cutaway = true;
+        // the head straight above the truck looking down: nothing in the way, no cut
+        look(w(p.x - 0.02 * c, p.y - 0.02 * s, 2.0), w(p.x, p.y, 0));
+        VR.snapshot();
+        pass.noCutFromAbove = T.cutU.uCut.value.x === 0;
+        T.controls.enabled = true;
+
+        // The trailer, hitched in the simulator: on its hitch behind the truck
+        const chk = cw.document.getElementById('chk-trailer');
+        chk.checked = true; chk.dispatchEvent(new cw.Event('change'));
+        pass.trailerShown = await until(() => T.truck.trailer.visible, 15000);
+        if (pass.trailerShown) {
+          const tm = T.truck.trailer.matrix.elements, q = VR.stats().pose;
+          data.trailerBehind = +((tm[12] - q.x) * Math.cos(q.theta) + (tm[13] - q.y) * Math.sin(q.theta)).toFixed(3);   // the hitch, along the truck
+          pass.trailerAtHitch = data.trailerBehind < 0 && data.trailerBehind > -0.3;
+          T.controls.enabled = false;
+          look(w(q.x - 0.5 * Math.cos(q.theta) + 0.35 * Math.sin(q.theta), q.y - 0.5 * Math.sin(q.theta) - 0.35 * Math.cos(q.theta), 0.4),
+            w(q.x - 0.15 * Math.cos(q.theta), q.y - 0.15 * Math.sin(q.theta), 0.03));
+          shots.vr_truck_trailer = VR.snapshot();
+          T.controls.enabled = true;
+        }
+        // Driver view (head at the truck's camera, raised a little)
+        VR.setMode('driver', 'locked');
+        await sleep(800);
+        shots.vr_driver = VR.snapshot();
+        data.consoleErrors = VR.consoleErrors.slice(0, 5);
+        data.badShaders = (T.renderer.info.programs || []).filter((q) => q.diagnostics && !q.diagnostics.runnable).length;
+        pass.shadersCompile = data.badShaders === 0;
+      } catch (e) { errors.push(String(e && e.stack || e)); }
+      pass.noErrors = errors.length === 0;
+      const allPass = Object.values(pass).every(Boolean);
+      send({ result: { allPass, pass, data, errors }, shots });
+    });
+  </script>
+</body>
+</html>

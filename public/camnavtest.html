@@ -53,6 +53,11 @@
         await sleep(900);
         const projOn = app.state.mapLayers.camProject === 'sphere' && app.state.viewMode === 'map' && Boolean(app.camNav()?.frame);
         shots.camnav_map_projection = d.getElementById('map-canvas').toDataURL('image/png');
+        // Car view at its default framing (tilt, span), with the camera picture
+        app.vslam.setMapOrientation('map'); app.vslam.setMapOrientation('car');
+        await sleep(5000);
+        shots.camnav_car_view = d.getElementById('map-canvas').toDataURL('image/png');
+        const carViewPitchDeg = Math.round(app.vslam.mapView.orbitPitch * 180 / Math.PI);
         d.getElementById('btn-mview-split').click();
         await sleep(300);
 
@@ -69,6 +74,7 @@
         shots.camnav_tof_warning = d.getElementById('map-canvas').toDataURL('image/png');
 
         const result = {
+          carViewPitchDeg,
           defaults, projOn, prox, errors,
           pass: {
             cameraColoursByDefault: defaults.camColour && defaults.camColourChk,

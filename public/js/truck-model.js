@@ -72,7 +72,7 @@ export function parseTruckMesh(buffer) {
   return { meta, parts };
 }
 
-async function gunzip(buf) {
+export async function gunzip(buf) {
   const u8 = new Uint8Array(buf);
   if (u8[0] !== 0x1f || u8[1] !== 0x8b) return buf;
   const stream = new Blob([u8]).stream().pipeThrough(new DecompressionStream('gzip'));

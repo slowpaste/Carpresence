@@ -344,7 +344,7 @@ async function openVrView(){
         },
       };
       vrView=mountVR({host:$('vr-stage'),enterId:'btn-enter-vr',statusId:'vr-status',
-        link:vrLink,driver,pad:gamepad,
+        link:vrLink,driver,pad:gamepad,splat:splatLayer,
         onXRFrame:runFrameStep,
         clearMap:()=>btnResetVslam.click(),
         recovery:{

@@ -14,7 +14,7 @@
 import { obb, inFrontOfTruck, rayEntry } from './js/truck-occlusion.js';
 import { GaussianView } from './js/splat-gl.js';
 import { placeGaussians, sortByDepth } from './js/splat-gauss.js';
-import { cutawayFor, cutAmount } from './js/map-cutaway.js';
+import { cutawayFor, cutAmount, tallColumns } from './js/map-cutaway.js';
 const bar = document.getElementById('bar');
 const errs = [], checks = {}, data = {}, shots = {};
 window.addEventListener('error', (e) => errs.push(String(e.message)));
@@ -65,14 +65,16 @@ try {
     shots[name] = cv.toDataURL('image/png');
     const px = x.getImageData(0, 0, W, H).data;
     pixAt[name] = (u, v) => Array.from(px.slice((v * W + u) * 4, (v * W + u) * 4 + 3));
-    let red = 0, green = 0, blue = 0;
+    let red = 0, green = 0, blue = 0, cyan = 0, yellow = 0;
     for (let i = 0; i < px.length; i += 4) {
       const [R, G, B] = [px[i], px[i + 1], px[i + 2]];
       if (R > 150 && G < 90 && B < 90) red++;
       if (G > 150 && R < 90 && B < 90) green++;
       if (B > 150 && R < 90 && G < 90) blue++;
+      if (G > 150 && B > 150 && R < 90) cyan++;
+      if (R > 150 && G > 150 && B < 90) yellow++;
     }
-    return { red, green, blue };
+    return { red, green, blue, cyan, yellow };
   };
   const pixAt = {};
   const control = grab('control', { ...cam, truckBoxes: null }, 0);
@@ -88,6 +90,29 @@ try {
   Object.assign(data, { topControl, topBoxes });
   checks.controlShowsFloatingFloor = topControl.red > 500;
   checks.floatingFloorGoneFromAbove = topBoxes.red === 0;
+  // The cutaway's wall rule, in a scene of its own: off to the side, nearer than the truck and in
+  // view, a wall (cyan, to 1.3 m) and a sofa-height block (yellow, to 0.5 m). The wall is cut (its
+  // column is tall), the block stays.
+  {
+    const P2 = [], C2 = [];
+    const add2 = (x, y, z, c) => { P2.push([x, y, z]); C2.push(c); };
+    for (let x = -1.5; x <= 1.5; x += 0.02) for (let y = -1.2; y <= 1.6; y += 0.02) add2(x, y, 0, [120, 120, 120]);
+    for (let y = -0.9; y <= -0.5; y += 0.012) for (let z = 0.0; z <= 1.3; z += 0.012) add2(0.3, y, z, [0, 255, 255]);
+    for (let y = -0.9; y <= -0.5; y += 0.012) for (let x = -0.55; x <= -0.42; x += 0.012) for (const z of [0.3, 0.4, 0.5]) add2(x, y, z, [255, 255, 0]);
+    const g2 = { n: P2.length, pos: new Float32Array(P2.length * 3), scale: new Float32Array(P2.length * 3), rot: new Float32Array(P2.length * 4), rgba: new Uint8Array(P2.length * 4) };
+    P2.forEach((p, i) => { g2.pos.set(p, i * 3); g2.scale.set([0.008, 0.008, 0.008], i * 3); g2.rot.set([1, 0, 0, 0], i * 4); g2.rgba.set([...C2[i], 255], i * 4); });
+    const placed2 = placeGaussians(g2, T);
+    placed2.tall = tallColumns(placed2.world, placed2.count);
+    view.count = 0; view.pending = null;   // a fresh set: in at once
+    view.setData(placed2, T);
+    view.setOrder(sortByDepth(placed2.world, placed2.count, r.z, [cam.cx, cam.cy, cam.cz], dist));
+    data.tallCells = placed2.tall.data.reduce((a, v) => a + v, 0);
+  }
+  const camCut = { ...cam, truckBoxes: null, cut: cutawayFor(true, pitch, dist, 0, 0, 0, eyeC, [0, 0], 1.6) };
+  const wallsOff = grab('walls_nocut', { ...cam, truckBoxes: null }, 0), wallsOn = grab('walls_cut', camCut, 0);
+  Object.assign(data, { wallsOff, wallsOn });
+  checks.tallWallCut = wallsOff.cyan > 1000 && wallsOn.cyan < 0.7 * wallsOff.cyan;   // its foot, under the 25 cm cut, stays
+  checks.sofaStays = wallsOff.yellow > 500 && wallsOn.yellow > 0.9 * wallsOff.yellow;
   checks.floatingFloorGone = all.red === 0 && far.red === 0 && near.red === 0;
   // the wall splits: what hides the truck in front of it, its foot (below it on screen) behind
   checks.wallSplits = near.green > 200 && far.green > 200 && Math.abs(near.green + far.green - all.green) < 0.05 * all.green;
@@ -104,11 +129,15 @@ try {
   const cut = cutawayFor(true, pitch, dist, 0, 0, 0);
   // (cutawayFor with the camera and the truck in the map; points half way to the truck, 0.4 m up)
   const cutW = cutawayFor(true, pitch, dist, 0, 0, 0, eyeC, [0, 0]);
-  const mid = (x) => { const p = [x, eyeC[1] * 0.5, 0.4]; const ry = p[1] - cam.cy, dz = p[2] - cam.cz, zc = dist + ry * cam.cosP - dz * cam.sinP; return cutAmount(cutW, p[0], p[1], p[2], zc, p[0] / zc, (ry * cam.sinP + dz * cam.cosP) / zc); };
+  const mid = (x, z = 0.4) => { const p = [x, eyeC[1] * 0.5, z]; const ry = p[1] - cam.cy, dz = p[2] - cam.cz, zc = dist + ry * cam.cosP - dz * cam.sinP; return cutAmount(cutW, p[0], p[1], p[2], zc, p[0] / zc, (ry * cam.sinP + dz * cam.cosP) / zc); };
   checks.cutInLine = mid(0) > 0.9;
-  checks.notCutToTheSide = mid(1.2) === 0;     // its line of sight lands on the floor well off to the side
+  checks.furnitureToTheSideStays = mid(0.6) === 0 && mid(1.2) === 0;   // its line of sight lands on the floor off to the side
+  cutW.tall = (x) => x > 1.0;
+  checks.wallToTheSideCut = mid(1.2) > 0.9 && mid(0.6) === 0;            // the same spot in a tall column (a wall)
+  cutW.tall = null;
+  checks.highWallToTheSideCut = mid(1.2, 1.2) > 0.9;                    // over 1 m: a wall in the way when rotating
   checks.lowBesideStays = cutAmount(cutW, 1.5, -0.7, 0.1, 0.9, 1.5, 0) === 0;
-  data.cut = { R0: cutW.R0, R1: cutW.R1, r0: cutW.r0, mid0: mid(0), mid06: mid(0.6), mid12: mid(1.2) };
+  data.cut = { R0: cutW.R0, R1: cutW.R1, r0: cutW.r0, zWall: cutW.zWall, mid0: mid(0), mid03: mid(0.3), mid06: mid(0.6), mid12: mid(1.2), high12: mid(1.2, 1.2) };
 } catch (e) { errs.push(String(e && e.stack || e)); }
 checks.noErrors = errs.length === 0;
 const ok = Object.values(checks).every(Boolean);

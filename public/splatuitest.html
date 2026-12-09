@@ -128,6 +128,21 @@ try {
   report.photo.meanB = mean();
   report.pngPhotoB = f.contentDocument.getElementById('map-canvas').toDataURL('image/png');
   a.vslam.mapView.orbitYaw -= Math.PI;
+  // Refits of the placement (a few mm each, as matching does) never leave the view with nothing to
+  // draw: the shown set stays until the new one is sorted
+  {
+    const sl = a.splatLayer, base = sl.result.T.slice();
+    let blank = 0, samples = 0;
+    for (let k = 0; k < 6; k++) {
+      const T = base.slice(); T[3] += k % 2 ? 0.01 : -0.01;
+      sl.gauss.placedT = null;
+      sl._placeGaussians({ ...sl.result, T });
+      for (let j = 0; j < 12; j++) { await sleep(50); samples++; if (!sl.gview.ready) blank++; }
+    }
+    sl.gauss.placedT = null; sl._placeGaussians(sl.result);
+    await sleep(1500);
+    report.photo.refitBlank = blank; report.photo.refitSamples = samples; report.photo.readyAfterRefits = !!sl.gview.ready;
+  }
   // None chosen is remembered: a reload doesn't load it again
   f.contentDocument.getElementById('splat-select').value = '';
   f.contentDocument.getElementById('splat-select').dispatchEvent(new Event('change'));

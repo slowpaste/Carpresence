@@ -5,10 +5,11 @@
  * Messages in: { rid, op, ... }; out: { rid, ok, error?, ... }.
  *   set   { buf }                         a Gaussian set (GSP1) from the relay or just read
  *   setSH { buf }                         its view-dependent colour (GSH1)
- *   place { T, zMin, zMax, budget }       -> { tex (transferred), texW, texH, count, and shTex... }
+ *   place { T, zMin, zMax, budget }       -> { tex (transferred), texW, texH, count, tall (walls), and shTex... }
  *   sort  { zRow, cam, dist }             -> { order (transferred) } back to front
  */
 import { decodeGaussians, decodeSH, placeGaussians, sortByDepth } from './splat-gauss.js';
+import { tallColumns } from './map-cutaway.js';
 
 let g = null;
 let sh = null;
@@ -33,7 +34,8 @@ self.onmessage = (e) => {
       const r = placeGaussians(g, e.data.T, e.data, e.data.withSH ? sh : null);
       placed = { world: r.world, count: r.count };
       const { world, ...msg } = r;
-      self.postMessage({ rid, ok: true, ...msg }, [r.tex.buffer, ...(r.shTex ? [r.shTex.buffer] : [])]);
+      msg.tall = tallColumns(r.world, r.count);   // walls, for the cutaway (map-cutaway.js)
+      self.postMessage({ rid, ok: true, ...msg }, [r.tex.buffer, ...(r.shTex ? [r.shTex.buffer] : []), ...(msg.tall ? [msg.tall.data.buffer] : [])]);
     } else if (op === 'sort') {
       if (!placed) throw new Error('not placed');
       const order = sortByDepth(placed.world, placed.count, e.data.zRow, e.data.cam, e.data.dist);

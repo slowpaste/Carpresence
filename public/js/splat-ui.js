@@ -164,6 +164,7 @@ export class SplatLayer {
       if (gen !== this.gauss.gen) return;
       this.gview = this.gview || new GaussianView();
       this.gview.setData(res, r.T);
+      this.gauss.placeGen = (this.gauss.placeGen || 0) + 1;   // a sort begun before this is for the old set
       this.gauss.placedT = r.T;
       this.gauss.sortKey = ''; this.gauss.drawn = {};
     } catch (err) {
@@ -179,7 +180,7 @@ export class SplatLayer {
   _resetGaussians() {
     this.gauss.gen++;
     this.gauss.n = 0; this.gauss.shK = 0; this.gauss.sortKey = ''; this.gauss.drawn = {}; this.gauss.placedT = null;
-    if (this.gview) this.gview.count = 0;
+    if (this.gview) { this.gview.count = 0; this.gview.pending = null; }
     this.photoNote('');
   }
 
@@ -520,9 +521,9 @@ SplatLayer.prototype._drawPhoto = function (ctx, cam, key, W, H, pass = 0) {
   const sortKey = [r.z[0], r.z[1], r.z[2]].map((x) => x.toFixed(2)).concat([cx, cy, cz].map((x) => x.toFixed(1))).join(',');
   if (sortKey !== g.sortKey && !g.sorting) {
     g.sorting = true;
-    const gen = g.gen, count = view.count;
+    const gen = g.gen, count = view.sortCount, placeGen = g.placeGen;
     this.gcall('sort', { zRow: r.z, cam: [cam.cx, cam.cy, cam.cz], dist: cam.dist })
-      .then(({ order }) => { if (gen === g.gen && order.length === view.count && count === view.count) { view.setOrder(order); g.sortKey = sortKey; g.drawn = {}; } })
+      .then(({ order }) => { if (gen === g.gen && placeGen === g.placeGen && order.length === view.sortCount && count === view.sortCount) { view.setOrder(order); g.sortKey = sortKey; g.drawn = {}; } })
       .catch(() => {})
       .finally(() => { g.sorting = false; });
   }

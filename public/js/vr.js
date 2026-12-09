@@ -44,6 +44,7 @@ import { XRHandModelFactory } from 'three/addons/webxr/XRHandModelFactory.js';
 import { VrLink, FRAME_POSE_LAG_MS } from './vr-data.js';
 import { TruckModel, CameraProjection, Polyline } from './vr-world.js';
 import { PointCloud } from './vr-cloud.js';
+import { VrSplat, vrCutUniforms, setVrCut } from './vr-splat.js';
 import { Dashboard, DASH_H_M, DASH_W_M } from './vr-dash.js';
 import { cameraCal, forFrame, mountAxes, setCameraCalOverride, simCameraCal } from './camera-model.js';
 import { cameraPose } from './splat-capture.js';
@@ -78,13 +79,16 @@ const VARIANT_LABEL = { smooth: 'smoothed', locked: 'locked, level', raw: 'raw (
 const SETTINGS_KEY = 'teleplisence.vr.v2';
 
 const ui = {
-  mode: 'god', variant: 'smooth', view: 'map', proj: false, opacity: 0.85, projDist: 1.5, colour: 'camera', tof: true,
+  mode: 'god', variant: 'smooth', view: 'map', proj: false, opacity: 1, projDist: 1.5, colour: 'camera', tof: true,
+  cutaway: true,      // walls and what blocks the truck's surroundings, between you and the truck, faded (map-cutaway.js)
   trail: true, floor: true, tau: 0.8, driverScale: 1, pointSize: 0.045, drive: true,
   driverLift: 0,      // driver view: your eyes this far above the truck's camera (m, your scale)
   pointer: 'arc',     // 'arc' | 'straight' (right thumbstick click): how rays reach the ground (goals)
   arcSpeed: 5,        // arc launch speed (m/s, scene): right stick forward throws further
 };
 try { Object.assign(ui, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}')); } catch { /* defaults */ }
+// The camera picture is opaque now, as on the 3D map (it was 85% by default): once, for saved settings
+if (!ui.opaqueV3) { ui.opacity = 1; ui.opaqueV3 = true; }
 ui.view='map';ui.proj=true;
 if (params.get('mode')) ui.mode = params.get('mode') === 'driver' ? 'driver' : 'god';
 if (VARIANTS.includes(params.get('variant'))) ui.variant = params.get('variant');
@@ -136,7 +140,12 @@ const grid = new THREE.GridHelper(16, 32, 0x334155, 0x1e293b);
 grid.rotation.x = Math.PI / 2; // GridHelper lies in its x-z plane → robot x-y
 grid.material.transparent = true;
 grid.material.opacity = 0.5;
-mapFrame.add(grid, cloud.floorPoints, cloud.points, trail.line, plan.line, truck.group, truck.footprint, truck.sensors, proj.group);
+// The cutaway (shared by the cloud and the splat), the splat's Gaussians, the solid truck and trailer
+const cutU = vrCutUniforms();
+cloud.useCut(cutU);
+const splat = new VrSplat({ shared: options.splat || null, cut: cutU });
+truck.loadSolid(new URL('../models/truck-mesh.tms', import.meta.url).href);
+mapFrame.add(grid, cloud.floorPoints, cloud.points, trail.line, plan.line, truck.group, truck.trailer, truck.footprint, truck.sensors, proj.group, splat.mesh);
 
 // Goal markers (robot coordinates): where a ray points on the ground, and the goal sent
 function ringMarker(color, r) {
@@ -316,6 +325,7 @@ const dash = new Dashboard(frameTex, {
       `frames ${link.counts.frames}`,
       p ? `pose ${p.x.toFixed(2)}, ${p.y.toFixed(2)} m` : 'no pose',
       driver.label, link.brain?.navigationResult || '',
+      splat.show ? `splat: ${splat.note}` : '',
     ];
     return {
       mode: ui.mode,
@@ -356,6 +366,8 @@ const dash = new Dashboard(frameTex, {
     { id: 'liftup', label: () => 'View\nup 0.25 m', onClick: () => { setLift(ui.driverLift + 0.25); save(); } },
     { id: 'liftdown', label: () => 'View\ndown 0.25 m', onClick: () => { setLift(ui.driverLift - 0.25); save(); } },
     { id: 'tof', label: () => `8×8 zones\n${onOff(ui.tof)}`, active: () => ui.tof, onClick: () => {ui.tof=!ui.tof;save();} },
+    { id: 'splat', label: () => `Splat\n${!splat.show ? 'off' : splat.count ? 'on' : 'on · not shown'}`, active: () => splat.show, onClick: () => { splat.setShow(!splat.show); } },
+    { id: 'cutaway', label: () => `Cut walls\n${onOff(ui.cutaway)}`, active: () => ui.cutaway, onClick: () => { ui.cutaway = !ui.cutaway; save(); } },
     { id:'follow',label:()=>`Follow\n${link.brain?.follow?.active?'on':'off'}`,active:()=>Boolean(link.brain?.follow?.active),onClick:()=>driver.follow() },
     { id:'assist',label:()=>`Driving assist\n${onOff(driver.aids.settings.assist)}`,active:()=>driver.aids.settings.assist,
       onClick:()=>{driver.aids.settings.assist=!driver.aids.settings.assist;driver.aids.save();} },
@@ -788,7 +800,7 @@ function tick() {
   truck.setPose(pTrueNow);
   // Wheels: steering from the driven path, else the steering being commanded (here, or the brain's)
   const cmdSteer = driver.input.source !== 'idle' ? driver.input.steering : link.brain?.lastCmdSteering;
-  if (pTrueNow) truck.updateWheels(pTrueNow, renderT / 1000, Number.isFinite(cmdSteer) ? cmdSteer : null);
+  const wm = pTrueNow ? truck.updateWheels(pTrueNow, renderT / 1000, Number.isFinite(cmdSteer) ? cmdSteer : null) : null;
   // Driver views: just the base's outline on the ground, however high the view
   truck.group.visible = Boolean(pTrueNow);
   truck.setLook(!pTrueNow ? 'none' : ui.mode === 'god' ? 'full' : 'outline');
@@ -799,6 +811,9 @@ function tick() {
   truck.setProximity(bs?.prox ? (hitched ? { ...bs.prox, rear: null } : bs.prox) : null,
     bs?.tof ? (hitched ? { ...bs.tof, rear: null } : bs.tof) : null, hitched);
   truck.setCollision(Boolean(link.vslam.collisionDetected));
+  // The trailer on its hitch (the cockpit sets trailerView itself; here from the brain's state)
+  if (!link.shared) { const t = bs?.trailer; link.vslam.trailerView = t ? { phi: t.fresh ? t.phiDeg * Math.PI / 180 : 0, known: t.fresh && t.zeroKnown, jackknife: t.jackknife } : null; }
+  truck.setTrailer(pTrueNow ? link.vslam._trailerOutline(pTrueNow) : null, pTrueNow?.z || 0, wm?.spin || 0);
 
   // Camera frame matched to the render time; its projection at the true pose it was taken from
   const f = link.frameFor(renderT);
@@ -875,6 +890,14 @@ function tick() {
   }
 
   const bl = presenting ? renderer.xr.getSession()?.renderState?.baseLayer : null;
+  // The head in the map frame: the splat's sort and the cutaway (both views of a headset share it)
+  const head = headInMap(presenting, worldScale);
+  const boxes = pTrueNow ? link.vslam.truckBoxes(pTrueNow) : [];
+  setVrCut(cutU, head, pTrueNow, ui.cutaway);
+  splat.setFrame(bl ? bl.framebufferWidth / 2 : renderer.domElement.width, bl ? bl.framebufferHeight : renderer.domElement.height, boxes);
+  const shownBefore = splat.count;
+  splat.tick(now, head);
+  if (splat.count !== shownBefore) dash.dirty = true;
   cloud.uniforms.uPxScale.value = (bl?.framebufferHeight || renderer.domElement.height) / 2;
   cloud.uniforms.uWorldScale.value = worldScale;
   cloud.uniforms.uSize.value = ui.pointSize;
@@ -882,6 +905,18 @@ function tick() {
   renderer.render(scene, camera);
 }
 renderer.setAnimationLoop(tick);
+
+/** The head (XR: between the eyes, last frame's; flat: the camera) in the map frame: {eye, fwd, right, up, mapPerM}. */
+const _inv = new THREE.Matrix4(), _v = new THREE.Vector3();
+function headInMap(presenting, worldScale) {
+  const cam = presenting ? renderer.xr.getCamera() : camera;
+  if (!presenting) cam.updateMatrixWorld();
+  worldRoot.updateMatrixWorld(true);
+  _inv.copy(mapFrame.matrixWorld).invert();
+  const eye = _v.setFromMatrixPosition(cam.matrixWorld).applyMatrix4(_inv).toArray();
+  const axis = (x, y, z) => new THREE.Vector3(x, y, z).transformDirection(cam.matrixWorld).transformDirection(_inv).toArray();
+  return { eye, fwd: axis(0, 0, -1), right: axis(1, 0, 0), up: axis(0, 1, 0), mapPerM: 1 / Math.max(1e-6, worldScale) };
+}
 
 // ---- Flat HUD status ----------------------------------------------------------------------------------
 
@@ -903,7 +938,7 @@ controls.enabled = ui.mode === 'god';
 window.__VR__ = {
   link, ui, cloud, dash, colours, setMode, resetView, toggleMode, consoleErrors, driver,
   /** vrtest.html drives the XR input code with synthetic controllers (no headset in CI). */
-  _test: { THREE, controllers, xrInput, godM, worldRoot, anchor, groundHit, aimMarker, goalMarker, testXr, truck, proj, camera, controls, frameCanvas, getShownFrame:()=>shownFrame, getFramePose: () => framePoseForGround, getFrameK: () => frameK },
+  _test: { THREE, renderer, controllers, xrInput, godM, worldRoot, anchor, groundHit, aimMarker, goalMarker, testXr, truck, proj, camera, controls, frameCanvas, splat, cutU, headInMap: () => headInMap(renderer.xr.isPresenting, new THREE.Vector3().setFromMatrixScale(worldRoot.matrix).x), getShownFrame:()=>shownFrame, getFramePose: () => framePoseForGround, getFrameK: () => frameK },
   /** Render now and return the canvas as a PNG data URL (no preserveDrawingBuffer needed). */
   snapshot() { tick(); return renderer.domElement.toDataURL('image/png'); },
   stats() {

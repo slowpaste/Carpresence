@@ -41,6 +41,8 @@ try {
   };
   const vm = v.voxelMap;
   vm.forEachOccupied = (x0, y0, x1, y1, fn) => { for (const [x, y, z] of room) if (x >= x0 && x <= x1 && y >= y0 && y <= y1) fn(x, y, z, 3, false, undefined); };
+  // the room's column tops, for the cutaway's walls (vm.maxZ, above the floor)
+  const columns = () => { vm.maxZ.fill(0); for (const [x, y, z] of room) { const c = vm.worldToCol(x, y); if (c >= 0 && z - (P.z || 0) > vm.maxZ[c]) vm.maxZ[c] = z - (P.z || 0); } };
   const hidden = () => {
     const c = canvas(), cam = v._get3DCameraParams(c.width, c.height), sp = v._splat;
     const p = v._shownPose(), z0 = p.z || 0, c2 = Math.cos(p.theta), s2 = Math.sin(p.theta);
@@ -85,7 +87,7 @@ try {
   v.setMapOrientation('car');
   for (const [name, build, view] of scenes) {
     if (only && !only.split(',').includes(name)) continue;
-    room = []; build();
+    room = []; build(); columns();
     const mv = v.mapView;
     mv.mode = 'follow'; mv.carYawOffset = view.yawOff; mv.orbitPitch = view.pitch * Math.PI / 180; mv.spanM = view.span; mv.spanTarget = null;
     const r = {};
