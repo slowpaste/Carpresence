@@ -161,6 +161,12 @@ class VoxelReplica {
     this.groundZ = new Float32Array(GRID_DIM * GRID_DIM).fill(NaN);
     this.defaultGround = 0;
   }
+  worldToCol(wx, wy) {   // as mapping.js VoxelMap
+    const gx = Math.floor((wx - this.originX + this.half) / this.res);
+    const gy = Math.floor((wy - this.originY + this.half) / this.res);
+    if (gx < 0 || gy < 0 || gx >= this.dim || gy >= this.dim) return -1;
+    return gy * this.dim + gx;
+  }
   groundAt(col) {
     const g = this.groundZ[col];
     return Number.isNaN(g) ? this.defaultGround : g;
@@ -184,6 +190,7 @@ export function makeReplica(vslam) {
   vslam.voxelMap = new VoxelReplica();
   vslam.logOdds = new Float32Array(GRID_DIM * GRID_DIM);
   vslam.maxHeightGrid = new Float32Array(GRID_DIM * GRID_DIM);
+  vslam.voxelMap.maxZ = vslam.maxHeightGrid;   // each column's top, as the brain's VoxelMap.maxZ (the cutaway's walls)
   vslam.keyframes = [];
   vslam.loopClosures = [];
   vslam.vioTrail = [];

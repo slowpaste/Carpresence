@@ -76,6 +76,7 @@ def main():
     ap.add_argument("--save-shots", default="", help="directory to write PNG snapshots posted by the page")
     ap.add_argument("--save-capture", default="", help="write the splat dataset posted by the page (capture=1) to this .zip")
     ap.add_argument("--window", default="1500,960", help="headless window size W,H")
+    ap.add_argument("--gpu", action="store_true", help="ask Firefox for hardware WebGL (else headless WebGL may run on the CPU)")
     ap.add_argument("--timeout", type=float, default=600)
     ap.add_argument("--assert", dest="do_assert", action="store_true")
     ap.add_argument("--adb", nargs="?", const="adb", default="",
@@ -96,6 +97,12 @@ def main():
         stderr=subprocess.DEVNULL,
     )
     profile = tempfile.mkdtemp(prefix="scx30-bench-ff-")
+    if args.gpu:
+        with open(os.path.join(profile, "user.js"), "w") as f:
+            for k, v in (("webgl.force-enabled", "true"), ("webgl.disable-fail-if-major-performance-caveat", "true"),
+                         ("layers.acceleration.force-enabled", "true"), ("gfx.webrender.software", "false"),
+                         ("webgl.out-of-process", "false")):
+                f.write(f'user_pref("{k}", {v});\n')
     browser = None
     try:
         assert ts.wait_for_port(ts.HOST, args.port, timeout=5.0), "server failed to start"
@@ -144,7 +151,8 @@ def main():
         out = Path(args.save_shots)
         out.mkdir(parents=True, exist_ok=True)
         for name, data_url in shots.items():
-            (out / f"{name}.png").write_bytes(base64.b64decode(data_url.split(",", 1)[1]))
+            ext = "jpg" if data_url.startswith("data:image/jpeg") else "png"
+            (out / f"{name}.{ext}").write_bytes(base64.b64decode(data_url.split(",", 1)[1]))
         print(f"[INFO] saved {len(shots)} snapshots to {out}")
     if msg.get("capture") and args.save_capture:
         import base64

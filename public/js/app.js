@@ -2109,6 +2109,52 @@ function frameLoop(nowMs) {
   requestAnimationFrame(frameLoop);
 }
 
+
+/** The cockpit's map canvas: the map, the splat, the camera picture and the truck in depth order. */
+function drawCockpitMap(nowMs) {
+  const mapRect = mapCanvas.getBoundingClientRect();
+  const dispW = Math.max(200, Math.round(mapRect.width));
+  const dispH = Math.max(200, Math.round(mapRect.height));
+  if (mapCanvas.width !== dispW || mapCanvas.height !== dispH) {
+    mapCanvas.width = dispW;
+    mapCanvas.height = dispH;
+  }
+  // 3D: the truck is drawn after what's behind it of the camera picture and the splat, and before
+  // what's in front of it (truck-occlusion.js), not under both whatever the angle. The splat's far
+  // part goes before the camera picture: the live picture covers the scan behind it (drawn over
+  // it, the Gaussians made the picture look see-through)
+  vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers, deferTruck: true });
+  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'far');
+  let projectionFront = null;
+  // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
+  if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
+    // The optional floating camera picture is a reference, never map geometry.
+    const cam3 = vslam._get3DCameraParams(mapCanvas.width, mapCanvas.height);
+    try {
+      let frame = camNav.frame;
+      const tofVisible = state.mode === 'live' ? liveTof8Fresh(nowMs) : state.showTofOverlay && vslam.sensorConfig.frontTof8x8;
+      if (tofVisible && vslam.projectedTofZones.length) {
+        // Composite only the display reference; the camera used for painting stays raw.
+        if (projectedCameraCanvas.width !== frame.sw || projectedCameraCanvas.height !== frame.sh) {
+          projectedCameraCanvas.width = frame.sw; projectedCameraCanvas.height = frame.sh;
+        }
+        projectedCameraCtx.clearRect(0,0,frame.sw,frame.sh);
+        projectedCameraCtx.drawImage(frame.src,0,0,frame.sw,frame.sh);
+        drawToF8x8Overlay(projectedCameraCtx,0,0,frame.sw,frame.sh);
+        frame = {...frame,src:projectedCameraCanvas};
+      }
+      const eye = [cam3.cx + cam3.sinY * cam3.cosP * cam3.dist, cam3.cy - cam3.cosY * cam3.cosP * cam3.dist, cam3.cz + cam3.sinP * cam3.dist];
+      projectionFront = drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude },
+        { floor: false, maxM: state.mapLayers.camProjectM, truck: cam3.truckBoxes ? { eye, boxes: cam3.truckBoxes } : null });
+    } catch (err) { console.warn('camera projection', err); }
+  }
+  vslam.drawDeferredTruck(mapCtx);
+  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'near');
+  if (typeof projectionFront === 'function') { try { projectionFront(); } catch (err) { console.warn('camera projection', err); } }
+  drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
+  drawFollow(mapCtx, mapCanvas.width, mapCanvas.height, followNow());
+}
+
 function frameStep(nowMs) {
   if(vrLink && state.mode==='live')vrLink.state=state.wsConnected?'open':'down';
   const dt = clamp((nowMs - state.lastFrameMs) / 1000, 0.005, 0.05);
@@ -2480,54 +2526,14 @@ function frameStep(nowMs) {
   updateLagChip(nowMs);
   document.body.classList.toggle('has-gamepad', gamepad.gamepadIndex !== null && gamepad.gamepadIndex !== undefined);
 
-  // 4. Map (backing store matches CSS size so pixels are square)
-  const mapRect = mapCanvas.getBoundingClientRect();
-  const dispW = Math.max(200, Math.round(mapRect.width));
-  const dispH = Math.max(200, Math.round(mapRect.height));
-  if (mapCanvas.width !== dispW || mapCanvas.height !== dispH) {
-    mapCanvas.width = dispW;
-    mapCanvas.height = dispH;
-  }
-  // 3D: the truck is drawn after what's behind it of the camera picture and the splat, and before
-  // what's in front of it (truck-occlusion.js), not under both whatever the angle. The splat's far
-  // part goes before the camera picture: the live picture covers the scan behind it (drawn over
-  // it, the Gaussians made the picture look see-through)
-  vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers, deferTruck: true });
+  // 4. Map (backing store matches CSS size so pixels are square). Not while a headset shows VR:
+  // the page is hidden then, and its 3D map's own copy of the splat (another full set of Gaussians
+  // and their sorting) would cost the headset's frames. The splat's placement still follows the map.
   splatLayer.tick(nowMs);
-  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'far');
-  let projectionFront = null;
-  // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
-  if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
-    // The optional floating camera picture is a reference, never map geometry.
-    const cam3 = vslam._get3DCameraParams(mapCanvas.width, mapCanvas.height);
-    try {
-      let frame = camNav.frame;
-      const tofVisible = state.mode === 'live' ? liveTof8Fresh(nowMs) : state.showTofOverlay && vslam.sensorConfig.frontTof8x8;
-      if (tofVisible && vslam.projectedTofZones.length) {
-        // Composite only the display reference; the camera used for painting stays raw.
-        if (projectedCameraCanvas.width !== frame.sw || projectedCameraCanvas.height !== frame.sh) {
-          projectedCameraCanvas.width = frame.sw; projectedCameraCanvas.height = frame.sh;
-        }
-        projectedCameraCtx.clearRect(0,0,frame.sw,frame.sh);
-        projectedCameraCtx.drawImage(frame.src,0,0,frame.sw,frame.sh);
-        drawToF8x8Overlay(projectedCameraCtx,0,0,frame.sw,frame.sh);
-        frame = {...frame,src:projectedCameraCanvas};
-      }
-      const eye = [cam3.cx + cam3.sinY * cam3.cosP * cam3.dist, cam3.cy - cam3.cosY * cam3.cosP * cam3.dist, cam3.cz + cam3.sinP * cam3.dist];
-      projectionFront = drawMapProjection(mapCtx, (x, y, z) => vslam._project3D(x, y, z, cam3), { ...frame, pose: { ...camNav.pose, z: vslam.pose.z || 0 }, attitude: camNav.attitude },
-        { floor: false, maxM: state.mapLayers.camProjectM, truck: cam3.truckBoxes ? { eye, boxes: cam3.truckBoxes } : null });
-    } catch (err) { console.warn('camera projection', err); }
-  }
-  vslam.drawDeferredTruck(mapCtx);
-  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'near');
-  if (typeof projectionFront === 'function') { try { projectionFront(); } catch (err) { console.warn('camera projection', err); } }
-  drawPeople(mapCtx, mapCanvas.width, mapCanvas.height, remoteBrain() ? state.brainPeople : peopleTracker.people.map((p) => [p.x, p.y]));
-  const followState = followNow();
-  drawFollow(mapCtx, mapCanvas.width, mapCanvas.height, followState);
-  syncFollowButton(followState);
-
+  if (!xr) drawCockpitMap(nowMs);
   // Compass needle: north on screen is rotated clockwise by the current view yaw
   compassNeedle.style.transform = `rotate(${vslam.getMapViewYaw()}rad)`;
+  syncFollowButton(followNow());
 
   // 5. Status
   const espState = espSnap.state || 'ARMING';
