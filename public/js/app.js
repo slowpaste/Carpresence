@@ -2489,8 +2489,12 @@ function frameStep(nowMs) {
     mapCanvas.height = dispH;
   }
   // 3D: the truck is drawn after what's behind it of the camera picture and the splat, and before
-  // what's in front of it (truck-occlusion.js), not under both whatever the angle
+  // what's in front of it (truck-occlusion.js), not under both whatever the angle. The splat's far
+  // part goes before the camera picture: the live picture covers the scan behind it (drawn over
+  // it, the Gaussians made the picture look see-through)
   vslam.renderTopDownMap(mapCtx, mapCanvas.width, mapCanvas.height, { layers: state.mapLayers, deferTruck: true });
+  splatLayer.tick(nowMs);
+  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'far');
   let projectionFront = null;
   // The camera picture laid into the 3D map (floor ahead + 3 m dome), at the pose it was taken
   if (state.mapLayers.camProject !== 'off' && vslam.mapView.is3D && camNav?.frame) {
@@ -2514,8 +2518,6 @@ function frameStep(nowMs) {
         { floor: false, maxM: state.mapLayers.camProjectM, truck: cam3.truckBoxes ? { eye, boxes: cam3.truckBoxes } : null });
     } catch (err) { console.warn('camera projection', err); }
   }
-  splatLayer.tick(nowMs);
-  splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'far');
   vslam.drawDeferredTruck(mapCtx);
   splatLayer.draw(mapCtx, mapCanvas.width, mapCanvas.height, 'near');
   if (typeof projectionFront === 'function') { try { projectionFront(); } catch (err) { console.warn('camera projection', err); } }
