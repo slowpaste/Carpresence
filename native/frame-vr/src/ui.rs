@@ -158,6 +158,8 @@ pub struct MenuModel {
     pub colour_camera: bool,
     pub zones_on: bool,
     pub smoothing: u8,
+    pub assist: bool,
+    pub assist_offered: bool,
     pub status: Vec<(String, String)>,
 }
 
@@ -192,6 +194,7 @@ pub enum Action {
     Colours(bool), // camera
     ZonesToggle,
     Smoothing(u8),
+    AssistToggle,
 }
 
 pub const SMOOTHING_S: [f32; 3] = [0.3, 0.8, 2.0];
@@ -335,6 +338,8 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
                 let rec = m.recover.as_deref();
                 p.button(x, y, half, 72.0, "Recover", Some(rec.unwrap_or(&m.rollover)), if rec.is_some() { WARN } else { CARD }, Action::Recover, rec.is_some());
                 p.button(x2, y, half, 72.0, if m.clear_confirm { "Tap again" } else { "Clear map" }, Some(if m.clear_confirm { "to clear the map" } else { "starts a new map" }), if m.clear_confirm { DANGER } else { CARD }, Action::ClearMap, true);
+                y += 86.0;
+                p.switch(x, y, cw, 84.0, "Assist on the truck", Some(if !m.assist_offered { "Not offered by the truck now: raw steering and throttle" } else if m.assist { "It slows near obstacles and steers the trailer reversing" } else { "Off: raw steering and throttle" }), m.assist, Action::AssistToggle);
             }
         }
         1 => {

@@ -264,6 +264,7 @@ struct Prefs {
     colour_camera: bool,
     zones_on: bool,
     smoothing: u8,
+    assist: bool,    // drive through the brain's assist when it offers it
     arc: bool,       // the pointer: an arc (thrown) instead of a straight laser
     arc_speed: f32,  // m/s along the ray
 }
@@ -272,7 +273,7 @@ impl Default for Prefs {
     fn default() -> Self {
         Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false, foveation: 1,
             cutaway: true, floor_on: true, trail_on: true, path_on: true, point_size: 1, cam_dist: 2, cam_opacity: 1.0, driver_style: 0, driver_lift: 0.0,
-            colour_camera: true, zones_on: true, smoothing: 1, arc: true, arc_speed: 5.0 }
+            colour_camera: true, zones_on: true, smoothing: 1, assist: true, arc: true, arc_speed: 5.0 }
     }
 }
 
@@ -1504,6 +1505,7 @@ fn main() -> Result<()> {
                     Colours(cam_) => prefs.colour_camera = cam_,
                     ZonesToggle => prefs.zones_on = !prefs.zones_on,
                     Smoothing(k) => prefs.smoothing = k.min(2),
+                    AssistToggle => prefs.assist = !prefs.assist,
                     Lift(k) => prefs.driver_lift = if k == 0 { 0.0 } else { (prefs.driver_lift + 0.25 * k as f32).clamp(-0.5, 2.0) },
                 }
             }
@@ -1523,6 +1525,7 @@ fn main() -> Result<()> {
                 }
                 d.enabled = drive_on;
                 d.fast = prefs.fast;
+                d.assist = prefs.assist;
                 d.held = held;
                 d.steering = if held && mv_in.is_active { mv_in.current_state.x } else { 0.0 };
                 d.throttle = if held { (fwd_v - rev_v).clamp(-1.0, 1.0) } else { 0.0 };
@@ -1835,6 +1838,8 @@ fn main() -> Result<()> {
             menu.colour_camera = prefs.colour_camera;
             menu.zones_on = prefs.zones_on;
             menu.smoothing = prefs.smoothing;
+            menu.assist = prefs.assist;
+            menu.assist_offered = link.as_ref().is_some_and(|l| l.state.lock().unwrap().can_drive.is_some_and(|t| t.elapsed().as_secs_f32() < 0.6));
             strip.view = if prefs.driver_view { format!("Driver view {}", DRIVER_LABELS[prefs.driver_scale]) } else { format!("Tabletop {}", TABLE_LABELS[prefs.table_scale]) };
             strip.estop = d.estop;
             let mut status = Vec::new();
@@ -1868,7 +1873,7 @@ fn main() -> Result<()> {
                     strip.activity = if d.estop {
                         String::new()
                     } else if d.held && (d.steering != 0.0 || d.throttle != 0.0) {
-                        "Driving".into()
+                        if prefs.assist && s.can_drive.is_some_and(|t| t.elapsed().as_secs_f32() < 0.6) { "Driving · assisted".into() } else { "Driving".into() }
                     } else if s.following {
                         if s.follow_label.is_empty() { "Following".into() } else { format!("Following: {}", s.follow_label) }
                     } else if s.exploring {

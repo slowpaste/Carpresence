@@ -163,6 +163,10 @@ pub struct State {
     pub tof8_cal: [f32; 5],
     /// The simulator's 8x8 zones, already projected into its camera (u, v, w, h normalised; m; obstacle)
     pub sim_zones: Vec<(f32, f32, f32, bool)>,
+    /// The brain offers assisted driving (brain_state caps 'drive'), as of when
+    pub can_drive: Option<Instant>,
+    /// Top speed (m/s) in crawl and fast, from the brain's learned speed curve (brain_model)
+    pub v_max: (f32, f32),
     /// The brain's voxels (map metres) and whether each is ground; map_seq bumps on each map
     pub voxels: Vec<([f32; 3], bool)>,
     pub map_seq: u64,
@@ -210,10 +214,15 @@ impl Default for State {
             follow_label: String::new(), nav_result: String::new(), map_lost: false, rollover: None, phone_online: None,
             events: Vec::new(), cam: None, goal: None, planned: Vec::new(), prox: None, trailer: None, trail: Vec::new(),
             collision: false, tof: None, tof8: None, tof8_cal: [0.0, 0.0, 0.0, 0.0, 60.0], sim_zones: Vec::new(),
+            can_drive: None, v_max: V_MAX_PHYSICS,
             voxels: Vec::new(), map_seq: 0, frame: None, frames: 0, states: 0, clock_offset: None, rtt_ms: None,
         }
     }
 }
+
+/// Top speeds without a learned curve (navigation.js maxSpeed from vehicle-spec.js: 7.4 V, 5000 KV,
+/// 131.58:1, 35 mm tyres → 0.515 m/s; crawl allows 225 of the 500 µs).
+pub const V_MAX_PHYSICS: (f32, f32) = (0.515 * 225.0 / 500.0, 0.515);
 
 /// What a navigation result means, in words (as the web view's labels).
 pub fn nav_text(r: &str) -> &str {
@@ -248,6 +257,7 @@ pub struct DriveInput {
     pub estop: bool,
     pub enabled: bool,  // "Drive from this headset" (--drive starts with it on)
     pub fast: bool,     // off: crawl mode (the cockpit's default)
+    pub assist: bool,   // send speed + turn for the brain's assist when it offers it
 }
 
 impl Link {
@@ -296,6 +306,7 @@ impl Link {
             let mut seq = 0u8;
             let mut last_active = Instant::now() - Duration::from_secs(10);
             let mut cancelled = false;
+            let mut last_drive = Instant::now() - Duration::from_secs(1);
             loop {
                 std::thread::sleep(Duration::from_millis(19));
                 let d = *drive.lock().unwrap();
@@ -319,6 +330,28 @@ impl Link {
                 }
                 let live = manual || (d.enabled && d.estop) || last_active.elapsed() < Duration::from_millis(400);
                 if !d.enabled || !live {
+                    continue;
+                }
+                // Assisted (vr-drive.js): the brain offers it and assist is on: speed + turn at 30 Hz,
+                // the brain turns them into throttle and steering (E-STOP stays a raw frame)
+                let (can_drive, v_max) = {
+                    let s = state.lock().unwrap();
+                    (s.can_drive.is_some_and(|t| t.elapsed() < Duration::from_millis(600)), s.v_max)
+                };
+                if d.assist && can_drive && !d.estop {
+                    if last_drive.elapsed() < Duration::from_millis(33) {
+                        continue;
+                    }
+                    last_drive = Instant::now();
+                    let v = thr * if d.fast { v_max.1 } else { v_max.0 };
+                    let k = (-steer * 0.56f32).tan() / 0.099; // navigation.js curvatureForSteering: steerSign −1, 0.56 rad, 99 mm
+                    let mut msg = serde_json::json!({ "type": "drive", "v": (v * 1e4).round() / 1e4, "k": (k * 1e3).round() / 1e3, "steering": (steer * 1e3).round() / 1e3, "throttle": (thr * 1e3).round() / 1e3, "hold": false, "crawl": !d.fast });
+                    if let Some(o) = offset {
+                        msg["t"] = serde_json::json!((now_ms() + o).round() as i64);
+                        msg["ttl"] = serde_json::json!(1500);
+                    }
+                    queued.fetch_add(1, Ordering::Relaxed);
+                    let _ = out.send(msg.to_string());
                     continue;
                 }
                 seq = seq.wrapping_add(1);
@@ -465,6 +498,9 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                             s.prox = pr.is_object().then(|| ["front", "left", "right", "rear"].map(|k| pr[k].as_f64().map(|v| v as f32)));
                             let tr = &d["trailer"];
                             s.collision = d["collisionDetected"].as_bool().unwrap_or(false);
+                            if d["caps"].as_array().is_some_and(|c| c.iter().any(|x| x == "drive")) {
+                                s.can_drive = Some(Instant::now());
+                            }
                             let tf = &d["tof"];
                             s.tof = tf.is_object().then(|| ["front", "left", "right", "rear"].map(|k| tf[k].as_f64().filter(|v| *v > 0.0).map(|v| v as f32)));
                             let tc = &d["tofCalibration"];
@@ -495,6 +531,16 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                                     roll: f(&m["rollRad"], 0.0),
                                 });
                             }
+                        }
+                    }
+                    Some("brain_model") => {
+                        // The learned ESC curve (speed-curve.js): its 20 µs bins forward; the top speeds
+                        // are the bins at the crawl limit (225 µs) and full (500 µs) when they have data
+                        let f = &v["speedCurve"]["f"];
+                        if let Some(bins) = f.as_array() {
+                            let at = |i: usize| bins.get(i).and_then(|b| Some((b[0].as_f64()? as f32, b[1].as_f64()? as f32))).filter(|(v, w)| *w > 0.0 && *v > 0.0).map(|(v, _)| v);
+                            let mut s = st.lock().unwrap();
+                            s.v_max = (at(11).unwrap_or(V_MAX_PHYSICS.0), at(24).unwrap_or(V_MAX_PHYSICS.1));
                         }
                     }
                     Some("tof8x8") => {
