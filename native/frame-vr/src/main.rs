@@ -11,7 +11,7 @@
 //! the room starts with the map's origin at the play area's centre, on its floor. From the relay
 //! (relay.rs): the truck at its pose, the brain's map as points, the camera picture from the truck.
 //! Controls: grips drag the world (one hand moves it, both turn and scale it); the right stick
-//! turns in snaps and moves you up/down; the right laser + A sends the truck there; Y opens the
+//! turns you smoothly and moves you up/down; the right laser + A sends the truck there; Y opens the
 //! wrist menu (Drive / View / Status), worked with the right laser and trigger; B is E-STOP.
 //! Driving ("Drive from this headset" in the menu, or --drive at start), like a game pad: right
 //! trigger forward, left trigger reverse, left stick steers. A status strip low in the view shows the link, the
@@ -268,6 +268,12 @@ fn prefs_path() -> std::path::PathBuf {
 
 fn yaw_of(fwd: Vec3) -> f32 {
     f32::atan2(-fwd.x, -fwd.z) // Ry(yaw) turns -z to fwd
+}
+
+/// Smooth turning from the right stick: up to 90°/s, gentle near the centre.
+fn turn_rate(x: f32) -> f32 {
+    let x = (x.abs() - 0.1).max(0.0) / 0.9 * x.signum();
+    x * x.abs() * 90f32.to_radians()
 }
 
 fn wrap(a: f32) -> f32 {
@@ -1029,7 +1035,6 @@ fn main() -> Result<()> {
         let base = Mat4::from_cols_array(&[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]);
         let mut nav = base; // stage <- map
         let mut sorted_at: Option<Vec3> = None;
-        let mut turn_latch = false;
 
         // ---- Main loop ---------------------------------------------------------------------------
         let mut events = xr::EventDataBuffer::new();
@@ -1336,12 +1341,8 @@ fn main() -> Result<()> {
                 if let (true, Some(an)) = (tn_in.is_active, anchor.as_mut()) {
                     // the right stick turns you in the cab
                     let x = tn_in.current_state.x;
-                    if x.abs() > 0.7 && !turn_latch {
-                        let ang = if x > 0.0 { -30f32.to_radians() } else { 30f32.to_radians() };
-                        *an = *an * Mat4::from_rotation_y(-ang);
-                        turn_latch = true;
-                    } else if x.abs() < 0.3 {
-                        turn_latch = false;
+                    if x.abs() > 0.1 {
+                        *an = *an * Mat4::from_rotation_y(turn_rate(x) * dt); // right: you turn right
                     }
                 }
             } else {
@@ -1361,16 +1362,13 @@ fn main() -> Result<()> {
                     _ => {}
                 }
                 grab_prev = (lp, rp);
-                // Right stick: turn in 30° snaps about the head, rise and sink (the left stick only steers)
+                // Right stick: turn smoothly about the head, rise and sink (the left stick only steers)
                 if tn_in.is_active {
                     let x = tn_in.current_state.x;
-                    if x.abs() > 0.7 && !turn_latch {
-                        let ang = if x > 0.0 { 30f32.to_radians() } else { -30f32.to_radians() }; // right: you turn right (the world turns left)
+                    if x.abs() > 0.1 {
+                        // right: you turn right (the world turns about your head)
                         let pivot = Vec3::new(head_p.x, 0.0, head_p.z);
-                        nav = Mat4::from_translation(pivot) * Mat4::from_rotation_y(ang) * Mat4::from_translation(-pivot) * nav;
-                        turn_latch = true;
-                    } else if x.abs() < 0.3 {
-                        turn_latch = false;
+                        nav = Mat4::from_translation(pivot) * Mat4::from_rotation_y(turn_rate(x) * dt) * Mat4::from_translation(-pivot) * nav;
                     }
                     let y = tn_in.current_state.y;
                     if y.abs() > 0.2 {
