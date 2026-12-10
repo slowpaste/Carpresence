@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
 
 pub const MENU_W: u32 = 800;
-pub const MENU_H: u32 = 672;
+pub const MENU_H: u32 = 760;
 pub const STRIP_W: u32 = 960;
 pub const STRIP_H: u32 = 150;
 
@@ -155,6 +155,9 @@ pub struct MenuModel {
     pub cam_opacity: f32,
     pub driver_style: u8,
     pub lift: f32,
+    pub colour_camera: bool,
+    pub zones_on: bool,
+    pub smoothing: u8,
     pub status: Vec<(String, String)>,
 }
 
@@ -186,7 +189,12 @@ pub enum Action {
     CamOpacity,
     DriverStyle(u8),
     Lift(i8), // -1 lower, 0 back to level, +1 higher
+    Colours(bool), // camera
+    ZonesToggle,
+    Smoothing(u8),
 }
+
+pub const SMOOTHING_S: [f32; 3] = [0.3, 0.8, 2.0];
 
 pub const CAM_DISTS: [f32; 4] = [0.5, 1.0, 1.5, 3.0];
 
@@ -343,6 +351,12 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
                 y += 36.0;
                 p.segmented(x, y, cw, 58.0, &["Smoothed", "Level", "Raw (bounces)"], m.driver_style as usize, &[Action::DriverStyle(0), Action::DriverStyle(1), Action::DriverStyle(2)]);
                 y += 72.0;
+                if m.driver_style == 0 {
+                    let labels: Vec<String> = SMOOTHING_S.iter().map(|t| format!("Smoothing {t} s")).collect();
+                    let l: Vec<&str> = labels.iter().map(String::as_str).collect();
+                    p.segmented(x, y, cw, 58.0, &l, m.smoothing as usize, &[Action::Smoothing(0), Action::Smoothing(1), Action::Smoothing(2)]);
+                    y += 72.0;
+                }
                 let mid = if m.lift.abs() < 0.01 { "Height: camera".to_string() } else { format!("Height: {:+.2} m", m.lift) };
                 p.segmented(x, y, cw, 58.0, &["Lower", &mid, "Higher"], usize::MAX, &[Action::Lift(-1), Action::Lift(0), Action::Lift(1)]);
                 y += 72.0;
@@ -364,6 +378,9 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
             y += 86.0;
             p.switch(x, y, half, 72.0, "Map points", None, m.points_on, Action::PointsToggle);
             p.segmented(x2, y, half, 72.0, &["Small", "Medium", "Large"], m.point_size as usize, &[Action::PointSize(0), Action::PointSize(1), Action::PointSize(2)]);
+            y += 86.0;
+            p.segmented(x, y, half, 72.0, &["By height", "From camera"], m.colour_camera as usize, &[Action::Colours(false), Action::Colours(true)]);
+            p.switch(x2, y, half, 72.0, "Depth sensors", None, m.zones_on, Action::ZonesToggle);
             y += 86.0;
             p.switch(x, y, half, 72.0, "Trail", None, m.trail_on, Action::TrailToggle);
             p.switch(x2, y, half, 72.0, "Planned path", None, m.path_on, Action::PathToggle);

@@ -129,7 +129,6 @@ impl Default for CamCal {
 }
 
 /// What the view reads; written by the link thread.
-#[derive(Default)]
 pub struct State {
     pub connected: bool,
     pub pose: Option<(Instant, Pose)>,
@@ -155,6 +154,15 @@ pub struct State {
     pub trailer: Option<f32>,
     /// The truck's path (from the map)
     pub trail: Vec<[f32; 3]>,
+    pub collision: bool,
+    /// The perimeter ToF readings (m): front, left, right, rear (None: no reading)
+    pub tof: Option<[Option<f32>; 4]>,
+    /// The 8x8 depth sensor: its latest frame (distances mm, status, its fov) and when it came
+    pub tof8: Option<(Vec<f32>, Vec<i64>, Option<f32>, Instant)>,
+    /// Its calibration (yaw, pitch, roll deg; height trim mm; fov deg)
+    pub tof8_cal: [f32; 5],
+    /// The simulator's 8x8 zones, already projected into its camera (u, v, w, h normalised; m; obstacle)
+    pub sim_zones: Vec<(f32, f32, f32, bool)>,
     /// The brain's voxels (map metres) and whether each is ground; map_seq bumps on each map
     pub voxels: Vec<([f32; 3], bool)>,
     pub map_seq: u64,
@@ -193,6 +201,18 @@ fn decode_map(b: &[u8]) -> Option<(Vec<([f32; 3], bool)>, Vec<[f32; 3]>)> {
     let f32at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
     let trail = (0..n_trail).map(|i| [f32at(o + i * 12), f32at(o + i * 12 + 4), f32at(o + i * 12 + 8)]).collect();
     Some((out, trail))
+}
+
+impl Default for State {
+    fn default() -> Self {
+        State {
+            connected: false, pose: None, prev_pose: None, sim: false, autonomy: false, exploring: false, following: false,
+            follow_label: String::new(), nav_result: String::new(), map_lost: false, rollover: None, phone_online: None,
+            events: Vec::new(), cam: None, goal: None, planned: Vec::new(), prox: None, trailer: None, trail: Vec::new(),
+            collision: false, tof: None, tof8: None, tof8_cal: [0.0, 0.0, 0.0, 0.0, 60.0], sim_zones: Vec::new(),
+            voxels: Vec::new(), map_seq: 0, frame: None, frames: 0, states: 0, clock_offset: None, rtt_ms: None,
+        }
+    }
 }
 
 /// What a navigation result means, in words (as the web view's labels).
@@ -444,6 +464,17 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                             let pr = &d["prox"];
                             s.prox = pr.is_object().then(|| ["front", "left", "right", "rear"].map(|k| pr[k].as_f64().map(|v| v as f32)));
                             let tr = &d["trailer"];
+                            s.collision = d["collisionDetected"].as_bool().unwrap_or(false);
+                            let tf = &d["tof"];
+                            s.tof = tf.is_object().then(|| ["front", "left", "right", "rear"].map(|k| tf[k].as_f64().filter(|v| *v > 0.0).map(|v| v as f32)));
+                            let tc = &d["tofCalibration"];
+                            if tc.is_object() {
+                                let g = |k: &str, d: f32| tc[k].as_f64().map(|v| v as f32).unwrap_or(d);
+                                s.tof8_cal = [g("yawDeg", 0.0), g("pitchDeg", 0.0), g("rollDeg", 0.0), g("offsetMm", 0.0), g("fovDeg", 60.0)];
+                            }
+                            s.sim_zones = d["projectedTofZones"].as_array().map(|a| {
+                                a.iter().filter_map(|z| Some((z["uNorm"].as_f64()? as f32, z["vNorm"].as_f64()? as f32, z["distM"].as_f64()? as f32, z["isObstacle"].as_bool().unwrap_or(false)))).collect()
+                            }).unwrap_or_default();
                             s.trailer = tr.is_object().then(|| if tr["fresh"].as_bool().unwrap_or(false) { tr["phiDeg"].as_f64().unwrap_or(0.0) as f32 } else { 0.0 }.to_radians());
                             s.states += 1;
                             let c = &d["cameraCalibration"];
@@ -463,6 +494,15 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                                     yaw: f(&m["yawRad"], 0.0),
                                     roll: f(&m["rollRad"], 0.0),
                                 });
+                            }
+                        }
+                    }
+                    Some("tof8x8") => {
+                        let d = &v["data"];
+                        if let (Some(dist), Some(stat)) = (d["distancesMm"].as_array(), d["status"].as_array()) {
+                            if dist.len() == 64 && stat.len() == 64 {
+                                let mut s = st.lock().unwrap();
+                                s.tof8 = Some((dist.iter().map(|x| x.as_f64().unwrap_or(f64::NAN) as f32).collect(), stat.iter().map(|x| x.as_i64().unwrap_or(0)).collect(), d["fovDeg"].as_f64().map(|v| v as f32), Instant::now()));
                             }
                         }
                     }

@@ -11,7 +11,8 @@
 //! the room starts with the map's origin at the play area's centre, on its floor. From the relay
 //! (relay.rs): the truck at its pose, the brain's map as points, the camera picture from the truck.
 //! Controls: grips drag the world (one hand moves it, both turn and scale it); the right stick
-//! turns you smoothly and moves you up/down; the right laser + A sends the truck there; Y opens the
+//! turns you smoothly and moves you up/down (with the arc pointer: throws it further / nearer); the
+//! right pointer (a laser, or an arc: click the right stick) + A sends the truck there; Y opens the
 //! wrist menu (Drive / View / Status), worked with the right laser and trigger; B is E-STOP.
 //! Driving ("Drive from this headset" in the menu, or --drive at start), like a game pad: right
 //! trigger forward, left trigger reverse, left stick steers. A status strip low in the view shows the link, the
@@ -260,12 +261,18 @@ struct Prefs {
     cam_opacity: f32,
     driver_style: u8, // 0 smoothed, 1 level (unsmoothed), 2 raw (the camera's own tilt)
     driver_lift: f32,
+    colour_camera: bool,
+    zones_on: bool,
+    smoothing: u8,
+    arc: bool,       // the pointer: an arc (thrown) instead of a straight laser
+    arc_speed: f32,  // m/s along the ray
 }
 
 impl Default for Prefs {
     fn default() -> Self {
         Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false, foveation: 1,
-            cutaway: false, floor_on: true, trail_on: true, path_on: true, point_size: 1, cam_dist: 2, cam_opacity: 1.0, driver_style: 0, driver_lift: 0.0 }
+            cutaway: true, floor_on: true, trail_on: true, path_on: true, point_size: 1, cam_dist: 2, cam_opacity: 1.0, driver_style: 0, driver_lift: 0.0,
+            colour_camera: true, zones_on: true, smoothing: 1, arc: true, arc_speed: 5.0 }
     }
 }
 
@@ -290,6 +297,72 @@ fn truck_mat(p: relay::Pose) -> Mat4 {
 fn camera_mat(p: relay::Pose, c: &relay::CamCal) -> Mat4 {
     truck_mat(p) * Mat4::from_translation(Vec3::from(c.mount)) * Mat4::from_rotation_z(c.yaw) * Mat4::from_rotation_y(-c.pitch_up) * Mat4::from_rotation_x(c.roll)
 }
+
+/// Colours the map's points a camera picture sees (the front-most in each cell of a coarse depth
+/// grid, so what stands behind keeps its colour), blending into cols. Returns how many it coloured.
+fn colour_from_picture(vox: &[([f32; 3], bool)], px: &[u8], w: u32, h: u32, cam_m: Mat4, c: &relay::CamCal, cols: &mut std::collections::HashMap<[i16; 3], [u8; 3]>) -> usize {
+    const GW: usize = 96;
+    const GH: usize = 72;
+    let inv = cam_m.inverse(); // map -> camera (x forward, y left, z up)
+    let (sx, sy) = (w as f32 / c.w, h as f32 / c.h);
+    let mut depth = vec![f32::INFINITY; GW * GH];
+    let mut hits = Vec::new();
+    for (i, (p, _)) in vox.iter().enumerate() {
+        let q = inv.transform_point3(Vec3::from(*p));
+        if q.x < 0.05 || q.x > 4.0 {
+            continue;
+        }
+        let u = c.cx * sx + c.fx * sx * (-q.y / q.x);
+        let v = c.cy * sy + c.fy * sy * (-q.z / q.x);
+        if u < 0.0 || v < 0.0 || u >= w as f32 || v >= h as f32 {
+            continue;
+        }
+        let cell = ((v / h as f32 * GH as f32) as usize).min(GH - 1) * GW + ((u / w as f32 * GW as f32) as usize).min(GW - 1);
+        depth[cell] = depth[cell].min(q.x);
+        hits.push((i, u as u32, v as u32, cell, q.x));
+    }
+    let mut n = 0;
+    for (i, u, v, cell, d) in hits {
+        if d > depth[cell] + 0.06 {
+            continue;
+        }
+        let o = ((v * w + u) * 4) as usize;
+        let rgb = [px[o], px[o + 1], px[o + 2]];
+        let p = vox[i].0;
+        let e = cols.entry([(p[0] * 1000.0) as i16, (p[1] * 1000.0) as i16, (p[2] * 1000.0) as i16]).or_insert(rgb);
+        for k in 0..3 {
+            e[k] = ((e[k] as u16 + rgb[k] as u16) / 2) as u8;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// An 8x8 depth zone in the body frame (vslam.js projectToFZones: the sensor on the hood, angled
+/// down 6.9°, with its yaw / pitch / roll trims and height trim): forward, left, up. cal: yaw,
+/// pitch, roll (deg), height trim (mm), fov (deg).
+fn tof8_point(row: usize, col: usize, dist: f32, cal: [f32; 5]) -> Vec3 {
+    let fov = cal[4].to_radians();
+    let (yaw, pitch, roll) = (cal[0].to_radians(), cal[1].to_radians(), cal[2].to_radians());
+    let (c8, s8) = (6.9f32.to_radians().cos(), 6.9f32.to_radians().sin());
+    let o8 = [0.079, 0.0, 0.053 + cal[3] / 1000.0];
+    let tx = (((col as f32 + 0.5) / 8.0 - 0.5) * fov).tan();
+    let ty = (((row as f32 + 0.5) / 8.0 - 0.5) * fov).tan();
+    let inv = 1.0 / (tx * tx + ty * ty + 1.0).sqrt();
+    let (lx, ly, lz) = (dist * tx * inv, dist * ty * inv, dist * inv);
+    let rx1 = lx * yaw.cos() + lz * yaw.sin();
+    let rz1 = -lx * yaw.sin() + lz * yaw.cos();
+    let ry2 = ly * pitch.cos() - rz1 * pitch.sin();
+    let rz2 = ly * pitch.sin() + rz1 * pitch.cos();
+    let fwd = o8[0] + rz2 * c8 - ry2 * s8;
+    let (l0, u0) = (-rx1, -rz2 * s8 - ry2 * c8);
+    let left = l0 * roll.cos() + u0 * roll.sin();
+    let up = o8[2] + u0 * roll.cos() - l0 * roll.sin();
+    Vec3::new(fwd, left, up)
+}
+
+/// The perimeter ToF sensors (vehicle-spec.js LAYOUT.tofs): index into State::tof, position, yaw.
+const TOF_SENSORS: [(usize, [f32; 3], f32); 3] = [(1, [0.005, 0.038, 0.038], 1.0472), (2, [0.005, -0.038, 0.038], -1.0472), (3, [-0.079, 0.0, 0.038], std::f32::consts::PI)];
 
 /// A flat ribbon along the floor through pts (map frame), w wide.
 fn ribbon(pts: &[Vec3], w: f32, col: u32, out: &mut Vec<[u32; 4]>) {
@@ -654,6 +727,7 @@ fn main() -> Result<()> {
         let reverse = actions.create_action::<f32>("reverse", "Reverse", &[])?;
         let estop_btn = actions.create_action::<bool>("estop", "E-STOP", &[])?;
         let menu_btn = actions.create_action::<bool>("menu", "Menu", &[])?;
+        let pointer_btn = actions.create_action::<bool>("pointer", "Straight or arc pointer", &[])?;
         let go_btn = actions.create_action::<bool>("go", "Go here", &[])?;
         let lsqueeze = actions.create_action::<f32>("lgrab", "Grab (left)", &[])?;
         let rsqueeze = actions.create_action::<f32>("rgrab", "Grab (right)", &[])?;
@@ -671,6 +745,7 @@ fn main() -> Result<()> {
                 xr::Binding::new(&estop_btn, path("/user/hand/right/input/b/click")),
                 xr::Binding::new(&menu_btn, path("/user/hand/left/input/y/click")),
                 xr::Binding::new(&go_btn, path("/user/hand/right/input/a/click")),
+                xr::Binding::new(&pointer_btn, path("/user/hand/right/input/thumbstick/click")),
                 xr::Binding::new(&lsqueeze, path("/user/hand/left/input/squeeze/value")),
                 xr::Binding::new(&rsqueeze, path("/user/hand/right/input/squeeze/value")),
                 xr::Binding::new(&lgrip_act, path("/user/hand/left/input/grip/pose")),
@@ -688,6 +763,7 @@ fn main() -> Result<()> {
                 xr::Binding::new(&estop_btn, path("/user/hand/right/input/b/click")),
                 xr::Binding::new(&menu_btn, path("/user/hand/left/input/b/click")),
                 xr::Binding::new(&go_btn, path("/user/hand/right/input/a/click")),
+                xr::Binding::new(&pointer_btn, path("/user/hand/right/input/thumbstick/click")),
                 xr::Binding::new(&lsqueeze, path("/user/hand/left/input/squeeze/value")),
                 xr::Binding::new(&rsqueeze, path("/user/hand/right/input/squeeze/value")),
                 xr::Binding::new(&lgrip_act, path("/user/hand/left/input/grip/pose")),
@@ -1122,6 +1198,13 @@ fn main() -> Result<()> {
             sphere_ib.write(&idx);
         }
         let mut scene_floor = [true; DEPTH];
+        let mut scene_colour_gen = [u64::MAX; DEPTH];
+        let mut voxel_cols: std::collections::HashMap<[i16; 3], [u8; 3]> = std::collections::HashMap::new();
+        let (mut colour_gen, mut colour_built_at) = (0u64, Instant::now());
+        let mut drive_smooth: Option<relay::Pose> = None;
+        let (mut collision_was, mut collision_at) = (false, None::<Instant>);
+        let mut arc_pts: Vec<Vec3> = Vec::new(); // the arc pointer's path (stage)
+        let mut click_latch = false;
         let (mut trig_max, mut stick_max, mut trig_inactive, mut controls_seen) = (0f32, 0f32, 0u32, 0u64);
         let mut cam = relay::CamCal::default();
         let mut y_latch = false;
@@ -1228,6 +1311,12 @@ fn main() -> Result<()> {
             let b_now = estop_btn.state(&session, xr::Path::NULL)?.current_state;
             let y_now = menu_btn.state(&session, xr::Path::NULL)?.current_state;
             let a_now = go_btn.state(&session, xr::Path::NULL)?.current_state;
+            let click_now = pointer_btn.state(&session, xr::Path::NULL)?.current_state;
+            if click_now && !click_latch {
+                prefs.arc = !prefs.arc;
+                toasts.push((if prefs.arc { "Arc pointer (right stick: further / nearer)" } else { "Straight pointer" }.to_string(), Instant::now()));
+            }
+            click_latch = click_now;
             let squeeze = |act: &xr::Action<f32>| act.state(&session, xr::Path::NULL).map(|s| s.is_active && s.current_state > 0.6).unwrap_or(false);
             let (lgrab, rgrab) = (squeeze(&lsqueeze) && lgrip_m.is_some(), squeeze(&rsqueeze) && rgrip_m.is_some());
             let now = Instant::now();
@@ -1270,7 +1359,31 @@ fn main() -> Result<()> {
                         }
                     }
                 }
-                if menu_hover.is_none() {
+                arc_pts.clear();
+                if menu_hover.is_none() && prefs.arc {
+                    // Thrown from the controller (stage metres, gravity down): it lands where it first
+                    // comes down through the floor (vr.js arcHit)
+                    let inv = nav.inverse();
+                    let gz = smooth_pose.map(|p| p.z).unwrap_or(0.0);
+                    let (mut prev, mut prev_z) = (o, inv.transform_point3(o).z);
+                    arc_pts.push(o);
+                    for i in 1..=90 {
+                        let t = i as f32 * 0.03;
+                        let q = o + d * prefs.arc_speed * t - Vec3::Y * (0.5 * 9.8 * t * t);
+                        let mz = inv.transform_point3(q).z;
+                        if prev_z > gz && mz <= gz {
+                            let f = (prev_z - gz) / (prev_z - mz).max(1e-9);
+                            let hit = prev.lerp(q, f);
+                            arc_pts.push(hit);
+                            floor_hit = Some(inv.transform_point3(hit));
+                            break;
+                        }
+                        arc_pts.push(q);
+                        prev = q;
+                        prev_z = mz;
+                    }
+                    beam_len = 1.0;
+                } else if menu_hover.is_none() {
                     let inv = nav.inverse();
                     let (mo, md) = (inv.transform_point3(o), inv.transform_vector3(d));
                     let gz = smooth_pose.map(|p| p.z).unwrap_or(0.0);
@@ -1388,6 +1501,9 @@ fn main() -> Result<()> {
                     CamDist(k) => prefs.cam_dist = k.min(ui::CAM_DISTS.len() - 1),
                     CamOpacity => prefs.cam_opacity = ui::slider_fraction(&h, hx).max(0.1),
                     DriverStyle(k) => prefs.driver_style = k.min(2),
+                    Colours(cam_) => prefs.colour_camera = cam_,
+                    ZonesToggle => prefs.zones_on = !prefs.zones_on,
+                    Smoothing(k) => prefs.smoothing = k.min(2),
                     Lift(k) => prefs.driver_lift = if k == 0 { 0.0 } else { (prefs.driver_lift + 0.25 * k as f32).clamp(-0.5, 2.0) },
                 }
             }
@@ -1441,7 +1557,20 @@ fn main() -> Result<()> {
                 }
             }
             if prefs.driver_view {
-                let rp = if prefs.driver_style == 0 { smooth_pose } else { raw_pose.or(smooth_pose) };
+                // Smoothed: the web view's comfort filter (vr.js updateSmooth, its time constant from the menu)
+                if let Some(p) = raw_pose {
+                    let tau = ui::SMOOTHING_S[prefs.smoothing.min(2) as usize];
+                    let a = 1.0 - (-dt / tau).exp();
+                    let s_ = drive_smooth.get_or_insert(p);
+                    if (p.x - s_.x).hypot(p.y - s_.y) > 1.5 || wrap(p.theta - s_.theta).abs() > 2.0 {
+                        *s_ = p;
+                    }
+                    s_.x += (p.x - s_.x) * a;
+                    s_.y += (p.y - s_.y) * a;
+                    s_.z += (p.z - s_.z) * a;
+                    s_.theta += wrap(p.theta - s_.theta) * a;
+                }
+                let rp = if prefs.driver_style == 0 { drive_smooth.or(smooth_pose) } else { raw_pose.or(smooth_pose) };
                 if let (Some(sp), Some(an)) = (rp, anchor) {
                     let dh = if prefs.driver_style == 2 {
                         // Raw: the camera's own axes, the truck's pitch and roll included (it bounces)
@@ -1494,10 +1623,13 @@ fn main() -> Result<()> {
                         nav = Mat4::from_translation(pivot) * Mat4::from_rotation_y(turn_rate(x) * dt) * Mat4::from_translation(-pivot) * nav;
                     }
                     let y = tn_in.current_state.y;
-                    if y.abs() > 0.2 {
+                    if y.abs() > 0.2 && !prefs.arc {
                         nav = Mat4::from_translation(Vec3::new(0.0, -y * 1.0 * dt, 0.0)) * nav;
                     }
                 }
+            }
+            if prefs.arc && tn_in.is_active && tn_in.current_state.y.abs() > 0.2 {
+                prefs.arc_speed = (prefs.arc_speed * (tn_in.current_state.y * dt * 1.2).exp()).clamp(1.5, 12.0);
             }
             if prefs.foveation != fov_applied {
                 apply_foveation(prefs.foveation, &mut profile);
@@ -1581,12 +1713,31 @@ fn main() -> Result<()> {
             let (mut truck_model, mut pic_new, mut link_line) = (None, None, String::new());
             if let Some(l) = &link {
                 let s = l.state.lock().unwrap();
-                if scene_seq[frame] != s.map_seq || scene_floor[frame] != prefs.floor_on {
+                raw_pose = s.pose.filter(|(t, _)| t.elapsed().as_secs_f32() < 3.0).map(|(_, p)| p);
+                // Camera colours: each new picture colours the points it sees (at most ~2 rebuilds a second)
+                if prefs.colour_camera {
+                    if let (Some((seq, w, h, px)), Some(p)) = (&s.frame, raw_pose) {
+                        if *seq != pic_seq_shown && colour_from_picture(&s.voxels, px, *w, *h, camera_mat(p, &cam), &cam, &mut voxel_cols) > 0 && colour_built_at.elapsed().as_secs_f32() > 0.5 {
+                            colour_gen += 1;
+                            colour_built_at = Instant::now();
+                        }
+                    }
+                    if voxel_cols.len() > 600_000 {
+                        voxel_cols.clear();
+                    }
+                }
+                let want_gen = if prefs.colour_camera { colour_gen } else { u64::MAX - 1 };
+                if scene_seq[frame] != s.map_seq || scene_floor[frame] != prefs.floor_on || scene_colour_gen[frame] != want_gen {
                     let mut v: Vec<[u32; 4]> = Vec::with_capacity(s.voxels.len().min(MAX_POINTS));
                     let step = s.voxels.len().div_ceil(MAX_POINTS).max(1);
                     for (p, ground) in s.voxels.iter().step_by(step).filter(|(_, g)| prefs.floor_on || !*g) {
                         let h = (p[2] / 1.5).clamp(0.0, 1.0);
-                        let c = if *ground { rgba(0.25, 0.3, 0.35) } else { rgba(0.3 + 0.6 * h, 0.75 - 0.3 * h, 1.0 - 0.7 * h) };
+                        let seen = if prefs.colour_camera { voxel_cols.get(&[(p[0] * 1000.0) as i16, (p[1] * 1000.0) as i16, (p[2] * 1000.0) as i16]) } else { None };
+                        let c = match seen {
+                            Some(c) => u32::from_le_bytes([c[0], c[1], c[2], 255]),
+                            None if *ground => rgba(0.25, 0.3, 0.35),
+                            None => rgba(0.3 + 0.6 * h, 0.75 - 0.3 * h, 1.0 - 0.7 * h),
+                        };
                         v.push([p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), c]);
                     }
                     let nv = v.len() as u32;
@@ -1594,8 +1745,13 @@ fn main() -> Result<()> {
                     scene_counts[frame] = (nv, 0);
                     scene_seq[frame] = s.map_seq;
                     scene_floor[frame] = prefs.floor_on;
+                    scene_colour_gen[frame] = want_gen;
                 }
-                raw_pose = s.pose.filter(|(t, _)| t.elapsed().as_secs_f32() < 3.0).map(|(_, p)| p);
+                if s.collision && !collision_was {
+                    collision_at = Some(Instant::now());
+                    toasts.push(("Bump!".to_string(), Instant::now()));
+                }
+                collision_was = s.collision;
                 if s.states != states_seen {
                     states_seen = s.states;
                     if let Some((t, p)) = s.pose {
@@ -1676,6 +1832,9 @@ fn main() -> Result<()> {
             menu.cam_opacity = prefs.cam_opacity;
             menu.driver_style = prefs.driver_style;
             menu.lift = prefs.driver_lift;
+            menu.colour_camera = prefs.colour_camera;
+            menu.zones_on = prefs.zones_on;
+            menu.smoothing = prefs.smoothing;
             strip.view = if prefs.driver_view { format!("Driver view {}", DRIVER_LABELS[prefs.driver_scale]) } else { format!("Tabletop {}", TABLE_LABELS[prefs.table_scale]) };
             strip.estop = d.estop;
             let mut status = Vec::new();
@@ -1765,9 +1924,21 @@ fn main() -> Result<()> {
             let mut dyn_v: Vec<[u32; 4]> = Vec::new();
             let nav_inv = nav.inverse();
             if let Some(am) = raim_m {
-                let beam = am * Mat4::from_translation(Vec3::new(0.0, 0.0, -beam_len * 0.5)) * Mat4::from_scale(Vec3::new(0.0018, 0.0018, beam_len * 0.5));
                 let col = if menu_hover.is_some() { rgba(0.58, 0.77, 0.99) } else if floor_hit.is_some() { rgba(0.98, 0.8, 0.08) } else { rgba(0.6, 0.65, 0.7) };
-                box_m(nav_inv * beam, col, &mut dyn_v);
+                if arc_pts.len() > 1 {
+                    for seg in arc_pts.windows(2) {
+                        let (a0, a1) = (seg[0], seg[1]);
+                        let len = (a1 - a0).length();
+                        if len < 1e-5 {
+                            continue;
+                        }
+                        let rot = Quat::from_rotation_arc(Vec3::NEG_Z, (a1 - a0) / len);
+                        box_m(nav_inv * Mat4::from_rotation_translation(rot, (a0 + a1) * 0.5) * Mat4::from_scale(Vec3::new(0.0022, 0.0022, len * 0.5)), col, &mut dyn_v);
+                    }
+                } else {
+                    let beam = am * Mat4::from_translation(Vec3::new(0.0, 0.0, -beam_len * 0.5)) * Mat4::from_scale(Vec3::new(0.0018, 0.0018, beam_len * 0.5));
+                    box_m(nav_inv * beam, col, &mut dyn_v);
+                }
                 if let Some(h) = floor_hit {
                     let hs = nav.transform_point3(h);
                     box_m(nav_inv * Mat4::from_translation(hs) * Mat4::from_scale(Vec3::new(0.025, 0.004, 0.025)), rgba(0.98, 0.8, 0.08), &mut dyn_v);
@@ -1791,6 +1962,51 @@ fn main() -> Result<()> {
                     ribbon(&pts, (0.006 * k).max(0.012), rgba(0.98, 0.8, 0.08), &mut dyn_v);
                 }
                 brain_goal = s.goal.filter(|_| s.autonomy).map(|(x, y)| Vec3::new(x, y, gz));
+                if let (true, Some(tm), Some(rp)) = (prefs.zones_on, truck_model, raw_pose) {
+                    // Perimeter ToF: a beam out to each reading, coloured as the clearance warns
+                    if let Some(tof) = s.tof {
+                        for (i, pos, yaw) in TOF_SENSORS {
+                            if let Some(dm) = tof[i] {
+                                let len = dm.min(1.2);
+                                let col = model::proximity(Some(dm)).map(|(_, c)| rgba(c[0], c[1], c[2])).unwrap_or(rgba(0.18, 0.83, 0.75));
+                                let th = (0.0012 * k).max(0.0012);
+                                box_m(tm * Mat4::from_translation(Vec3::from(pos)) * Mat4::from_rotation_z(yaw) * Mat4::from_translation(Vec3::new(len * 0.5, 0.0, 0.0)) * Mat4::from_scale(Vec3::new(len * 0.5, th, th)), col, &mut dyn_v);
+                            }
+                        }
+                    }
+                    // The 8x8 depth zones where they hit: orange for an obstacle, faint teal for the rest
+                    let zone = |q: Vec3, size: f32, obst: bool, out: &mut Vec<[u32; 4]>| {
+                        let col = if obst { rgba(0.98, 0.57, 0.24) } else { rgba(0.18, 0.6, 0.56) };
+                        box_m(Mat4::from_translation(q) * Mat4::from_scale(Vec3::splat(size)), col, out);
+                    };
+                    if let Some((dist, stat, fov, at)) = s.tof8.as_ref().filter(|t| t.3.elapsed().as_secs_f32() < 0.6) {
+                        let _ = at;
+                        let mut cal = s.tof8_cal;
+                        if let Some(f) = fov {
+                            cal[4] = *f;
+                        }
+                        let tmr = truck_mat(rp);
+                        for i in 0..64 {
+                            let dm = dist[i] / 1000.0;
+                            if stat[i] != 5 || !(0.06..=2.5).contains(&dm) {
+                                continue;
+                            }
+                            let b = tof8_point(i / 8, i % 8, dm, cal);
+                            let obst = b.z + b.x * rp.pitch.sin() > 0.042 && dm < 1.65 && b.x > 0.14;
+                            zone(tmr.transform_point3(b), (dm * (cal[4].to_radians() / 16.0).tan() * 0.35).max(0.003), obst, &mut dyn_v);
+                        }
+                    } else if !s.sim_zones.is_empty() {
+                        // the simulator's zones are already in its picture: back out along the camera's rays
+                        let r = camera_mat(rp, &cam);
+                        let (fwd, left, up, c) = (r.x_axis.truncate(), r.y_axis.truncate(), r.z_axis.truncate(), r.w_axis.truncate());
+                        for (u_, v_, dm, obst) in &s.sim_zones {
+                            let xn = (u_ * cam.w - cam.cx) / cam.fx;
+                            let yn = (v_ * cam.h - cam.cy) / cam.fy;
+                            let q = c + (fwd - left * xn - up * yn).normalize() * *dm;
+                            zone(q, (dm * 0.0327 * 0.35).max(0.003), *obst, &mut dyn_v);
+                        }
+                    }
+                }
                 // Proximity: a glow on each side that is close to something (truck-shape.js proximityWarning)
                 if let (Some(pr), Some(tm)) = (s.prox, truck_model) {
                     let (hl, hw) = (model::BODY_L / 2.0, model::BODY_W / 2.0);
@@ -1881,9 +2097,10 @@ fn main() -> Result<()> {
                 dev.cmd_bind_vertex_buffers(cmd, 0, &[solid_vb.buf], &[0]);
                 dev.cmd_bind_index_buffer(cmd, solid_ib.buf, 0, vk::IndexType::UINT32);
                 let eye = head_map.to_array();
+                let bump = collision_at.map(|t| (1.0 - t.elapsed().as_secs_f32() / 0.8).max(0.0)).unwrap_or(0.0);
                 let draw = |m: Mat4, part: (u32, u32, i32)| {
                     if part.1 > 0 {
-                        dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(m, [eye[0], eye[1], eye[2], 0.0])));
+                        dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(m, [eye[0], eye[1], eye[2], bump])));
                         dev.cmd_draw_indexed(cmd, part.1, 1, part.0, part.2, 0);
                     }
                 };
@@ -2043,7 +2260,7 @@ fn main() -> Result<()> {
             d.steering = 0.0;
             d.throttle = 0.0;
         }
-        drop((lgrip_space, rgrip_space, raim_space, lgrip_act, rgrip_act, raim_act, lsqueeze, rsqueeze, go_btn, menu_btn));
+        drop((lgrip_space, rgrip_space, raim_space, lgrip_act, rgrip_act, raim_act, lsqueeze, rsqueeze, go_btn, menu_btn, pointer_btn));
         drop((swapchain, frame_wait, frame_stream, space, view_space, actions, move_stick, turn_stick, deadman, reverse, estop_btn));
         for (img, mem, view) in &depths {
             dev.destroy_image_view(*view, None);

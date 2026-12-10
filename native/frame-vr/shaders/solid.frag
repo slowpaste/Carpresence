@@ -11,5 +11,6 @@ void main() {
     vec3 key = normalize(vec3(0.35, 0.25, 0.9));               // light from above
     float diff = max(dot(n, key), 0.0), head = max(dot(n, toEye), 0.0);
     float spec = pow(max(dot(reflect(-key, n), toEye), 0.0), 24.0) * 0.18;
-    o = vec4(min(vCol * (0.30 + 0.50 * diff + 0.32 * head) + spec, vec3(1.0)), 1.0);
+    vec3 c = min(vCol * (0.30 + 0.50 * diff + 0.32 * head) + spec, vec3(1.0));
+    o = vec4(mix(c, vec3(0.96, 0.25, 0.37), 0.7 * pc.params.w), 1.0);   // params.w: a bump, fading
 }
