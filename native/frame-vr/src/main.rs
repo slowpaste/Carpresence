@@ -248,11 +248,12 @@ struct Prefs {
     points_on: bool,
     picture_on: bool,
     fast: bool,
+    foveation: u8, // 0 off .. 3 high
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false }
+        Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false, foveation: 1 }
     }
 }
 
@@ -423,7 +424,7 @@ fn main() -> Result<()> {
         let mut f = ui::Fonts::load()?;
         let mut m = ui::MenuModel {
             relay: true, drive_on: true, crawl: true, exploring: true, recover: None, rollover: "Upright".into(),
-            scale_labels: vec!["1:1".into(), "1:5".into(), "1:10".into(), "1:20".into()], scale_idx: 2, splat_on: true, opacity: 0.7, points_on: true, picture_on: true,
+            scale_labels: vec!["1:1".into(), "1:5".into(), "1:10".into(), "1:20".into()], scale_idx: 2, splat_on: true, opacity: 0.7, points_on: true, picture_on: true, foveation: Some(1),
             status: vec![("Relay".into(), "connected · 42 ms".into()), ("Truck".into(), "simulator · 1.20, -0.40 m".into()), ("Doing".into(), "exploring".into())],
             ..Default::default()
         };
@@ -730,29 +731,38 @@ fn main() -> Result<()> {
         }
         let use_offset = use_offset && use_fdm;
 
-        // Foveation profile (level high; eye-tracked when offered), applied to the swapchain
+        // Foveation: a profile (its level from the menu; eye-tracked when offered) applied to the
+        // swapchain; changed while running by applying a new one
         let mut profile = <xr::sys::FoveationProfileFB as xr::sys::Handle>::from_raw(0);
-        if use_fdm {
+        let apply_foveation = |level: u8, profile: &mut xr::sys::FoveationProfileFB| {
+            if !use_fdm {
+                return;
+            }
             let et = xr::sys::FoveationEyeTrackedProfileCreateInfoMETA { ty: xr::sys::FoveationEyeTrackedProfileCreateInfoMETA::TYPE, next: std::ptr::null(), flags: xr::sys::FoveationEyeTrackedProfileCreateFlagsMETA::EMPTY };
-            let level = xr::sys::FoveationLevelProfileCreateInfoFB {
+            let lv = xr::sys::FoveationLevelProfileCreateInfoFB {
                 ty: xr::sys::FoveationLevelProfileCreateInfoFB::TYPE,
-                next: if use_offset { &et as *const _ as *mut c_void } else { std::ptr::null_mut() },
-                level: xr::sys::FoveationLevelFB::HIGH,
+                next: if use_offset && level > 0 { &et as *const _ as *mut c_void } else { std::ptr::null_mut() },
+                level: xr::sys::FoveationLevelFB::from_raw(level.min(3) as i32), // 0 none, 1 low, 2 medium, 3 high
                 vertical_offset: 0.0,
                 dynamic: xr::sys::FoveationDynamicFB::DISABLED,
             };
-            let pci = xr::sys::FoveationProfileCreateInfoFB { ty: xr::sys::FoveationProfileCreateInfoFB::TYPE, next: &level as *const _ as *mut c_void };
+            let pci = xr::sys::FoveationProfileCreateInfoFB { ty: xr::sys::FoveationProfileCreateInfoFB::TYPE, next: &lv as *const _ as *mut c_void };
             let f = instance.exts().fb_foveation.unwrap();
-            let r = (f.create_foveation_profile)(session.as_raw(), &pci, &mut profile);
-            if r == xr::sys::Result::SUCCESS {
-                let st = xr::sys::SwapchainStateFoveationFB { ty: xr::sys::SwapchainStateFoveationFB::TYPE, next: std::ptr::null_mut(), flags: xr::sys::SwapchainStateFoveationFlagsFB::EMPTY, profile };
-                let u = instance.exts().fb_swapchain_update_state.unwrap();
-                let r = (u.update_swapchain)(sc_raw, &st as *const _ as *const xr::sys::SwapchainStateBaseHeaderFB);
-                println!("foveation profile applied: {:?}", r);
-            } else {
+            let mut new = <xr::sys::FoveationProfileFB as xr::sys::Handle>::from_raw(0);
+            let r = (f.create_foveation_profile)(session.as_raw(), &pci, &mut new);
+            if r != xr::sys::Result::SUCCESS {
                 println!("xrCreateFoveationProfileFB: {:?}", r);
+                return;
             }
-        }
+            let st = xr::sys::SwapchainStateFoveationFB { ty: xr::sys::SwapchainStateFoveationFB::TYPE, next: std::ptr::null_mut(), flags: xr::sys::SwapchainStateFoveationFlagsFB::EMPTY, profile: new };
+            let u = instance.exts().fb_swapchain_update_state.unwrap();
+            let r = (u.update_swapchain)(sc_raw, &st as *const _ as *const xr::sys::SwapchainStateBaseHeaderFB);
+            println!("foveation level {level} applied: {:?}", r);
+            if xr::sys::Handle::into_raw(*profile) != 0 {
+                (f.destroy_foveation_profile)(*profile);
+            }
+            *profile = new;
+        };
 
         // ---- Render pass: multiview colour (+ density map) ---------------------------------------
         let view_mask = [(1u32 << VIEWS) - 1];
@@ -995,6 +1005,8 @@ fn main() -> Result<()> {
         prefs.table_scale = prefs.table_scale.min(TABLE_SCALES.len() - 1);
         prefs.driver_scale = prefs.driver_scale.min(DRIVER_SCALES.len() - 1);
         let mut saved_prefs = prefs.clone();
+        apply_foveation(prefs.foveation, &mut profile);
+        let mut fov_applied = prefs.foveation;
         let mut menu_open = a.debug_menu;
         let mut menu_hits: Vec<ui::Hit> = Vec::new();
         let mut menu_drawn: Option<(ui::MenuModel, Option<(i32, i32)>, bool)> = None;
@@ -1274,6 +1286,7 @@ fn main() -> Result<()> {
                     PointsToggle => prefs.points_on = !prefs.points_on,
                     PictureToggle => prefs.picture_on = !prefs.picture_on,
                     ResetView => reset_pending = true,
+                    Foveation(l) => prefs.foveation = l.min(3),
                 }
             }
             if clear_confirm.is_some_and(|t| t.elapsed().as_secs_f32() >= 3.0) {
@@ -1375,6 +1388,10 @@ fn main() -> Result<()> {
                         nav = Mat4::from_translation(Vec3::new(0.0, -y * 1.0 * dt, 0.0)) * nav;
                     }
                 }
+            }
+            if prefs.foveation != fov_applied {
+                apply_foveation(prefs.foveation, &mut profile);
+                fov_applied = prefs.foveation;
             }
             if prefs != saved_prefs {
                 if let Some(dir) = prefs_path().parent() {
@@ -1521,6 +1538,7 @@ fn main() -> Result<()> {
             menu.opacity = prefs.opacity;
             menu.points_on = prefs.points_on;
             menu.picture_on = prefs.picture_on;
+            menu.foveation = if use_fdm { Some(prefs.foveation) } else { None };
             strip.view = if prefs.driver_view { format!("Driver view {}", DRIVER_LABELS[prefs.driver_scale]) } else { format!("Tabletop {}", TABLE_LABELS[prefs.table_scale]) };
             strip.estop = d.estop;
             let mut status = Vec::new();
@@ -1581,7 +1599,7 @@ fn main() -> Result<()> {
                 }
             }
             status.push(("Rendering".to_string(), format!("{last_fps:.0} fps · GPU {last_gpu:.1} ms")));
-            status.push(("Foveation".to_string(), if use_offset { "eye-tracked".into() } else if use_fdm { "fixed".into() } else { "off".to_string() }));
+            status.push(("Foveation".to_string(), if !use_fdm || prefs.foveation == 0 { "off".to_string() } else { format!("{} · {}", ["off", "low", "medium", "high"][prefs.foveation.min(3) as usize], if use_offset { "eye-tracked" } else { "fixed" }) }));
             menu.status = status;
             toasts.retain(|(_, t)| t.elapsed().as_secs_f32() < 3.0);
             strip.toast = toasts.last().map(|(m, _)| m.clone());

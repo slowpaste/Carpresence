@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use tiny_skia::{Color, FillRule, Paint, Path, PathBuilder, Pixmap, Transform};
 
 pub const MENU_W: u32 = 800;
-pub const MENU_H: u32 = 560;
+pub const MENU_H: u32 = 672;
 pub const STRIP_W: u32 = 960;
 pub const STRIP_H: u32 = 150;
 
@@ -145,6 +145,7 @@ pub struct MenuModel {
     pub opacity: f32,
     pub points_on: bool,
     pub picture_on: bool,
+    pub foveation: Option<u8>, // None: not available
     pub status: Vec<(String, String)>,
 }
 
@@ -166,6 +167,7 @@ pub enum Action {
     PointsToggle,
     PictureToggle,
     ResetView,
+    Foveation(u8),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -323,6 +325,12 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
             p.switch(x2, y, half, 72.0, "Camera", None, m.picture_on, Action::PictureToggle);
             y += 86.0;
             p.button(x, y, cw, 62.0, "Reset view", None, CARD, Action::ResetView, true);
+            y += 76.0;
+            if let Some(fl) = m.foveation {
+                p.f.text(&mut p.pm, x + 6.0, y + 22.0, 22.0, false, DIM, "Foveation (sharp where you look, softer around it)", 0.0);
+                y += 32.0;
+                p.segmented(x, y, cw, 58.0, &["Off", "Low", "Medium", "High"], fl as usize, &[Action::Foveation(0), Action::Foveation(1), Action::Foveation(2), Action::Foveation(3)]);
+            }
         }
         _ => {
             for (k, v) in &m.status {
