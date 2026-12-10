@@ -939,7 +939,7 @@ function tick() {
   setVrCut(cutU, diorama, head, pTrueNow?.z || 0, ui.cutaway);
   splat.setFrame(bl ? bl.framebufferWidth / 2 : renderer.domElement.width, bl ? bl.framebufferHeight : renderer.domElement.height, boxes);
   const shownBefore = splat.count;
-  splat.tick(now, head);
+  splat.tick(now, head, presenting);
   if (splat.count !== shownBefore) dash.dirty = true;
   cloud.uniforms.uPxScale.value = (bl?.framebufferHeight || renderer.domElement.height) / 2;
   cloud.uniforms.uWorldScale.value = worldScale;

@@ -66,9 +66,9 @@
         step('vr open');
         const VR = cw.__VR__, T = VR._test, V = T.THREE;
         const sp = T.splat;
-        pass.splatShown = await until(() => sp.count > 0 && sp.mesh.geometry.instanceCount === sp.count && sp.mesh.visible, 60000);
+        pass.splatShown = await until(() => sp.count > 0 && sp.shown === sp.count && sp.mesh.visible, 60000);
         step('splat shown ' + pass.splatShown);
-        data.splatVr = { count: sp.count, instances: sp.mesh.geometry.instanceCount, note: sp.note };
+        data.splatVr = { count: sp.count, shown: sp.shown, note: sp.note };
         pass.solidTruck = await until(() => Boolean(T.truck.solid), 15000);
         VR.setMode('god');
         await sleep(1500);

@@ -10,6 +10,9 @@
  *
  * Sorted along the head's view from its position, again when the head has turned or moved; a new
  * set (a refit of the placement) is shown only once it is sorted, so the view never blinks out.
+ * Drawn as one indexed draw of four vertices per Gaussian (no instancing: tiny instances are slow
+ * on a headset's tiled GPU); the vertex number gives the slot and corner, the slot's Gaussian comes
+ * from the order texture (4 bytes per Gaussian, uploaded at each sort).
  * Gaussians inside the truck's space aren't drawn (a scan's floating floor there), and what stands
  * between the head and the truck is cut away as on the map (map-cutaway.js; VR_CUT_GLSL, also used
  * for the point cloud).
@@ -22,9 +25,10 @@ const SELECTED_KEY = 'carpresence.splat.selected.v1';   // as splat-ui.js
 const NONE = 'none';
 const SHOW_KEY = 'carpresence.splat.show.v1';
 const OPACITY_KEY = 'carpresence.splat.opacity.v1';
-const HEADSET = /OculusBrowser|Quest|Pico|Wolvic/i.test(navigator.userAgent);
-// (tests without a GPU set a small budget: carpresence.vr.gaussBudget)
-export const VR_GAUSS_BUDGET = +localStorage.getItem('carpresence.vr.gaussBudget') || (HEADSET ? 400_000 : 1_000_000);
+// In a headset (an immersive session: any headset, whatever its browser calls itself) a smaller
+// budget than on a screen. Tests without a GPU set a small one: carpresence.vr.gaussBudget
+export const vrGaussBudget = (immersive) => +localStorage.getItem('carpresence.vr.gaussBudget') || (immersive ? 400_000 : 1_000_000);
+const ORDER_W = 4096;                                   // order texture: Gaussians per row
 const SORT_TURN = Math.cos((2 * Math.PI) / 180);        // re-sort past 2° of turn
 const CHECK_MS = 2000;
 
@@ -91,15 +95,17 @@ export function setVrCut(u, diorama, head, fz, on) {
 const VS = `
 precision highp usampler2D;
 uniform highp usampler2D uTex;
+uniform highp usampler2D uOrder;  // slot -> Gaussian, back to front
 uniform vec2 uVp;         // one view's size, px
 uniform float uGhost, uOpacity;
 ${VR_CUT_GLSL}
 ${TRUCK_GLSL}
-in float aIndex;
 out vec4 vCol;
 out vec2 vPos;
 void main() {
-  int j = int(aIndex + 0.5);
+  int slot = gl_VertexID >> 2, corner = gl_VertexID & 3;
+  vec2 q = vec2((corner & 1) == 1 ? 2.0 : -2.0, (corner & 2) == 2 ? 2.0 : -2.0);   // the quad's corner, in sigmas
+  int j = int(texelFetch(uOrder, ivec2(slot % ${ORDER_W}, slot / ${ORDER_W}), 0).r);
   ivec2 tc = ivec2((j & 1023) * 2, j >> 10);
   uvec4 t0 = texelFetch(uTex, tc, 0);
   vec3 wp = uintBitsToFloat(t0.xyz);
@@ -122,14 +128,14 @@ void main() {
   float l1 = mid + rad, l2 = max(mid - rad, 0.1);
   vec2 dir = abs(b) > 1e-9 ? normalize(vec2(b, l1 - a)) : (a >= e ? vec2(1.0, 0.0) : vec2(0.0, 1.0));
   vec2 major = min(sqrt(2.0 * l1), 1024.0) * dir, minor = min(sqrt(2.0 * l2), 1024.0) * vec2(dir.y, -dir.x);
-  vec2 off = position.x * major + position.y * minor;                           // px, y up
+  vec2 off = q.x * major + q.y * minor;                           // px, y up
   clip.xy += off * 2.0 / uVp * clip.w;
   gl_Position = clip;
   uint rgba = t0.w;
   vCol = vec4(float(rgba & 255u), float((rgba >> 8) & 255u), float((rgba >> 16) & 255u), float(rgba >> 24)) / 255.0;
   vCol.a *= uOpacity;
   vCol.a *= 1.0 - vrCut(wp) * (1.0 - uGhost);
-  vPos = position.xy;
+  vPos = q;
 }`;
 
 const FS = `
@@ -176,8 +182,12 @@ export class VrSplat {
     const dummyU = new THREE.DataTexture(new Uint32Array(4), 1, 1, THREE.RGBAIntegerFormat, THREE.UnsignedIntType);
     dummyU.internalFormat = 'RGBA32UI'; dummyU.needsUpdate = true;
     this.cut = cut || vrCutUniforms();
+    const dummyO = new THREE.DataTexture(new Uint32Array(1), 1, 1, THREE.RedIntegerFormat, THREE.UnsignedIntType);
+    dummyO.internalFormat = 'R32UI'; dummyO.needsUpdate = true;
+    this.immersive = false;
+    this.shown = 0;               // Gaussians drawn (in the order uploaded)
     this.uniforms = {
-      uTex: { value: dummyU },
+      uTex: { value: dummyU }, uOrder: { value: dummyO },
       uVp: { value: new THREE.Vector2(1, 1) }, uGhost: { value: GHOST_ALPHA_GAUSS }, uOpacity: { value: 1 },
       u_nBox: { value: 0 }, u_boxC: { value: Array.from({ length: MAX_BOXES }, () => new THREE.Vector3()) },
       u_boxCS: { value: Array.from({ length: MAX_BOXES }, () => new THREE.Vector2(1, 0)) },
@@ -189,11 +199,11 @@ export class VrSplat {
       transparent: true, depthWrite: false, depthTest: true, side: THREE.DoubleSide,   // (the axes can mirror the quad)
       blending: THREE.CustomBlending, blendEquation: THREE.AddEquation, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor,
     });
-    const g = new THREE.InstancedBufferGeometry();
-    g.setAttribute('position', new THREE.Float32BufferAttribute([-2, -2, 0, 2, -2, 0, -2, 2, 0, 2, 2, 0], 3));
-    g.setIndex([0, 1, 2, 2, 1, 3]);
-    g.setAttribute('aIndex', new THREE.InstancedBufferAttribute(new Float32Array(1), 1));
-    g.instanceCount = 0;
+    // No vertex attributes: the shader works from gl_VertexID (the index); the index buffer grows to
+    // the largest set shown (_capacity)
+    const g = new THREE.BufferGeometry();
+    g.setDrawRange(0, 0);
+    this.capacity = 0;
     this.mesh = new THREE.Mesh(g, this.material);
     this.mesh.frustumCulled = false;
     this.mesh.renderOrder = 1;    // after the cloud and the truck: blended over them, hidden behind them
@@ -236,8 +246,9 @@ export class VrSplat {
     return { id: entry.id, T: entry.align.T, zMax: 1.8, entry };
   }
 
-  /** Every frame: follows the chosen splat and its placement (every CHECK_MS), and re-sorts for the head. */
-  async tick(now, head) {
+  /** Every frame: follows the chosen splat and its placement (every CHECK_MS), and re-sorts for the head. immersive: in a headset. */
+  async tick(now, head, immersive = false) {
+    if (immersive !== this.immersive) { this.immersive = immersive; this.placedT = null; this.lastCheck = -1e9; }   // its own budget: placed again
     this.uniforms.uOpacity.value = this.shared ? this.shared.opacity : +(localStorage.getItem(OPACITY_KEY) || 0.7);
     if (now - this.lastCheck > CHECK_MS && !this.busy) {
       this.lastCheck = now;
@@ -250,7 +261,7 @@ export class VrSplat {
   async _follow() {
     if (!this.show) return;
     const t = await this._target();
-    if (!t) { this.count = 0; this.mesh.geometry.instanceCount = 0; this.loadedId = null; return; }
+    if (!t) { this.count = 0; this._draw(0); this.loadedId = null; return; }
     if (t.id === this.loadedId && this.placedT && t.T.every((v, i) => Math.abs(v - this.placedT[i]) < 0.003)) return;
     this.busy = true;
     const gen = ++this.gen;
@@ -265,7 +276,7 @@ export class VrSplat {
         await this.call('set', { buf }, [buf]);
         this.loadedId = t.id;
       }
-      const res = await this.call('place', { T: t.T, zMin: -0.15, zMax: t.zMax, budget: VR_GAUSS_BUDGET, withSH: false });
+      const res = await this.call('place', { T: t.T, zMin: -0.15, zMax: t.zMax, budget: vrGaussBudget(this.immersive), withSH: false });
       if (gen !== this.gen) return;
       this.placedT = t.T;
       this.pending = res;         // shown with its first order
@@ -307,22 +318,39 @@ export class VrSplat {
     this.uniforms.uTex.value = t;
     this.diorama?.setSource('splat', tall || null);   // its walls, for the cutaway
     this.count = count;
-    this.mesh.geometry.instanceCount = 0;
+    this._draw(0);
+  }
+
+  /** Draws the first n slots of the order (index buffer: 4 vertices, 2 triangles per slot). */
+  _draw(n) {
+    const g = this.mesh.geometry;
+    if (n > this.capacity) {
+      const cap = Math.ceil(n * 1.1), idx = new Uint32Array(cap * 6);
+      for (let s = 0, v = 0, i = 0; s < cap; s++, v += 4, i += 6) {
+        idx[i] = v; idx[i + 1] = v + 1; idx[i + 2] = v + 2; idx[i + 3] = v + 2; idx[i + 4] = v + 1; idx[i + 5] = v + 3;
+      }
+      g.dispose();                 // the old index buffer
+      g.setIndex(new THREE.BufferAttribute(idx, 1));
+      this.capacity = cap;
+    }
+    g.setDrawRange(0, n * 6);
+    this.shown = n;
   }
 
   _order(order) {
-    const g = this.mesh.geometry;
-    let a = g.getAttribute('aIndex');
-    if (a.array.length < order.length) {
-      a = new THREE.InstancedBufferAttribute(new Float32Array(order.length), 1);
-      a.setUsage(THREE.DynamicDrawUsage);
-      g.setAttribute('aIndex', a);
+    const rows = Math.max(1, Math.ceil(order.length / ORDER_W));
+    let t = this.uniforms.uOrder.value;
+    if (t.image.width !== ORDER_W || t.image.height !== rows) {
+      t.dispose();
+      t = new THREE.DataTexture(new Uint32Array(ORDER_W * rows), ORDER_W, rows, THREE.RedIntegerFormat, THREE.UnsignedIntType);
+      t.internalFormat = 'R32UI';
+      t.minFilter = t.magFilter = THREE.NearestFilter;
+      t.generateMipmaps = false;
+      this.uniforms.uOrder.value = t;
     }
-    a.array.set(order);
-    a.clearUpdateRanges();
-    a.addUpdateRange(0, order.length);
-    a.needsUpdate = true;
-    g.instanceCount = order.length;
+    t.image.data.set(order);
+    t.needsUpdate = true;
+    this._draw(order.length);
   }
 
   /** Per frame: one view's size in px, the truck's boxes (vslam.truckBoxes), the cut (setVrCut on this.cut). */
