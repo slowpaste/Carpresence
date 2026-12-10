@@ -164,6 +164,8 @@ const simWorld = new SyntheticSCX30World();
 simWorld.cameraModel = new URLSearchParams(location.search).get('simlens') === 'ideal' ? 'ideal' : 'real';
 simWorld.sensorGeometry = simWorld.gl ? 'mesh' : 'analytic';
 const simSensors = new SimSensorStream(simWorld);
+// The simulated truck starts with its trailer hitched (the Trailer hitched box unhitches it)
+simWorld.trailerOn = true;
 // The rigid-body MuJoCo truck takes over once its WASM has loaded (kinematic model until then)
 simWorld.initPhysics().then((ok) => console.info(ok ? 'Sim physics: MuJoCo rigid-body truck' : 'Sim physics: kinematic fallback'));
 const vslam = new MonocularIMUVSLAM();
@@ -658,6 +660,7 @@ function setMode(mode) {
     dropReplica(vslam);
     aids.applyModel(null, vslam.vehicle); // the simulated truck is the spec one
     rolloverUi.fromPhone('OK');
+    chkTrailer.checked = simTrailer.on;   // live mode's box showed the real truck's trailer
     resetSimulation();
     simLasting.start();
     mapFeed.setActive(true);
@@ -736,7 +739,7 @@ let trailerSentMs = -1e9;
 // The simulator's trailer (sim-world.js / sim-physics.js: a solid body carrying the power bank),
 // tracked here the way the brain tracks the real one: pole from the simulated lidar, jackknife
 // watch on the simulated rear ToF
-const simTrailer = { on: false, tracker: new TrailerTracker(), jack: new JackknifeWatch(), state: null, limitMs: 0 };
+const simTrailer = { on: true, tracker: new TrailerTracker(), jack: new JackknifeWatch(), state: null, limitMs: 0 };
 // The simulator learns how its truck really steers, as the brain does on the real one (motion-model.js):
 // the rigid-body truck scrubs (locked 4WD) and turns ~30 % wider than the steering geometry says
 const simMotion = new MotionModel();
@@ -776,6 +779,7 @@ function simTrailerStep(scan, perim, nowS, dt) {
   return scan;
 }
 /** The rear ToF sees the trailer: kept out of mapping and the driving aids (the watch has it). */
+if (state.mode === 'sim') chkTrailer.checked = simTrailer.on;
 const withoutRear = (p) => (p && p.rear ? { ...p, rear: { ...p.rear, hit: false, distM: 2.55, hitType: 'max' } } : p);
 chkTrailer.addEventListener('change', () => {
   if (state.mode === 'sim') { trailerSentMs = performance.now(); setSimTrailer(chkTrailer.checked); return; }
