@@ -146,6 +146,15 @@ pub struct MenuModel {
     pub points_on: bool,
     pub picture_on: bool,
     pub foveation: Option<u8>, // None: not available
+    pub cutaway: bool,
+    pub floor_on: bool,
+    pub trail_on: bool,
+    pub path_on: bool,
+    pub point_size: u8,
+    pub cam_dist: usize,
+    pub cam_opacity: f32,
+    pub driver_style: u8,
+    pub lift: f32,
     pub status: Vec<(String, String)>,
 }
 
@@ -168,7 +177,18 @@ pub enum Action {
     PictureToggle,
     ResetView,
     Foveation(u8),
+    Cutaway,
+    FloorToggle,
+    TrailToggle,
+    PathToggle,
+    PointSize(u8),
+    CamDist(usize),
+    CamOpacity,
+    DriverStyle(u8),
+    Lift(i8), // -1 lower, 0 back to level, +1 higher
 }
+
+pub const CAM_DISTS: [f32; 4] = [0.5, 1.0, 1.5, 3.0];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
@@ -283,8 +303,8 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
     let (w, pad) = (MENU_W as f32, 24.0);
     fill(&mut p.pm, &rrect(0.0, 0.0, w, MENU_H as f32, 28.0), BG);
     // Tabs
-    let tabs = ["Drive", "View", "Status"];
-    p.segmented(pad, 20.0, w - 2.0 * pad, 64.0, &tabs, m.tab as usize, &[Action::Tab(0), Action::Tab(1), Action::Tab(2)]);
+    let tabs = ["Drive", "View", "Layers", "Status"];
+    p.segmented(pad, 20.0, w - 2.0 * pad, 64.0, &tabs, m.tab as usize, &[Action::Tab(0), Action::Tab(1), Action::Tab(2), Action::Tab(3)]);
     let (x, cw, half) = (pad, w - 2.0 * pad, (w - 2.0 * pad - 14.0) / 2.0);
     let x2 = x + half + 14.0;
     let mut y = 104.0;
@@ -318,12 +338,15 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
             let acts: Vec<Action> = (0..labels.len()).map(Action::Scale).collect();
             p.segmented(x, y, cw, 62.0, &labels, m.scale_idx, &acts);
             y += 76.0;
-            p.switch(x, y, half, 84.0, "Splat", None, m.splat_on, Action::SplatToggle);
-            p.slider(x2, y, half, 84.0, "Splat opacity", m.opacity, Action::Opacity, m.splat_on);
-            y += 98.0;
-            p.switch(x, y, half, 72.0, "Map points", None, m.points_on, Action::PointsToggle);
-            p.switch(x2, y, half, 72.0, "Camera", None, m.picture_on, Action::PictureToggle);
-            y += 86.0;
+            if m.driver_view {
+                p.f.text(&mut p.pm, x + 6.0, y + 26.0, 22.0, false, DIM, "Ride", 0.0);
+                y += 36.0;
+                p.segmented(x, y, cw, 58.0, &["Smoothed", "Level", "Raw (bounces)"], m.driver_style as usize, &[Action::DriverStyle(0), Action::DriverStyle(1), Action::DriverStyle(2)]);
+                y += 72.0;
+                let mid = if m.lift.abs() < 0.01 { "Height: camera".to_string() } else { format!("Height: {:+.2} m", m.lift) };
+                p.segmented(x, y, cw, 58.0, &["Lower", &mid, "Higher"], usize::MAX, &[Action::Lift(-1), Action::Lift(0), Action::Lift(1)]);
+                y += 72.0;
+            }
             p.button(x, y, cw, 62.0, "Reset view", None, CARD, Action::ResetView, true);
             y += 76.0;
             if let Some(fl) = m.foveation {
@@ -331,6 +354,28 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
                 y += 32.0;
                 p.segmented(x, y, cw, 58.0, &["Off", "Low", "Medium", "High"], fl as usize, &[Action::Foveation(0), Action::Foveation(1), Action::Foveation(2), Action::Foveation(3)]);
             }
+        }
+        2 => {
+            p.switch(x, y, half, 84.0, "Splat", None, m.splat_on, Action::SplatToggle);
+            p.slider(x2, y, half, 84.0, "Splat opacity", m.opacity, Action::Opacity, m.splat_on);
+            y += 98.0;
+            p.switch(x, y, half, 72.0, "Cut walls", None, m.cutaway, Action::Cutaway);
+            p.switch(x2, y, half, 72.0, "Floor", None, m.floor_on, Action::FloorToggle);
+            y += 86.0;
+            p.switch(x, y, half, 72.0, "Map points", None, m.points_on, Action::PointsToggle);
+            p.segmented(x2, y, half, 72.0, &["Small", "Medium", "Large"], m.point_size as usize, &[Action::PointSize(0), Action::PointSize(1), Action::PointSize(2)]);
+            y += 86.0;
+            p.switch(x, y, half, 72.0, "Trail", None, m.trail_on, Action::TrailToggle);
+            p.switch(x2, y, half, 72.0, "Planned path", None, m.path_on, Action::PathToggle);
+            y += 86.0;
+            p.switch(x, y, half, 84.0, "Camera", None, m.picture_on, Action::PictureToggle);
+            p.slider(x2, y, half, 84.0, "Camera opacity", m.cam_opacity, Action::CamOpacity, m.picture_on);
+            y += 98.0;
+            p.f.text(&mut p.pm, x + 6.0, y + 22.0, 22.0, false, DIM, "Camera picture distance", 0.0);
+            y += 30.0;
+            let labels: Vec<String> = CAM_DISTS.iter().map(|d| format!("{d} m")).collect();
+            let l: Vec<&str> = labels.iter().map(String::as_str).collect();
+            p.segmented(x, y, cw, 58.0, &l, m.cam_dist, &(0..CAM_DISTS.len()).map(Action::CamDist).collect::<Vec<_>>());
         }
         _ => {
             for (k, v) in &m.status {

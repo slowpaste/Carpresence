@@ -81,6 +81,20 @@ pub fn fetch_splat(l: &Login, want: Option<&str>) -> Result<(String, String)> {
     Ok((gsp.display().to_string(), json.display().to_string()))
 }
 
+/// The truck's solid model (public/models/truck-mesh.tms), from the relay, kept in ~/frame-vr-data.
+pub fn fetch_model(l: &Login) -> Result<Vec<u8>> {
+    let dir = std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| ".".into())).join("frame-vr-data");
+    let path = dir.join("truck-mesh.tms");
+    match get(l, "/models/truck-mesh.tms") {
+        Ok(b) if b.len() > 1000 => {
+            std::fs::create_dir_all(&dir)?;
+            std::fs::write(&path, &b)?;
+            Ok(b)
+        }
+        _ => std::fs::read(&path).context("truck model: not on the relay and not kept"),
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct Pose {
     pub x: f32,
@@ -98,6 +112,8 @@ pub struct CamCal {
     pub h: f32,
     pub fx: f32,
     pub fy: f32,
+    pub cx: f32,
+    pub cy: f32,
     pub mount: [f32; 3],
     pub pitch_up: f32,
     pub yaw: f32,
@@ -108,7 +124,7 @@ impl Default for CamCal {
     /// vehicle-spec.js: 54° across, ~1" behind the front axle, 2.75" up, level
     fn default() -> Self {
         let fx = 320.0 / (27f32.to_radians()).tan();
-        CamCal { w: 640.0, h: 480.0, fx, fy: fx, mount: [0.029, 0.0, 0.070], pitch_up: 0.0, yaw: 0.0, roll: 0.0 }
+        CamCal { w: 640.0, h: 480.0, fx, fy: fx, cx: 319.5, cy: 239.5, mount: [0.029, 0.0, 0.070], pitch_up: 0.0, yaw: 0.0, roll: 0.0 }
     }
 }
 
@@ -130,6 +146,15 @@ pub struct State {
     pub phone_online: Option<bool>,
     pub events: Vec<String>,
     pub cam: Option<CamCal>,
+    /// The brain's goal and the route it plans there (map metres)
+    pub goal: Option<(f32, f32)>,
+    pub planned: Vec<(f32, f32)>,
+    /// Clearance on each side (front, left, right, rear; m; None: nothing near) when it has data
+    pub prox: Option<[Option<f32>; 4]>,
+    /// The trailer's angle to the truck (rad, + : trailer swung left) when hitched
+    pub trailer: Option<f32>,
+    /// The truck's path (from the map)
+    pub trail: Vec<[f32; 3]>,
     /// The brain's voxels (map metres) and whether each is ground; map_seq bumps on each map
     pub voxels: Vec<([f32; 3], bool)>,
     pub map_seq: u64,
@@ -146,17 +171,17 @@ fn now_ms() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() * 1e3
 }
 
-/// The brain's map: just the voxels (brain-link.js applyBrainMap).
-fn decode_map(b: &[u8]) -> Option<Vec<([f32; 3], bool)>> {
+/// The brain's map: the voxels and the trail (brain-link.js applyBrainMap).
+fn decode_map(b: &[u8]) -> Option<(Vec<([f32; 3], bool)>, Vec<[f32; 3]>)> {
     let u32at = |o: usize| b.get(o..o + 4).map(|s| u32::from_le_bytes(s.try_into().unwrap()) as usize);
     let magic = u32at(0)?;
     if (magic != 0x3150414d && magic != 0x3250414d) || b.len() < 68 {
         return None;
     }
     let (cols, rows) = (u32at(24)?, u32at(28)?);
-    let n_vox = u32at(48)?;
+    let (n_vox, n_trail) = (u32at(48)?, u32at(52)?);
     let mut o = 68 + cols * rows * 5;
-    if b.len() < o + n_vox * 8 {
+    if b.len() < o + n_vox * 8 + n_trail * 12 {
         return None;
     }
     let i16at = |o: usize| i16::from_le_bytes([b[o], b[o + 1]]) as f32 / 1000.0;
@@ -165,7 +190,9 @@ fn decode_map(b: &[u8]) -> Option<Vec<([f32; 3], bool)>> {
         out.push(([i16at(o), i16at(o + 2), i16at(o + 4)], b[o + 7] == 1));
         o += 8;
     }
-    Some(out)
+    let f32at = |o: usize| f32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+    let trail = (0..n_trail).map(|i| [f32at(o + i * 12), f32at(o + i * 12 + 4), f32at(o + i * 12 + 8)]).collect();
+    Some((out, trail))
 }
 
 /// What a navigation result means, in words (as the web view's labels).
@@ -346,9 +373,10 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
         };
         match msg {
             Message::Binary(b) => {
-                if let Some(v) = decode_map(&b) {
+                if let Some((v, trail)) = decode_map(&b) {
                     let mut s = st.lock().unwrap();
                     s.voxels = v;
+                    s.trail = trail;
                     s.map_seq += 1;
                 } else if b.len() > 2 && b[0] == 0xff && b[1] == 0xd8 && !decoding.swap(true, Ordering::AcqRel) {
                     let (st2, dec) = (st.clone(), decoding.clone());
@@ -411,6 +439,12 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                             }
                             s.nav_result = nr;
                             s.map_lost = d["mapLost"].as_bool().unwrap_or(false);
+                            s.goal = d["goal"]["x"].as_f64().zip(d["goal"]["y"].as_f64()).map(|(x, y)| (x as f32, y as f32));
+                            s.planned = d["plannedPath"].as_array().map(|a| a.iter().filter_map(|p| Some((p["x"].as_f64()? as f32, p["y"].as_f64()? as f32))).collect()).unwrap_or_default();
+                            let pr = &d["prox"];
+                            s.prox = pr.is_object().then(|| ["front", "left", "right", "rear"].map(|k| pr[k].as_f64().map(|v| v as f32)));
+                            let tr = &d["trailer"];
+                            s.trailer = tr.is_object().then(|| if tr["fresh"].as_bool().unwrap_or(false) { tr["phiDeg"].as_f64().unwrap_or(0.0) as f32 } else { 0.0 }.to_radians());
                             s.states += 1;
                             let c = &d["cameraCalibration"];
                             let k = if c["K"].is_object() { &c["K"] } else { c };
@@ -422,6 +456,8 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                                     h: h as f32,
                                     fx: fx as f32,
                                     fy: f(&k["fy"], fx as f32),
+                                    cx: f(&k["cx"], w as f32 / 2.0 - 0.5),
+                                    cy: f(&k["cy"], h as f32 / 2.0 - 0.5),
                                     mount: [f(&m["x"], 0.029), f(&m["y"], 0.0), f(&m["z"], 0.070)],
                                     pitch_up: f(&m["pitchUpRad"], 0.0),
                                     yaw: f(&m["yawRad"], 0.0),

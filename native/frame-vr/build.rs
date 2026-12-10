@@ -3,7 +3,7 @@ use std::{env, path::PathBuf, process::Command};
 
 fn main() {
     let out = PathBuf::from(env::var("OUT_DIR").unwrap());
-    for name in ["splat.vert", "splat.frag", "scene.vert", "scene.frag", "picture.vert", "picture.frag"] {
+    for name in ["splat.vert", "splat.frag", "scene.vert", "scene.frag", "picture.vert", "picture.frag", "solid.vert", "solid.frag", "picmesh.vert"] {
         let src = PathBuf::from("shaders").join(name);
         println!("cargo:rerun-if-changed={}", src.display());
         let st = Command::new("glslc")

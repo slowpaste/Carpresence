@@ -17,13 +17,14 @@
 //! trigger forward, left trigger reverse, left stick steers. A status strip low in the view shows the link, the
 //! view and what the truck is doing. Settings are kept in ~/.config/carpresence/frame-vr-ui.json.
 
+mod model;
 mod relay;
 mod splat;
 mod ui;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ash::vk::{self, Handle};
-use glam::{Mat4, Quat, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use openxr as xr;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -226,7 +227,8 @@ struct FrameUniform {
     view: [[f32; 16]; 2],
     proj: [[f32; 16]; 2],
     vp: [f32; 4],
-    misc: [f32; 4], // x: 1 when the swapchain is sRGB (colours converted to linear)
+    misc: [f32; 4], // x: 1 when the swapchain is sRGB (colours converted to linear); y: 1 cut walls
+    cut: [f32; 4],  // cut walls: the plane (n.xy, c) and the height above which it cuts (map frame)
 }
 
 struct Target {
@@ -249,11 +251,21 @@ struct Prefs {
     picture_on: bool,
     fast: bool,
     foveation: u8, // 0 off .. 3 high
+    cutaway: bool,
+    floor_on: bool,
+    trail_on: bool,
+    path_on: bool,
+    point_size: u8,
+    cam_dist: usize,
+    cam_opacity: f32,
+    driver_style: u8, // 0 smoothed, 1 level (unsmoothed), 2 raw (the camera's own tilt)
+    driver_lift: f32,
 }
 
 impl Default for Prefs {
     fn default() -> Self {
-        Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false, foveation: 1 }
+        Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false, foveation: 1,
+            cutaway: false, floor_on: true, trail_on: true, path_on: true, point_size: 1, cam_dist: 2, cam_opacity: 1.0, driver_style: 0, driver_lift: 0.0 }
     }
 }
 
@@ -265,6 +277,34 @@ const MENU_HALF_W: f32 = 0.13; // the wrist menu: 26 cm wide
 
 fn prefs_path() -> std::path::PathBuf {
     std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config/carpresence/frame-vr-ui.json")
+}
+
+const POINT_SIZES: [f32; 3] = [0.015, 0.03, 0.05];
+
+/// The truck's pose as a matrix (map frame): Rz(theta) · Ry(−pitch) · Rx(roll), at the ground contact.
+fn truck_mat(p: relay::Pose) -> Mat4 {
+    Mat4::from_translation(Vec3::new(p.x, p.y, p.z)) * Mat4::from_rotation_z(p.theta) * Mat4::from_rotation_y(-p.pitch) * Mat4::from_rotation_x(p.roll)
+}
+
+/// The truck's camera in the map: axes x forward, y left, z up (camera-model.js mountAxes).
+fn camera_mat(p: relay::Pose, c: &relay::CamCal) -> Mat4 {
+    truck_mat(p) * Mat4::from_translation(Vec3::from(c.mount)) * Mat4::from_rotation_z(c.yaw) * Mat4::from_rotation_y(-c.pitch_up) * Mat4::from_rotation_x(c.roll)
+}
+
+/// A flat ribbon along the floor through pts (map frame), w wide.
+fn ribbon(pts: &[Vec3], w: f32, col: u32, out: &mut Vec<[u32; 4]>) {
+    for s in pts.windows(2) {
+        let (a, b) = (s[0], s[1]);
+        let d = (b - a).truncate();
+        if d.length() < 1e-4 {
+            continue;
+        }
+        let n = Vec2::new(-d.y, d.x).normalize() * (w * 0.5);
+        let q = [a + n.extend(0.0), a - n.extend(0.0), b - n.extend(0.0), b + n.extend(0.0)];
+        for i in [0, 1, 2, 0, 2, 3] {
+            out.push([q[i].x.to_bits(), q[i].y.to_bits(), q[i].z.to_bits(), col]);
+        }
+    }
 }
 
 fn yaw_of(fwd: Vec3) -> f32 {
@@ -400,18 +440,6 @@ struct Push {
     params: [f32; 4],
 }
 
-/// A unit box (-1..1) as triangles, one colour.
-fn box_tris(c: [f32; 3], half: Vec3, centre: Vec3, col: u32, out: &mut Vec<[u32; 4]>) {
-    let corners: Vec<Vec3> = (0..8).map(|i| centre + half * Vec3::new(if i & 1 == 1 { 1.0 } else { -1.0 }, if i & 2 == 2 { 1.0 } else { -1.0 }, if i & 4 == 4 { 1.0 } else { -1.0 })).collect();
-    let _ = c;
-    for f in [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]] {
-        for i in [0, 1, 2, 0, 2, 3] {
-            let v = corners[f[i]];
-            out.push([v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), col]);
-        }
-    }
-}
-
 fn rgba(r: f32, g: f32, b: f32) -> u32 {
     u32::from_le_bytes([(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8, 255])
 }
@@ -428,8 +456,15 @@ fn main() -> Result<()> {
             status: vec![("Relay".into(), "connected · 42 ms".into()), ("Truck".into(), "simulator · 1.20, -0.40 m".into()), ("Doing".into(), "exploring".into())],
             ..Default::default()
         };
-        for t in 0..3u8 {
-            m.tab = t;
+        for t in 0..5u8 {
+            m.tab = t.min(3);
+            m.driver_view = t == 4;
+            if t == 4 {
+                m.tab = 1;
+                m.scale_labels = vec!["1×".into(), "4×".into(), "16×".into()];
+                m.scale_idx = 1;
+                m.lift = 0.25;
+            }
             let (pm, hits) = ui::draw_menu(&mut f, &m, Some((300.0, 230.0)), false);
             pm.save_png(format!("{dir}/menu-{t}.png"))?;
             println!("menu tab {t}: {} controls", hits.len());
@@ -958,12 +993,30 @@ fn main() -> Result<()> {
             vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
             vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 12 },
         ];
-        let make = |vs: vk::ShaderModule, fs: vk::ShaderModule, layout: vk::PipelineLayout, topo: vk::PrimitiveTopology, with_verts: bool, depth: bool, blend: bool| -> vk::Pipeline {
+        let solid_bind = [vk::VertexInputBindingDescription { binding: 0, stride: 28, input_rate: vk::VertexInputRate::VERTEX }];
+        let solid_attr = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 12 },
+            vk::VertexInputAttributeDescription { location: 2, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 24 },
+        ];
+        let mesh_bind = [vk::VertexInputBindingDescription { binding: 0, stride: 20, input_rate: vk::VertexInputRate::VERTEX }];
+        let mesh_attr = [
+            vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
+            vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R32G32_SFLOAT, offset: 12 },
+        ];
+        // verts: 0 none, 1 the scene's (pos, rgba), 2 solid (pos, normal, rgba), 3 textured mesh (pos, uv);
+        // depth: 0 off, 1 test and write, 2 test only
+        let make = |vs: vk::ShaderModule, fs: vk::ShaderModule, layout: vk::PipelineLayout, topo: vk::PrimitiveTopology, verts: u8, depth: u8, blend: bool| -> vk::Pipeline {
             let st = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
             ];
-            let vi = if with_verts { vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vbind).vertex_attribute_descriptions(&vattr) } else { vk::PipelineVertexInputStateCreateInfo::default() };
+            let vi = match verts {
+                1 => vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&vbind).vertex_attribute_descriptions(&vattr),
+                2 => vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&solid_bind).vertex_attribute_descriptions(&solid_attr),
+                3 => vk::PipelineVertexInputStateCreateInfo::default().vertex_binding_descriptions(&mesh_bind).vertex_attribute_descriptions(&mesh_attr),
+                _ => vk::PipelineVertexInputStateCreateInfo::default(),
+            };
             dev.create_graphics_pipelines(
                 vk::PipelineCache::null(),
                 &[vk::GraphicsPipelineCreateInfo::default()
@@ -973,7 +1026,7 @@ fn main() -> Result<()> {
                     .viewport_state(&vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1))
                     .rasterization_state(&vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).polygon_mode(vk::PolygonMode::FILL).line_width(1.0))
                     .multisample_state(&vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1))
-                    .depth_stencil_state(&vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth).depth_write_enable(depth).depth_compare_op(vk::CompareOp::LESS))
+                    .depth_stencil_state(&vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth > 0).depth_write_enable(depth == 1).depth_compare_op(vk::CompareOp::LESS_OR_EQUAL))
                     .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(if blend { &blended } else { &opaque }))
                     .dynamic_state(&vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states))
                     .layout(layout)
@@ -984,16 +1037,22 @@ fn main() -> Result<()> {
             .map_err(|(_, e)| e)
             .unwrap()[0]
         };
-        let points_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::POINT_LIST, true, true, false);
-        let tris_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::TRIANGLE_LIST, true, true, false);
-        let pic_pipe = make(pvs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, false, false, false);
-        let ui_pipe = make(pvs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, false, false, true);
-        for m in [svs, sfs, pvs, pfs] {
+        let (solid_vs, solid_fs, mesh_vs) = (
+            module(include_bytes!(concat!(env!("OUT_DIR"), "/solid.vert.spv"))),
+            module(include_bytes!(concat!(env!("OUT_DIR"), "/solid.frag.spv"))),
+            module(include_bytes!(concat!(env!("OUT_DIR"), "/picmesh.vert.spv"))),
+        );
+        let points_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::POINT_LIST, 1, 1, false);
+        let tris_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::TRIANGLE_LIST, 1, 1, false);
+        let solid_pipe = make(solid_vs, solid_fs, scene_layout, vk::PrimitiveTopology::TRIANGLE_LIST, 2, 1, false);
+        let sphere_pipe = make(mesh_vs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, 3, 2, true);
+        let ui_pipe = make(pvs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, 0, 0, true);
+        for m in [svs, sfs, pvs, pfs, solid_vs, solid_fs, mesh_vs] {
             dev.destroy_shader_module(m, None);
         }
         // Per frame slot: the scene's vertices (voxels then the truck), the picture's staging buffer
         const MAX_POINTS: usize = 300_000;
-        const DYN_MAX: usize = 1024; // the laser, its cursor, the goal: rewritten every frame after the map and the truck
+        const DYN_MAX: usize = 32768; // ribbons, the laser, markers: rewritten every frame after the map's points
         let scene_bufs: Vec<Buf> = (0..DEPTH).map(|_| make_buf(&vk_instance, pd, &dev, (MAX_POINTS + 256 + DYN_MAX) as u64 * 16, vk::BufferUsageFlags::VERTEX_BUFFER)).collect::<Result<_>>()?;
         let mut scene_seq = [u64::MAX; DEPTH];
         let mut scene_counts = [(0u32, 0u32); DEPTH];
@@ -1022,13 +1081,47 @@ fn main() -> Result<()> {
         let mut reset_pending = true;
         let (mut shot_buf, mut shot_done): (Option<(Buf, usize)>, bool) = (None, false);
         let (mut last_fps, mut last_gpu, mut cam_fps, mut cam_frames_seen) = (0f64, 0f64, 0f64, 0u64);
-        // The truck: body and a darker nose, its own frame (x forward, z up)
-        let mut truck_tris = Vec::new();
-        box_tris([0.0; 3], Vec3::new(0.21, 0.11, 0.07), Vec3::new(0.0, 0.0, 0.13), rgba(0.98, 0.55, 0.12), &mut truck_tris);
-        box_tris([0.0; 3], Vec3::new(0.04, 0.09, 0.05), Vec3::new(0.21, 0.0, 0.12), rgba(0.25, 0.25, 0.3), &mut truck_tris);
-        for (wx, wy) in [(0.14, 0.12), (0.14, -0.12), (-0.14, 0.12), (-0.14, -0.12)] {
-            box_tris([0.0; 3], Vec3::new(0.05, 0.025, 0.05), Vec3::new(wx, wy, 0.05), rgba(0.1, 0.1, 0.1), &mut truck_tris);
+        // The truck's solid model (from the relay; boxes the SCX30's size without it): one vertex and
+        // one index buffer, the parts as ranges of them
+        let truck = login.as_ref().and_then(|l| relay::fetch_model(l).map_err(|e| println!("truck model: {e:#}")).ok()).and_then(|b| model::parse(&b).map_err(|e| println!("truck model: {e:#}")).ok()).unwrap_or_else(model::fallback);
+        let mut parts: Vec<(u32, u32, i32)> = Vec::new(); // first index, count, vertex offset: body, wheel, trailer, trailer wheel
+        let (mut all_v, mut all_i): (Vec<model::V>, Vec<u32>) = (Vec::new(), Vec::new());
+        for m in [Some(&truck.body), Some(&truck.wheel), truck.trailer.as_ref(), truck.trailer_wheel.as_ref().map(|(m, _)| m)] {
+            match m {
+                Some(m) => {
+                    parts.push((all_i.len() as u32, m.i.len() as u32, all_v.len() as i32));
+                    all_v.extend_from_slice(&m.v);
+                    all_i.extend_from_slice(&m.i);
+                }
+                None => parts.push((0, 0, 0)),
+            }
         }
+        println!("truck model: {} vertices{}", all_v.len(), if truck.trailer.is_some() { ", with the trailer" } else { "" });
+        let solid_vb = make_buf(&vk_instance, pd, &dev, (all_v.len() * 28) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        solid_vb.write(&all_v);
+        let solid_ib = make_buf(&vk_instance, pd, &dev, (all_i.len() * 4) as u64, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        solid_ib.write(&all_i);
+        let trailer_wheel_at = truck.trailer_wheel.as_ref().map(|(_, at)| *at);
+        let mut wheels = model::WheelMotion::default();
+        let mut states_seen = 0u64;
+        let t_start = Instant::now();
+        let mut raw_pose: Option<relay::Pose> = None;
+        // The camera picture on a sphere round the truck's camera: a grid, its vertices per frame slot
+        const GX: u32 = 24;
+        const GY: u32 = 18;
+        let sphere_bufs: Vec<Buf> = (0..DEPTH).map(|_| make_buf(&vk_instance, pd, &dev, ((GX + 1) * (GY + 1) * 20) as u64, vk::BufferUsageFlags::VERTEX_BUFFER)).collect::<Result<_>>()?;
+        let sphere_ib = make_buf(&vk_instance, pd, &dev, (GX * GY * 6 * 4) as u64, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        {
+            let mut idx = Vec::new();
+            for j in 0..GY {
+                for i in 0..GX {
+                    let a = j * (GX + 1) + i;
+                    idx.extend_from_slice(&[a, a + 1, a + GX + 1, a + 1, a + GX + 2, a + GX + 1]);
+                }
+            }
+            sphere_ib.write(&idx);
+        }
+        let mut scene_floor = [true; DEPTH];
         let (mut trig_max, mut stick_max, mut trig_inactive, mut controls_seen) = (0f32, 0f32, 0u32, 0u64);
         let mut cam = relay::CamCal::default();
         let mut y_latch = false;
@@ -1206,7 +1299,7 @@ fn main() -> Result<()> {
             let mut clicked: Option<(ui::Hit, f32)> = None;
             if let Some((hx, hy)) = menu_hover {
                 if let Some(h) = menu_hits.iter().find(|h| h.enabled && h.contains(hx, hy)) {
-                    if (trig_down && !trig_latch) || (trig_down && trig_from_menu && h.action == ui::Action::Opacity) {
+                    if (trig_down && !trig_latch) || (trig_down && trig_from_menu && matches!(h.action, ui::Action::Opacity | ui::Action::CamOpacity)) {
                         clicked = Some((*h, hx));
                     }
                 }
@@ -1287,6 +1380,15 @@ fn main() -> Result<()> {
                     PictureToggle => prefs.picture_on = !prefs.picture_on,
                     ResetView => reset_pending = true,
                     Foveation(l) => prefs.foveation = l.min(3),
+                    Cutaway => prefs.cutaway = !prefs.cutaway,
+                    FloorToggle => prefs.floor_on = !prefs.floor_on,
+                    TrailToggle => prefs.trail_on = !prefs.trail_on,
+                    PathToggle => prefs.path_on = !prefs.path_on,
+                    PointSize(k) => prefs.point_size = k.min(2),
+                    CamDist(k) => prefs.cam_dist = k.min(ui::CAM_DISTS.len() - 1),
+                    CamOpacity => prefs.cam_opacity = ui::slider_fraction(&h, hx).max(0.1),
+                    DriverStyle(k) => prefs.driver_style = k.min(2),
+                    Lift(k) => prefs.driver_lift = if k == 0 { 0.0 } else { (prefs.driver_lift + 0.25 * k as f32).clamp(-0.5, 2.0) },
                 }
             }
             if clear_confirm.is_some_and(|t| t.elapsed().as_secs_f32() >= 3.0) {
@@ -1339,17 +1441,25 @@ fn main() -> Result<()> {
                 }
             }
             if prefs.driver_view {
-                if let (Some(sp), Some(an)) = (smooth_pose, anchor) {
-                    // Level, facing where the camera looks, at the camera (camera-model.js, driver view "smoothed")
-                    let th = sp.theta + cam.yaw;
-                    let fwd = Vec3::new(th.cos(), th.sin(), 0.0);
-                    let back = -fwd;
-                    let right = Vec3::Z.cross(back);
-                    let (ct, st) = (sp.theta.cos(), sp.theta.sin());
-                    let m = cam.mount;
-                    let c = Vec3::new(sp.x + m[0] * ct - m[1] * st, sp.y + m[0] * st + m[1] * ct, sp.z + m[2]);
-                    let dh = Mat4::from_cols(right.extend(0.0), Vec3::Z.extend(0.0), back.extend(0.0), c.extend(1.0));
-                    nav = an * Mat4::from_scale(Vec3::splat(DRIVER_SCALES[prefs.driver_scale])) * dh.inverse();
+                let rp = if prefs.driver_style == 0 { smooth_pose } else { raw_pose.or(smooth_pose) };
+                if let (Some(sp), Some(an)) = (rp, anchor) {
+                    let dh = if prefs.driver_style == 2 {
+                        // Raw: the camera's own axes, the truck's pitch and roll included (it bounces)
+                        let r = camera_mat(sp, &cam);
+                        Mat4::from_cols(-r.y_axis, r.z_axis, -r.x_axis, r.w_axis)
+                    } else {
+                        // Level, facing where the camera looks, at the camera (camera-model.js driver view)
+                        let th = sp.theta + cam.yaw;
+                        let fwd = Vec3::new(th.cos(), th.sin(), 0.0);
+                        let back = -fwd;
+                        let right = Vec3::Z.cross(back);
+                        let (ct, st) = (sp.theta.cos(), sp.theta.sin());
+                        let m = cam.mount;
+                        let c = Vec3::new(sp.x + m[0] * ct - m[1] * st, sp.y + m[0] * st + m[1] * ct, sp.z + m[2]);
+                        Mat4::from_cols(right.extend(0.0), Vec3::Z.extend(0.0), back.extend(0.0), c.extend(1.0))
+                    };
+                    // Raised view: the world sits lower round you, the camera still straight below
+                    nav = Mat4::from_translation(Vec3::new(0.0, -prefs.driver_lift, 0.0)) * an * Mat4::from_scale(Vec3::splat(DRIVER_SCALES[prefs.driver_scale])) * dh.inverse();
                 }
                 if let (true, Some(an)) = (tn_in.is_active, anchor.as_mut()) {
                     // the right stick turns you in the cab
@@ -1434,7 +1544,16 @@ fn main() -> Result<()> {
                 skip = order.len() - drawn; // far first: the nearest are last
             }
 
-            let mut u = FrameUniform { view: [[0.0; 16]; 2], proj: [[0.0; 16]; 2], vp: [ext2d.width as f32, ext2d.height as f32, prefs.opacity, 0.05], misc: [if srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0] };
+            // Cut walls (tabletop): what stands between you and the truck, above its knees, fades
+            let mut cut = [0.0f32; 4];
+            let cut_on = prefs.cutaway && !prefs.driver_view;
+            if cut_on {
+                let c = smooth_pose.map(|p| Vec2::new(p.x, p.y)).unwrap_or(Vec2::ZERO);
+                let n = (head_map.truncate() - c).normalize_or(Vec2::X);
+                let at = c + n * 0.3;
+                cut = [n.x, n.y, -n.dot(at), smooth_pose.map(|p| p.z).unwrap_or(0.0) + 0.15];
+            }
+            let mut u = FrameUniform { view: [[0.0; 16]; 2], proj: [[0.0; 16]; 2], vp: [ext2d.width as f32, ext2d.height as f32, prefs.opacity, 0.05], misc: [if srgb { 1.0 } else { 0.0 }, if cut_on { 1.0 } else { 0.0 }, 0.0, 0.0], cut };
             for e in 0..2 {
                 u.view[e] = (pose_mat(xr_views[e].pose).inverse() * nav).to_cols_array();
                 u.proj[e] = projection(xr_views[e].fov, 0.05, 100.0).to_cols_array();
@@ -1462,19 +1581,28 @@ fn main() -> Result<()> {
             let (mut truck_model, mut pic_new, mut link_line) = (None, None, String::new());
             if let Some(l) = &link {
                 let s = l.state.lock().unwrap();
-                if scene_seq[frame] != s.map_seq {
+                if scene_seq[frame] != s.map_seq || scene_floor[frame] != prefs.floor_on {
                     let mut v: Vec<[u32; 4]> = Vec::with_capacity(s.voxels.len().min(MAX_POINTS));
                     let step = s.voxels.len().div_ceil(MAX_POINTS).max(1);
-                    for (p, ground) in s.voxels.iter().step_by(step) {
+                    for (p, ground) in s.voxels.iter().step_by(step).filter(|(_, g)| prefs.floor_on || !*g) {
                         let h = (p[2] / 1.5).clamp(0.0, 1.0);
                         let c = if *ground { rgba(0.25, 0.3, 0.35) } else { rgba(0.3 + 0.6 * h, 0.75 - 0.3 * h, 1.0 - 0.7 * h) };
                         v.push([p[0].to_bits(), p[1].to_bits(), p[2].to_bits(), c]);
                     }
                     let nv = v.len() as u32;
-                    v.extend_from_slice(&truck_tris);
                     scene_bufs[frame].write(&v);
-                    scene_counts[frame] = (nv, truck_tris.len() as u32);
+                    scene_counts[frame] = (nv, 0);
                     scene_seq[frame] = s.map_seq;
+                    scene_floor[frame] = prefs.floor_on;
+                }
+                raw_pose = s.pose.filter(|(t, _)| t.elapsed().as_secs_f32() < 3.0).map(|(_, p)| p);
+                if s.states != states_seen {
+                    states_seen = s.states;
+                    if let Some((t, p)) = s.pose {
+                        let d = *l.drive.lock().unwrap();
+                        let cmd = (d.enabled && d.held && d.steering != 0.0).then_some(d.steering);
+                        wheels.update(p.x, p.y, p.theta, t.duration_since(t_start).as_secs_f64(), cmd);
+                    }
                 }
                 if let Some((t, p)) = s.pose.filter(|(t, _)| t.elapsed().as_secs_f32() < 3.0) {
                     // Smoothed toward the newest pose (it arrives ~10 Hz)
@@ -1491,7 +1619,7 @@ fn main() -> Result<()> {
                     sp.theta += wrap(p.theta - sp.theta) * k;
                     sp.pitch += (p.pitch - sp.pitch) * k;
                     sp.roll += (p.roll - sp.roll) * k;
-                    truck_model = Some(Mat4::from_translation(Vec3::new(sp.x, sp.y, sp.z)) * Mat4::from_rotation_z(sp.theta) * Mat4::from_rotation_y(-sp.pitch) * Mat4::from_rotation_x(sp.roll));
+                    truck_model = Some(truck_mat(*sp));
                 }
                 if let Some(c) = s.cam {
                     cam = c;
@@ -1539,6 +1667,15 @@ fn main() -> Result<()> {
             menu.points_on = prefs.points_on;
             menu.picture_on = prefs.picture_on;
             menu.foveation = if use_fdm { Some(prefs.foveation) } else { None };
+            menu.cutaway = prefs.cutaway;
+            menu.floor_on = prefs.floor_on;
+            menu.trail_on = prefs.trail_on;
+            menu.path_on = prefs.path_on;
+            menu.point_size = prefs.point_size;
+            menu.cam_dist = prefs.cam_dist;
+            menu.cam_opacity = prefs.cam_opacity;
+            menu.driver_style = prefs.driver_style;
+            menu.lift = prefs.driver_lift;
             strip.view = if prefs.driver_view { format!("Driver view {}", DRIVER_LABELS[prefs.driver_scale]) } else { format!("Tabletop {}", TABLE_LABELS[prefs.table_scale]) };
             strip.estop = d.estop;
             let mut status = Vec::new();
@@ -1636,9 +1773,68 @@ fn main() -> Result<()> {
                     box_m(nav_inv * Mat4::from_translation(hs) * Mat4::from_scale(Vec3::new(0.025, 0.004, 0.025)), rgba(0.98, 0.8, 0.08), &mut dyn_v);
                 }
             }
-            if let Some(g) = goal {
-                let k = 0.03 / view_scale.max(1e-3);
-                box_m(Mat4::from_translation(g + Vec3::new(0.0, 0.0, k * 1.5)) * Mat4::from_scale(Vec3::new(k * 0.5, k * 0.5, k * 1.5)), rgba(0.98, 0.8, 0.08), &mut dyn_v);
+            let k = 1.0 / view_scale.max(1e-3); // map metres per metre you see
+            let gz = smooth_pose.map(|p| p.z).unwrap_or(0.0);
+            let mut brain_goal = None;
+            if let Some(l) = &link {
+                let s = l.state.lock().unwrap();
+                if prefs.trail_on && s.trail.len() > 1 {
+                    let step = s.trail.len().div_ceil(400).max(1);
+                    let mut pts: Vec<Vec3> = s.trail.iter().step_by(step).map(|p| Vec3::new(p[0], p[1], p[2] + 0.002)).collect();
+                    if let Some(p) = smooth_pose {
+                        pts.push(Vec3::new(p.x, p.y, p.z + 0.002));
+                    }
+                    ribbon(&pts, (0.004 * k).max(0.008), rgba(0.65, 0.55, 0.98), &mut dyn_v);
+                }
+                if prefs.path_on && s.autonomy && s.planned.len() > 1 {
+                    let pts: Vec<Vec3> = s.planned.iter().map(|(x, y)| Vec3::new(*x, *y, gz + 0.004)).collect();
+                    ribbon(&pts, (0.006 * k).max(0.012), rgba(0.98, 0.8, 0.08), &mut dyn_v);
+                }
+                brain_goal = s.goal.filter(|_| s.autonomy).map(|(x, y)| Vec3::new(x, y, gz));
+                // Proximity: a glow on each side that is close to something (truck-shape.js proximityWarning)
+                if let (Some(pr), Some(tm)) = (s.prox, truck_model) {
+                    let (hl, hw) = (model::BODY_L / 2.0, model::BODY_W / 2.0);
+                    let slabs = [
+                        (Vec3::new(hl + 0.006, 0.0, 0.03), Vec3::new(0.002, hw, 0.025)),
+                        (Vec3::new(0.0, hw + 0.006, 0.03), Vec3::new(hl, 0.002, 0.025)),
+                        (Vec3::new(0.0, -hw - 0.006, 0.03), Vec3::new(hl, 0.002, 0.025)),
+                        (Vec3::new(-hl - 0.006, 0.0, 0.03), Vec3::new(0.002, hw, 0.025)),
+                    ];
+                    for (i, (c, h)) in slabs.iter().enumerate() {
+                        if let Some((_, col)) = model::proximity(pr[i]) {
+                            box_m(tm * Mat4::from_translation(*c) * Mat4::from_scale(*h), rgba(col[0], col[1], col[2]), &mut dyn_v);
+                        }
+                    }
+                }
+            }
+            if let Some(g) = brain_goal.or(goal) {
+                box_m(Mat4::from_translation(g + Vec3::new(0.0, 0.0, 0.045 * k)) * Mat4::from_scale(Vec3::new(0.015 * k, 0.015 * k, 0.045 * k)), rgba(0.98, 0.8, 0.08), &mut dyn_v);
+            }
+            // A beacon over the truck, to find it on the table
+            if let (Some(p), false) = (smooth_pose, prefs.driver_view || view_scale > 0.5) {
+                box_m(Mat4::from_translation(Vec3::new(p.x, p.y, p.z + 0.1 + 0.08 * k)) * Mat4::from_scale(Vec3::new(0.002 * k, 0.002 * k, 0.08 * k)), rgba(0.22, 0.74, 0.97), &mut dyn_v);
+            }
+            // The camera picture's sphere for this frame
+            let mut sphere_ok = false;
+            if let (Some(p), true) = (smooth_pose, prefs.picture_on && pic_tex.ready(frame)) {
+                let r = camera_mat(p, &cam);
+                let (fwd, left, up, c) = (r.x_axis.truncate(), r.y_axis.truncate(), r.z_axis.truncate(), r.w_axis.truncate());
+                let dist = ui::CAM_DISTS[prefs.cam_dist.min(ui::CAM_DISTS.len() - 1)];
+                let (iw, ih) = pic_tex.pic.as_ref().map(|p| (p.w as f32, p.h as f32)).unwrap_or((cam.w, cam.h));
+                let (sx, sy) = (iw / cam.w, ih / cam.h); // the calibration's size → the picture's
+                let mut vv: Vec<[f32; 5]> = Vec::with_capacity(((GX + 1) * (GY + 1)) as usize);
+                for j in 0..=GY {
+                    for i in 0..=GX {
+                        let (u_, v_) = (i as f32 / GX as f32, j as f32 / GY as f32);
+                        let xn = (u_ * iw - cam.cx * sx) / (cam.fx * sx);
+                        let yn = (v_ * ih - cam.cy * sy) / (cam.fy * sy);
+                        let d = (fwd - left * xn - up * yn).normalize();
+                        let q = c + d * dist;
+                        vv.push([q.x, q.y, q.z, u_, v_]);
+                    }
+                }
+                sphere_bufs[frame].write(&vv);
+                sphere_ok = true;
             }
             let (nv0, nt0) = scene_counts[frame];
             dyn_v.truncate(DYN_MAX);
@@ -1674,13 +1870,41 @@ fn main() -> Result<()> {
             if link.is_some() && (nv > 0 || truck_model.is_some()) {
                 if nv > 0 && prefs.points_on {
                     dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, points_pipe);
-                    dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(Mat4::IDENTITY, [if large_points { 0.03 } else { 0.0 }, 0.0, 0.0, 0.0])));
+                    dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(Mat4::IDENTITY, [if large_points { POINT_SIZES[prefs.point_size.min(2) as usize] } else { 0.0 }, 1.0, 0.0, 0.0])));
                     dev.cmd_draw(cmd, nv, 1, 0, 0);
                 }
-                if let (Some(m), false) = (truck_model, prefs.driver_view) {
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, tris_pipe);
-                    dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(m, [0.0; 4])));
-                    dev.cmd_draw(cmd, nt, 1, nv, 0);
+                let _ = nt;
+            }
+            if let Some(tm) = truck_model {
+                // The solid truck (not in driver view: you sit in it), its wheels steering and rolling, the trailer
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, solid_pipe);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[solid_vb.buf], &[0]);
+                dev.cmd_bind_index_buffer(cmd, solid_ib.buf, 0, vk::IndexType::UINT32);
+                let eye = head_map.to_array();
+                let draw = |m: Mat4, part: (u32, u32, i32)| {
+                    if part.1 > 0 {
+                        dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(m, [eye[0], eye[1], eye[2], 0.0])));
+                        dev.cmd_draw_indexed(cmd, part.1, 1, part.0, part.2, 0);
+                    }
+                };
+                if !prefs.driver_view {
+                    draw(tm, parts[0]);
+                    let (fl, fr) = model::front_wheel_angles(wheels.steer);
+                    for (x, y, front) in model::WHEELS {
+                        let steer = if front { if y > 0.0 { fl } else { fr } } else { 0.0 };
+                        draw(tm * Mat4::from_translation(Vec3::new(x, y, model::TYRE_R)) * Mat4::from_rotation_z(steer) * Mat4::from_rotation_y(wheels.spin), parts[1]);
+                    }
+                }
+                let phi = link.as_ref().and_then(|l| l.state.lock().unwrap().trailer);
+                if let (Some(phi), Some(sp), true) = (phi, smooth_pose, parts[2].1 > 0) {
+                    let (ct, st) = (sp.theta.cos(), sp.theta.sin());
+                    let trm = Mat4::from_translation(Vec3::new(sp.x + model::HITCH_X * ct, sp.y + model::HITCH_X * st, sp.z)) * Mat4::from_rotation_z(sp.theta - phi);
+                    draw(trm, parts[2]);
+                    if let Some([wx, wy, wr]) = trailer_wheel_at {
+                        for sd in [-1.0, 1.0] {
+                            draw(trm * Mat4::from_translation(Vec3::new(wx, sd * wy, wr)) * Mat4::from_rotation_y(wheels.spin * model::TYRE_R / wr), parts[3]);
+                        }
+                    }
                 }
             }
             if drawn > 0 && prefs.splat_on {
@@ -1689,20 +1913,14 @@ fn main() -> Result<()> {
                 dev.cmd_bind_index_buffer(cmd, index_buf.buf, 0, vk::IndexType::UINT32);
                 dev.cmd_draw_indexed(cmd, (drawn * 6) as u32, 1, (skip * 6) as u32, 0, 0);
             }
-            if let (Some(tm), true) = (truck_model, prefs.picture_on) {
-                if pic_tex.ready(frame) {
-                    // From the truck's camera (camera-model.js cameraPose): the mount, its axes (fwd x,
-                    // left y, up z; pitch up turns x toward z), then the picture at D, as wide as the lens sees
-                    const D: f32 = 1.5;
-                    let (hw, hh) = (D * cam.w * 0.5 / cam.fx, D * cam.h * 0.5 / cam.fy);
-                    let mount = Mat4::from_translation(Vec3::from(cam.mount)) * Mat4::from_rotation_z(cam.yaw) * Mat4::from_rotation_y(-cam.pitch_up) * Mat4::from_rotation_x(cam.roll);
-                    let quad = Mat4::from_cols(Vec3::new(0.0, -hw, 0.0).extend(0.0), Vec3::new(0.0, 0.0, hh).extend(0.0), Vec3::X.extend(0.0), Vec3::new(D, 0.0, 0.0).extend(1.0));
-                    let m = tm * mount * quad;
-                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pic_pipe);
-                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, pic_layout, 0, &[sets[frame], pic_tex.sets[frame]], &[]);
-                    dev.cmd_push_constants(cmd, pic_layout, stages, 0, push_bytes(&push(m, [0.0, 1.0, 0.0, 0.0])));
-                    dev.cmd_draw(cmd, 6, 1, 0, 0);
-                }
+            if sphere_ok {
+                // The camera picture on its sphere: over the splat, behind what the truck and the map put before it
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, sphere_pipe);
+                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, pic_layout, 0, &[sets[frame], pic_tex.sets[frame]], &[]);
+                dev.cmd_bind_vertex_buffers(cmd, 0, &[sphere_bufs[frame].buf], &[0]);
+                dev.cmd_bind_index_buffer(cmd, sphere_ib.buf, 0, vk::IndexType::UINT32);
+                dev.cmd_push_constants(cmd, pic_layout, stages, 0, push_bytes(&push(Mat4::IDENTITY, [0.0, prefs.cam_opacity, 0.0, 0.0])));
+                dev.cmd_draw_indexed(cmd, GX * GY * 6, 1, 0, 0, 0);
             }
             // The panels, over everything: the status strip low in the view (it follows your gaze
             // lazily), the wrist menu
@@ -1838,7 +2056,10 @@ fn main() -> Result<()> {
         for b in scene_bufs.iter().chain(shot_buf.as_ref().map(|(b, _)| b)) {
             b.destroy(&dev);
         }
-        for p in [points_pipe, tris_pipe, pic_pipe, ui_pipe] {
+        for b in sphere_bufs.iter().chain([&sphere_ib, &solid_vb, &solid_ib]) {
+            b.destroy(&dev);
+        }
+        for p in [points_pipe, tris_pipe, solid_pipe, sphere_pipe, ui_pipe] {
             dev.destroy_pipeline(p, None);
         }
         dev.destroy_pipeline_layout(scene_layout, None);

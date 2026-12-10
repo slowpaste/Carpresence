@@ -1,7 +1,7 @@
 #version 450
 #extension GL_EXT_multiview : require
 // The truck's camera picture: a quad (model: the unit quad -1..1 -> map frame).
-layout(set = 0, binding = 2) uniform Frame { mat4 view[2]; mat4 proj[2]; vec4 vp; vec4 misc; } F;
+layout(set = 0, binding = 2) uniform Frame { mat4 view[2]; mat4 proj[2]; vec4 vp; vec4 misc; vec4 cut; } F;
 layout(push_constant) uniform PC { mat4 model; vec4 params; } pc;
 layout(location = 0) out vec2 vUv;
 void main() {

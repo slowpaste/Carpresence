@@ -10,8 +10,10 @@ layout(set = 0, binding = 2) uniform Frame {
     mat4 view[2];   // map -> eye
     mat4 proj[2];   // Vulkan clip (y down)
     vec4 vp;        // one view's width, height (px), opacity, near cull (m)
-    vec4 misc;      // x: 1 when the target is sRGB (the splat's colours are sRGB: to linear)
+    vec4 misc;      // x: 1 when the target is sRGB (the splat's colours are sRGB: to linear); y: 1 cut walls
+    vec4 cut;       // cut walls: what lies past the plane (n.xy · p.xy + c.z > 0) and above c.w (map z) fades
 } F;
+float cutFade(vec3 p) { return (F.misc.y > 0.5 && dot(F.cut.xy, p.xy) + F.cut.z > 0.0 && p.z > F.cut.w) ? 0.07 : 1.0; }
 
 layout(location = 0) out vec4 vCol;
 layout(location = 1) out vec2 vPos;
@@ -31,7 +33,7 @@ void main() {
     vec4 clip = P * mv;
     vec2 ndc = clip.xy / clip.w;
     if (abs(ndc.x) > 1.3 || abs(ndc.y) > 1.3) { cull(); return; }
-    float alpha = float(t0.w >> 24) / 255.0 * F.vp.z;
+    float alpha = float(t0.w >> 24) / 255.0 * F.vp.z * cutFade(wp);
     if (alpha < 1.0 / 255.0) { cull(); return; }
     uvec4 t1 = s[j * 2u + 1u];
     vec2 h1 = unpackHalf2x16(t1.x), h2 = unpackHalf2x16(t1.y), h3 = unpackHalf2x16(t1.z);
