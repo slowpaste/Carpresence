@@ -16,3 +16,7 @@ target/
 stream/
 # Splats uploaded to server.py (relay: /data/splats)
 splats/
+
+# Claude Code personal settings
+.claude/settings.local.json
+/native/frame-vr/target/
