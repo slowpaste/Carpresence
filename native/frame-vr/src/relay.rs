@@ -197,7 +197,7 @@ pub struct Link {
 pub struct DriveInput {
     pub steering: f32,
     pub throttle: f32,
-    pub held: bool,     // the dead-man trigger
+    pub held: bool,     // driving is live (switched on, nothing else using the triggers)
     pub estop: bool,
     pub enabled: bool,  // "Drive from this headset" (--drive starts with it on)
     pub fast: bool,     // off: crawl mode (the cockpit's default)

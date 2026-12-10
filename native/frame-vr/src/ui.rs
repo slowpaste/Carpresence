@@ -292,7 +292,7 @@ pub fn draw_menu(f: &mut Fonts, m: &MenuModel, hover: Option<(f32, f32)>, presse
                 p.f.text(&mut p.pm, w / 2.0, 300.0, 28.0, true, DIM, "Not connected to the relay", 0.5);
                 p.f.text(&mut p.pm, w / 2.0, 340.0, 22.0, false, DIM, "Sign in on the headset: frame-vr login <url> <user>", 0.5);
             } else {
-                p.switch(x, y, cw, 84.0, "Drive from this headset", Some("Hold the right trigger and use the left stick"), m.drive_on, Action::DriveToggle);
+                p.switch(x, y, cw, 84.0, "Drive from this headset", Some("Triggers: forward / reverse · left stick: steer"), m.drive_on, Action::DriveToggle);
                 y += 98.0;
                 p.segmented(x, y, cw, 64.0, &["Slow (crawl)", "Fast"], if m.crawl { 0 } else { 1 }, &[Action::Speed(true), Action::Speed(false)]);
                 y += 78.0;

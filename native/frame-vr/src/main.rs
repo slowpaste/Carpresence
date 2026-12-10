@@ -10,11 +10,11 @@
 //! The splat's json is the relay's record (align.T: splat -> map). The map frame is z up, metres;
 //! the room starts with the map's origin at the play area's centre, on its floor. From the relay
 //! (relay.rs): the truck at its pose, the brain's map as points, the camera picture from the truck.
-//! Controls: left stick moves you (tabletop), right stick turns in snaps and moves you up/down;
-//! grips grab the world (one hand moves it, both turn and scale it); the right laser + A sends the
-//! truck there; Y opens the wrist menu (Drive / View / Status), worked with the right laser and
-//! trigger; B is E-STOP. Driving ("Drive from this headset" in the menu, or --drive at start): hold
-//! the right trigger and use the left stick. A status strip low in the view shows the link, the
+//! Controls: grips drag the world (one hand moves it, both turn and scale it); the right stick
+//! turns in snaps and moves you up/down; the right laser + A sends the truck there; Y opens the
+//! wrist menu (Drive / View / Status), worked with the right laser and trigger; B is E-STOP.
+//! Driving ("Drive from this headset" in the menu, or --drive at start), like a game pad: right
+//! trigger forward, left trigger reverse, left stick steers. A status strip low in the view shows the link, the
 //! view and what the truck is doing. Settings are kept in ~/.config/carpresence/frame-vr-ui.json.
 
 mod relay;
@@ -449,7 +449,7 @@ fn main() -> Result<()> {
     if let Some(l) = &link {
         l.drive.lock().unwrap().enabled = a.drive;
     }
-    println!("relay: {}; driving: {}", login.as_ref().map(|l| l.url.as_str()).unwrap_or("off (not signed in)"), if a.drive && link.is_some() { "on (hold the right trigger)" } else { "off" });
+    println!("relay: {}; driving: {}", login.as_ref().map(|l| l.url.as_str()).unwrap_or("off (not signed in)"), if a.drive && link.is_some() { "on (triggers: forward / reverse, left stick: steer)" } else { "off" });
     let running = Arc::new(AtomicBool::new(true));
     {
         let r = running.clone();
@@ -608,7 +608,8 @@ fn main() -> Result<()> {
         let actions = instance.create_action_set("move", "Move", 0)?;
         let move_stick = actions.create_action::<xr::Vector2f>("move", "Move", &[])?;
         let turn_stick = actions.create_action::<xr::Vector2f>("turn", "Turn and rise", &[])?;
-        let deadman = actions.create_action::<f32>("deadman", "Hold to drive", &[])?;
+        let deadman = actions.create_action::<f32>("forward", "Forward (and select)", &[])?;
+        let reverse = actions.create_action::<f32>("reverse", "Reverse", &[])?;
         let estop_btn = actions.create_action::<bool>("estop", "E-STOP", &[])?;
         let menu_btn = actions.create_action::<bool>("menu", "Menu", &[])?;
         let go_btn = actions.create_action::<bool>("go", "Go here", &[])?;
@@ -624,6 +625,7 @@ fn main() -> Result<()> {
                 xr::Binding::new(&move_stick, path("/user/hand/left/input/thumbstick")),
                 xr::Binding::new(&turn_stick, path("/user/hand/right/input/thumbstick")),
                 xr::Binding::new(&deadman, path("/user/hand/right/input/trigger/value")),
+                xr::Binding::new(&reverse, path("/user/hand/left/input/trigger/value")),
                 xr::Binding::new(&estop_btn, path("/user/hand/right/input/b/click")),
                 xr::Binding::new(&menu_btn, path("/user/hand/left/input/y/click")),
                 xr::Binding::new(&go_btn, path("/user/hand/right/input/a/click")),
@@ -640,6 +642,7 @@ fn main() -> Result<()> {
                 xr::Binding::new(&move_stick, path("/user/hand/left/input/thumbstick")),
                 xr::Binding::new(&turn_stick, path("/user/hand/right/input/thumbstick")),
                 xr::Binding::new(&deadman, path("/user/hand/right/input/trigger/value")),
+                xr::Binding::new(&reverse, path("/user/hand/left/input/trigger/value")),
                 xr::Binding::new(&estop_btn, path("/user/hand/right/input/b/click")),
                 xr::Binding::new(&menu_btn, path("/user/hand/left/input/b/click")),
                 xr::Binding::new(&go_btn, path("/user/hand/right/input/a/click")),
@@ -1101,6 +1104,8 @@ fn main() -> Result<()> {
             let mv_in = move_stick.state(&session, xr::Path::NULL)?;
             let tn_in = turn_stick.state(&session, xr::Path::NULL)?;
             let trig = deadman.state(&session, xr::Path::NULL)?;
+            let rev = reverse.state(&session, xr::Path::NULL)?;
+            let rev_v = if rev.is_active { rev.current_state } else { 0.0 };
             let trig_v = if trig.is_active { trig.current_state } else { 0.0 };
             if trig.is_active {
                 trig_max = trig_max.max(trig.current_state);
@@ -1200,7 +1205,7 @@ fn main() -> Result<()> {
                     Tab(t) => prefs.tab = t,
                     DriveToggle => {
                         drive_on = !drive_on;
-                        toast(if drive_on { "Driving on: hold the right trigger" } else { "Driving off" });
+                        toast(if drive_on { "Driving on: triggers forward / reverse, left stick steers" } else { "Driving off" });
                     }
                     Speed(crawl) => prefs.fast = !crawl,
                     Explore => {
@@ -1270,8 +1275,10 @@ fn main() -> Result<()> {
                 clear_confirm = None;
             }
 
-            // Driving: the dead man is the trigger, unless it was pressed on the menu
-            let held = drive_on && link.is_some() && trig_down && !trig_from_menu && menu_hover.is_none();
+            // Driving, like a game pad: right trigger forward, left trigger reverse, left stick steers.
+            // The right trigger drives only when it wasn't pressed on the menu (there it clicks).
+            let fwd_v = if trig_from_menu || menu_hover.is_some() { 0.0 } else { trig_v };
+            let held = drive_on && link.is_some();
             if let Some(l) = &link {
                 let mut d = l.drive.lock().unwrap();
                 if b_now && !b_latch {
@@ -1282,7 +1289,7 @@ fn main() -> Result<()> {
                 d.fast = prefs.fast;
                 d.held = held;
                 d.steering = if held && mv_in.is_active { mv_in.current_state.x } else { 0.0 };
-                d.throttle = if held && mv_in.is_active { mv_in.current_state.y } else { 0.0 };
+                d.throttle = if held { (fwd_v - rev_v).clamp(-1.0, 1.0) } else { 0.0 };
             }
             b_latch = b_now;
             // A: the truck goes where the laser meets the floor
@@ -1354,12 +1361,7 @@ fn main() -> Result<()> {
                     _ => {}
                 }
                 grab_prev = (lp, rp);
-                // Sticks: move in the head's facing, turn in 30° snaps about the head, rise and sink
-                if mv_in.is_active && !held {
-                    let right = (head_m.x_axis.truncate() * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero();
-                    let v = (head_fwd * mv_in.current_state.y + right * mv_in.current_state.x) * 1.5 * dt;
-                    nav = Mat4::from_translation(-v) * nav;
-                }
+                // Right stick: turn in 30° snaps about the head, rise and sink (the left stick only steers)
                 if tn_in.is_active {
                     let x = tn_in.current_state.x;
                     if x.abs() > 0.7 && !turn_latch {
@@ -1808,7 +1810,7 @@ fn main() -> Result<()> {
             d.throttle = 0.0;
         }
         drop((lgrip_space, rgrip_space, raim_space, lgrip_act, rgrip_act, raim_act, lsqueeze, rsqueeze, go_btn, menu_btn));
-        drop((swapchain, frame_wait, frame_stream, space, view_space, actions, move_stick, turn_stick, deadman, estop_btn));
+        drop((swapchain, frame_wait, frame_stream, space, view_space, actions, move_stick, turn_stick, deadman, reverse, estop_btn));
         for (img, mem, view) in &depths {
             dev.destroy_image_view(*view, None);
             dev.destroy_image(*img, None);
