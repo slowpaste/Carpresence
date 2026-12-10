@@ -3,4 +3,5 @@ layout(set = 1, binding = 0) uniform sampler2D uPic;   // sRGB texture: sampled 
 layout(push_constant) uniform PC { mat4 model; vec4 params; } pc;   // params.y: opacity
 layout(location = 0) in vec2 vUv;
 layout(location = 0) out vec4 fragColor;
-void main() { fragColor = vec4(texture(uPic, vUv).rgb, 1.0); }
+// The camera picture (opaque pipeline) and the panels (premultiplied alpha, blended)
+void main() { fragColor = texture(uPic, vUv) * pc.params.y; }

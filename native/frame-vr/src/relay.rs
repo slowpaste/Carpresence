@@ -120,6 +120,15 @@ pub struct State {
     pub prev_pose: Option<(Instant, Pose)>,
     pub sim: bool,
     pub autonomy: bool,
+    pub exploring: bool,
+    pub following: bool,
+    pub follow_label: String,
+    pub nav_result: String,
+    pub map_lost: bool,
+    /// The phone's rollover state (FALLEN / UPRIGHT… / OK) and whether it was acknowledged
+    pub rollover: Option<(String, bool)>,
+    pub phone_online: Option<bool>,
+    pub events: Vec<String>,
     pub cam: Option<CamCal>,
     /// The brain's voxels (map metres) and whether each is ground; map_seq bumps on each map
     pub voxels: Vec<([f32; 3], bool)>,
@@ -159,6 +168,23 @@ fn decode_map(b: &[u8]) -> Option<Vec<([f32; 3], bool)>> {
     Some(out)
 }
 
+/// What a navigation result means, in words (as the web view's labels).
+pub fn nav_text(r: &str) -> &str {
+    match r {
+        "lidar-unavailable" => "Lidar unavailable: stopped",
+        "depth-unavailable" => "Front depth unavailable: stopped",
+        "localization-lost" => "Tracking lost: stopped",
+        "planning-limit" => "Route search limit: stopped",
+        "terrain-unsafe" => "Unsafe tilt: stopped",
+        "stopped-short" => "Stopped short",
+        "unreachable" => "No way there",
+        "rejected" => "Goal rejected",
+        "arrived" => "Arrived",
+        "arrived-adjusted" => "Arrived at the nearest clear point",
+        other => other,
+    }
+}
+
 pub struct Link {
     pub state: Arc<Mutex<State>>,
     /// Control frames handed to the socket (and of those, sent on it)
@@ -173,7 +199,8 @@ pub struct DriveInput {
     pub throttle: f32,
     pub held: bool,     // the dead-man trigger
     pub estop: bool,
-    pub enabled: bool,  // --drive
+    pub enabled: bool,  // "Drive from this headset" (--drive starts with it on)
+    pub fast: bool,     // off: crawl mode (the cockpit's default)
 }
 
 impl Link {
@@ -194,9 +221,24 @@ impl Link {
                 backoff = (backoff * 2).min(8000);
             }
         }).expect("relay thread");
-        let link = Link { state, out: tx, drive, controls_queued: Arc::new(std::sync::atomic::AtomicU64::new(0)) };
+        let link = Link { state, out: tx.clone(), drive, controls_queued: Arc::new(std::sync::atomic::AtomicU64::new(0)) };
         link.start_driver();
         link
+    }
+
+    /// A message for the truck (or the shared simulator): {"type": … first, as the relay requires.
+    pub fn send(&self, v: serde_json::Value) {
+        let _ = self.out.send(v.to_string());
+    }
+    pub fn brain_cmd(&self, cmd: &str) {
+        self.send(serde_json::json!({ "type": "brain_cmd", "cmd": cmd }));
+    }
+    pub fn goto(&self, x: f32, y: f32) {
+        self.send(serde_json::json!({ "type": "brain_cmd", "cmd": "goto", "x": (x * 1000.0).round() / 1000.0, "y": (y * 1000.0).round() / 1000.0 }));
+    }
+    pub fn honk(&self) {
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos() & 0x7fff_ffff;
+        self.send(serde_json::json!({ "type": "honk", "seed": seed }));
     }
 
     /// 50 Hz control frames while driving, E-STOP is on, or 400 ms of neutral after release
@@ -239,7 +281,7 @@ impl Link {
                 p[2..4].copy_from_slice(&((steer * 1000.0).round() as i16).to_le_bytes());
                 p[4..6].copy_from_slice(&(((if d.estop { 0.0 } else { thr }) * 1000.0).round() as i16).to_le_bytes());
                 let trim_code = 16u8; // trim 0
-                p[6] = (if !d.estop { 0x01 } else { 0 }) | 0x02 /* crawl */ | (if d.estop { 0x04 } else { 0 }) | (trim_code << 3);
+                p[6] = (if !d.estop { 0x01 } else { 0 }) | (if d.fast { 0 } else { 0x02 }) | (if d.estop { 0x04 } else { 0 }) | (trim_code << 3);
                 p[7] = p[..7].iter().fold(0u8, |c, b| c ^ b);
                 let mut msg = serde_json::json!({ "type": "control", "packet": p.to_vec() });
                 if let Some(o) = offset {
@@ -360,6 +402,15 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                             s.pose = Some((Instant::now(), pose));
                             s.sim = d["sim"].as_bool().unwrap_or(false);
                             s.autonomy = d["autonomyActive"].as_bool().unwrap_or(false) || d["follow"]["active"].as_bool().unwrap_or(false);
+                            s.exploring = d["autoExplore"].as_bool().unwrap_or(false);
+                            s.following = d["follow"]["active"].as_bool().unwrap_or(false);
+                            s.follow_label = d["follow"]["message"].as_str().or(d["follow"]["state"].as_str()).unwrap_or("").to_string();
+                            let nr = d["navigationResult"].as_str().unwrap_or("").to_string();
+                            if !nr.is_empty() && nr != s.nav_result {
+                                s.events.push(nav_text(&nr).to_string());
+                            }
+                            s.nav_result = nr;
+                            s.map_lost = d["mapLost"].as_bool().unwrap_or(false);
                             s.states += 1;
                             let c = &d["cameraCalibration"];
                             let k = if c["K"].is_object() { &c["K"] } else { c };
@@ -379,8 +430,26 @@ fn run(l: &Login, st: &Arc<Mutex<State>>, rx: &mpsc::Receiver<String>) -> Result
                             }
                         }
                     }
+                    Some("rollover") => {
+                        let mut s = st.lock().unwrap();
+                        if let Some(state) = v["state"].as_str() {
+                            s.rollover = Some((state.to_string(), v["acked"].as_bool().unwrap_or(false)));
+                        }
+                    }
+                    Some("phone_status") => {
+                        let mut s = st.lock().unwrap();
+                        let d = &v["data"];
+                        if let Some(b) = d["phoneOnline"].as_bool() {
+                            s.phone_online = Some(b);
+                        }
+                        if let Some(state) = d["ble"]["rolloverState"].as_str() {
+                            s.rollover = Some((state.to_string(), d["ble"]["rolloverAcked"].as_bool().unwrap_or(false)));
+                        }
+                    }
                     Some("brain_event") if matches!(v["event"].as_str(), Some("mapCleared" | "stitched" | "rollover")) => {
                         let mut s = st.lock().unwrap();
+                        let e = v["event"].as_str().unwrap_or("");
+                        s.events.push(match e { "mapCleared" => "Map cleared", "stitched" => "Map stitched", _ => "Truck tipped over" }.to_string());
                         s.pose = None;
                         s.prev_pose = None;
                     }

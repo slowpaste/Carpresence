@@ -10,12 +10,16 @@
 //! The splat's json is the relay's record (align.T: splat -> map). The map frame is z up, metres;
 //! the room starts with the map's origin at the play area's centre, on its floor. From the relay
 //! (relay.rs): the truck at its pose, the brain's map as points, the camera picture from the truck.
-//! Left stick: move; right stick: turn (snap) and up/down; Y: the camera picture on / off (it hangs
-//! 1.5 m out from the truck's camera, the size its lens sees there, as the web view projects it).
-//! With --drive: hold the right trigger and drive with the left stick (crawl mode); B: E-STOP.
+//! Controls: left stick moves you (tabletop), right stick turns in snaps and moves you up/down;
+//! grips grab the world (one hand moves it, both turn and scale it); the right laser + A sends the
+//! truck there; Y opens the wrist menu (Drive / View / Status), worked with the right laser and
+//! trigger; B is E-STOP. Driving ("Drive from this headset" in the menu, or --drive at start): hold
+//! the right trigger and use the left stick. A status strip low in the view shows the link, the
+//! view and what the truck is doing. Settings are kept in ~/.config/carpresence/frame-vr-ui.json.
 
 mod relay;
 mod splat;
+mod ui;
 
 use anyhow::{anyhow, bail, Context, Result};
 use ash::vk::{self, Handle};
@@ -120,10 +124,12 @@ struct Args {
     drive: bool,
     splat_id: Option<String>,
     offline: bool,
+    screenshot: Option<String>,
+    debug_menu: bool,
 }
 
 fn args() -> Result<Args> {
-    let mut a = Args { gsp: String::new(), json: String::new(), foveation: true, eye_tracked: true, z_max: 1.8, opacity: 1.0, hz: None, limit: usize::MAX, drive: false, splat_id: None, offline: false };
+    let mut a = Args { gsp: String::new(), json: String::new(), foveation: true, eye_tracked: true, z_max: 1.8, opacity: 1.0, hz: None, limit: usize::MAX, drive: false, splat_id: None, offline: false, screenshot: None, debug_menu: false };
     let mut pos = Vec::new();
     let mut it = std::env::args().skip(1);
     while let Some(s) = it.next() {
@@ -135,6 +141,8 @@ fn args() -> Result<Args> {
             "--limit" => a.limit = it.next().context("--limit N")?.parse()?,
             "--drive" => a.drive = true,
             "--offline" => a.offline = true,
+            "--screenshot" => a.screenshot = Some(it.next().context("--screenshot FILE.png")?),
+            "--debug-menu" => a.debug_menu = true,
             "--splat" => a.splat_id = Some(it.next().context("--splat ID")?),
             "--hz" => a.hz = Some(it.next().context("--hz RATE")?.parse()?),
             _ => pos.push(s),
@@ -175,6 +183,11 @@ unsafe fn make_buf(inst: &ash::Instance, pd: vk::PhysicalDevice, dev: &ash::Devi
 }
 
 impl Buf {
+    unsafe fn write_at<T: Copy>(&self, offset: usize, data: &[T]) {
+        let bytes = std::mem::size_of_val(data);
+        assert!((offset + bytes) as u64 <= self.size);
+        std::ptr::copy_nonoverlapping(data.as_ptr() as *const u8, self.ptr.add(offset), bytes);
+    }
     unsafe fn write<T: Copy>(&self, data: &[T]) {
         let bytes = std::mem::size_of_val(data);
         assert!(bytes as u64 <= self.size);
@@ -222,6 +235,157 @@ struct Target {
     fdm: Option<vk::ImageView>,
 }
 
+/// The menu's settings, kept between runs.
+#[derive(serde::Serialize, serde::Deserialize, Clone, PartialEq)]
+#[serde(default)]
+struct Prefs {
+    tab: u8,
+    driver_view: bool,
+    table_scale: usize,
+    driver_scale: usize,
+    splat_on: bool,
+    opacity: f32,
+    points_on: bool,
+    picture_on: bool,
+    fast: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs { tab: 0, driver_view: false, table_scale: 0, driver_scale: 0, splat_on: true, opacity: 1.0, points_on: true, picture_on: true, fast: false }
+    }
+}
+
+const TABLE_SCALES: [f32; 4] = [1.0, 0.2, 0.1, 0.05];
+const TABLE_LABELS: [&str; 4] = ["1:1", "1:5", "1:10", "1:20"];
+const DRIVER_SCALES: [f32; 3] = [1.0, 4.0, 16.0];
+const DRIVER_LABELS: [&str; 3] = ["1×", "4×", "16×"];
+const MENU_HALF_W: f32 = 0.13; // the wrist menu: 26 cm wide
+
+fn prefs_path() -> std::path::PathBuf {
+    std::path::Path::new(&std::env::var("HOME").unwrap_or_else(|_| ".".into())).join(".config/carpresence/frame-vr-ui.json")
+}
+
+fn yaw_of(fwd: Vec3) -> f32 {
+    f32::atan2(-fwd.x, -fwd.z) // Ry(yaw) turns -z to fwd
+}
+
+fn wrap(a: f32) -> f32 {
+    (a + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
+}
+
+/// A box (the unit cube ±1 through m) as triangles.
+fn box_m(m: Mat4, col: u32, out: &mut Vec<[u32; 4]>) {
+    let corners: Vec<Vec3> = (0..8).map(|i| m.transform_point3(Vec3::new(if i & 1 == 1 { 1.0 } else { -1.0 }, if i & 2 == 2 { 1.0 } else { -1.0 }, if i & 4 == 4 { 1.0 } else { -1.0 }))).collect();
+    for f in [[0, 1, 3, 2], [4, 6, 7, 5], [0, 4, 5, 1], [2, 3, 7, 6], [0, 2, 6, 4], [1, 5, 7, 3]] {
+        for i in [0, 1, 2, 0, 2, 3] {
+            let v = corners[f[i]];
+            out.push([v.x.to_bits(), v.y.to_bits(), v.z.to_bits(), col]);
+        }
+    }
+}
+
+/// A texture shown on a quad (the camera picture, the panels): its image (remade when its size
+/// changes; the old one freed once no frame in flight can use it), a staging buffer and a
+/// descriptor set per frame slot.
+struct TexSlot {
+    pic: Option<Picture>,
+    old: Vec<(Picture, u64)>,
+    stage: Vec<Option<Buf>>,
+    sets: Vec<vk::DescriptorSet>,
+    bound: Vec<Option<vk::ImageView>>,
+    pending: Vec<Option<(u32, u32)>>,
+}
+
+impl TexSlot {
+    fn new(sets: Vec<vk::DescriptorSet>) -> Self {
+        let n = sets.len();
+        TexSlot { pic: None, old: Vec::new(), stage: (0..n).map(|_| None).collect(), sets, bound: vec![None; n], pending: vec![None; n] }
+    }
+    /// New pixels (RGBA8, premultiplied for panels) for this frame slot.
+    unsafe fn set(&mut self, inst: &ash::Instance, pd: vk::PhysicalDevice, dev: &ash::Device, slot: usize, frame_no: u64, w: u32, h: u32, px: &[u8]) -> Result<()> {
+        if self.pic.as_ref().is_none_or(|p| p.w != w || p.h != h) {
+            if let Some(old) = self.pic.take() {
+                self.old.push((old, frame_no));
+            }
+            self.pic = Some(make_picture(inst, pd, dev, w, h)?);
+            self.bound.iter_mut().for_each(|b| *b = None);
+            self.pending.iter_mut().for_each(|p| *p = None);
+        }
+        let bytes = (w * h * 4) as u64;
+        if self.stage[slot].as_ref().is_none_or(|b| b.size < bytes) {
+            if let Some(b) = self.stage[slot].take() {
+                b.destroy(dev);
+            }
+            self.stage[slot] = Some(make_buf(inst, pd, dev, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?);
+        }
+        self.stage[slot].as_ref().unwrap().write(px);
+        self.pending[slot] = Some((w, h));
+        Ok(())
+    }
+    unsafe fn bind(&mut self, dev: &ash::Device, sampler: vk::Sampler, slot: usize, frame_no: u64) {
+        self.old.retain(|(p, at)| {
+            if frame_no > at + DEPTH as u64 + 1 {
+                dev.destroy_image_view(p.view, None);
+                dev.destroy_image(p.img, None);
+                dev.free_memory(p.mem, None);
+                false
+            } else {
+                true
+            }
+        });
+        if let Some(p) = &self.pic {
+            if self.bound[slot] != Some(p.view) {
+                let ii = [vk::DescriptorImageInfo { sampler, image_view: p.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
+                dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(self.sets[slot]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&ii)], &[]);
+                self.bound[slot] = Some(p.view);
+            }
+        }
+    }
+    /// Copies this slot's pending pixels into the image (before the render pass).
+    unsafe fn record(&mut self, dev: &ash::Device, cmd: vk::CommandBuffer, slot: usize) {
+        let (Some((w, h)), Some(p)) = (self.pending[slot].take(), self.pic.as_mut()) else { return };
+        let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+        let to_dst = vk::ImageMemoryBarrier::default()
+            .image(p.img)
+            .subresource_range(range)
+            .old_layout(if p.fresh { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL })
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::SHADER_READ)
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
+        dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
+        let region = vk::BufferImageCopy {
+            image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+            image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
+            ..Default::default()
+        };
+        dev.cmd_copy_buffer_to_image(cmd, self.stage[slot].as_ref().unwrap().buf, p.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
+        let to_read = vk::ImageMemoryBarrier::default()
+            .image(p.img)
+            .subresource_range(range)
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::SHADER_READ);
+        dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_read]);
+        p.fresh = false;
+    }
+    /// Ready to draw in this slot (uploaded at least once, its set bound to the current image).
+    fn ready(&self, slot: usize) -> bool {
+        self.pic.as_ref().is_some_and(|p| !p.fresh && self.bound[slot] == Some(p.view))
+    }
+    unsafe fn destroy(&mut self, dev: &ash::Device) {
+        for p in self.pic.iter().chain(self.old.iter().map(|(p, _)| p)) {
+            dev.destroy_image_view(p.view, None);
+            dev.destroy_image(p.img, None);
+            dev.free_memory(p.mem, None);
+        }
+        for b in self.stage.iter().flatten() {
+            b.destroy(dev);
+        }
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct Push {
@@ -247,6 +411,28 @@ fn rgba(r: f32, g: f32, b: f32) -> u32 {
 
 fn main() -> Result<()> {
     let argv: Vec<String> = std::env::args().collect();
+    if argv.get(1).map(String::as_str) == Some("ui-preview") {
+        // The panels as PNGs (for checking how they look without a headset)
+        let dir = argv.get(2).cloned().unwrap_or_else(|| ".".into());
+        let mut f = ui::Fonts::load()?;
+        let mut m = ui::MenuModel {
+            relay: true, drive_on: true, crawl: true, exploring: true, recover: None, rollover: "Upright".into(),
+            scale_labels: vec!["1:1".into(), "1:5".into(), "1:10".into(), "1:20".into()], scale_idx: 2, splat_on: true, opacity: 0.7, points_on: true, picture_on: true,
+            status: vec![("Relay".into(), "connected · 42 ms".into()), ("Truck".into(), "simulator · 1.20, -0.40 m".into()), ("Doing".into(), "exploring".into())],
+            ..Default::default()
+        };
+        for t in 0..3u8 {
+            m.tab = t;
+            let (pm, hits) = ui::draw_menu(&mut f, &m, Some((300.0, 230.0)), false);
+            pm.save_png(format!("{dir}/menu-{t}.png"))?;
+            println!("menu tab {t}: {} controls", hits.len());
+        }
+        let mut s = ui::StripModel { link: "Connected · 42 ms".into(), view: "Tabletop 1:10".into(), activity: "Exploring".into(), toast: Some("Arrived".into()), ..Default::default() };
+        ui::draw_strip(&mut f, &s).save_png(format!("{dir}/strip.png"))?;
+        s.estop = true;
+        ui::draw_strip(&mut f, &s).save_png(format!("{dir}/strip-estop.png"))?;
+        return Ok(());
+    }
     if argv.get(1).map(String::as_str) == Some("login") {
         if argv.len() != 4 {
             bail!("usage: frame-vr login <https://host> <user>");
@@ -424,7 +610,13 @@ fn main() -> Result<()> {
         let turn_stick = actions.create_action::<xr::Vector2f>("turn", "Turn and rise", &[])?;
         let deadman = actions.create_action::<f32>("deadman", "Hold to drive", &[])?;
         let estop_btn = actions.create_action::<bool>("estop", "E-STOP", &[])?;
-        let panel_btn = actions.create_action::<bool>("panel", "Camera picture on or off", &[])?;
+        let menu_btn = actions.create_action::<bool>("menu", "Menu", &[])?;
+        let go_btn = actions.create_action::<bool>("go", "Go here", &[])?;
+        let lsqueeze = actions.create_action::<f32>("lgrab", "Grab (left)", &[])?;
+        let rsqueeze = actions.create_action::<f32>("rgrab", "Grab (right)", &[])?;
+        let lgrip_act = actions.create_action::<xr::Posef>("lgrip", "Left hand", &[])?;
+        let rgrip_act = actions.create_action::<xr::Posef>("rgrip", "Right hand", &[])?;
+        let raim_act = actions.create_action::<xr::Posef>("raim", "Pointer", &[])?;
         let path = |s: &str| instance.string_to_path(s).unwrap();
         let _ = instance.suggest_interaction_profile_bindings(
             path("/interaction_profiles/oculus/touch_controller"),
@@ -433,7 +625,13 @@ fn main() -> Result<()> {
                 xr::Binding::new(&turn_stick, path("/user/hand/right/input/thumbstick")),
                 xr::Binding::new(&deadman, path("/user/hand/right/input/trigger/value")),
                 xr::Binding::new(&estop_btn, path("/user/hand/right/input/b/click")),
-                xr::Binding::new(&panel_btn, path("/user/hand/left/input/y/click")),
+                xr::Binding::new(&menu_btn, path("/user/hand/left/input/y/click")),
+                xr::Binding::new(&go_btn, path("/user/hand/right/input/a/click")),
+                xr::Binding::new(&lsqueeze, path("/user/hand/left/input/squeeze/value")),
+                xr::Binding::new(&rsqueeze, path("/user/hand/right/input/squeeze/value")),
+                xr::Binding::new(&lgrip_act, path("/user/hand/left/input/grip/pose")),
+                xr::Binding::new(&rgrip_act, path("/user/hand/right/input/grip/pose")),
+                xr::Binding::new(&raim_act, path("/user/hand/right/input/aim/pose")),
             ],
         );
         let _ = instance.suggest_interaction_profile_bindings(
@@ -443,10 +641,19 @@ fn main() -> Result<()> {
                 xr::Binding::new(&turn_stick, path("/user/hand/right/input/thumbstick")),
                 xr::Binding::new(&deadman, path("/user/hand/right/input/trigger/value")),
                 xr::Binding::new(&estop_btn, path("/user/hand/right/input/b/click")),
-                xr::Binding::new(&panel_btn, path("/user/hand/left/input/b/click")),
+                xr::Binding::new(&menu_btn, path("/user/hand/left/input/b/click")),
+                xr::Binding::new(&go_btn, path("/user/hand/right/input/a/click")),
+                xr::Binding::new(&lsqueeze, path("/user/hand/left/input/squeeze/value")),
+                xr::Binding::new(&rsqueeze, path("/user/hand/right/input/squeeze/value")),
+                xr::Binding::new(&lgrip_act, path("/user/hand/left/input/grip/pose")),
+                xr::Binding::new(&rgrip_act, path("/user/hand/right/input/grip/pose")),
+                xr::Binding::new(&raim_act, path("/user/hand/right/input/aim/pose")),
             ],
         );
         session.attach_action_sets(&[&actions])?;
+        let lgrip_space = lgrip_act.create_space(&session, xr::Path::NULL, xr::Posef::IDENTITY)?;
+        let rgrip_space = rgrip_act.create_space(&session, xr::Path::NULL, xr::Posef::IDENTITY)?;
+        let raim_space = raim_act.create_space(&session, xr::Path::NULL, xr::Posef::IDENTITY)?;
 
         // ---- Swapchain: colour (UNORM: the splat's colours blend as the web view's do), density map
         let views = instance.enumerate_view_configuration_views(system, VIEW_TYPE)?;
@@ -696,10 +903,13 @@ fn main() -> Result<()> {
         let tex_binding = [vk::DescriptorSetLayoutBinding::default().binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).descriptor_count(1).stage_flags(vk::ShaderStageFlags::FRAGMENT)];
         let tex_dsl = dev.create_descriptor_set_layout(&vk::DescriptorSetLayoutCreateInfo::default().bindings(&tex_binding), None)?;
         let tex_pool = dev.create_descriptor_pool(
-            &vk::DescriptorPoolCreateInfo::default().max_sets(DEPTH as u32).pool_sizes(&[vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: DEPTH as u32 }]),
+            &vk::DescriptorPoolCreateInfo::default().max_sets(3 * DEPTH as u32).pool_sizes(&[vk::DescriptorPoolSize { ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER, descriptor_count: 3 * DEPTH as u32 }]),
             None,
         )?;
-        let tex_sets = dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(tex_pool).set_layouts(&[tex_dsl; DEPTH]))?;
+        let mut tex_sets = dev.allocate_descriptor_sets(&vk::DescriptorSetAllocateInfo::default().descriptor_pool(tex_pool).set_layouts(&[tex_dsl; 3 * DEPTH]))?;
+        let mut pic_tex = TexSlot::new(tex_sets.drain(..DEPTH).collect());
+        let mut menu_tex = TexSlot::new(tex_sets.drain(..DEPTH).collect());
+        let mut strip_tex = TexSlot::new(tex_sets.drain(..DEPTH).collect());
         let sampler = dev.create_sampler(
             &vk::SamplerCreateInfo::default()
                 .mag_filter(vk::Filter::LINEAR)
@@ -714,12 +924,22 @@ fn main() -> Result<()> {
         let (svs, sfs) = (module(include_bytes!(concat!(env!("OUT_DIR"), "/scene.vert.spv"))), module(include_bytes!(concat!(env!("OUT_DIR"), "/scene.frag.spv"))));
         let (pvs, pfs) = (module(include_bytes!(concat!(env!("OUT_DIR"), "/picture.vert.spv"))), module(include_bytes!(concat!(env!("OUT_DIR"), "/picture.frag.spv"))));
         let opaque = [vk::PipelineColorBlendAttachmentState { blend_enable: vk::FALSE, color_write_mask: vk::ColorComponentFlags::RGBA, ..Default::default() }];
+        let blended = [vk::PipelineColorBlendAttachmentState {
+            blend_enable: vk::TRUE,
+            src_color_blend_factor: vk::BlendFactor::ONE,
+            dst_color_blend_factor: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            color_blend_op: vk::BlendOp::ADD,
+            src_alpha_blend_factor: vk::BlendFactor::ONE,
+            dst_alpha_blend_factor: vk::BlendFactor::ONE_MINUS_SRC_ALPHA,
+            alpha_blend_op: vk::BlendOp::ADD,
+            color_write_mask: vk::ColorComponentFlags::RGBA,
+        }];
         let vbind = [vk::VertexInputBindingDescription { binding: 0, stride: 16, input_rate: vk::VertexInputRate::VERTEX }];
         let vattr = [
             vk::VertexInputAttributeDescription { location: 0, binding: 0, format: vk::Format::R32G32B32_SFLOAT, offset: 0 },
             vk::VertexInputAttributeDescription { location: 1, binding: 0, format: vk::Format::R8G8B8A8_UNORM, offset: 12 },
         ];
-        let make = |vs: vk::ShaderModule, fs: vk::ShaderModule, layout: vk::PipelineLayout, topo: vk::PrimitiveTopology, with_verts: bool, depth: bool| -> vk::Pipeline {
+        let make = |vs: vk::ShaderModule, fs: vk::ShaderModule, layout: vk::PipelineLayout, topo: vk::PrimitiveTopology, with_verts: bool, depth: bool, blend: bool| -> vk::Pipeline {
             let st = [
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
                 vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
@@ -735,7 +955,7 @@ fn main() -> Result<()> {
                     .rasterization_state(&vk::PipelineRasterizationStateCreateInfo::default().cull_mode(vk::CullModeFlags::NONE).polygon_mode(vk::PolygonMode::FILL).line_width(1.0))
                     .multisample_state(&vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1))
                     .depth_stencil_state(&vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth).depth_write_enable(depth).depth_compare_op(vk::CompareOp::LESS))
-                    .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(&opaque))
+                    .color_blend_state(&vk::PipelineColorBlendStateCreateInfo::default().attachments(if blend { &blended } else { &opaque }))
                     .dynamic_state(&vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dyn_states))
                     .layout(layout)
                     .render_pass(render_pass)
@@ -745,23 +965,42 @@ fn main() -> Result<()> {
             .map_err(|(_, e)| e)
             .unwrap()[0]
         };
-        let points_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::POINT_LIST, true, true);
-        let tris_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::TRIANGLE_LIST, true, true);
-        let pic_pipe = make(pvs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, false, false);
+        let points_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::POINT_LIST, true, true, false);
+        let tris_pipe = make(svs, sfs, scene_layout, vk::PrimitiveTopology::TRIANGLE_LIST, true, true, false);
+        let pic_pipe = make(pvs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, false, false, false);
+        let ui_pipe = make(pvs, pfs, pic_layout, vk::PrimitiveTopology::TRIANGLE_LIST, false, false, true);
         for m in [svs, sfs, pvs, pfs] {
             dev.destroy_shader_module(m, None);
         }
         // Per frame slot: the scene's vertices (voxels then the truck), the picture's staging buffer
         const MAX_POINTS: usize = 300_000;
-        let scene_bufs: Vec<Buf> = (0..DEPTH).map(|_| make_buf(&vk_instance, pd, &dev, (MAX_POINTS + 256) as u64 * 16, vk::BufferUsageFlags::VERTEX_BUFFER)).collect::<Result<_>>()?;
+        const DYN_MAX: usize = 1024; // the laser, its cursor, the goal: rewritten every frame after the map and the truck
+        let scene_bufs: Vec<Buf> = (0..DEPTH).map(|_| make_buf(&vk_instance, pd, &dev, (MAX_POINTS + 256 + DYN_MAX) as u64 * 16, vk::BufferUsageFlags::VERTEX_BUFFER)).collect::<Result<_>>()?;
         let mut scene_seq = [u64::MAX; DEPTH];
         let mut scene_counts = [(0u32, 0u32); DEPTH];
-        let mut stage_bufs: Vec<Option<Buf>> = (0..DEPTH).map(|_| None).collect();
-        let mut picture: Option<Picture> = None;
-        let mut old_pictures: Vec<(Picture, u64)> = Vec::new();
         let mut pic_seq_shown = 0u64;
-        let mut tex_bound: [Option<vk::ImageView>; DEPTH] = [None; DEPTH];
         let mut frame_no = 0u64;
+        // The panels
+        let mut fonts = ui::Fonts::load()?;
+        let mut prefs: Prefs = std::fs::read(prefs_path()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        prefs.table_scale = prefs.table_scale.min(TABLE_SCALES.len() - 1);
+        prefs.driver_scale = prefs.driver_scale.min(DRIVER_SCALES.len() - 1);
+        let mut saved_prefs = prefs.clone();
+        let mut menu_open = a.debug_menu;
+        let mut menu_hits: Vec<ui::Hit> = Vec::new();
+        let mut menu_drawn: Option<(ui::MenuModel, Option<(i32, i32)>, bool)> = None;
+        let mut strip_drawn: Option<ui::StripModel> = None;
+        let mut toasts: Vec<(String, Instant)> = Vec::new();
+        let mut drive_on = a.drive;
+        let mut clear_confirm: Option<Instant> = None;
+        let mut goal: Option<Vec3> = None;
+        let (mut trig_latch, mut trig_from_menu, mut a_latch) = (false, false, false);
+        let mut grab_prev: (Option<Vec3>, Option<Vec3>) = (None, None);
+        let mut strip_yaw: Option<f32> = None;
+        let mut anchor: Option<Mat4> = None; // driver view: where the truck's camera sits (your head when you chose it)
+        let mut reset_pending = true;
+        let (mut shot_buf, mut shot_done): (Option<(Buf, usize)>, bool) = (None, false);
+        let (mut last_fps, mut last_gpu, mut cam_fps, mut cam_frames_seen) = (0f64, 0f64, 0f64, 0u64);
         // The truck: body and a darker nose, its own frame (x forward, z up)
         let mut truck_tris = Vec::new();
         box_tris([0.0; 3], Vec3::new(0.21, 0.11, 0.07), Vec3::new(0.0, 0.0, 0.13), rgba(0.98, 0.55, 0.12), &mut truck_tris);
@@ -769,12 +1008,11 @@ fn main() -> Result<()> {
         for (wx, wy) in [(0.14, 0.12), (0.14, -0.12), (-0.14, 0.12), (-0.14, -0.12)] {
             box_tris([0.0; 3], Vec3::new(0.05, 0.025, 0.05), Vec3::new(wx, wy, 0.05), rgba(0.1, 0.1, 0.1), &mut truck_tris);
         }
-        // The camera picture (Y: on / off)
-        let mut show_picture = true;
         let (mut trig_max, mut stick_max, mut trig_inactive, mut controls_seen) = (0f32, 0f32, 0u32, 0u64);
         let mut cam = relay::CamCal::default();
         let mut y_latch = false;
         let mut b_latch = false;
+        let _ = &a.opacity;
         let mut smooth_pose: Option<relay::Pose> = None;
 
         let cmd_pool = dev.create_command_pool(&vk::CommandPoolCreateInfo::default().queue_family_index(qfi).flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER), None)?;
@@ -847,15 +1085,23 @@ fn main() -> Result<()> {
             let dt = last_time.map(|lt| ((fs_.predicted_display_time.as_nanos() - lt) as f32 * 1e-9).min(0.1)).unwrap_or(0.0);
             last_time = Some(fs_.predicted_display_time.as_nanos());
 
-            // Input: move in the head's facing, turn in 30° snaps about the head
+            // ---- Input -----------------------------------------------------------------------------
             session.sync_actions(&[(&actions).into()])?;
-            let head = view_space.locate(&space, fs_.predicted_display_time)?;
+            let t_now = fs_.predicted_display_time;
+            let head = view_space.locate(&space, t_now)?;
             let head_m = pose_mat(head.pose);
             let head_p = head_m.w_axis.truncate();
+            let head_fwd = (head_m.z_axis.truncate() * Vec3::new(-1.0, 0.0, -1.0)).normalize_or(Vec3::NEG_Z);
+            let locate = |sp: &xr::Space| -> Option<Mat4> {
+                let l = sp.locate(&space, t_now).ok()?;
+                let f = l.location_flags;
+                (f.contains(xr::SpaceLocationFlags::POSITION_VALID) && f.contains(xr::SpaceLocationFlags::ORIENTATION_VALID)).then(|| pose_mat(l.pose))
+            };
+            let (lgrip_m, rgrip_m, raim_m) = (locate(&lgrip_space), locate(&rgrip_space), locate(&raim_space));
             let mv_in = move_stick.state(&session, xr::Path::NULL)?;
             let tn_in = turn_stick.state(&session, xr::Path::NULL)?;
             let trig = deadman.state(&session, xr::Path::NULL)?;
-            let held = a.drive && trig.is_active && trig.current_state > 0.5;
+            let trig_v = if trig.is_active { trig.current_state } else { 0.0 };
             if trig.is_active {
                 trig_max = trig_max.max(trig.current_state);
             } else {
@@ -865,42 +1111,277 @@ fn main() -> Result<()> {
                 stick_max = stick_max.max(mv_in.current_state.x.abs().max(mv_in.current_state.y.abs()));
             }
             let b_now = estop_btn.state(&session, xr::Path::NULL)?.current_state;
-            let y_now = panel_btn.state(&session, xr::Path::NULL)?.current_state;
+            let y_now = menu_btn.state(&session, xr::Path::NULL)?.current_state;
+            let a_now = go_btn.state(&session, xr::Path::NULL)?.current_state;
+            let squeeze = |act: &xr::Action<f32>| act.state(&session, xr::Path::NULL).map(|s| s.is_active && s.current_state > 0.6).unwrap_or(false);
+            let (lgrab, rgrab) = (squeeze(&lsqueeze) && lgrip_m.is_some(), squeeze(&rsqueeze) && rgrip_m.is_some());
+            let now = Instant::now();
+            let mut toast = |t: &str| toasts.push((t.to_string(), Instant::now()));
+
+            if y_now && !y_latch {
+                menu_open = !menu_open;
+            }
+            y_latch = y_now;
+            // The wrist menu (stage): above the left controller, tipped toward you
+            let menu_scale = Mat4::from_scale(Vec3::new(MENU_HALF_W, MENU_HALF_W * ui::MENU_H as f32 / ui::MENU_W as f32, 1.0));
+            let menu_stage = if !menu_open {
+                None
+            } else if let Some(g) = lgrip_m {
+                // 12 cm above the left controller, turned to face your eyes (whatever the grip axes)
+                let c = g.w_axis.truncate() + Vec3::new(0.0, 0.12, 0.0);
+                let z = (head_p - c).normalize_or(Vec3::Z);
+                let x = Vec3::Y.cross(z).normalize_or(Vec3::X);
+                let y = z.cross(x);
+                Some(Mat4::from_cols(x.extend(0.0), y.extend(0.0), z.extend(0.0), c.extend(1.0)) * menu_scale)
+            } else if a.debug_menu {
+                // no left controller: in front of the head (to look at it in a screenshot)
+                Some(Mat4::from_translation(head_p + head_fwd * 0.45 + Vec3::new(0.0, -0.08, 0.0)) * Mat4::from_rotation_y(yaw_of(head_fwd)) * menu_scale)
+            } else {
+                None
+            };
+            // The laser: the right controller's aim, against the menu, else the floor (map frame)
+            let (mut menu_hover, mut floor_hit, mut beam_len) = (None::<(f32, f32)>, None::<Vec3>, 0f32);
+            if let Some(am) = raim_m {
+                let (o, d) = (am.w_axis.truncate(), -am.z_axis.truncate().normalize());
+                if let Some(pm) = menu_stage {
+                    let inv = pm.inverse();
+                    let (lo, ld) = (inv.transform_point3(o), inv.transform_vector3(d));
+                    if ld.z.abs() > 1e-6 {
+                        let t = -lo.z / ld.z;
+                        let h = lo + ld * t;
+                        if t > 0.0 && h.x.abs() <= 1.0 && h.y.abs() <= 1.0 {
+                            menu_hover = Some(((h.x + 1.0) * 0.5 * ui::MENU_W as f32, (1.0 - h.y) * 0.5 * ui::MENU_H as f32));
+                            beam_len = (pm.transform_point3(h) - o).length();
+                        }
+                    }
+                }
+                if menu_hover.is_none() {
+                    let inv = nav.inverse();
+                    let (mo, md) = (inv.transform_point3(o), inv.transform_vector3(d));
+                    let gz = smooth_pose.map(|p| p.z).unwrap_or(0.0);
+                    if md.z < -1e-6 {
+                        let h = mo + md * ((gz - mo.z) / md.z);
+                        let len = (nav.transform_point3(h) - o).length();
+                        if len < 20.0 {
+                            floor_hit = Some(h);
+                            beam_len = len;
+                        }
+                    }
+                }
+                if beam_len == 0.0 {
+                    beam_len = 2.0;
+                }
+            }
+
+            // Menu: the trigger clicks what the laser is on (there it is not the dead man)
+            let trig_down = trig_v > 0.5;
+            if trig_down && !trig_latch {
+                trig_from_menu = menu_hover.is_some();
+            }
+            if !trig_down {
+                trig_from_menu = false;
+            }
+            let mut clicked: Option<(ui::Hit, f32)> = None;
+            if let Some((hx, hy)) = menu_hover {
+                if let Some(h) = menu_hits.iter().find(|h| h.enabled && h.contains(hx, hy)) {
+                    if (trig_down && !trig_latch) || (trig_down && trig_from_menu && h.action == ui::Action::Opacity) {
+                        clicked = Some((*h, hx));
+                    }
+                }
+            }
+            trig_latch = trig_down;
+            let (exploring, following) = link.as_ref().map(|l| {
+                let s = l.state.lock().unwrap();
+                (s.exploring, s.following)
+            }).unwrap_or((false, false));
+            if let Some((h, hx)) = clicked {
+                use ui::Action::*;
+                match h.action {
+                    Tab(t) => prefs.tab = t,
+                    DriveToggle => {
+                        drive_on = !drive_on;
+                        toast(if drive_on { "Driving on: hold the right trigger" } else { "Driving off" });
+                    }
+                    Speed(crawl) => prefs.fast = !crawl,
+                    Explore => {
+                        if let Some(l) = &link {
+                            l.brain_cmd(if exploring { "clearGoal" } else { "explore" });
+                            toast(if exploring { "Stopping" } else { "Exploring" });
+                        }
+                    }
+                    Follow => {
+                        if let Some(l) = &link {
+                            l.brain_cmd(if following { "clearGoal" } else { "follow" });
+                            toast(if following { "Stopping" } else { "Following you" });
+                        }
+                    }
+                    StopAutonomy => {
+                        if let Some(l) = &link {
+                            l.brain_cmd("clearGoal");
+                        }
+                        goal = None;
+                        toast("Stopped");
+                    }
+                    Honk => {
+                        if let Some(l) = &link {
+                            l.honk();
+                        }
+                    }
+                    Recover => {
+                        if let Some(l) = &link {
+                            l.send(serde_json::json!({ "type": "rollover_ack" }));
+                            toast("Continuing after the fall");
+                        }
+                    }
+                    ClearMap => {
+                        if clear_confirm.is_some_and(|t| t.elapsed().as_secs_f32() < 3.0) {
+                            if let Some(l) = &link {
+                                l.brain_cmd("reset");
+                            }
+                            clear_confirm = None;
+                            goal = None;
+                            toast("Clearing the map");
+                        } else {
+                            clear_confirm = Some(now);
+                        }
+                    }
+                    View(dv) => {
+                        if dv != prefs.driver_view {
+                            prefs.driver_view = dv;
+                            reset_pending = true;
+                        }
+                    }
+                    Scale(i) => {
+                        if prefs.driver_view {
+                            prefs.driver_scale = i.min(DRIVER_SCALES.len() - 1);
+                        } else {
+                            prefs.table_scale = i.min(TABLE_SCALES.len() - 1);
+                        }
+                        reset_pending = true;
+                    }
+                    SplatToggle => prefs.splat_on = !prefs.splat_on,
+                    Opacity => prefs.opacity = ui::slider_fraction(&h, hx).max(0.05),
+                    PointsToggle => prefs.points_on = !prefs.points_on,
+                    PictureToggle => prefs.picture_on = !prefs.picture_on,
+                    ResetView => reset_pending = true,
+                }
+            }
+            if clear_confirm.is_some_and(|t| t.elapsed().as_secs_f32() >= 3.0) {
+                clear_confirm = None;
+            }
+
+            // Driving: the dead man is the trigger, unless it was pressed on the menu
+            let held = drive_on && link.is_some() && trig_down && !trig_from_menu && menu_hover.is_none();
             if let Some(l) = &link {
                 let mut d = l.drive.lock().unwrap();
                 if b_now && !b_latch {
                     d.estop = !d.estop;
                     println!("E-STOP {}", if d.estop { "on" } else { "off" });
                 }
+                d.enabled = drive_on;
+                d.fast = prefs.fast;
                 d.held = held;
                 d.steering = if held && mv_in.is_active { mv_in.current_state.x } else { 0.0 };
                 d.throttle = if held && mv_in.is_active { mv_in.current_state.y } else { 0.0 };
             }
             b_latch = b_now;
-            if y_now && !y_latch {
-                show_picture = !show_picture;
-            }
-            y_latch = y_now;
-            if mv_in.is_active && !held {
-                let fwd = (head_m.z_axis.truncate() * Vec3::new(-1.0, 0.0, -1.0)).normalize_or_zero();
-                let right = (head_m.x_axis.truncate() * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero();
-                let v = (fwd * mv_in.current_state.y + right * mv_in.current_state.x) * 1.5 * dt;
-                nav = Mat4::from_translation(-v) * nav;
-            }
-            if tn_in.is_active {
-                let x = tn_in.current_state.x;
-                if x.abs() > 0.7 && !turn_latch {
-                    let ang = if x > 0.0 { 30f32.to_radians() } else { -30f32.to_radians() }; // right: you turn right (the world turns left)
-                    let pivot = Vec3::new(head_p.x, 0.0, head_p.z);
-                    nav = Mat4::from_translation(pivot) * Mat4::from_rotation_y(ang) * Mat4::from_translation(-pivot) * nav;
-                    turn_latch = true;
-                } else if x.abs() < 0.3 {
-                    turn_latch = false;
+            // A: the truck goes where the laser meets the floor
+            if a_now && !a_latch {
+                if let (Some(h), Some(l)) = (floor_hit, &link) {
+                    l.goto(h.x, h.y);
+                    goal = Some(h);
+                    toast("Going there");
                 }
-                let y = tn_in.current_state.y;
-                if y.abs() > 0.2 {
-                    nav = Mat4::from_translation(Vec3::new(0.0, -y * 1.0 * dt, 0.0)) * nav;
+            }
+            a_latch = a_now;
+
+            // ---- The view: tabletop (you move the world) or driver (you ride the truck's camera)
+            let view_scale = nav.x_axis.truncate().length();
+            if reset_pending {
+                reset_pending = false;
+                if prefs.driver_view {
+                    anchor = Some(Mat4::from_translation(head_p) * Mat4::from_rotation_y(yaw_of(head_fwd)));
+                } else {
+                    let s_ = TABLE_SCALES[prefs.table_scale];
+                    if s_ >= 0.999 {
+                        nav = base; // walk around in the room, the map's origin at the play area's centre
+                    } else {
+                        // A table in front of you, the truck (or the map's middle) at its centre
+                        let c = smooth_pose.map(|p| Vec3::new(p.x, p.y, p.z)).unwrap_or(Vec3::ZERO);
+                        let pivot = head_p + head_fwd * 0.75 + Vec3::new(0.0, -0.45, 0.0);
+                        nav = Mat4::from_translation(pivot) * Mat4::from_rotation_y(yaw_of(head_fwd)) * Mat4::from_scale(Vec3::splat(s_)) * base * Mat4::from_translation(-c);
+                    }
                 }
+            }
+            if prefs.driver_view {
+                if let (Some(sp), Some(an)) = (smooth_pose, anchor) {
+                    // Level, facing where the camera looks, at the camera (camera-model.js, driver view "smoothed")
+                    let th = sp.theta + cam.yaw;
+                    let fwd = Vec3::new(th.cos(), th.sin(), 0.0);
+                    let back = -fwd;
+                    let right = Vec3::Z.cross(back);
+                    let (ct, st) = (sp.theta.cos(), sp.theta.sin());
+                    let m = cam.mount;
+                    let c = Vec3::new(sp.x + m[0] * ct - m[1] * st, sp.y + m[0] * st + m[1] * ct, sp.z + m[2]);
+                    let dh = Mat4::from_cols(right.extend(0.0), Vec3::Z.extend(0.0), back.extend(0.0), c.extend(1.0));
+                    nav = an * Mat4::from_scale(Vec3::splat(DRIVER_SCALES[prefs.driver_scale])) * dh.inverse();
+                }
+                if let (true, Some(an)) = (tn_in.is_active, anchor.as_mut()) {
+                    // the right stick turns you in the cab
+                    let x = tn_in.current_state.x;
+                    if x.abs() > 0.7 && !turn_latch {
+                        let ang = if x > 0.0 { -30f32.to_radians() } else { 30f32.to_radians() };
+                        *an = *an * Mat4::from_rotation_y(-ang);
+                        turn_latch = true;
+                    } else if x.abs() < 0.3 {
+                        turn_latch = false;
+                    }
+                }
+            } else {
+                // Grips: one hand moves the world, both turn and scale it
+                let lp = lgrip_m.map(|m| m.w_axis.truncate()).filter(|_| lgrab);
+                let rp = rgrip_m.map(|m| m.w_axis.truncate()).filter(|_| rgrab);
+                match ((grab_prev.0, lp), (grab_prev.1, rp)) {
+                    ((Some(a0), Some(a1)), (Some(b0), Some(b1))) => {
+                        let (m0, m1) = ((a0 + b0) * 0.5, (a1 + b1) * 0.5);
+                        let (v0, v1) = (b0 - a0, b1 - a1);
+                        let yaw = f32::atan2(-v1.z, v1.x) - f32::atan2(-v0.z, v0.x);
+                        let k = (v1.length() / v0.length().max(1e-3)).clamp(0.8, 1.25);
+                        let k = if (view_scale * k) < 0.005 || (view_scale * k) > 3.0 { 1.0 } else { k };
+                        nav = Mat4::from_translation(m1) * Mat4::from_rotation_y(wrap(yaw)) * Mat4::from_scale(Vec3::splat(k)) * Mat4::from_translation(-m0) * nav;
+                    }
+                    ((Some(p0), Some(p1)), _) | (_, (Some(p0), Some(p1))) => nav = Mat4::from_translation(p1 - p0) * nav,
+                    _ => {}
+                }
+                grab_prev = (lp, rp);
+                // Sticks: move in the head's facing, turn in 30° snaps about the head, rise and sink
+                if mv_in.is_active && !held {
+                    let right = (head_m.x_axis.truncate() * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero();
+                    let v = (head_fwd * mv_in.current_state.y + right * mv_in.current_state.x) * 1.5 * dt;
+                    nav = Mat4::from_translation(-v) * nav;
+                }
+                if tn_in.is_active {
+                    let x = tn_in.current_state.x;
+                    if x.abs() > 0.7 && !turn_latch {
+                        let ang = if x > 0.0 { 30f32.to_radians() } else { -30f32.to_radians() }; // right: you turn right (the world turns left)
+                        let pivot = Vec3::new(head_p.x, 0.0, head_p.z);
+                        nav = Mat4::from_translation(pivot) * Mat4::from_rotation_y(ang) * Mat4::from_translation(-pivot) * nav;
+                        turn_latch = true;
+                    } else if x.abs() < 0.3 {
+                        turn_latch = false;
+                    }
+                    let y = tn_in.current_state.y;
+                    if y.abs() > 0.2 {
+                        nav = Mat4::from_translation(Vec3::new(0.0, -y * 1.0 * dt, 0.0)) * nav;
+                    }
+                }
+            }
+            if prefs != saved_prefs {
+                if let Some(dir) = prefs_path().parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                let _ = std::fs::write(prefs_path(), serde_json::to_vec_pretty(&prefs).unwrap_or_default());
+                saved_prefs = prefs.clone();
             }
 
             // Sort for the head (map frame) once it has moved 3 cm
@@ -936,7 +1417,7 @@ fn main() -> Result<()> {
                 skip = order.len() - drawn; // far first: the nearest are last
             }
 
-            let mut u = FrameUniform { view: [[0.0; 16]; 2], proj: [[0.0; 16]; 2], vp: [ext2d.width as f32, ext2d.height as f32, a.opacity, 0.05], misc: [if srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0] };
+            let mut u = FrameUniform { view: [[0.0; 16]; 2], proj: [[0.0; 16]; 2], vp: [ext2d.width as f32, ext2d.height as f32, prefs.opacity, 0.05], misc: [if srgb { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0] };
             for e in 0..2 {
                 u.view[e] = (pose_mat(xr_views[e].pose).inverse() * nav).to_cols_array();
                 u.proj[e] = projection(xr_views[e].fov, 0.05, 100.0).to_cols_array();
@@ -1020,74 +1501,137 @@ fn main() -> Result<()> {
                     } else { String::new() }
                 );
             }
-            // A new camera picture: into this slot's staging buffer (the texture follows its size)
-            let mut upload = None;
+            // A new camera picture
             if let Some((seq, w, h, px)) = pic_new {
-                if picture.as_ref().is_none_or(|p| p.w != w || p.h != h) {
-                    if let Some(old) = picture.take() {
-                        old_pictures.push((old, frame_no)); // freed once no frame in flight can use it
-                    }
-                    picture = Some(make_picture(&vk_instance, pd, &dev, w, h)?);
-                    tex_bound = [None; DEPTH];
-                }
-                let bytes = (w * h * 4) as u64;
-                if stage_bufs[frame].as_ref().is_none_or(|b| b.size < bytes) {
-                    if let Some(b) = stage_bufs[frame].take() {
-                        b.destroy(&dev);
-                    }
-                    stage_bufs[frame] = Some(make_buf(&vk_instance, pd, &dev, bytes, vk::BufferUsageFlags::TRANSFER_SRC)?);
-                }
-                stage_bufs[frame].as_ref().unwrap().write(&px[..]);
-                upload = Some((w, h));
+                pic_tex.set(&vk_instance, pd, &dev, frame, frame_no, w, h, &px)?;
                 pic_seq_shown = seq;
             }
-            old_pictures.retain(|(p, at)| {
-                if frame_no > at + DEPTH as u64 + 1 {
-                    dev.destroy_image_view(p.view, None);
-                    dev.destroy_image(p.img, None);
-                    dev.free_memory(p.mem, None);
-                    false
-                } else {
-                    true
+
+            // ---- What the panels show -------------------------------------------------------------
+            let d = link.as_ref().map(|l| *l.drive.lock().unwrap()).unwrap_or_default();
+            let (mut strip, mut menu) = (ui::StripModel::default(), ui::MenuModel::default());
+            menu.tab = prefs.tab;
+            menu.drive_on = drive_on;
+            menu.crawl = !prefs.fast;
+            menu.clear_confirm = clear_confirm.is_some();
+            menu.driver_view = prefs.driver_view;
+            menu.scale_idx = if prefs.driver_view { prefs.driver_scale } else { prefs.table_scale };
+            menu.scale_labels = if prefs.driver_view { DRIVER_LABELS.iter().map(|s| s.to_string()).collect() } else { TABLE_LABELS.iter().map(|s| s.to_string()).collect() };
+            menu.splat_on = prefs.splat_on;
+            menu.opacity = prefs.opacity;
+            menu.points_on = prefs.points_on;
+            menu.picture_on = prefs.picture_on;
+            strip.view = if prefs.driver_view { format!("Driver view {}", DRIVER_LABELS[prefs.driver_scale]) } else { format!("Tabletop {}", TABLE_LABELS[prefs.table_scale]) };
+            strip.estop = d.estop;
+            let mut status = Vec::new();
+            match &link {
+                None => {
+                    strip.link = "Offline · not signed in".into();
+                    strip.link_level = 2;
+                    strip.activity = String::new();
                 }
-            });
-            if let Some(p) = &picture {
-                if tex_bound[frame] != Some(p.view) {
-                    let ii = [vk::DescriptorImageInfo { sampler, image_view: p.view, image_layout: vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL }];
-                    dev.update_descriptor_sets(&[vk::WriteDescriptorSet::default().dst_set(tex_sets[frame]).dst_binding(0).descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&ii)], &[]);
-                    tex_bound[frame] = Some(p.view);
+                Some(l) => {
+                    let mut s = l.state.lock().unwrap();
+                    for e in s.events.drain(..) {
+                        toasts.push((e, now));
+                    }
+                    menu.relay = true;
+                    menu.exploring = s.exploring;
+                    menu.following = s.following;
+                    menu.autonomy = s.autonomy;
+                    let (ro_state, ro_acked) = s.rollover.clone().unwrap_or(("OK".into(), false));
+                    menu.rollover = match ro_state.as_str() { "OK" => "Upright".to_string(), "FALLEN" => "Fallen: set it upright".to_string(), other => other.to_lowercase() };
+                    menu.recover = (!matches!(ro_state.as_str(), "OK" | "FALLEN") && !ro_acked).then(|| "Continue after the fall".to_string());
+                    let live = s.pose.is_some_and(|(t, _)| t.elapsed().as_secs_f32() < 3.0);
+                    let who = if s.sim { "Simulator" } else { "Truck" };
+                    (strip.link, strip.link_level) = if !s.connected {
+                        ("Relay down · retrying".into(), 2)
+                    } else if !live {
+                        ("Connected · no truck".into(), 1)
+                    } else {
+                        (match s.rtt_ms { Some(r) => format!("{who} · {r:.0} ms"), None => who.to_string() }, if s.map_lost { 1 } else { 0 })
+                    };
+                    strip.activity = if d.estop {
+                        String::new()
+                    } else if d.held && (d.steering != 0.0 || d.throttle != 0.0) {
+                        "Driving".into()
+                    } else if s.following {
+                        if s.follow_label.is_empty() { "Following".into() } else { format!("Following: {}", s.follow_label) }
+                    } else if s.exploring {
+                        "Exploring".into()
+                    } else if s.autonomy {
+                        "Driving to the goal".into()
+                    } else if s.map_lost {
+                        "Tracking lost".into()
+                    } else if drive_on {
+                        "Ready to drive".into()
+                    } else {
+                        "Idle".into()
+                    };
+                    status.push(("Relay".to_string(), if s.connected { match s.rtt_ms { Some(r) => format!("connected · {r:.0} ms to the phone"), None => "connected".into() } } else { "down, retrying".into() }));
+                    status.push(("Truck".to_string(), match s.pose.filter(|(t, _)| t.elapsed().as_secs_f32() < 3.0) {
+                        Some((_, p)) => format!("{} · {:.2}, {:.2} m · {:.0}°", who.to_lowercase(), p.x, p.y, p.theta.to_degrees()),
+                        None => "no pose".into(),
+                    }));
+                    status.push(("Doing".to_string(), if strip.activity.is_empty() { "E-STOP".into() } else { strip.activity.clone() }));
+                    status.push(("Last result".to_string(), if s.nav_result.is_empty() { "—".into() } else { relay::nav_text(&s.nav_result).to_string() }));
+                    status.push(("Upright".to_string(), menu.rollover.clone()));
+                    status.push(("Map".to_string(), format!("{} points", s.voxels.len())));
+                    status.push(("Camera".to_string(), format!("{cam_fps:.0} pictures/s")));
                 }
             }
+            status.push(("Rendering".to_string(), format!("{last_fps:.0} fps · GPU {last_gpu:.1} ms")));
+            status.push(("Foveation".to_string(), if use_offset { "eye-tracked".into() } else if use_fdm { "fixed".into() } else { "off".to_string() }));
+            menu.status = status;
+            toasts.retain(|(_, t)| t.elapsed().as_secs_f32() < 3.0);
+            strip.toast = toasts.last().map(|(m, _)| m.clone());
+            if strip_drawn.as_ref() != Some(&strip) {
+                let pm = ui::draw_strip(&mut fonts, &strip);
+                strip_tex.set(&vk_instance, pd, &dev, frame, frame_no, pm.width(), pm.height(), pm.data())?;
+                strip_drawn = Some(strip);
+            }
+            if menu_open {
+                let hov = menu_hover.map(|(x, y)| (x as i32, y as i32));
+                let key = (menu.clone(), hov, trig_down);
+                if menu_drawn.as_ref() != Some(&key) {
+                    let (pm, hits) = ui::draw_menu(&mut fonts, &menu, menu_hover, trig_down);
+                    menu_tex.set(&vk_instance, pd, &dev, frame, frame_no, pm.width(), pm.height(), pm.data())?;
+                    menu_hits = hits;
+                    menu_drawn = Some(key);
+                }
+            }
+            for t in [&mut pic_tex, &mut menu_tex, &mut strip_tex] {
+                t.bind(&dev, sampler, frame, frame_no);
+            }
+            // A texture set again in another slot before this one drew: keep the newest everywhere
+            // (each slot uploads its own copy when it changes)
+
+            // The laser, its cursor and the goal (map frame), after the map and the truck
+            let mut dyn_v: Vec<[u32; 4]> = Vec::new();
+            let nav_inv = nav.inverse();
+            if let Some(am) = raim_m {
+                let beam = am * Mat4::from_translation(Vec3::new(0.0, 0.0, -beam_len * 0.5)) * Mat4::from_scale(Vec3::new(0.0018, 0.0018, beam_len * 0.5));
+                let col = if menu_hover.is_some() { rgba(0.58, 0.77, 0.99) } else if floor_hit.is_some() { rgba(0.98, 0.8, 0.08) } else { rgba(0.6, 0.65, 0.7) };
+                box_m(nav_inv * beam, col, &mut dyn_v);
+                if let Some(h) = floor_hit {
+                    let hs = nav.transform_point3(h);
+                    box_m(nav_inv * Mat4::from_translation(hs) * Mat4::from_scale(Vec3::new(0.025, 0.004, 0.025)), rgba(0.98, 0.8, 0.08), &mut dyn_v);
+                }
+            }
+            if let Some(g) = goal {
+                let k = 0.03 / view_scale.max(1e-3);
+                box_m(Mat4::from_translation(g + Vec3::new(0.0, 0.0, k * 1.5)) * Mat4::from_scale(Vec3::new(k * 0.5, k * 0.5, k * 1.5)), rgba(0.98, 0.8, 0.08), &mut dyn_v);
+            }
+            let (nv0, nt0) = scene_counts[frame];
+            dyn_v.truncate(DYN_MAX);
+            scene_bufs[frame].write_at((nv0 + nt0) as usize * 16, &dyn_v);
 
             let cmd = cmds[frame];
             dev.begin_command_buffer(cmd, &vk::CommandBufferBeginInfo::default().flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT))?;
             dev.cmd_reset_query_pool(cmd, qpool, (frame * 2) as u32, 2);
             dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::TOP_OF_PIPE, qpool, (frame * 2) as u32);
-            if let (Some((w, h)), Some(p)) = (upload, picture.as_mut()) {
-                let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
-                let to_dst = vk::ImageMemoryBarrier::default()
-                    .image(p.img)
-                    .subresource_range(range)
-                    .old_layout(if p.fresh { vk::ImageLayout::UNDEFINED } else { vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL })
-                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::SHADER_READ)
-                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE);
-                dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[], &[to_dst]);
-                let region = vk::BufferImageCopy {
-                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
-                    image_extent: vk::Extent3D { width: w, height: h, depth: 1 },
-                    ..Default::default()
-                };
-                dev.cmd_copy_buffer_to_image(cmd, stage_bufs[frame].as_ref().unwrap().buf, p.img, vk::ImageLayout::TRANSFER_DST_OPTIMAL, &[region]);
-                let to_read = vk::ImageMemoryBarrier::default()
-                    .image(p.img)
-                    .subresource_range(range)
-                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-                    .dst_access_mask(vk::AccessFlags::SHADER_READ);
-                dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::FRAGMENT_SHADER, vk::DependencyFlags::empty(), &[], &[], &[to_read]);
-                p.fresh = false;
+            for t in [&mut pic_tex, &mut menu_tex, &mut strip_tex] {
+                t.record(&dev, cmd, frame);
             }
             let clear = [
                 vk::ClearValue { color: vk::ClearColorValue { float32: [0.02, 0.03, 0.06, 1.0] } },
@@ -1102,28 +1646,33 @@ fn main() -> Result<()> {
             let push_bytes = |p: &Push| std::slice::from_raw_parts(p as *const Push as *const u8, std::mem::size_of::<Push>());
             let stages = vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT;
             let (nv, nt) = scene_counts[frame];
+            dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, scene_layout, 0, &[sets[frame]], &[]);
+            dev.cmd_bind_vertex_buffers(cmd, 0, &[scene_bufs[frame].buf], &[0]);
+            if !dyn_v.is_empty() {
+                dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, tris_pipe);
+                dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(Mat4::IDENTITY, [0.0; 4])));
+                dev.cmd_draw(cmd, dyn_v.len() as u32, 1, nv + nt, 0);
+            }
             if link.is_some() && (nv > 0 || truck_model.is_some()) {
-                dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, scene_layout, 0, &[sets[frame]], &[]);
-                dev.cmd_bind_vertex_buffers(cmd, 0, &[scene_bufs[frame].buf], &[0]);
-                if nv > 0 {
+                if nv > 0 && prefs.points_on {
                     dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, points_pipe);
                     dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(Mat4::IDENTITY, [if large_points { 0.03 } else { 0.0 }, 0.0, 0.0, 0.0])));
                     dev.cmd_draw(cmd, nv, 1, 0, 0);
                 }
-                if let Some(m) = truck_model {
+                if let (Some(m), false) = (truck_model, prefs.driver_view) {
                     dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, tris_pipe);
                     dev.cmd_push_constants(cmd, scene_layout, stages, 0, push_bytes(&push(m, [0.0; 4])));
                     dev.cmd_draw(cmd, nt, 1, nv, 0);
                 }
             }
-            if drawn > 0 {
+            if drawn > 0 && prefs.splat_on {
                 dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
                 dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, playout, 0, &[sets[frame]], &[]);
                 dev.cmd_bind_index_buffer(cmd, index_buf.buf, 0, vk::IndexType::UINT32);
                 dev.cmd_draw_indexed(cmd, (drawn * 6) as u32, 1, (skip * 6) as u32, 0, 0);
             }
-            if let (Some(p), Some(tm), true) = (&picture, truck_model, show_picture) {
-                if !p.fresh && tex_bound[frame] == Some(p.view) {
+            if let (Some(tm), true) = (truck_model, prefs.picture_on) {
+                if pic_tex.ready(frame) {
                     // From the truck's camera (camera-model.js cameraPose): the mount, its axes (fwd x,
                     // left y, up z; pitch up turns x toward z), then the picture at D, as wide as the lens sees
                     const D: f32 = 1.5;
@@ -1132,8 +1681,30 @@ fn main() -> Result<()> {
                     let quad = Mat4::from_cols(Vec3::new(0.0, -hw, 0.0).extend(0.0), Vec3::new(0.0, 0.0, hh).extend(0.0), Vec3::X.extend(0.0), Vec3::new(D, 0.0, 0.0).extend(1.0));
                     let m = tm * mount * quad;
                     dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pic_pipe);
-                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, pic_layout, 0, &[sets[frame], tex_sets[frame]], &[]);
+                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, pic_layout, 0, &[sets[frame], pic_tex.sets[frame]], &[]);
                     dev.cmd_push_constants(cmd, pic_layout, stages, 0, push_bytes(&push(m, [0.0, 1.0, 0.0, 0.0])));
+                    dev.cmd_draw(cmd, 6, 1, 0, 0);
+                }
+            }
+            // The panels, over everything: the status strip low in the view (it follows your gaze
+            // lazily), the wrist menu
+            let hy = yaw_of(head_fwd);
+            let sy = strip_yaw.get_or_insert(hy);
+            let off = wrap(hy - *sy);
+            if off.abs() > 0.3 {
+                *sy += off.signum() * (off.abs() - 0.3).min(dt * 3.0);
+            }
+            let strip_stage = Mat4::from_translation(head_p) * Mat4::from_rotation_y(*sy) * Mat4::from_translation(Vec3::new(0.0, -0.42, -1.1)) * Mat4::from_rotation_x(-0.36)
+                * Mat4::from_scale(Vec3::new(0.34, 0.34 * ui::STRIP_H as f32 / ui::STRIP_W as f32, 1.0));
+            let mut panels = vec![(strip_stage, &strip_tex)];
+            if let Some(pm) = menu_stage {
+                panels.push((pm, &menu_tex));
+            }
+            for (pm, t) in panels {
+                if t.ready(frame) {
+                    dev.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, ui_pipe);
+                    dev.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, pic_layout, 0, &[sets[frame], t.sets[frame]], &[]);
+                    dev.cmd_push_constants(cmd, pic_layout, stages, 0, push_bytes(&push(nav_inv * pm, [0.0, 1.0, 0.0, 0.0])));
                     dev.cmd_draw(cmd, 6, 1, 0, 0);
                 }
             }
@@ -1142,6 +1713,24 @@ fn main() -> Result<()> {
                 dev.cmd_end_render_pass2(cmd, &vk::SubpassEndInfo::default().push_next(&mut off));
             } else {
                 dev.cmd_end_render_pass(cmd);
+            }
+            let shoot = a.screenshot.is_some() && frame_no == 300 && shot_buf.is_none();
+            if shoot {
+                let img = vk::Image::from_raw(imgs[image].image);
+                let range = vk::ImageSubresourceRange { aspect_mask: vk::ImageAspectFlags::COLOR, base_mip_level: 0, level_count: 1, base_array_layer: 0, layer_count: 1 };
+                let b = make_buf(&vk_instance, pd, &dev, (ext2d.width * ext2d.height * 4) as u64, vk::BufferUsageFlags::TRANSFER_DST)?;
+                let bar = |o, n, sa, da| vk::ImageMemoryBarrier::default().image(img).subresource_range(range).old_layout(o).new_layout(n).src_access_mask(sa).dst_access_mask(da);
+                dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::PipelineStageFlags::TRANSFER, vk::DependencyFlags::empty(), &[], &[],
+                    &[bar(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::AccessFlags::COLOR_ATTACHMENT_WRITE, vk::AccessFlags::TRANSFER_READ)]);
+                let region = vk::BufferImageCopy {
+                    image_subresource: vk::ImageSubresourceLayers { aspect_mask: vk::ImageAspectFlags::COLOR, mip_level: 0, base_array_layer: 0, layer_count: 1 },
+                    image_extent: vk::Extent3D { width: ext2d.width, height: ext2d.height, depth: 1 },
+                    ..Default::default()
+                };
+                dev.cmd_copy_image_to_buffer(cmd, img, vk::ImageLayout::TRANSFER_SRC_OPTIMAL, b.buf, &[region]);
+                dev.cmd_pipeline_barrier(cmd, vk::PipelineStageFlags::TRANSFER, vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT, vk::DependencyFlags::empty(), &[], &[],
+                    &[bar(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL, vk::AccessFlags::TRANSFER_READ, vk::AccessFlags::COLOR_ATTACHMENT_WRITE)]);
+                shot_buf = Some((b, frame));
             }
             dev.cmd_write_timestamp(cmd, vk::PipelineStageFlags::BOTTOM_OF_PIPE, qpool, (frame * 2 + 1) as u32);
             dev.end_command_buffer(cmd)?;
@@ -1177,10 +1766,30 @@ fn main() -> Result<()> {
                     stat_frames,
                     link_line
                 );
+                last_fps = stat_frames as f64 / s;
+                last_gpu = if stat_gpu_n > 0 { stat_gpu / stat_gpu_n as f64 } else { 0.0 };
+                if let Some(l) = &link {
+                    let f = l.state.lock().unwrap().frames;
+                    cam_fps = (f - cam_frames_seen.min(f)) as f64 / s;
+                    cam_frames_seen = f;
+                }
                 (stat_t, stat_frames, stat_cpu, stat_gpu, stat_gpu_n, stat_late, fov_valid) = (Instant::now(), 0, 0.0, 0.0, 0, 0, 0);
                 (trig_max, stick_max, trig_inactive) = (0.0, 0.0, 0);
                 if let Some(l) = &link {
                     controls_seen = l.controls_queued.load(Ordering::Relaxed);
+                }
+            }
+            if let Some((b, slot)) = &shot_buf {
+                if !shot_done && frame_no > 300 + DEPTH as u64 {
+                    dev.wait_for_fences(&[fences[*slot]], true, u64::MAX)?;
+                    let px = std::slice::from_raw_parts(b.ptr, (ext2d.width * ext2d.height * 4) as usize).to_vec();
+                    if let (Some(path), Some(pm)) = (&a.screenshot, tiny_skia::Pixmap::from_vec(px, tiny_skia::IntSize::from_wh(ext2d.width, ext2d.height).unwrap())) {
+                        match pm.save_png(path) {
+                            Ok(()) => println!("screenshot: {path}"),
+                            Err(e) => println!("screenshot failed: {e}"),
+                        }
+                    }
+                    shot_done = true;
                 }
             }
             frame = (frame + 1) % DEPTH;
@@ -1198,21 +1807,20 @@ fn main() -> Result<()> {
             d.steering = 0.0;
             d.throttle = 0.0;
         }
-        drop((swapchain, frame_wait, frame_stream, space, view_space, actions, move_stick, turn_stick, deadman, estop_btn, panel_btn));
+        drop((lgrip_space, rgrip_space, raim_space, lgrip_act, rgrip_act, raim_act, lsqueeze, rsqueeze, go_btn, menu_btn));
+        drop((swapchain, frame_wait, frame_stream, space, view_space, actions, move_stick, turn_stick, deadman, estop_btn));
         for (img, mem, view) in &depths {
             dev.destroy_image_view(*view, None);
             dev.destroy_image(*img, None);
             dev.free_memory(*mem, None);
         }
-        for p in picture.iter().chain(old_pictures.iter().map(|(p, _)| p)) {
-            dev.destroy_image_view(p.view, None);
-            dev.destroy_image(p.img, None);
-            dev.free_memory(p.mem, None);
+        for t in [&mut pic_tex, &mut menu_tex, &mut strip_tex] {
+            t.destroy(&dev);
         }
-        for b in scene_bufs.iter().chain(stage_bufs.iter().flatten()) {
+        for b in scene_bufs.iter().chain(shot_buf.as_ref().map(|(b, _)| b)) {
             b.destroy(&dev);
         }
-        for p in [points_pipe, tris_pipe, pic_pipe] {
+        for p in [points_pipe, tris_pipe, pic_pipe, ui_pipe] {
             dev.destroy_pipeline(p, None);
         }
         dev.destroy_pipeline_layout(scene_layout, None);
