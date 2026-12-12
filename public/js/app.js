@@ -21,6 +21,7 @@ import { ICON, setIconButton } from './icons.js';
 import { MonocularIMUVSLAM, VSLAM_IMG_W, VSLAM_IMG_H } from './vslam.js';
 import { GamepadController } from './gamepad.js';
 import { maxSpeed } from './navigation.js';
+import { mapRelativeStick } from './map-stick.js';
 import { TruckCall } from './call.js';
 import { makeReplica, dropReplica, applyBrainState, applyBrainMap, isBrainMap, lidarToScan } from './brain-link.js';
 import { DrivingAids } from './driving-aids.js';
@@ -84,7 +85,6 @@ const mapCanvas = $('map-canvas');
 const mapCtx = mapCanvas.getContext('2d');
 const btnMap2D = $('btn-map-2d');
 const btnMap3D = $('btn-map-3d');
-const btnMapAutofit = $('btn-map-autofit');
 const btnMapFollow = $('btn-map-follow');
 const btnMapFree = $('btn-map-free');
 const btnMapZoomIn = $('btn-map-zoom-in');
@@ -1379,15 +1379,22 @@ btnResetWorld.addEventListener('click', resetSimulation);
 
 // --- Map camera controls & interaction ---
 function syncMapCamButtons() {
-  const mode = vslam.mapView?.mode || 'auto_fit';
+  const mode = vslam.mapView?.mode || 'follow';
   const is3D = Boolean(vslam.mapView?.is3D);
   if (is3D) setSeg(btnMap3D, btnMap2D);
   else setSeg(btnMap2D, btnMap3D);
-  if (mode === 'auto_fit') setSeg(btnMapAutofit, btnMapFollow, btnMapFree);
-  else if (mode === 'follow') setSeg(btnMapFollow, btnMapAutofit, btnMapFree);
-  else setSeg(btnMapFree, btnMapAutofit, btnMapFollow);
-  btnMapFollow.title = 'Track the truck; drag to adjust framing. Click Follow to recenter.';
-  btnMapFree.title = 'Keep the view fixed over the map while the truck moves.';
+  if (mode === 'follow') setSeg(btnMapFollow, btnMapFree);
+  else setSeg(btnMapFree, btnMapFollow);
+  btnMapFollow.title = mode === 'follow'
+    ? 'Tracking the truck (drag to adjust the framing). Click again to recenter.'
+    : 'Track the truck; drag to adjust framing. Click again to recenter.';
+  btnMapFree.title = mode === 'follow'
+    ? 'Keep the view fixed over the map while the truck moves (dragging the truck off screen does this too).'
+    : 'View fixed over the map. Click again to fit the room to the view.';
+  joystickPad.classList.toggle('map-relative', vslam.mapView?.orient !== 'car');
+  joystickPad.title = vslam.mapView?.orient === 'car'
+    ? 'Drag to steer and drive: up is forward'
+    : 'Drag the way to go on the map: the truck turns and drives that way (backs up if it is behind)';
   mapHintChip.textContent = document.body.classList.contains('mobile')
     ? (is3D ? 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn · Two-finger up/down: tilt' : 'Tap: drive here · Drag: pan · Pinch: zoom · Twist: turn')
     : is3D
@@ -1433,18 +1440,14 @@ function setMap3D(on) {
 const stop = (fn) => (e) => { e.stopPropagation(); fn(); syncMapCamButtons(); };
 btnMap2D.addEventListener('click', stop(() => vslam.setMap3DMode(false)));
 btnMap3D.addEventListener('click', stop(() => vslam.setMap3DMode(true)));
-btnMapAutofit.addEventListener('click', stop(() => vslam.setMapViewMode('auto_fit')));
+// Follow again recenters on the truck; Free again fits the room (inside the walls) to the view
 btnMapFollow.addEventListener('click', stop(() => vslam.setMapViewMode('follow')));
-btnMapFree.addEventListener('click', stop(() => vslam.setMapViewMode('manual')));
-// Zooming out of Fit keeps tracking the truck (Follow) rather than freezing the camera
-btnMapZoomIn.addEventListener('click', stop(() => {
-  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('follow');
-  vslam.zoomMap(0.78);
+btnMapFree.addEventListener('click', stop(() => {
+  if (vslam.mapView.mode === 'manual') vslam.fitMapToWalls(mapCanvas.width, mapCanvas.height);
+  else vslam.setMapViewMode('manual');
 }));
-btnMapZoomOut.addEventListener('click', stop(() => {
-  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('follow');
-  vslam.zoomMap(1.28);
-}));
+btnMapZoomIn.addEventListener('click', stop(() => vslam.zoomMap(0.78)));
+btnMapZoomOut.addEventListener('click', stop(() => vslam.zoomMap(1.28)));
 
 mapCanvas.addEventListener('wheel', (e) => {
   e.preventDefault();
@@ -1453,7 +1456,6 @@ mapCanvas.addEventListener('wheel', (e) => {
   const rect = mapCanvas.getBoundingClientRect();
   const cx = ((e.clientX - rect.left) / rect.width) * mapCanvas.width;
   const cy = ((e.clientY - rect.top) / rect.height) * mapCanvas.height;
-  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
   const unit=e.deltaMode===1?16:e.deltaMode===2?rect.height:1;
   vslam.zoomMap(Math.exp(clamp(e.deltaY*unit*.0015,-.7,.7)),cx,cy,mapCanvas.width,mapCanvas.height);
   syncMapCamButtons();
@@ -1488,7 +1490,6 @@ function mapPinchMove() {
   }
   const rect = mapCanvas.getBoundingClientRect();
   const sx = mapCanvas.width / Math.max(1, rect.width), sy = mapCanvas.height / Math.max(1, rect.height);
-  if (vslam.mapView.mode === 'auto_fit') vslam.setMapViewMode('manual');
   if(intent.mode==='tilt'){
     vslam.orbit3DMapByPixels(0,p.cy-q.cy);
     mapPinch=p;syncMapCamButtons();return;
@@ -2236,6 +2237,11 @@ function frameStep(nowMs) {
   const input=gamepad.poll({gamepads:!xr,dt,speedFrac:vTop>0?Math.abs(vslam.pose.v||0)/vTop:0});
   // Throttle response (Driving menu): what the travel maps to. The raw travel stays in
   // input.throttleTravel for the speed request the hold-speed mode asks for.
+  // The on-screen stick with the map locked (compass on Map): it points the way to go on the map
+  if (input.source === 'JOYSTICK' && vslam.mapView.orient !== 'car') {
+    const m = mapRelativeStick(gamepad.virtual.steering, gamepad.virtual.throttle, vslam.getMapViewYaw(), vslam.pose.theta, state.mapStickGear, vslam.vehicle);
+    input.steering = m.steering; input.throttle = m.throttle; state.mapStickGear = m.gear;
+  } else state.mapStickGear = null;
   input.throttleTravel = input.throttle;
   input.throttle = aids.shapeThrottle(input.throttle, state.crawlMode);
   if(xr){input.steering=0;input.throttle=0;input.source='VR';input.manualOverride=false;}
@@ -2283,10 +2289,6 @@ function frameStep(nowMs) {
     vslam.orbitMapBy(-input.look.x * 2.2 * dt, input.look.y * 1.3 * dt);
   }
   if (input.zoomDir && !chaseCam) {
-    if (vslam.mapView.mode === 'auto_fit') {
-      vslam.setMapViewMode('follow');
-      syncMapCamButtons();
-    }
     vslam.zoomMap(Math.exp(-input.zoomDir * 1.4 * dt));
   }
 

@@ -495,7 +495,7 @@ const sourceSnapshot=()=>Object.fromEntries(fs.readdirSync(path.join(__dirname,'
           };
           if (screenshots && phase===0 && mode==='stream') {
             replica.colorCloud=capture;
-            replica.setMap3DMode(true); replica.setMapViewMode('auto_fit');
+            replica.setMap3DMode(true); replica.fitMapToWalls(1000,750);
             for(let i=0;i<100;i++) replica._updateMapCamera();
             replica.setMapViewMode('manual'); // Freeze the settled camera for the A/B.
             const map=document.createElement('canvas'); map.width=1000;map.height=750;

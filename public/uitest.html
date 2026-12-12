@@ -43,7 +43,7 @@
         };
         d.getElementById('btn-skip-arm').click();
         d.getElementById('btn-map-2d').click();
-        d.getElementById('btn-map-autofit').click();
+        d.getElementById('btn-map-free').click(); d.getElementById('btn-map-free').click();
         await sleep(300);
         d.getElementById('btn-auto-explore').click();
         await sleep(exploreSec * 1000);
@@ -109,7 +109,7 @@
         Object.defineProperty(w.navigator, 'getGamepads', { configurable: true, value: () => [fakePad] });
         v.clearGoal();
         d.getElementById('btn-map-3d').click();
-        d.getElementById('btn-map-autofit').click();
+        d.getElementById('btn-map-free').click(); d.getElementById('btn-map-free').click();
         const before = { yaw: v.mapView.orbitYaw, pitch: v.mapView.orbitPitch, span: v.mapView.spanM, offset: v.mapView.carYawOffset };
         await sleep(700);
         const gp = {

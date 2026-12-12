@@ -175,7 +175,7 @@ const fs = require('node:fs');
         const renderTimes = {};
         const shots = {};
         slam.setMap3DMode(true);
-        slam.setMapViewMode('fit');
+        slam.setMapViewMode('manual');
         for (const enabled of [false, true]) {
           const times = [];
           for (let i = 0; i < 35; i++) {

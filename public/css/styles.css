@@ -276,6 +276,8 @@ body.mode-live .sim-only { display: none !important; }
 }
 
 .check input { accent-color: var(--accent-strong); width: 15px; height: 15px; }
+/* Sliders in a check row: the 15 px box is for checkboxes, it squashes a range into a dot */
+.check input[type=range] { width: auto; height: auto; flex: 1; min-width: 90px; }
 
 /* ---------- Stage (picture-in-picture) ---------- */
 .pip-stage {
@@ -586,6 +588,19 @@ body.mode-live .sim-only { display: none !important; }
 }
 
 .joystick-pad:active { cursor: grabbing; }
+/* Map-locked view: the stick points the way to go on the map, not steering */
+.joystick-pad.map-relative { border-style: dashed; }
+.joystick-pad.map-relative::after {
+  content: 'MAP';
+  position: absolute;
+  left: 50%;
+  bottom: 9%;
+  transform: translateX(-50%);
+  font-size: 9px;
+  letter-spacing: 0.12em;
+  color: var(--text-muted);
+  pointer-events: none;
+}
 
 .joystick-knob {
   position: absolute;

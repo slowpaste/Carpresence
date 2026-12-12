@@ -93,6 +93,8 @@ const {chromium}=require('playwright'),assert=require('node:assert/strict');
   v.pose.x+=.5;v.pose.theta+=.7;settle();
   check(m.cx===free.x&&m.cy===free.y&&m.orbitYaw===free.yaw,'Free holds position and angle');
   v.setMapViewMode('follow');check(m.followRight===0&&m.followAhead===0&&m.carYawOffset===0,'Follow button recenters framing');
+  settle();v.panMapByPixels(40,0,800,600);check(m.mode==='follow','small drag keeps Follow');
+  v.panMapByPixels(-3000,0,800,600);check(m.mode==='manual','dragging the truck off screen switches to Free');
  });
  assert.deepEqual(errors,[]);console.log('PASS mouse/touch pan, orbit, anchored perspective zoom, gesture transitions, cancellation and drive click/tap isolation');
 }finally{await b.close();}})().catch(e=>{console.error(e);process.exitCode=1;});

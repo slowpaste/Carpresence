@@ -297,7 +297,7 @@ export class MonocularIMUVSLAM {
     };
     if (!this.mapView) {
       this.mapView = {
-        mode: 'auto_fit', // 'auto_fit' | 'follow' | 'manual'
+        mode: 'follow', // 'follow' | 'manual' (Free)
         cx: initialPose.x,
         cy: initialPose.y,
         spanM: 4.3,
@@ -1222,8 +1222,9 @@ export class MonocularIMUVSLAM {
 
   setMapViewMode(mode) {
     const mv = this.mapView;
-    mv.mode = mode;
+    mv.mode = mode === 'follow' ? 'follow' : 'manual';
     mv.velX = mv.velY = mv.rotVel = 0;
+    mv.fitTarget = null;
     if (mode === 'follow') {
       mv.followRight = mv.followAhead = 0;
       mv.carYawOffset = 0;
@@ -1244,8 +1245,9 @@ export class MonocularIMUVSLAM {
     mv.orient = next;
     if (mv.orient === 'car') {
       mv.carYawOffset = 0;
-      // Car view starts on its driving framing; Fit would immediately undo that, so it becomes Follow
-      if (!keepMode || mv.mode === 'auto_fit') mv.mode = 'follow';
+      // Car view starts on its driving framing
+      if (!keepMode) mv.mode = 'follow';
+      mv.fitTarget = null;
       if (changed) {
         mv.mapSpanM = mv.spanM;
         mv.spanTarget = CAR_VIEW_SPAN_M;
@@ -1253,7 +1255,7 @@ export class MonocularIMUVSLAM {
         mv.followAhead = 0; mv.followRight = 0;
       }
     } else if (changed) {
-      if (mv.mapSpanM !== null && mv.mode !== 'auto_fit') mv.spanTarget = mv.mapSpanM;
+      if (mv.mapSpanM !== null) mv.spanTarget = mv.mapSpanM;
       mv.mapSpanM = null;
     }
   }
@@ -1295,6 +1297,7 @@ export class MonocularIMUVSLAM {
     const oldSpan = this.mapView.spanM;
     const newSpan = clamp(oldSpan * factor, MAP_MIN_SPAN_M, MAP_MAX_SPAN_M);
     this.mapView.spanTarget = null; // manual zoom overrides any zoom animation
+    this.mapView.fitTarget = null;
     // Follow zooms around the chosen truck framing; cursor anchoring would fight tracking.
     if (this.mapView.mode !== 'follow' && anchorCanvasX !== null && anchorCanvasY !== null) {
       const worldBefore = this.canvasToWorld(anchorCanvasX, anchorCanvasY, width, height);
@@ -1308,7 +1311,7 @@ export class MonocularIMUVSLAM {
   }
 
   panMapByPixels(dPx, dPy, width = 520, height = 520, anchorX=width/2, anchorY=height/2) {
-    if (this.mapView.mode === 'auto_fit') this.setMapViewMode('manual');
+    this.mapView.fitTarget = null;
     const oldX = this.mapView.cx, oldY = this.mapView.cy;
     const size = Math.min(width, height);
     const scale = size / this.mapView.spanM;
@@ -1338,7 +1341,106 @@ export class MonocularIMUVSLAM {
       mv.followRight = (mv.followRight || 0) + dx * Math.cos(yaw) + dy * Math.sin(yaw);
       mv.followAhead = (mv.followAhead || 0) - dx * Math.sin(yaw) + dy * Math.cos(yaw);
       mv.velX = mv.velY = 0;
+      // Dragged the truck off the screen: that's looking somewhere else, not framing the truck.
+      // Follow would swing this far-off view around the truck as it turns, so it becomes Free.
+      if (!this.mapPointOnScreen(this.pose.x, this.pose.y, this.pose.z || 0, width, height)) this.setMapViewMode('manual');
     }
+  }
+
+  /** Whether a map point is drawn inside the canvas (by `marginPx` at least), in the current view. */
+  mapPointOnScreen(x, y, z, width, height, marginPx = 0) {
+    const mv = this.mapView;
+    let px, py;
+    if (mv.is3D) {
+      const p = this._project3D(x, y, z, this._get3DCameraParams(width, height));
+      if (!p) return false;
+      ({ px, py } = p);
+    } else {
+      const scale = Math.min(width, height) / mv.spanM, r = mv.rot2D || 0;
+      const dx = x - mv.cx, dy = y - mv.cy;
+      px = width / 2 + (dx * Math.cos(r) + dy * Math.sin(r)) * scale;
+      py = height / 2 - (-dx * Math.sin(r) + dy * Math.cos(r)) * scale;
+    }
+    return px >= marginPx && px <= width - marginPx && py >= marginPx && py <= height - marginPx;
+  }
+
+  /**
+   * Free, tapped again: frame the room, the floor inside the walls, as large as the view allows
+   * at its current angle (2D rotation, or 3D orbit and tilt). Eases there; any pan or zoom stops it.
+   */
+  fitMapToWalls(width, height) {
+    const mv = this.mapView;
+    const pts = this._roomPoints();
+    if (!pts.length) return false;
+    const yaw = mv.is3D ? mv.orbitYaw : (mv.rot2D || 0);
+    const c = Math.cos(yaw), s = Math.sin(yaw);
+    // Extent along the view's right / up axes (trimmed a little so a stray hit can't shrink the room)
+    const R = pts.map((p) => p[0] * c + p[1] * s).sort((a, b) => a - b);
+    const U = pts.map((p) => -p[0] * s + p[1] * c).sort((a, b) => a - b);
+    const q = (A, f) => A[Math.min(A.length - 1, Math.max(0, Math.round(f * (A.length - 1))))];
+    const r0 = q(R, .003), r1 = q(R, .997), u0 = q(U, .003), u1 = q(U, .997);
+    const mid = (r, u) => [r * c - u * s, r * s + u * c];
+    let [cx, cy] = mid((r0 + r1) / 2, (u0 + u1) / 2);
+    const size = Math.min(width, height), PAD = 1.08;
+    let span = Math.max((r1 - r0) * size / width, (u1 - u0) * size / height) * PAD;
+    if (mv.is3D) {
+      // Perspective: find the largest zoom that keeps the room's corners (floor and wall tops)
+      // on screen, re-centring between the near and far edges as it changes
+      const z0 = this.pose.z || 0, corners = [];
+      for (const [r, u] of [[r0, u0], [r1, u0], [r0, u1], [r1, u1]]) {
+        const [x, y] = mid(r, u);
+        corners.push([x, y, z0], [x, y, z0 + 0.25]);
+      }
+      const saved = { cx: mv.cx, cy: mv.cy, spanM: mv.spanM };
+      const fits = (sp) => {
+        mv.spanM = sp;
+        const cam = this._get3DCameraParams(width, height), m = size * 0.03;
+        let top = Infinity, bottom = -Infinity, ok = true;
+        for (const [x, y, z] of corners) {
+          const p = this._project3D(x, y, z, cam);
+          if (!p) { ok = false; break; }
+          top = Math.min(top, p.py); bottom = Math.max(bottom, p.py);
+          if (p.px < m || p.px > width - m) ok = false;
+        }
+        return { ok: ok && top >= m && bottom <= height - m, top, bottom, cam };
+      };
+      for (let pass = 0; pass < 4; pass++) {
+        mv.cx = cx; mv.cy = cy;
+        let lo = MAP_MIN_SPAN_M, hi = MAP_MAX_SPAN_M;
+        for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (fits(m).ok) hi = m; else lo = m; }
+        span = hi;
+        // Balance the top and bottom margins: slide the target along the view's up axis
+        const f = fits(span);
+        if (!Number.isFinite(f.top) || !Number.isFinite(f.bottom)) break;
+        const shiftPx = ((f.top + f.bottom) / 2) - height / 2;
+        if (Math.abs(shiftPx) < 1) break;
+        const g = this.canvasToWorld(width / 2, height / 2 + shiftPx, width, height);
+        if (!g || !Number.isFinite(g.x)) break;
+        cx = g.x; cy = g.y;
+      }
+      Object.assign(mv, saved);
+    }
+    this.setMapViewMode('manual');
+    mv.spanTarget = null;
+    mv.fitTarget = { cx, cy, spanM: clamp(span, MAP_MIN_SPAN_M, MAP_MAX_SPAN_M) };
+    return true;
+  }
+
+  /** Map points (x, y) of the room: wall cells and the floor seen between them, subsampled. */
+  _roomPoints() {
+    const w = voxelWalls(this.voxelMap, this.pose?.z || 0), pts = [];
+    if (w) {
+      const step = Math.max(1, Math.round(Math.sqrt(w.w * w.h / 40000)));
+      for (let gy = 0; gy < w.h; gy += step) for (let gx = 0; gx < w.w; gx += step) {
+        if (w.data[gy * w.w + gx]) pts.push([w.x0 + (gx + .5) * w.res, w.y0 + (gy + .5) * w.res]);
+      }
+    }
+    if (pts.length < 4) {
+      const b = this.exploredBounds;
+      return b ? [[b.minX, b.minY], [b.maxX, b.minY], [b.minX, b.maxY], [b.maxX, b.maxY]] : [];
+    }
+    pts.push([this.pose.x, this.pose.y]);
+    return pts;
   }
 
   _updateMapCamera(width = 1, height = 1) {
@@ -1364,16 +1466,12 @@ export class MonocularIMUVSLAM {
     } else {
       mv.rotVel = 0;
     }
-    // Animated zoom (entering / leaving car view); Fit manages its own span
+    // Animated zoom (entering / leaving car view)
     if (mv.spanTarget !== null) {
-      if (mv.mode === 'auto_fit') {
+      mv.spanM += (mv.spanTarget - mv.spanM) * (1 - Math.exp(-5 * dt));
+      if (Math.abs(mv.spanTarget - mv.spanM) < 0.005) {
+        mv.spanM = mv.spanTarget;
         mv.spanTarget = null;
-      } else {
-        mv.spanM += (mv.spanTarget - mv.spanM) * (1 - Math.exp(-5 * dt));
-        if (Math.abs(mv.spanTarget - mv.spanM) < 0.005) {
-          mv.spanM = mv.spanTarget;
-          mv.spanTarget = null;
-        }
       }
     }
 
@@ -1413,21 +1511,16 @@ export class MonocularIMUVSLAM {
     }
     mv.velX = 0;
     mv.velY = 0;
-    if (this.mapView.mode === 'auto_fit') {
-      const minX = Math.min(this.exploredBounds.minX, this.pose.x - 0.5);
-      const maxX = Math.max(this.exploredBounds.maxX, this.pose.x + 0.5);
-      const minY = Math.min(this.exploredBounds.minY, this.pose.y - 0.5);
-      const maxY = Math.max(this.exploredBounds.maxY, this.pose.y + 0.5);
-      const targetCx = (minX + maxX) * 0.5;
-      const targetCy = (minY + maxY) * 0.5;
-      const targetSpan = clamp(Math.max(maxX - minX, maxY - minY) + 0.70, 4.3, 15.5);
-
-      if (Math.hypot(targetCx - this.mapView.cx, targetCy - this.mapView.cy) > 0.004) {
-        this.mapView.cx += (targetCx - this.mapView.cx) * 0.12;
-        this.mapView.cy += (targetCy - this.mapView.cy) * 0.12;
-      }
-      if (Math.abs(targetSpan - this.mapView.spanM) > 0.005) {
-        this.mapView.spanM += (targetSpan - this.mapView.spanM) * 0.12;
+    // Free, fitting the room (fitMapToWalls): ease there
+    const fit = mv.fitTarget;
+    if (fit) {
+      const a = 1 - Math.exp(-6 * dt);
+      mv.cx += (fit.cx - mv.cx) * a;
+      mv.cy += (fit.cy - mv.cy) * a;
+      mv.spanM += (fit.spanM - mv.spanM) * a;
+      if (Math.hypot(fit.cx - mv.cx, fit.cy - mv.cy) < 0.002 && Math.abs(fit.spanM - mv.spanM) < 0.003) {
+        mv.cx = fit.cx; mv.cy = fit.cy; mv.spanM = fit.spanM;
+        mv.fitTarget = null;
       }
     }
   }

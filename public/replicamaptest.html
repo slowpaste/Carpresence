@@ -31,7 +31,7 @@
       data.replicaTall = rv.maxZ ? Array.from(rv.maxZ).filter((z) => z > VOXEL_WALL_TOP_M).length : 'no maxZ';
       pass.replicaHasHeights = typeof rv.worldToCol === 'function' && data.replicaTall > 0;
       Object.assign(cockpit.pose, { x: 0, y: 0, z: 0, theta: 0 });
-      cockpit.setMap3DMode(true); cockpit.setMapViewMode('fit'); cockpit._updateMapCamera();
+      cockpit.setMap3DMode(true); cockpit.setMapViewMode('manual'); cockpit._updateMapCamera();
       const cv = document.getElementById('c'), ctx = cv.getContext('2d');
       // looking from behind the tall wall at the truck: the cutaway works out the wall columns
       Object.assign(cockpit.mapView, { cx: 0, cy: 0, orbitYaw: Math.PI / 2, orbitPitch: 0.6, spanM: 3 });

@@ -32,7 +32,7 @@ const {chromium}=require('playwright');
       const decodedBounds={...receiver.exploredBounds};
       const receiverRemote=receiver.remote;
       const match=expected.every(p=>actual.some(q=>Math.hypot(...p.slice(0,3).map((v,i)=>v-q[i]))<.0015&&p[4]===q[4]));
-      receiver.setMap3DMode(true);receiver.setMapViewMode('fit');receiver._updateMapCamera();
+      receiver.setMap3DMode(true);receiver.setMapViewMode('manual');receiver._updateMapCamera();
       const target=actual.find(p=>p[2]>.3),camera=receiver._get3DCameraParams(800,600);
       const pixel=receiver._project3D(...target.slice(0,3),camera);
       const obstacleRejected=receiver.pickNavigationGoal(pixel.px,pixel.py,800,600)===null;

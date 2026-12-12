@@ -66,7 +66,7 @@ try {
   const found = seenEdge.filter(([x, y]) => occ.some(([ox, oy]) => Math.abs(ox - x) < 0.1 && Math.abs(oy - y) < 0.1)).length;
   report.map = { occupied: occ.length, precision: +(good / Math.max(1, occ.length)).toFixed(3), outlinePts: seenEdge.length, recall: +(found / Math.max(1, seenEdge.length)).toFixed(3) };
   pics.camera_end = d.getElementById('camera-canvas').toDataURL('image/png');
-  v.mapView.is3D = false; v.setMapViewMode?.('auto_fit');
+  v.mapView.is3D = false; v.setMapViewMode('manual'); v.fitMapToWalls(d.getElementById('map-canvas').width, d.getElementById('map-canvas').height);
   await sleep(1500);
   pics.map2d = d.getElementById('map-canvas').toDataURL('image/png');
   v.mapView.is3D = true;
